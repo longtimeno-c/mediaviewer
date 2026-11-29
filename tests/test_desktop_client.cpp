@@ -1182,6 +1182,75 @@ TEST_CASE("a Photos backup run reaches a paired server's folder, and a second ru
   CHECK(p.held == 0);
 }
 
+// Settings -> Photos Library -> a server's folder (ServerFolderSheet.swift): a family sharing
+// one server gives each person a folder inside its shared folder, made from the desktop
+// (mv_chrome_make_folder), as the phone's backup does (docs/plans/mobile.md §10b "A folder each").
+TEST_CASE("a Photos backup goes into a person's folder made inside a server's shared folder",
+          "[desktop-client][remote-change][photos_backup]") {
+  namespace bk = mv::shell::backup;
+  struct one_photo final : bk::source {
+    fs::path dir;
+    mv::result<std::vector<bk::asset_file>> enumerate(const std::atomic<bool>*) override {
+      return std::vector<bk::asset_file>{{"A", bk::file_kind::original, "IMG_1.jpg", 1715947200, 0}};  // 2024, noon UTC
+    }
+    mv::result<std::string> local_file(const bk::asset_file& f) override { return utf8(dir / f.filename); }
+    mv::expected fetch(const bk::asset_file&, const std::string&, const std::atomic<bool>*) override {
+      return mv::err(mv::status::unsupported_format);
+    }
+  };
+  host h;
+  desktop d;
+  auto id = d.lib->pair(h.code(), std::time(nullptr));
+  REQUIRE(id);
+  allow_changes(h, true);
+  d.relaunch();
+  auto top = d.lib->list(rm::server_key(*id));
+  REQUIRE(top);
+  const std::string photos = top->folders[0].key;
+
+  auto ana = d.lib->make_folder(photos, "Ana");
+  REQUIRE(ana);
+  auto ben = d.lib->make_folder(photos, "Ben");
+  REQUIRE(ben);
+  CHECK_FALSE(d.lib->make_folder(photos, "Ana"));  // already there: the sheet picks the listed one
+  CHECK_FALSE(d.lib->make_folder(photos, "../Ana"));
+  auto listed = d.lib->list(photos);
+  REQUIRE(listed);
+  std::vector<std::string> names;
+  for (const auto& f : listed->folders) names.push_back(f.name);
+  CHECK(std::find(names.begin(), names.end(), "Ana") != names.end());
+  CHECK(std::find(names.begin(), names.end(), "Ben") != names.end());
+
+  scratch_dir local{"desktop_backup_person"};
+  put_file(local / "IMG_1.jpg", photo(32, 24, 3));
+  const auto run = [&](const std::string& key) {
+    auto src = std::make_unique<one_photo>();
+    src->dir = local.root();
+    bk::options o{bk::server_state_dir(utf8(local / "state"), key), utf8(local / "tmp")};
+    o.folders = bk::layout::year;
+    o.server = bk::make_server_folder(*d.lib, key);
+    REQUIRE(o.server);
+    bk::engine e;
+    REQUIRE(e.start(std::move(src), std::move(o)));
+    e.join();
+    return e.snapshot();
+  };
+  bk::progress p = run(*ana);
+  CHECK(p.state == bk::run_state::done);
+  CHECK(p.done == 1);
+  CHECK(fs::file_size(h.photos / "Ana" / "2024" / "IMG_1.jpg") == fs::file_size(local / "IMG_1.jpg"));
+  CHECK_FALSE(fs::exists(h.photos / "2024"));
+
+  // Each folder keeps its own record: Ben's is backed up afresh, Ana's again sends nothing.
+  CHECK(bk::server_state_dir(utf8(local / "state"), *ana) != bk::server_state_dir(utf8(local / "state"), *ben));
+  p = run(*ben);
+  CHECK(p.done == 1);
+  CHECK(fs::exists(h.photos / "Ben" / "2024" / "IMG_1.jpg"));
+  p = run(*ana);
+  CHECK(p.done == 0);
+  CHECK(p.skipped == 1);
+}
+
 // docs/plans/desktop-client.md §6a: the host mounts a server's LAN share when it answers. The
 // library says when a server comes online (pairing, the first connect of a run, again after it
 // was unreachable) and how it was reached, so the share is mounted only from its LAN route.

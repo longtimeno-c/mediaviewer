@@ -161,11 +161,12 @@ final class PhotosBackupStore: ObservableObject {
     }
   }
 
-  /// A server's shared folder as the destination; as with a folder, choosing it starts.
-  func chooseServer(_ target: ServerTarget) {
-    guard target.problem.isEmpty, !running else { return }
-    destination = target.key
-    destinationName = target.name
+  /// A server's shared folder, or a folder inside one, as the destination; as with a
+  /// folder, choosing it starts.
+  func chooseServer(key: String, name: String) {
+    guard !running else { return }
+    destination = key
+    destinationName = name
     start()
   }
 
@@ -424,6 +425,8 @@ private let backupLayouts: [(value: Int32, label: String)] = [
 struct PhotosBackupSection: View {
   @ObservedObject private var store = PhotosBackupStore.shared
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  /// The server's folder whose sheet is open.
+  @State private var pickingInside: ServerFolder?
 
   /// docs/design/20 "Craft rules": a change of state fades in its slot; Reduce Motion cuts.
   private var quick: Animation? { reduceMotion ? nil : .easeOut(duration: 0.15) }
@@ -537,15 +540,22 @@ struct PhotosBackupSection: View {
               Menu(store.destination.isEmpty ? "Choose…" : "Change…") {
                 Button("Choose Folder…") { store.chooseDestination() }
                 Section("On a server") {
+                  // Opens the folder: back up there, or into a folder inside it (ServerFolderSheet).
                   ForEach(store.serverTargets) { target in
-                    Button(target.problem.isEmpty ? target.name : "\(target.name) (view only)") {
-                      store.chooseServer(target)
+                    Button(target.problem.isEmpty ? "\(target.name)…" : "\(target.name) (view only)") {
+                      pickingInside = ServerFolder(key: target.key, name: target.name)
                     }
                     .disabled(!target.problem.isEmpty)
                   }
                 }
               }
               .controlSize(.small).fixedSize().disabled(store.running)
+              .sheet(item: $pickingInside) { root in
+                ServerFolderSheet(root: root) { chosen in
+                  pickingInside = nil
+                  if let chosen { store.chooseServer(key: chosen.key, name: chosen.name) }
+                }
+              }
             }
             Spacer(minLength: 0)
           }
