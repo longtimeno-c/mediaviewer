@@ -158,7 +158,7 @@ TEST_CASE("vpn: the Host section is Phone access's answer; its switch and code a
   vpn_test::fake_host host;
   std::mutex m;
   bool on = false, code = false;
-  host.phone = [&](const std::string& method, const std::string& json) -> std::optional<std::string> {
+  host.set_phone([&](const std::string& method, const std::string& json) -> std::optional<std::string> {
     std::lock_guard lock(m);
     if (method == "vpn_set") on = json.find("true") != std::string::npos;
     if (method == "vpn_code") code = true;
@@ -169,7 +169,7 @@ TEST_CASE("vpn: the Host section is Phone access's answer; its switch and code a
     if (code) w.key("code").string("mediaviewer://relay#home.example:47614#k3y");
     w.end_object();
     return w.take();
-  };
+  });
   vpn::service::options o;
   o.offline = true;
   o.phone_every = std::chrono::milliseconds(50);
@@ -214,7 +214,7 @@ TEST_CASE("vpn: this computer's own domain is set from the Host section, through
   vpn_test::fake_host host;
   std::mutex m;
   std::string domain, sent;
-  host.phone = [&](const std::string& method, const std::string& json) -> std::optional<std::string> {
+  host.set_phone([&](const std::string& method, const std::string& json) -> std::optional<std::string> {
     std::lock_guard lock(m);
     if (method == "vpn_domain") {
       sent = json;
@@ -227,7 +227,7 @@ TEST_CASE("vpn: this computer's own domain is set from the Host section, through
     w.key("domain").string(domain).key("domain_line").string(domain.empty() ? "Optional" : domain + ": a CNAME");
     w.end_object();
     return w.take();
-  };
+  });
   vpn::service::options o;
   o.offline = true;
   o.phone_every = std::chrono::milliseconds(50);
@@ -264,9 +264,9 @@ TEST_CASE("vpn: this computer's own domain is set from the Host section, through
     CHECK(sent.find(R"("domain":"none")") != std::string::npos);
   }
   // A server elsewhere (a NAS): no domain row; its name is DSM's.
-  host.phone = [](const std::string&, const std::string&) -> std::optional<std::string> {
+  host.set_phone([](const std::string&, const std::string&) -> std::optional<std::string> {
     return std::string(R"({"where":"server","title":"VPN through your server","line":"On","on":true,"busy":false})");
-  };
+  });
   REQUIRE(eventually([&] { return svc.snapshot().host_where == "server"; }));
   REQUIRE(eventually([&] { return host.settings().find("Your own domain") == std::string::npos; }));
 }
@@ -275,12 +275,12 @@ TEST_CASE("vpn: a switch Phone access refuses says so; a switch then a close sen
   vpn_test::fake_host host;
   std::mutex m;
   bool refuse = true;
-  host.phone = [&](const std::string& method, const std::string&) -> std::optional<std::string> {
+  host.set_phone([&](const std::string& method, const std::string&) -> std::optional<std::string> {
     std::lock_guard lock(m);
     if (method != "vpn_state" && refuse) return std::nullopt;  // busy, or gone meanwhile
     return R"({"where":"here","title":"VPN through this Mac","line":"On","on":true,"busy":false,
       "code":"mediaviewer://relay#home.example:47614#k3y"})";
-  };
+  });
   vpn::service::options o;
   o.offline = true;
   vpn::service svc(host, o);
@@ -316,9 +316,9 @@ TEST_CASE("vpn: without Phone access, or nothing to host on, the Host section sa
   svc.settings_opened();
   REQUIRE(eventually([&] { return host.settings().find("add Phone access") != std::string::npos; }));
   CHECK(host.settings().find("\"id\":\"host_on\"") == std::string::npos);
-  host.phone = [](const std::string&, const std::string&) -> std::optional<std::string> {
+  host.set_phone([](const std::string&, const std::string&) -> std::optional<std::string> {
     return R"({"where":"none","busy":false})";
-  };
+  });
   svc.settings_opened();
   REQUIRE(eventually([&] { return host.settings().find("set it up in Settings") != std::string::npos; }));
   CHECK(host.settings().find("\"id\":\"host_on\"") == std::string::npos);
