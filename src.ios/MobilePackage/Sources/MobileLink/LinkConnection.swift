@@ -41,6 +41,11 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
   /// File mode (docs/plans/phone-in-the-app.md §4): the last check found this library's folders but
   /// no catalogue. Stamped on every snapshot with no catalogue, as the library's id is.
   private var fileModeNow = false
+  /// Settings' "Show server folders" (LinkPreferences.serverFolders) as last published: file mode
+  /// with a catalogue too.
+  private var serverFoldersNow = UserDefaults.standard.bool(forKey: LinkPreferences.serverFolders)
+  /// What a check said (fileModeNow) as last published, for the next launch's first frame.
+  private var fileModeStored = false
   private var copyCancel: LinkCancel?
   // Sound search's download (§9): its state as published, one run at a time, the person's say-so
   // for mobile data (until the download ends), and its cancel for Forget.
@@ -97,6 +102,7 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
       first.fileMode = first.catalogue == nil && defaults.bool(forKey: Self.fileModeKey)
     }
     fileModeNow = first.fileMode
+    if paired && serverFoldersNow && !first.isSample { first.fileMode = true }
     snapshot = first
     opened = Task.detached(priority: .userInitiated) { [weak self] in await self?.openStored() }
     monitor.pathUpdateHandler = { [weak self] path in self?.pathChanged(path) }
@@ -233,7 +239,9 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
       next.lockRequired = next.hasLibrary && record?.lockRequired == true
       // A catalogue ends file mode, and so does having no library.
       if !next.hasLibrary || next.catalogue != nil { fileModeNow = false }
-      next.fileMode = fileModeNow
+      // Settings' "Show server folders" lists them live with a catalogue too (never the sample's).
+      next.fileMode = fileModeNow || (next.hasLibrary && !next.isSample && serverFoldersNow)
+      fileModeStored = fileModeNow
       next.serverStorage = next.hasLibrary ? storageNow : 0
       next.serverStorageWords = next.serverStorage > 0 ? String(cString: mv_link_storage_words(next.serverStorage)) : ""
       snapshot = next
@@ -245,7 +253,7 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     defaults.set(value.isSample, forKey: Self.sampleKey)
     defaults.set(value.hasLibrary && value.synology == .accessEnded, forKey: Self.endedKey)
     defaults.set(value.libraryName, forKey: Self.nameKey)
-    defaults.set(value.fileMode, forKey: Self.fileModeKey)
+    defaults.set(lock.withLock { fileModeStored }, forKey: Self.fileModeKey)
     if let info = value.catalogue {
       defaults.set(["updatedAt": info.updatedAt.timeIntervalSince1970, "itemCount": info.itemCount,
                     "epoch": NSNumber(value: info.epoch)], forKey: Self.catalogueKey)
@@ -270,9 +278,15 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
   }
 
   private func settingsChanged() {
-    lock.withLock {
+    let folders = defaults.bool(forKey: LinkPreferences.serverFolders)
+    let switched = lock.withLock { () -> Bool in
       if let handle { Self.applyUpgrade(handle, mobileData: pathExpensive) }
+      guard folders != serverFoldersNow else { return false }
+      serverFoldersNow = folders
+      return true
     }
+    // "Show server folders" switched: the Library starts again at the top, in the other mode.
+    if switched { publish { _ in } }
   }
 
   private func pathChanged(_ path: NWPath) {

@@ -775,9 +775,12 @@ picked up once by itself). The page updates in place. A refusal (a taken name, f
 connected, not allowed) is said on the page and nothing is replaced; in a batch, the rest still go
 and the page says how many did. Files going into a folder being moved or deleted are held first,
 and dropped only if it went. None of it shows for a "view" device, on a folder the device may not
-change, or with a service older than these changes. On a server, only file mode has it: a
-catalogue's folders are what the computer last published, so a change would not show there until
-the next publish. **The sample library** (a static copy on GitHub, no server) has it as a demo, said
+change, or with a service older than these changes. **In a catalogue** (owner, 2026-11-29: the
+phone lives on the catalogue and should still move and delete) a folder and its items are found on
+the server first (`mv_files_folder_place`, `mv_asset_place`, the lookup an original's read makes),
+then changed as in file mode. The catalogue is what the computer last published, so what the phone
+moved away or deleted is left out of its listings (`CatalogueGone`, in `LiveServices`' ModeLibrary)
+until the next catalogue opens; a rename or an addition shows with that next publish. **The sample library** (a static copy on GitHub, no server) has it as a demo, said
 on its pages: the changes are kept on this iPhone in the library's own folder
 (`MobileKit/LocalChanges.swift`, `MobileLink/SampleChanges.swift`), laid over the sample, and go
 when the sample is opened again or forgotten; nothing is sent, and the published sample is

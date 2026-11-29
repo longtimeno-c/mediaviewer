@@ -327,6 +327,9 @@ public enum LinkPreferences {
   public static func directOnMobileDataEnabled(_ defaults: UserDefaults = .standard) -> Bool {
     defaults.object(forKey: directOnMobileData) as? Bool ?? true
   }
+  /// "Show server folders": the Library lists the server's folders live (file mode) even when a
+  /// catalogue is here, as a library with none does (owner, 2026-11-29). Off unless switched on.
+  public static let serverFolders = "libraryServerFolders"
 }
 
 public enum SynologyState: Hashable, Sendable {

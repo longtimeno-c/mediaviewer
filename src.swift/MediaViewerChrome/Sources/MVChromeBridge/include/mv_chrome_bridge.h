@@ -254,6 +254,13 @@ void mv_chrome_gallery_set_range(const int32_t* indices, int32_t count);
 // the right-clicked item or -1. The host answers through
 // MVChromeHost.presentShare. [main-thread]
 void mv_chrome_share(int32_t target, int32_t from, int32_t clicked);
+// A tile's right-click file commands (TileMenu.swift): kMenuRename, kMenuMoveTo, kMenuCopyTo or
+// kMenuTrash on the right-clicked item `clicked`: the selection (range, else marks) when it is
+// part of it, else that item alone, as Share's right-click. _allowed says whether it may run now
+// and, when not, why in `tip` (empty when there is nothing to say), as mv_chrome_command_table's
+// rule. Rename makes the clicked item the current one first. [main-thread]
+bool mv_chrome_tile_command_allowed(MvMenuCmd cmd, int32_t clicked, char* tip, int32_t size);
+void mv_chrome_tile_command(MvMenuCmd cmd, int32_t clicked);
 uint64_t mv_chrome_gallery_range_generation(void);
 int32_t mv_chrome_gallery_range_count(void);
 

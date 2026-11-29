@@ -753,6 +753,19 @@ int32_t mv_asset_folder_check(mv_mobile_link* l, int64_t asset) {
   });
 }
 
+int32_t mv_asset_place(mv_mobile_link* l, int64_t asset, char* root_out, size_t root_size, char* rel_out,
+                       size_t rel_size) {
+  return catch_all([&]() -> int32_t {
+    if (!l || !root_out || !rel_out || root_size == 0 || rel_size == 0) return MV_LINK_INVALID;
+    std::string root, rel;
+    if (const auto found = resolve_asset(l, asset, root, rel); found != MV_LINK_OK) return found;
+    if (root.size() >= root_size || rel.size() >= rel_size) return MV_LINK_INVALID;
+    std::memcpy(root_out, root.c_str(), root.size() + 1);
+    std::memcpy(rel_out, rel.c_str(), rel.size() + 1);
+    return MV_LINK_OK;
+  });
+}
+
 int32_t mv_moments_get(mv_mobile_link* l, int64_t asset, mv_moment_fn fn, void* ctx) {
   return catch_all([&]() -> int32_t {
     if (!l || !fn) return MV_LINK_INVALID;

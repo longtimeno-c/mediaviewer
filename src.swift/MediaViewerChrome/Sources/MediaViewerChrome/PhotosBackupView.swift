@@ -5,7 +5,7 @@
 // a drive) in the folder layout they pick (YYYY/YYYY-MM-DD unless changed; issue
 // #414), by the host's engine (shell/photos_backup.h over PhotoKit). This view
 // only asks and watches: the destination and layout pickers, Back Up Now /
-// Cancel, the run's progress, and the last run. Shown once the
+// Pause / Resume, the run's progress, and the last run. Shown once the
 // library was added in Settings -> Local search.
 //
 // Check library (docs/plans/check-library.md): with Import installed, the
@@ -480,11 +480,14 @@ struct PhotosBackupSection: View {
 
   private var runOK: Bool { store.run.state == 3 && store.run.failed == 0 }
 
+  /// The latest run was paused: the button picks it up.
+  private var paused: Bool { store.run.state == 4 || (store.run.state == 0 && store.last?.state == 4) }
+
   private func summary(_ p: mv_chrome_photos_backup, prefix: String) -> String {
     var parts = [prefix]
     switch p.state {
     case 3: break
-    case 4: parts[0] += " (cancelled)"
+    case 4: parts[0] += " (paused)"
     case 5: parts[0] += " (stopped on an error)"
     default: break
     }
@@ -516,7 +519,9 @@ struct PhotosBackupSection: View {
             Button {
               if store.running { store.cancel() } else { store.startBackup() }
             } label: {
-              Text(store.running ? "Cancel" : store.destination.isEmpty ? "Choose folder…" : "Back up now")
+              // Pause is a stop that a run later picks up: it copies only what is new or missing,
+              // so nothing is lost (owner, 2026-11-29: "no way to pause on desktop").
+              Text(store.running ? "Pause" : store.destination.isEmpty ? "Choose folder…" : paused ? "Resume" : "Back up now")
                 .contentTransition(.opacity)
             }
             .keyboardShortcut(store.running ? nil : .defaultAction)
@@ -591,7 +596,7 @@ struct PhotosBackupSection: View {
           }
           if store.running {
             // The shared progress line (ProgressLine.swift): the track, then one
-            // line with the time left once there is a rate. Cancel is the
+            // line with the time left once there is a rate. Pause is the
             // button above, so the line has none of its own (say it once).
             ProgressLine(verb: runVerb,
                          fraction: runFraction,
