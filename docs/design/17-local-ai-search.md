@@ -455,8 +455,8 @@ agent. The host table (`mediaviewer_addon.h`, append-only, every layout served) 
 (`video_frame`, `video_frame_rgb`), JPEG-512 moments, `audio_open` / `audio_read` / `audio_close`
 (mono float PCM), `thumbnail_jpeg` / `thumbnail_store_jpeg` / `thumbnail_make`, `tag_facts`,
 `route_of`, `read_cues`, `document_text`, `watch_tree`, `place_matches`, `locations_of_index`,
-`place_labels`, `jpeg_shrink` / `jpeg_face_crop` (the phone's tiles and People covers), and
-verified family pieces.
+`place_labels`, `jpeg_shrink` / `jpeg_face_crop` (the phone's tiles and People covers), `face_hints`
+("Faces the camera marked"), and verified family pieces.
 
 ## Audio
 
@@ -592,6 +592,37 @@ Corrections: rename, merge, "not this person" (`face_reject`, `faces_reject_json
   also runs when `meta` `rules` is older (`faces_db::settle_due`; rules 3). A new face model starts a
   re-run. Status `MV_AI_STATUS_PEOPLE_RERUN` / `_SETTLING`, `people_scan_total` / `_done`,
   `people_model_utf8`.
+
+### Faces the camera marked
+
+An iPhone writes the faces it found into each photo's XMP: MWG regions (`mwg-rs:RegionList`) of
+Type `Face`, with Apple's yaw, roll, confidence and a per-photo `FaceID` in `apple-fi:` extensions.
+A region has no landmarks and names no one, so People uses it only as a **hint** that a face is
+there. The hints catch small and background faces the 640 px pass over the 1024 px picture misses.
+On a sample of 26 iPhone photos (2026-11-29), Apple marked 35 faces. People found 21 of them, and
+cropping recovered 5 more, at 83–181 px at the photo's own size.
+
+- **Read:** host table `face_hints` → `meta::read_face_regions`. Exiv2's rows by key: `tagLabel()`
+  throws for the unregistered `apple-fi` namespace, and no label is needed. `Focus` and other types,
+  and areas not in normalised units, are skipped. MWG writes a box's centre in the stored grid, so
+  the box is moved to its corner and turned by the EXIF orientation. Checked on real JPEGs: 21 boxes
+  match only after turning, 1 without. HEIC is turned the same way but has not been checked on a
+  real file yet.
+- **Merge** (`face_hints.h`, `engine::faces_from_hints`, stills only, not Photos library keys): a hint
+  that a face of the full-frame pass overlaps at IoU ≥ 0.3 is already found. For each other hint,
+  the photo is decoded once more at up to 4096 px (unless People's picture already is the photo).
+  A square 3× the hint's longer side is cut around it and run through `analyze`, YuNet then AdaFace,
+  so its landmarks, alignment and quality are People's own, measured at the larger size. The crop's
+  face that overlaps the hint at IoU ≥ 0.2 is kept unless it overlaps a full-frame face at ≥ 0.4
+  (two YuNet boxes of one face). A photo still holds at most 12 faces.
+- **Not used:** Apple's FaceID, which is not known to be a stable person, and its confidence, whose
+  scale is not documented. Yaw is carried in `mv_addon_face_hint` and unused so far.
+- **Spec:** `faces.spec` is unchanged. A recovered face is made by the same models, in the same
+  vector space, so it compares with every other face. A library scanned before this keeps its faces
+  until **Re-run** (`people_reanalyse`); new and changed photos get the hints at once. Re-run keeps
+  every face whose box matches (IoU ≥ 0.5), and recovered faces arrive as new ones.
+- **Privacy:** the hints are read from the file at scan time and never stored. What the crop finds
+  is stored like any other face, in `faces.db` only.
 
 ### Online clustering
 

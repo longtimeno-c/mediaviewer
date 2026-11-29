@@ -65,6 +65,9 @@ namespace media {
 // the desktop's covers are cut (AIChrome Thumbs.crop), at most `max_edge`.
 [[nodiscard]] result<std::vector<std::uint8_t>> jpeg_face_crop(std::span<const std::uint8_t> jpeg, std::array<float, 4> box,
                                                                std::uint32_t max_edge, std::uint32_t quality);
+// People: the faces a camera marked in a still's XMP (meta::read_face_regions),
+// oriented as shown. Empty when none. Worker thread.
+[[nodiscard]] std::vector<mv_addon_face_hint> face_hints(const std::string& path);
 // A JPEG-512 made now and stored nowhere, for a caller that must not fill the
 // viewer's cache. `pts_ms` < 0: the file's own picture; an audio file with no
 // cover art is unsupported_format.

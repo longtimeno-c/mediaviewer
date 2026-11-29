@@ -91,6 +91,9 @@ void ensure_exiv2();
 void read_still(std::span<const std::uint8_t> bytes, bool decoder_orients, metadata& out,
                 parse::evidence* ev = nullptr) noexcept;
 
+// The faces a camera marked (meta.h face_regions_of), oriented as shown by
+// the file's EXIF orientation. Empty when none. Never throws.
+[[nodiscard]] std::vector<face_region> still_face_regions(std::span<const std::uint8_t> bytes) noexcept;
 // Date-taken only, for sort (a prefix is enough). nullopt when absent.
 [[nodiscard]] std::optional<std::int64_t> still_date_key(std::span<const std::uint8_t> bytes) noexcept;
 // Issue #207: the PR 12 fields alone (rating, label...), for the cull filter.

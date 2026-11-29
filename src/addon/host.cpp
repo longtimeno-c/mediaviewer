@@ -1388,6 +1388,21 @@ mv_status MV_CALL t_jpeg_face_crop(void* host, const uint8_t* jpeg, uint64_t siz
   });
 }
 
+mv_status MV_CALL t_face_hints(void* host, const char* path, mv_addon_face_hint* out, uint32_t capacity,
+                               uint32_t* out_count) {
+  return guarded([&] {
+    if (!path || !out_count || (capacity > 0 && !out)) return MV_ERR_INVALID_ARG;
+    *out_count = 0;
+    const auto& fn = self(host).services().face_hints;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    const std::vector<mv_addon_face_hint> hints = fn(path);
+    const std::size_t n = std::min<std::size_t>(hints.size(), capacity);
+    if (n > 0) std::memcpy(out, hints.data(), n * sizeof(mv_addon_face_hint));
+    *out_count = static_cast<uint32_t>(n);
+    return MV_OK;
+  });
+}
+
 mv_status MV_CALL t_addon_request(void* host, const char* addon_id, const char* method, const char* request_json,
                                   mv_addon_reply_fn reply, void* user) {
   return guarded([&] {
@@ -1672,6 +1687,7 @@ host_table::host_table(host_services services) : svc_(std::move(services)) {
   api_.catalogue_json = &t_catalogue_json;
   api_.ai_models_held = &t_ai_models_held;
   if (svc_.jpeg_face_crop) api_.jpeg_face_crop = &t_jpeg_face_crop;  // the phone's People covers
+  if (svc_.face_hints) api_.face_hints = &t_face_hints;  // People: faces the camera marked
 }
 
 void host_table::set_negotiated(std::uint32_t version) noexcept { api_.host_api = version; }
