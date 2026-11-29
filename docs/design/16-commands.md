@@ -320,6 +320,13 @@ Shift-click range, while it stands, takes precedence.
 Also in the Mac File menu and the Windows command bar's **Open** flyout; **View** has Start
 Slideshow and **Go**. Each item posts its command id.
 
+- **Mac right-click** (gallery cell, filmstrip cell, canvas; `TileMenu` in `ShareMenu.swift`):
+  the add-ons' entries, **Rename…**, **Move To…**, **Copy To…**, **Share ▸** and **Move to
+  Trash**. The files are Share's right-click rule (`share_stops`: the range or marks when the
+  clicked cell is one of them, else that cell alone); Rename makes the cell current first. Each is
+  greyed when the File menu's would be, its reason as the tip ("Home lets this computer view
+  only…" on a server folder). Host: `mv_chrome_tile_command[_allowed]`.
+
 - **Move**: same volume = rename; across volumes a **verified** copy ([24](24-transfer.md)), then
   delete. Copy / move never overwrite (`name (2).ext`); last five destinations kept.
 - **Rename** (`F2`): item on screen only, extension kept; pair half and XMP sidecars move under
