@@ -5,12 +5,19 @@
 // is live from `submit` to `finished`; a hand-over while one is live belongs to it and is completed
 // when it finishes; a hand-over at any other time is completed as it arrives. Copies never overlap
 // (LinkConnection runs them through OneAtATime), so one live copy at a time is all this tracks.
+// Phone backup (LinkBackup) keeps its own one for a backup the person started: its runs never overlap either.
 import Foundation
 
 /// The system's task, or a test's stand-in.
 public protocol ContinuedTaskHandle: AnyObject {
   func complete(success: Bool)
   func progress(done: Int64, total: Int64)
+  /// The line under the title in the system's progress view.
+  func describe(_ subtitle: String)
+}
+
+public extension ContinuedTaskHandle {
+  func describe(_ subtitle: String) {}
 }
 
 public final class ContinuedCopy: @unchecked Sendable {
@@ -85,6 +92,27 @@ public final class ContinuedCopy: @unchecked Sendable {
     if !live { held = nil }
     lock.unlock()
     orphan?.complete(success: false)
+  }
+
+  public func describe(_ subtitle: String) {
+    lock.lock()
+    let task = held
+    lock.unlock()
+    task?.describe(subtitle)
+  }
+
+  /// The system's task is held: the work goes on after the person leaves the app.
+  public var isHeld: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return held != nil
+  }
+
+  /// Between `submit` and `finished`.
+  public var isLive: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return live
   }
 
   public var isExpired: Bool {

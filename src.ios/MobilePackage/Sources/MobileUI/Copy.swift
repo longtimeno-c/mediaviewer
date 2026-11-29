@@ -142,6 +142,9 @@ public enum FailureCopy {
   public static let backupLimited = "Only the photos you chose for MediaViewer are backed up."
   /// Owner's call B8 (2026-11-12).
   public static let backupSkipped = "Hidden photos, and the other frames of a burst, are not backed up."
+  /// §10b: a run the person started goes on after they leave the app (iOS 26).
+  public static let backupContinues = "Keeps going if you leave MediaViewer. Its progress shows on the Lock Screen."
+  public static let backupStopsOnLeaving = "Stops shortly after you leave MediaViewer."
   public static let backupNotIndexed =
     "New photos appear in search once your computer has indexed the backup folder and published the library again."
   public static let backupSampleAbout =

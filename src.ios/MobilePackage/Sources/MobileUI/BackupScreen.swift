@@ -139,6 +139,12 @@ struct BackupScreen: View {
             Text("Everything is backed up.").font(.footnote).foregroundStyle(Theme.body)
           }
         }
+        if backup.state == .running || backup.state == .checking {
+          Text(backup.afterLeaving == .continues ? FailureCopy.backupContinues : FailureCopy.backupStopsOnLeaving)
+            .font(.footnote).foregroundStyle(Theme.body)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("backup.afterLeaving")
+        }
         if backup.limitedAccess {
           Text(FailureCopy.backupLimited).font(.footnote).foregroundStyle(Theme.body)
         }
@@ -155,6 +161,12 @@ struct BackupScreen: View {
   private var actionButton: some View {
     switch backup.state {
     case .running, .checking:
+      if backup.afterLeaving == .canContinue {
+        // An automatic run: the system's background time is only for one the person asks for.
+        Button("Keep going when I leave") { service.keepGoingAfterLeaving() }
+          .buttonStyle(PrimaryButtonStyle())
+          .accessibilityIdentifier("backup.keepGoing")
+      }
       Button("Stop") { service.stop() }
         .buttonStyle(SecondaryButtonStyle())
         .accessibilityIdentifier("backup.stop")
