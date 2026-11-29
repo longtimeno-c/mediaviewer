@@ -1375,6 +1375,8 @@ jobs:
 
       - name: Tools
         run: |
+          # A mirror that answers 503 for a moment (2026-11-29, #787) is asked again.
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends apt-utils createrepo-c rpm gnupg shellcheck
           ls -l driftwire-packages
