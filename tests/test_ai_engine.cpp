@@ -1067,6 +1067,9 @@ struct rig {
         out.flags |= MV_ADDON_TAG_HAS_DATE;
         out.taken_unix = mv::ai::query::days_from_civil(2019, 6, 15) * 86400 + 12 * 3600;
       }
+      // A slow disk: "slowtag" takes 15 ms to read, so a tag pass over a few
+      // hundred spans several of its 128-file batches.
+      if (name.find("slowtag") != std::string::npos) std::this_thread::sleep_for(std::chrono::milliseconds(15));
       std::strcpy(out.fields_utf8, fields.c_str());
       return true;
     };
@@ -6976,6 +6979,40 @@ TEST_CASE("a quiet scan publishes at most hourly, and nothing runs when nothing 
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
     CHECK(gen() == 1);
   }
+}
+
+TEST_CASE("an automatic generation waits for the tag pass, so photos carry their date taken", "[ai][engine][phone][tags]") {
+  phone_rig p;
+  p.a.file("red_car.jpg");
+  p.a.phone_quiet = 0.1;
+  p.a.phone_interval = 0.2;
+  p.index();
+  p.publish();
+  const auto gen = [&] { return *mv::json::parse(p.a.eng->phone_json())->integer("generation"); };
+  // 500 files: four of the tag pass's 128-file batches, with the phone's tick
+  // after each. Before the fix a tick once the workers were done built a
+  // generation, and the files not read yet went to the phone dated by their
+  // mtime (a 2020 folder copied in that day showed as taken that day).
+  constexpr int kFiles = 500;
+  for (int i = 0; i < kFiles; ++i) p.a.file("y2019_slowtag_" + std::to_string(i) + ".jpg");
+  REQUIRE(p.a.eng->index_folder(utf8(p.a.photos()), true));
+  REQUIRE(p.a.idle());
+  REQUIRE(wait_for([&] { return gen() == 2; }, kSettleMs));
+  sqlite3* db = nullptr;
+  REQUIRE(sqlite3_open_v2(utf8(p.gen(2) / "catalog.db").c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+  sqlite3_stmt* q = nullptr;
+  REQUIRE(sqlite3_prepare_v2(db, "SELECT path, taken_at FROM assets WHERE path LIKE '%slowtag%'", -1, &q, nullptr) ==
+          SQLITE_OK);
+  int dated = 0, seen = 0;
+  const std::int64_t want = mv::ai::query::days_from_civil(2019, 6, 15) * 86400 + 12 * 3600;
+  while (sqlite3_step(q) == SQLITE_ROW) {
+    ++seen;
+    if (sqlite3_column_int64(q, 1) == want) ++dated;
+  }
+  sqlite3_finalize(q);
+  sqlite3_close(db);
+  CHECK(seen == kFiles);
+  CHECK(dated == kFiles);
 }
 
 TEST_CASE("a generation waits while the share is away and the newest arrives on return", "[ai][engine][phone]") {

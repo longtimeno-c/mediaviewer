@@ -665,7 +665,7 @@ they leave the app as a `BGContinuedProcessingTask`, with the system's progress 
 and in the Dynamic Island; it is still the app's own process, so the app still knows what was copied. Apple's background upload extension needs an HTTP upload server, which
 the service is not [Apple].
 
-**What the person chooses** (Backup screen): the folder on the NAS, and how files are filed.
+**What the person chooses** (Backup screen, and setup's offer): the folder on the NAS, and how files are filed.
 
 | Folders | A file lands in |
 |---|---|
@@ -766,6 +766,7 @@ over: native PhotoKit, and streaming rather than staging originals.
 | Clip | Player and moment ticks | Too big to stream |
 | Details | Date, place, camera, file | |
 | People | Named people | Only when the Mac has them |
+| Back up this iPhone? | The setup step after First copy, only when the server offers a folder this phone may write to and none is chosen yet (a guest, an old service or one that doesn't answer in 4 s: straight to the library). The first folder offered, filed by year and month; Change opens the Backup screen's chooser (a folder inside it, a New Folder, the layout). Then the library; Not now leaves it to Settings | Photos access refused: the folder is kept and the Backup screen says how to allow it |
 | Backup (1.1) | Folder, folder layout, how much is done, what is left | Running; paused off Wi-Fi; folder not allowed by the service; storage limit reached; NAS full |
 | Connection | Synology status, where the catalogue came from and when, cache size, forget | Each failure names its cause |
 

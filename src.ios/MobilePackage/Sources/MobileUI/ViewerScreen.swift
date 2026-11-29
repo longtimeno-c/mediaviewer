@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // §11.1 Viewer: one photo, pinch and swipe. It opens as one object: the tile grows into it and
 // sharpens in place. Details share the file: Details is a column on an iPad and a sheet on an iPhone.
+import MapKit
 import MobileKit
 import SwiftUI
 
@@ -20,6 +21,8 @@ struct ViewerScreen: View {
   @AppStorage(Preferences.filmstrip) private var showsFilmstrip = true
   @State private var pageStates: [MediaID: PageState] = [:]
   @State private var showDetails: Bool
+  /// Dates taken read from the files themselves, by item.
+  @State private var takenDates: [MediaID: Date] = [:]
   /// The clip open on its page (ClipLive, ClipScreen.swift): one at a time, swiped past like a photo.
   @State private var live = ClipLive()
   /// Where the controls end at the top and the filmstrip starts at the bottom, and the screen's
@@ -150,7 +153,7 @@ struct ViewerScreen: View {
             .accessibilityLabel("Details")
         }
         // Centred on the screen whatever sits at either end, kept clear of the buttons.
-        Text(current.item.capturedAt.formatted(date: .abbreviated, time: .shortened))
+        Text((takenDates[current.item.id] ?? current.item.capturedAt).formatted(date: .abbreviated, time: .shortened))
           .font(.footnote.monospacedDigit())
           .foregroundStyle(.white)
           .multilineTextAlignment(.center)
@@ -162,6 +165,12 @@ struct ViewerScreen: View {
           .padding(.horizontal, 96)
       }
       .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { headerBottom = $0 }
+      // The photo's own date taken, from its file: right when the catalogue dated it by the
+      // file's time (a folder copied in today).
+      .task(id: current.item.id) {
+        let item = current.item
+        if let date = await model.services.images.photoFacts(for: item)?.capturedAt { takenDates[item.id] = date }
+      }
       Spacer(minLength: 0)
       bottomSlot
         .frame(maxWidth: Theme.readableWidth)
@@ -370,22 +379,28 @@ struct DetailsScreen: View {
   var clip: ClipModel? = nil
   @Environment(AppModel.self) private var model
   @State private var details: MediaDetails?
+  @State private var facts: PhotoFacts?
   @State private var video: VideoFacts?
 
   var body: some View {
     ScrollView {
       VStack(spacing: 12) {
         InfoCard {
-          InfoRow(label: "Date", value: item.capturedAt.formatted(date: .long, time: .shortened))
+          // The file's own date taken wins: the catalogue's falls back to the file's time.
+          InfoRow(label: "Date", value: (facts?.capturedAt ?? item.capturedAt).formatted(date: .long, time: .shortened))
           if let place = details?.place { InfoRow(label: "Place", value: place) }
           if let duration = item.duration { InfoRow(label: "Length", value: .clockFrom(duration)) }
         }
+        if let location = facts?.location { LocationCard(point: location, place: details?.place) }
         if item.kind == .clip { videoCard }
-        if let details, details.camera != nil || details.lens != nil || details.exposure != nil {
+        let camera = facts?.camera ?? details?.camera
+        let lens = facts?.lens ?? details?.lens
+        let exposure = facts?.exposure ?? details?.exposure
+        if camera != nil || lens != nil || exposure != nil {
           InfoCard {
-            if let camera = details.camera { InfoRow(label: "Camera", value: camera) }
-            if let lens = details.lens { InfoRow(label: "Lens", value: lens) }
-            if let exposure = details.exposure { InfoRow(label: "Exposure", value: exposure) }
+            if let camera { InfoRow(label: "Camera", value: camera) }
+            if let lens { InfoRow(label: "Lens", value: lens) }
+            if let exposure { InfoRow(label: "Exposure", value: exposure) }
           }
         }
         InfoCard {
@@ -395,17 +410,29 @@ struct DetailsScreen: View {
             InfoRow(label: "Format", value: details.formatName)
             InfoRow(label: "Size", value: ProgressWords.size(details.fileBytes))
           }
-          if item.pixelWidth > 0 {
+          if let facts, facts.width > 0, facts.height > 0 {
+            InfoRow(label: "Dimensions", value: "\(facts.width) × \(facts.height)")
+          } else if item.pixelWidth > 0 {
             InfoRow(label: "Dimensions", value: "\(item.pixelWidth) × \(item.pixelHeight)")
           }
+          if let colour = facts?.colourSpace { InfoRow(label: "Colour space", value: colour) }
+          if let madeWith = facts?.madeWith { InfoRow(label: "Made with", value: madeWith) }
+          if let rating = facts?.rating { InfoRow(label: "Rating", value: Self.rating(rating)) }
+          if let comment = facts?.comment { InfoRow(label: "Comment", value: comment) }
         }
       }
       .padding(Theme.inset)
     }
     .background(Theme.ground)
     .task(id: item.id) { details = try? await model.services.library.details(for: item) }
+    .task(id: item.id) { facts = await model.services.images.photoFacts(for: item) }
     // The stream's facts come once it plays: asked again when its phase changes.
     .task(id: "\(item.id.raw)|\(clip.map { "\($0.phase)" } ?? "")") { video = await clip?.videoFacts() }
+  }
+
+  /// The desktop's rating words: stars, or "Rejected".
+  static func rating(_ value: Int) -> String {
+    value < 0 ? "Rejected" : String(repeating: "★", count: min(value, 5)) + String(repeating: "☆", count: max(0, 5 - value))
   }
 
   @ViewBuilder
@@ -429,5 +456,60 @@ struct DetailsScreen: View {
           .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
+  }
+}
+
+/// Where the photo was taken: a map with its pin, which opens Apple Maps there.
+struct LocationCard: View {
+  let point: GeoPoint
+  let place: String?
+  @Environment(\.openURL) private var openURL
+
+  private var coordinate: CLLocationCoordinate2D {
+    CLLocationCoordinate2D(latitude: point.latitude, longitude: point.longitude)
+  }
+
+  var body: some View {
+    InfoCard {
+      Map(initialPosition: .region(MKCoordinateRegion(center: coordinate, latitudinalMeters: 1200, longitudinalMeters: 1200)),
+          interactionModes: []) {
+        Marker(place ?? "Taken here", coordinate: coordinate)
+      }
+      .frame(height: 180)
+      .clipShape(RoundedRectangle(cornerRadius: 10))
+      .allowsHitTesting(false)
+      .contentShape(Rectangle())
+      .onTapGesture { openMaps() }
+      .accessibilityElement()
+      .accessibilityLabel("Map of where this was taken")
+      .accessibilityAddTraits(.isButton)
+      .accessibilityAction { openMaps() }
+      InfoRow(label: "Location", value: Self.coordinates(point))
+      if let altitude = point.altitude { InfoRow(label: "Altitude", value: "\(Int(altitude.rounded())) m") }
+      Button(action: openMaps) {
+        Label("Open in Maps", systemImage: "map")
+          .font(.subheadline)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      .tint(Theme.title)
+    }
+  }
+
+  private func openMaps() {
+    if let url = Self.mapsURL(point, name: place) { openURL(url) }
+  }
+
+  /// Apple Maps at the point, pinned, named after the place when the catalogue knows it.
+  static func mapsURL(_ point: GeoPoint, name: String?) -> URL? {
+    var parts = URLComponents(string: "https://maps.apple.com/")
+    let ll = String(format: "%.6f,%.6f", point.latitude, point.longitude)
+    parts?.queryItems = [URLQueryItem(name: "ll", value: ll), URLQueryItem(name: "q", value: name ?? "Photo")]
+    return parts?.url
+  }
+
+  /// "51.50722° N, 0.12750° W".
+  static func coordinates(_ point: GeoPoint) -> String {
+    String(format: "%.5f° %@, %.5f° %@", abs(point.latitude), point.latitude < 0 ? "S" : "N",
+           abs(point.longitude), point.longitude < 0 ? "W" : "E")
   }
 }

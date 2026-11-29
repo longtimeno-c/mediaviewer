@@ -73,6 +73,9 @@ public protocol ImageLadder: Sendable {
   /// A clip's length when the item does not carry one (a folder's clip, before anything measured
   /// it). nil when it cannot be had.
   func length(for item: MediaItem) async -> TimeInterval?
+  /// A photo's own facts from the head of its file (date taken, camera, exposure, location). nil
+  /// for a clip, or when the file cannot be read.
+  func photoFacts(for item: MediaItem) async -> PhotoFacts?
 }
 
 public extension ImageLadder {
@@ -80,6 +83,7 @@ public extension ImageLadder {
   func face(for person: Person) async -> UIImage? { nil }
   func cachedFace(for person: Person) -> UIImage? { nil }
   func length(for item: MediaItem) async -> TimeInterval? { nil }
+  func photoFacts(for item: MediaItem) async -> PhotoFacts? { nil }
 }
 
 public enum SearchCapability: Hashable, Sendable {

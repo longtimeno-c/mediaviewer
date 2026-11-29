@@ -257,14 +257,15 @@ struct BackupScreen: View {
 }
 
 /// The folder, from the service's backup folders, and how files are filed in it.
-private struct FolderChoice: View {
+struct FolderChoice: View {
   /// nil while the service is still being asked.
   let folders: [BackupFolder]?
   let failure: BackupState?
   let sample: Bool
   let current: BackupFolder?
   let layout: BackupLayout
-  let askAgain: () -> Void
+  /// nil: nothing to ask again (setup's offer already has the server's answer).
+  let askAgain: (() -> Void)?
   let chosen: (BackupFolder, BackupLayout) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var folder: BackupFolder?
@@ -285,7 +286,7 @@ private struct FolderChoice: View {
             .frame(minHeight: 44)
             .accessibilityIdentifier("backup.choose.asking")
           }
-          if folders != nil || failure != nil {
+          if let askAgain, folders != nil || failure != nil {
             Button("Ask again", action: askAgain)
               .font(.subheadline)
               .foregroundStyle(Theme.accent)
