@@ -3802,12 +3802,29 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   sodium_memzero(identity->data(), identity->size());
   crypto_scalarmult_base(st.identity_public.data(), st.identity.data());
   net::reserve_sockets(kReserveSockets);
+  const bool want_udp = o.udp && !o.lan_only;
+  std::shared_ptr<udp_hub> udp_first;  // the UDP side, when it chose the port number
   if (o.make_listener) {
     st.listen = o.make_listener();
   } else {
-    auto l = net::listen_internet(o.cfg.port, o.loopback_only, kBacklog);
-    if (!l) return err(l.error());
-    st.listen = std::move(*l);
+    // Any port: the UDP side picks it and TCP takes the same number. Windows reserves
+    // blocks of UDP ports of its own (Hyper-V's excluded port ranges), and it hands out
+    // TCP ports in turn, so a TCP port chosen first can land in such a block again and
+    // again, and the service then offers no UDP. The hub says nothing until on_open
+    // below. TCP that will not take the number tries again; after that, TCP first.
+    for (int tries = 0; want_udp && o.cfg.port == 0 && !st.listen && tries < 16; ++tries) {
+      auto hub = udp_hub::open(0, o.loopback_only);
+      if (!hub) break;
+      if (auto l = net::listen_internet((*hub)->port(), o.loopback_only, kBacklog)) {
+        st.listen = std::move(*l);
+        udp_first = std::move(*hub);
+      }
+    }
+    if (!st.listen) {
+      auto l = net::listen_internet(o.cfg.port, o.loopback_only, kBacklog);
+      if (!l) return err(l.error());
+      st.listen = std::move(*l);
+    }
   }
   st.port = st.listen->port();
   // Everything a session or the relay thread reads, set before either starts.
@@ -3820,10 +3837,12 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   st.conv = o.converter;
   st.vpn_offered = o.vpn && !o.lan_only;
   st.vpn_tweak = o.vpn_tweak;
-  if (o.udp && !o.lan_only) {
+  if (want_udp) {
     // The same port number over UDP; one another program holds leaves TCP alone, as before.
-    // Opened here, after everything a session reads is set: a datagram may start one at once.
-    if (auto hub = udp_hub::open(st.port, o.loopback_only)) {
+    // Handed its sessions here, after everything a session reads is set: a datagram may
+    // start one at once.
+    auto hub = udp_first ? result<std::shared_ptr<udp_hub>>(std::move(udp_first)) : udp_hub::open(st.port, o.loopback_only);
+    if (hub) {
       st.udp = std::move(*hub);
       st.udp->on_open([&st](std::unique_ptr<link> l, const net::endpoint& from) {
         const auto a = net::parse_address(from.address);

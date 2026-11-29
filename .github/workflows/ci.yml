@@ -336,6 +336,8 @@ jobs:
       # secret-tool checks the keyring before the tests, see Tests).
       - name: Build tools
         run: |
+          # A mirror that answers 503 for a moment (2026-11-29, #787) is asked again.
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends autoconf autoconf-archive automake libtool pkg-config python3-cryptography \
             nasm golang-go \
@@ -499,6 +501,8 @@ jobs:
       # Mesa (llvmpipe) to run under. The protocol XML is vendored.
       - name: Build and run dependencies
         run: |
+          # A mirror that answers 503 for a moment (2026-11-29, #787) is asked again.
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ninja-build pkg-config \
             libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libopengl-dev \
@@ -611,6 +615,8 @@ jobs:
       - name: Install ffmpeg
         if: steps.media.outputs.cache-hit != 'true'
         run: |
+          # A mirror that answers 503 for a moment (2026-11-29, #787) is asked again.
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
 

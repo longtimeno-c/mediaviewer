@@ -136,9 +136,10 @@ jobs:
         run: ./tools/install-windows-app-runtime.ps1
 
       - name: Unit tests
-        # 25, as CI's Release legs (ci.yml): the 0.1.42 release timed out at 20
-        # (2026-11-14) with no test hung.
-        timeout-minutes: 25
+        # 35, as CI's Release legs (ci.yml). The 0.1.42 release timed out at 20
+        # (2026-11-14) and 0.1.48's at 25 (2026-11-29: 2722 of 2740 done, the
+        # PDF sweep 130 s; no test hung). The job's 240 has room.
+        timeout-minutes: 35
         # The corpus-gated cases are CI's Build job (tests/corpus.h); a release
         # does not regenerate 1.5 GB of clips. Saying '0' out loud is what
         # test_corpus.cpp's CI guard accepts as a decision rather than an oversight.
@@ -1374,6 +1375,8 @@ jobs:
 
       - name: Tools
         run: |
+          # A mirror that answers 503 for a moment (2026-11-29, #787) is asked again.
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends apt-utils createrepo-c rpm gnupg shellcheck
           ls -l driftwire-packages

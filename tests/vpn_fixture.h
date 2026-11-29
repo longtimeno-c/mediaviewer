@@ -19,8 +19,15 @@ namespace vpn = mv::driftwire::vpn;
 
 class fake_host final : public vpn::service_host {
  public:
-  // Phone access: (method, json) -> its answer; nullopt: not installed.
-  std::function<std::optional<std::string>(const std::string&, const std::string&)> phone;
+  // Phone access: (method, json) -> its answer; nullopt: not installed (none set).
+  using phone_fn = std::function<std::optional<std::string>(const std::string&, const std::string&)>;
+  // Set under the lock ask_phone copies it under: a service polling Phone access calls it
+  // from its own thread, and a test swaps it mid-way (a std::function copied while it is
+  // assigned crashed on macOS CI, 2026-11-29).
+  void set_phone(phone_fn fn) {
+    std::lock_guard lock(m_);
+    phone_ = std::move(fn);
+  }
 
   void post_settings(const std::string& tree) override {
     std::lock_guard lock(m_);
@@ -43,11 +50,11 @@ class fake_host final : public vpn::service_host {
     return true;
   }
   std::optional<std::string> ask_phone(const std::string& method, const std::string& json) override {
-    std::function<std::optional<std::string>(const std::string&, const std::string&)> p;
+    phone_fn p;
     {
       std::lock_guard lock(m_);
       asked_.emplace_back(method, json);
-      p = phone;
+      p = phone_;
     }
     return p ? p(method, json) : std::nullopt;
   }
@@ -79,6 +86,7 @@ class fake_host final : public vpn::service_host {
 
  private:
   std::mutex m_;
+  phone_fn phone_;
   bool shown_ = true;
   bool kept_ = false;
   std::string settings_, menu_, label_;
