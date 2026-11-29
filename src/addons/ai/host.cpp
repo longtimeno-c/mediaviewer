@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "addons/ai/host.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 
@@ -162,6 +163,20 @@ result<std::vector<std::uint8_t>> host::jpeg_shrink(std::span<const std::uint8_t
     out.resize(static_cast<std::size_t>(n));
   }
   return err(status::internal);
+}
+
+bool host::has_face_hints() const noexcept {
+  return api_ && api_->struct_size >= offsetof(mv_host_api, face_hints) + sizeof(api_->face_hints) && api_->face_hints;
+}
+
+result<std::vector<mv_addon_face_hint>> host::face_hints(const std::string& path) const {
+  if (!has_face_hints()) return err(status::unsupported_format);
+  std::vector<mv_addon_face_hint> out(32);
+  uint32_t n = 0;
+  const mv_status s = api_->face_hints(api_->host, path.c_str(), out.data(), static_cast<uint32_t>(out.size()), &n);
+  if (s != MV_OK) return err(to_status(s));
+  out.resize(std::min<std::size_t>(n, out.size()));
+  return out;
 }
 
 bool host::has_jpeg_face_crop() const noexcept {

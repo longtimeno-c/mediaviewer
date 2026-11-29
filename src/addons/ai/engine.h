@@ -751,6 +751,11 @@ class engine {
   // unavailable so the whole clip is indexed once its original is on this Mac.
   void index_poster(const work_item& item, const loaded_clip& clip, std::uint32_t edge);
   void faces_of(std::int64_t asset, const std::string& path, std::int64_t pts_ms, const rgb_frame& img);
+  // docs/design/17 "Faces the camera marked": the faces the camera marked in a
+  // still's XMP that `found` (the full-frame pass over `shown`) does not hold,
+  // looked for again in a crop of the photo at kHintEdge; added to `found`.
+  void faces_from_hints(face_analyzer& model, const std::string& path, const rgb_frame& shown,
+                        std::vector<face_in>& found) const;
   // #407: the moments the picture pass stored for an asset (its build
   // tower's, else the answering one's), and the People pass over exactly
   // those frames of `media` (a clip, or a Live Photo's movie). False when

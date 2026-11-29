@@ -6,7 +6,10 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <cstdlib>
 #include <initializer_list>
+#include <map>
+#include <string>
 
 #include "meta/meta.h"
 #include "meta/write.h"
@@ -344,6 +347,92 @@ std::vector<af_point> displayed_af_points(const metadata& m) {
     q.h = std::fabs(by - ay);
     q.in_focus = p.in_focus;
     out.push_back(q);
+  }
+  return out;
+}
+
+namespace {
+
+// "mwg-rs:Area/stArea:x" -> "Area/x": each step's local name, its index kept.
+std::string local_path(std::string_view path) {
+  std::string out;
+  while (!path.empty()) {
+    const std::size_t slash = path.find('/');
+    std::string_view step = path.substr(0, slash);
+    if (const std::size_t colon = step.find(':'); colon != std::string_view::npos) step.remove_prefix(colon + 1);
+    if (!out.empty()) out += '/';
+    out.append(step);
+    if (slash == std::string_view::npos) break;
+    path.remove_prefix(slash + 1);
+  }
+  return out;
+}
+
+std::optional<float> number(const std::string& text) {
+  if (text.empty()) return std::nullopt;
+  char* end = nullptr;
+  const double v = std::strtod(text.c_str(), &end);
+  if (end == text.c_str() || !std::isfinite(v)) return std::nullopt;
+  return static_cast<float>(v);
+}
+
+}  // namespace
+
+std::vector<face_region> face_regions_of(std::span<const std::pair<std::string, std::string>> xmp_rows,
+                                         std::uint8_t orientation) {
+  // Per region (its RegionList index), its fields by local path.
+  std::map<int, std::map<std::string, std::string>> regions;
+  for (const auto& [key, value] : xmp_rows) {
+    // "Xmp.<prefix>.Regions/<prefix>:RegionList[N]/<rest>"
+    if (key.rfind("Xmp.", 0) != 0) continue;
+    const std::size_t dot = key.find('.', 4);
+    if (dot == std::string::npos) continue;
+    const std::string_view k(key);
+    const std::size_t list = k.find("RegionList[", dot);
+    if (k.substr(dot + 1, 8) != "Regions/" || list == std::string_view::npos) continue;
+    const std::size_t open = list + 11;
+    const std::size_t close = k.find(']', open);
+    if (close == std::string_view::npos || close + 1 >= k.size() || k[close + 1] != '/') continue;
+    int index = 0;
+    for (std::size_t c = open; c < close; ++c) {
+      if (k[c] < '0' || k[c] > '9' || index > 100000) {
+        index = -1;
+        break;
+      }
+      index = index * 10 + (k[c] - '0');
+    }
+    if (index <= 0) continue;
+    regions[index][local_path(k.substr(close + 2))] = value;
+  }
+  std::vector<face_region> out;
+  for (const auto& [index, f] : regions) {
+    const auto get = [&f](const char* name) -> std::string {
+      const auto it = f.find(name);
+      return it == f.end() ? std::string() : it->second;
+    };
+    if (get("Type") != "Face") continue;
+    if (const std::string unit = get("Area/unit"); !unit.empty() && unit != "normalized") continue;
+    const auto cx = number(get("Area/x"));
+    const auto cy = number(get("Area/y"));
+    const auto w = number(get("Area/w"));
+    const auto h = number(get("Area/h"));
+    if (!cx || !cy || !w || !h || *w <= 0 || *h <= 0 || *w > 1 || *h > 1) continue;
+    // The centre (MWG) to the corners, kept inside the picture, then shown.
+    float ax = std::clamp(*cx - *w / 2, 0.0f, 1.0f), ay = std::clamp(*cy - *h / 2, 0.0f, 1.0f);
+    float bx = std::clamp(*cx + *w / 2, 0.0f, 1.0f), by = std::clamp(*cy + *h / 2, 0.0f, 1.0f);
+    orient_point(orientation, ax, ay);
+    orient_point(orientation, bx, by);
+    face_region r;
+    r.x = std::min(ax, bx);
+    r.y = std::min(ay, by);
+    r.w = std::fabs(bx - ax);
+    r.h = std::fabs(by - ay);
+    if (r.w <= 0 || r.h <= 0) continue;
+    if (const auto yaw = number(get("Extensions/AngleInfoYaw"))) {
+      r.yaw_deg = *yaw;
+      r.has_yaw = true;
+    }
+    out.push_back(r);
   }
   return out;
 }

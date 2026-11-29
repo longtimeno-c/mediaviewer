@@ -1396,6 +1396,14 @@ result<std::vector<std::uint8_t>> jpeg_shrink(std::span<const std::uint8_t> jpeg
                                  static_cast<int>(quality));
 }
 
+std::vector<mv_addon_face_hint> face_hints(const std::string& path) {
+  std::vector<mv_addon_face_hint> out;
+  for (const meta::face_region& r : meta::read_face_regions(path)) {
+    out.push_back(mv_addon_face_hint{r.x, r.y, r.w, r.h, r.has_yaw ? r.yaw_deg : std::nanf("")});
+  }
+  return out;
+}
+
 result<std::vector<std::uint8_t>> jpeg_face_crop(std::span<const std::uint8_t> jpeg, std::array<float, 4> box,
                                                  std::uint32_t max_edge, std::uint32_t quality) {
   if (max_edge == 0 || quality < 1 || quality > 100) return err(status::invalid_arg);

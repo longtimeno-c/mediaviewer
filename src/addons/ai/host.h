@@ -148,6 +148,11 @@ class host {
                                                               std::uint32_t quality) const;
   // A person's round cover cut from a JPEG, as the desktop's People covers
   // (`box` in 0..1 of the picture); an older host has none.
+  // People (docs/design/17 "Faces the camera marked"): the faces a camera
+  // marked in a still's XMP, oriented as shown, at most 32. An older host has
+  // none: has_face_hints() false.
+  [[nodiscard]] bool has_face_hints() const noexcept;
+  [[nodiscard]] result<std::vector<mv_addon_face_hint>> face_hints(const std::string& path) const;
   [[nodiscard]] bool has_jpeg_face_crop() const noexcept;
   [[nodiscard]] result<std::vector<std::uint8_t>> jpeg_face_crop(std::span<const std::uint8_t> jpeg,
                                                                  const std::array<float, 4>& box, std::uint32_t max_edge,

@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "addons/ai/face_hints.h"
 #include "addons/ai/machine.h"
 
 #if defined(__APPLE__)
@@ -4708,12 +4709,67 @@ void engine::faces_of(std::int64_t asset, const std::string& path, std::int64_t 
   }
   if (!model || img.width == 0) return;
   auto found = model->analyze(img);
-  if (!found || found->empty()) return;
+  if (!found) return;
+  if (pts_ms < 0) faces_from_hints(*model, path, img, *found);
+  if (found->empty()) return;
   std::lock_guard lock(models_m_);
   if (faces_) {
     // Not one event per frame: each makes every chrome read the people again
     // (a full people_json at 36 k faces). The control loop posts it once a tick.
     if (faces_->add(asset, path, pts_ms, *found)) people_changed_ = true;
+  }
+}
+
+namespace {
+
+rgb_frame crop_of(const rgb_frame& img, const pixel_rect& c) {
+  rgb_frame out;
+  out.width = c.w;
+  out.height = c.h;
+  out.rgb.resize(static_cast<std::size_t>(c.w) * c.h * 3);
+  for (std::uint32_t row = 0; row < c.h; ++row) {
+    const std::size_t from = (static_cast<std::size_t>(c.y + row) * img.width + c.x) * 3;
+    std::memcpy(out.rgb.data() + static_cast<std::size_t>(row) * c.w * 3, img.rgb.data() + from,
+                static_cast<std::size_t>(c.w) * 3);
+  }
+  return out;
+}
+
+}  // namespace
+
+void engine::faces_from_hints(face_analyzer& model, const std::string& path, const rgb_frame& shown,
+                              std::vector<face_in>& found) const {
+  // The pass keeps the clearest dozen (pack.cpp); so do hints.
+  constexpr std::size_t kMaxFaces = 12;
+  // A crop smaller than this holds too little for the detector.
+  constexpr std::uint32_t kMinCrop = 48;
+  if (found.size() >= kMaxFaces || is_photos_key(path) || !host_.has_face_hints()) return;
+  auto hints = host_.face_hints(path);
+  if (!hints || hints->empty()) return;
+  const std::vector<face_rect> missed = unfound_hints(*hints, found);
+  if (missed.empty()) return;
+  // The faces it missed are small in People's picture: cut them from the
+  // photo at its own size, unless that picture already is the photo.
+  std::optional<rgb_frame> larger;
+  if (std::max(shown.width, shown.height) >= 1024) {
+    auto big = still_of(path, kHintEdge);
+    if (big && big->width > shown.width) larger = std::move(*big);
+  }
+  const rgb_frame& from = larger ? *larger : shown;
+  for (const face_rect& hint : missed) {
+    if (found.size() >= kMaxFaces) break;
+    const pixel_rect c = hint_crop(hint, from.width, from.height);
+    if (c.w < kMinCrop || c.h < kMinCrop) continue;
+    auto got = model.analyze(crop_of(from, c));
+    if (!got || got->empty()) continue;
+    for (face_in& f : *got) face_from_crop(f, c, from.width, from.height);
+    const int i = hint_match(*got, hint);
+    if (i < 0) continue;
+    face_in& f = (*got)[static_cast<std::size_t>(i)];
+    // Two YuNet boxes of one face: the full-frame pass had it after all.
+    const bool known = std::any_of(found.begin(), found.end(),
+                                   [&](const face_in& g) { return face_iou(rect_of(g), rect_of(f)) >= 0.4f; });
+    if (!known) found.push_back(std::move(f));
   }
 }
 
