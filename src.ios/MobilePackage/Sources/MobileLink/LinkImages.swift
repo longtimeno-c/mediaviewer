@@ -25,10 +25,11 @@ public final class LinkImages: ImageLadder, @unchecked Sendable {
     self.connection = connection
     files = LinkFiles(connection: connection, originals: originals)
     // Forget, or the library gone: nothing of it stays in memory.
-    Task.detached(priority: .utility) { [memory, tiles] in
+    Task.detached(priority: .utility) { [memory, tiles, factsCache] in
       for await snapshot in connection.updates() where !snapshot.hasLibrary {
         memory.removeAll()
         tiles.removeAll()
+        factsCache.removeAll()
       }
     }
   }
@@ -57,6 +58,66 @@ public final class LinkImages: ImageLadder, @unchecked Sendable {
     guard status == 0, let data = box.data, let image = UIImage(data: data) else { return nil }
     tiles.set(image, library: library, generation: id.catalogue, id: id.raw)
     return image
+  }
+
+  /// The last photos' facts, so paging back and forth reads each head once.
+  private let factsCache = ScopedCache<FactsBox>(countLimit: 64)
+
+  public func photoFacts(for item: MediaItem) async -> PhotoFacts? {
+    guard item.kind == .photo else { return nil }
+    let library = connection.libraryID
+    if let known = factsCache.object(library: library, generation: item.id.catalogue, id: item.id.raw) { return known.facts }
+    let head: Data?
+    if FilePath.isFile(item.id.raw) {
+      head = await files.head(for: item)
+    } else {
+      guard let asset = assetID(item.id), let link = await connection.awaitLink() else { return nil }
+      head = await Self.readHead(link: link, asset: asset)
+    }
+    guard let head, !Task.isCancelled else { return nil }
+    let facts = await withCheckedContinuation { (out: CheckedContinuation<PhotoFacts?, Never>) in
+      decodeQueue.async { out.resume(returning: FileTags.photo(head: head).map(Self.photoFacts)) }
+    }
+    if let facts { factsCache.set(FactsBox(facts), library: library, generation: item.id.catalogue, id: item.id.raw) }
+    return facts
+  }
+
+  static func photoFacts(_ head: PhotoHead) -> PhotoFacts {
+    var out = PhotoFacts()
+    out.capturedAt = head.takenAt
+    if let lat = head.latitude, let lon = head.longitude {
+      out.location = GeoPoint(latitude: lat, longitude: lon, altitude: head.altitude)
+    }
+    out.width = head.width
+    out.height = head.height
+    func some(_ s: String) -> String? { s.isEmpty ? nil : s }
+    out.camera = some(head.camera)
+    out.lens = some(head.lens)
+    out.exposure = head.exposureLine
+    out.colourSpace = some(head.colourSpace)
+    out.madeWith = some(head.madeWith)
+    out.rating = head.rating
+    out.comment = some(head.comment)
+    return out
+  }
+
+  /// The first FileTags.headBytes of a catalogue asset, on the link's quick lane (a page being
+  /// looked at, not a download).
+  private static func readHead(link: LinkHandle, asset: Int64) async -> Data? {
+    await withLinkCancel { cancel in
+      await onLinkQueue {
+        var info = mv_asset_info()
+        guard mv_asset_read(link.raw, asset, &info) == 0, info.size > 0 else { return nil }
+        let sink = BytesSink()
+        let want = min(UInt64(FileTags.headBytes), info.size)
+        let status = mv_file_read(link.raw, asset, 0, want, 0, cancel.raw, { ctx, _, bytes, count in
+          guard let ctx, let bytes else { return 0 }
+          Unmanaged<BytesSink>.fromOpaque(ctx).takeUnretainedValue().data.append(bytes, count: count)
+          return 1
+        }, Unmanaged.passUnretained(sink).toOpaque())
+        return status == 0 ? sink.data : nil
+      }
+    }
   }
 
   /// File mode's clips only: a catalogue's lengths come with the catalogue.
@@ -273,6 +334,11 @@ public final class LinkImages: ImageLadder, @unchecked Sendable {
 }
 
 private final class BytesBox { var data: Data? }
+private final class BytesSink: @unchecked Sendable { var data = Data() }
+private final class FactsBox {
+  let facts: PhotoFacts
+  init(_ facts: PhotoFacts) { self.facts = facts }
+}
 
 private final class ContinuationBox: @unchecked Sendable {
   private var continuation: CheckedContinuation<Data?, Never>?

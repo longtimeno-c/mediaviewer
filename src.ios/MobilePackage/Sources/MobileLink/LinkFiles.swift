@@ -428,6 +428,12 @@ public final class LinkFiles: @unchecked Sendable {
     return make + " " + model
   }
 
+  /// The file's head (FileTags.headBytes), shared with the tag pass and the tiles' reads.
+  func head(for item: MediaItem) async -> Data? {
+    guard let entry = entry(for: item.id), let link = await connection.awaitLink() else { return nil }
+    return await heads.head(of: entry, link: link)
+  }
+
   func facts(for item: MediaItem) -> FileFacts? {
     guard let entry = entry(for: item.id) else { return nil }
     return lock.withLock { facts }?.facts(for: entry.stamp)
