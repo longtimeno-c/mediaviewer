@@ -26,16 +26,17 @@ os_log_t provider() noexcept {
 }
 
 // One log object per add-on id, made once and kept (a handful at most).
+// Never destroyed: an add-on thread may still log while the process exits.
 os_log_t addon_category(const char* addon_id) noexcept {
-  static std::mutex m;
-  static std::vector<std::pair<std::string, os_log_t>> made;
+  static auto* m = new std::mutex;
+  static auto* made = new std::vector<std::pair<std::string, os_log_t>>;
   try {
-    std::lock_guard lock(m);
-    for (const auto& [id, log] : made) {
+    std::lock_guard lock(*m);
+    for (const auto& [id, log] : *made) {
       if (id == addon_id) return log;
     }
     os_log_t log = os_log_create("org.mediaviewer", addon_id);
-    made.emplace_back(addon_id, log);
+    made->emplace_back(addon_id, log);
     return log;
   } catch (...) {
     return provider();
