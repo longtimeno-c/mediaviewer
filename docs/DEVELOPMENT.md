@@ -463,8 +463,7 @@ Screens are in `src.ios/MobilePackage` (`MobileKit` holds the protocols, `Mobile
 `MobileCore` and `MobileLink` the real library, search and link over `src/mobile`). Two apps share
 them. `MediaViewer` is the real one and links no stand-in data (`App/MediaViewer/LiveServices.swift`).
 `MediaViewerFixtures` runs the screens on generated pictures and a generated clip; its
-`MobileFixtures` package does not compile outside Debug, so it cannot reach a release. Backup
-(release 1.1) is compiled only with the Swift condition `MV_BACKUP`, which no build sets.
+`MobileFixtures` package does not compile outside Debug, so it cannot reach a release.
 
 Clips: AVPlayer opens MP4/MOV/M4V directly. Transport streams (`.mts`, `.m2ts`, `.m2t`, `.ts`) with
 H.264 video play as HLS from a loopback server in the app (`MobileLink/TsStreams.swift`, parser and

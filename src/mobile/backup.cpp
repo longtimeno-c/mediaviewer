@@ -74,6 +74,8 @@ serve::client::read_fn file_read_fn(io::file_reader& r) {
 
 bool valid_layout(int value) noexcept { return value == 1 || value == 2 || value == 4 || value == 5; }
 
+bool valid_subfolder(std::string_view sub) noexcept { return sub.empty() || driftwire::safe_relative(sub); }
+
 std::string subdir(int year, int month, int day, layout l) {
   const std::string y = std::to_string(year);
   switch (l) {
@@ -746,7 +748,8 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
         }
         continue;
       }
-      const std::string dir = subdir(ymd[0], ymd[1], ymd[2], o_.folders);
+      std::string dir = subdir(ymd[0], ymd[1], ymd[2], o_.folders);
+      if (!o_.subfolder.empty()) dir = dir.empty() ? o_.subfolder : o_.subfolder + "/" + dir;
       const std::string rel = dir.empty() ? res.name : dir + "/" + res.name;
       const auto read = file_read_fn(in);
       std::uint64_t at = 0;

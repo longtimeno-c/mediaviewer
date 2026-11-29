@@ -9,8 +9,6 @@ import SwiftUI
 
 struct BackupScreen: View {
   @Environment(AppModel.self) private var model
-  @State private var folders: [BackupFolder]?
-  @State private var foldersFailure: BackupState?
   @State private var choosing = false
 
   private var backup: BackupSnapshot { model.backup }
@@ -53,24 +51,13 @@ struct BackupScreen: View {
     .background(Theme.ground)
     .navigationTitle("Backup")
     .navigationBarTitleDisplayMode(.inline)
-    .task { await loadFolders() }
     .sheet(isPresented: $choosing) {
-      FolderChoice(folders: folders ?? [], failure: foldersFailure, sample: backup.isSample, current: backup.folder, layout: backup.layout) { folder, layout in
-        Task { await service.choose(folder: folder, layout: layout) }
+      FolderChoice(sample: backup.isSample, current: backup.folder,
+                   subfolder: backup.subfolder, layout: backup.layout) { folder, subfolder, layout in
+        Task { await service.choose(folder: folder, subfolder: subfolder, layout: layout) }
       }
       .environment(model)
       .presentationDetents([.medium, .large])
-    }
-  }
-
-  private func loadFolders() async {
-    do {
-      folders = try await service.folders()
-      foldersFailure = nil
-    } catch let state as BackupState {
-      foldersFailure = state
-    } catch {
-      foldersFailure = .unreachable
     }
   }
 
@@ -143,10 +130,9 @@ struct BackupScreen: View {
   private var settingsCard: some View {
     InfoCard {
       Button {
-        Task { await loadFolders() }
         choosing = true
       } label: {
-        row("Folder", value: backup.folder?.label ?? "Choose")
+        row("Folder", value: backup.folder.map { backup.subfolder.isEmpty ? $0.label : "\($0.label)/\(backup.subfolder)" } ?? "Choose")
       }
       .buttonStyle(TileButtonStyle())
       .accessibilityIdentifier("backup.folder")
@@ -206,14 +192,18 @@ struct BackupScreen: View {
 
 /// The folder, from the service's backup folders, and how files are filed in it.
 private struct FolderChoice: View {
-  let folders: [BackupFolder]
-  let failure: BackupState?
+  @Environment(AppModel.self) private var model
   let sample: Bool
   let current: BackupFolder?
+  let subfolder: String
   let layout: BackupLayout
-  let chosen: (BackupFolder, BackupLayout) -> Void
+  let chosen: (BackupFolder, String, BackupLayout) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var folder: BackupFolder?
+  @State private var pickedSubfolder = ""
+  // Loaded here, not handed in: a sheet built from the screen's state kept the list it opened with.
+  @State private var folders: [BackupFolder] = []
+  @State private var failure: BackupState?
   @State private var pickedLayout: BackupLayout = .yearMonth
 
   var body: some View {
@@ -246,6 +236,9 @@ private struct FolderChoice: View {
             .buttonStyle(TileButtonStyle())
             .disabled(!f.writable)
             .accessibilityIdentifier("backup.folder.\(f.label)")
+          }
+          if let folder, folder.writable {
+            SubfolderChoice(folder: folder, subfolder: $pickedSubfolder).padding(.top, 8)
           }
           if !folders.isEmpty {
             Text("Folders").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.title).padding(.top, 8)
@@ -280,20 +273,36 @@ private struct FolderChoice: View {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
           Button("Done") {
-            if let folder { chosen(folder, pickedLayout) }
+            if let folder { chosen(folder, pickedSubfolder, pickedLayout) }
             dismiss()
           }
           .disabled(folder == nil)
           .accessibilityIdentifier("backup.choose.done")
         }
       }
+      .task { await loadFolders() }
       .onChange(of: folders) { _, _ in
         if folder == nil { folder = current.flatMap { c in folders.first { $0.id == c.id } } ?? (folders.count == 1 && folders[0].writable ? folders[0] : nil) }
       }
       .onAppear {
         folder = current.flatMap { c in folders.first { $0.id == c.id } } ?? (folders.count == 1 && folders[0].writable ? folders[0] : nil)
         pickedLayout = layout
+        pickedSubfolder = subfolder
       }
+      .onChange(of: folder?.id) { old, new in
+        if old != nil, old != new { pickedSubfolder = "" }  // another folder's folders are not this one's
+      }
+    }
+  }
+
+  private func loadFolders() async {
+    do {
+      folders = try await model.services.backup.folders()
+      failure = nil
+    } catch let state as BackupState {
+      failure = state
+    } catch {
+      failure = .unreachable
     }
   }
 }
@@ -332,5 +341,86 @@ private struct PhotoTile: View {
       }
       .clipped()
       .task(id: id) { image = await model.services.backup.thumbnail(ofPhoto: id, side: 176) }
+  }
+}
+
+/// Where inside a backup folder this phone's files go: the folder itself, a folder already in it, or
+/// a new one (made as the first file is written). Used by setup's offer and by the folder choice.
+struct SubfolderChoice: View {
+  @Environment(AppModel.self) private var model
+  let folder: BackupFolder
+  @Binding var subfolder: String
+  @State private var existing: [String] = []
+  @State private var naming = false
+  @State private var typed = ""
+  @State private var refused = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("Inside it").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.title)
+      option("", title: "Straight into \(folder.label)")
+      ForEach(choices, id: \.self) { name in option(name, title: name) }
+      Button {
+        typed = ""
+        naming = true
+      } label: {
+        HStack {
+          Image(systemName: "folder.badge.plus").foregroundStyle(Theme.accent)
+          Text("New folder…").font(.subheadline).foregroundStyle(Theme.title)
+          Spacer()
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(TileButtonStyle())
+      .accessibilityIdentifier("backup.subfolder.new")
+      if refused {
+        Text(FailureCopy.backupSubfolderRefused).font(.footnote).foregroundStyle(Theme.body)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .task(id: folder.id) {
+      existing = (try? await model.services.backup.subfolders(of: folder)) ?? []
+    }
+    .alert("New folder", isPresented: $naming) {
+      TextField("Name", text: $typed)
+        .autocorrectionDisabled()
+        .accessibilityIdentifier("backup.subfolder.name")
+      Button("Use") { use(typed) }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Inside \(folder.label). It's made when the first photo is copied.")
+    }
+  }
+
+  /// The folders in it, and a new one chosen but not made yet.
+  private var choices: [String] {
+    subfolder.isEmpty || existing.contains(subfolder) ? existing : existing + [subfolder]
+  }
+
+  private func use(_ name: String) {
+    guard let clean = BackupSubfolder.clean(name), !clean.isEmpty else {
+      refused = !name.trimmingCharacters(in: .whitespaces).isEmpty
+      return
+    }
+    refused = false
+    subfolder = clean
+  }
+
+  private func option(_ value: String, title: String) -> some View {
+    Button {
+      subfolder = value
+    } label: {
+      HStack {
+        Image(systemName: subfolder == value ? "checkmark.circle.fill" : "circle")
+          .foregroundStyle(subfolder == value ? Theme.accent : Theme.body)
+        Text(title).font(.subheadline).foregroundStyle(Theme.title).lineLimit(1)
+        Spacer()
+      }
+      .frame(minHeight: 44)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(TileButtonStyle())
+    .accessibilityIdentifier(value.isEmpty ? "backup.subfolder.none" : "backup.subfolder.\(value)")
   }
 }

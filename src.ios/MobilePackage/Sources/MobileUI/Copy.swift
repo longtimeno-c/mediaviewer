@@ -125,6 +125,12 @@ public enum FailureCopy {
   public static let backupSampleAbout =
     "With the sample library, backup copies your photos to a folder inside MediaViewer on this iPhone, so you can see how it works. Nothing leaves this phone, and Forget removes the folder."
   public static let sampleBackupFolder = "Sample server on this iPhone"
+  /// The setup step after the first copy (§11.1).
+  public static let backupOfferAbout =
+    "MediaViewer can copy this phone's photos and videos to your server while the app is open, on Wi-Fi, newest first. Nothing is deleted from this phone."
+  public static let backupSubfolderRefused =
+    "That name can't be used for a folder. Leave out slashes at the start, a dot at the start or end, and \\ : < > \" | ? *."
+  public static let backupOfferLater = "You can turn it on later in Settings, under Backup."
 
   public static func backupLine(for state: BackupState, sample: Bool = false) -> String? {
     switch state {

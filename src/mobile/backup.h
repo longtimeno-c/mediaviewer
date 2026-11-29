@@ -51,6 +51,9 @@ enum class layout : std::uint8_t {
 [[nodiscard]] bool valid_layout(int value) noexcept;
 // "2026/09" for year_month; "" for flat.
 [[nodiscard]] std::string subdir(int year, int month, int day, layout l);
+// A folder inside the backup folder that this phone's files go under ("" is the backup folder
+// itself): a relative path the service would take, so no "..", no hidden part, '/' between parts.
+[[nodiscard]] bool valid_subfolder(std::string_view sub) noexcept;
 
 // ---- where files go -------------------------------------------------------------------------
 
@@ -201,6 +204,7 @@ struct options {
   std::string library_id;
   std::string root;              // the backup folder's id
   layout folders = layout::year_month;
+  std::string subfolder;         // under the backup folder, before the layout's folders; "" for none
   std::string scratch_dir;       // one resource at a time is exported here
   int ledger_copy_every = 50;
 };

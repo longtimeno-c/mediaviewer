@@ -646,7 +646,10 @@ open** (owner, 2026-11-09), which keeps it simple: no background extension, and 
 knows what has been copied. Apple's background upload extension needs an HTTP upload server, which
 the service is not [Apple].
 
-**What the person chooses** (Backup screen): the folder on the NAS, and how files are filed.
+**What the person chooses** (Backup screen, and setup's offer): the folder on the NAS, optionally a
+folder inside it (one already there, or a new one made as the first file is written, such as
+`<folder>/Anna's iPhone/2026/09/IMG_0412.HEIC`), and how files are filed. Changing the inner folder,
+like the layout, moves nothing already backed up (`backup::options::subfolder`, `mv_backup_subfolders`).
 
 | Folders | A file lands in |
 |---|---|
@@ -739,6 +742,7 @@ over: native PhotoKit, and streaming rather than staging originals.
 | Clip | Player and moment ticks | Too big to stream |
 | Details | Date, place, camera, file | |
 | People | Named people | Only when the Mac has them |
+| Back up this iPhone? | The setup step after First copy, only when the server offers a folder this phone may write to and none is chosen yet (a guest, an old service or one that doesn't answer in 4 s: straight to the library). The folder (a choice when there are several) and a folder inside it, year and month, then the library; Not now leaves it to Settings | Photos access refused: the folder is kept and the Backup screen says how to allow it |
 | Backup (1.1) | Folder, folder layout, how much is done, what is left | Running; paused off Wi-Fi; folder not allowed by the service; storage limit reached; NAS full |
 | Connection | Synology status, where the catalogue came from and when, cache size, forget | Each failure names its cause |
 

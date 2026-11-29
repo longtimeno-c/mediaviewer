@@ -17,6 +17,7 @@ public struct RootView: View {
       case .welcome: WelcomeScreen().transition(.opacity)
       case .connect(let code, let start): ConnectScreen(code: code, start: start).id("\(code)#\(model.scanCount)").transition(.opacity)
       case .firstCopy: FirstCopyScreen().transition(.opacity)
+      case .backupOffer(let folders): BackupOfferScreen(folders: folders).transition(.opacity)
       case .main: MainTabs().transition(.opacity)
       }
     }

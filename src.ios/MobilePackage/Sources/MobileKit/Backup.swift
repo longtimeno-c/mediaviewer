@@ -34,6 +34,25 @@ public enum BackupLayout: Int, CaseIterable, Hashable, Sendable {
   }
 }
 
+/// A folder inside the backup folder that this phone's files go under ("" is the backup folder
+/// itself). The core (src/mobile/backup.h `valid_subfolder`) has the last word; this keeps the field honest.
+public enum BackupSubfolder {
+  /// What was typed, tidied (spaces and slashes at either end, empty parts), or nil when the service
+  /// would refuse it: "..", a hidden part, a character Windows can't name, too long.
+  public static func clean(_ typed: String) -> String? {
+    let parts = typed.split(separator: "/", omittingEmptySubsequences: true)
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty }
+    let joined = parts.joined(separator: "/")
+    guard joined.utf8.count <= 200 else { return nil }
+    for part in parts {
+      if part.hasPrefix(".") || part.hasSuffix(".") || part.utf8.count > 120 { return nil }
+      if part.rangeOfCharacter(from: CharacterSet(charactersIn: "\\:<>\"|?*").union(.controlCharacters)) != nil { return nil }
+    }
+    return joined
+  }
+}
+
 /// A backup folder the NAS offers. `writable` false: the service does not let this phone write there.
 public struct BackupFolder: Hashable, Sendable, Identifiable {
   public let id: String
@@ -100,6 +119,8 @@ public struct BackupSnapshot: Hashable, Sendable {
   public var currentFraction: Double
   public var folder: BackupFolder?
   public var layout: BackupLayout
+  /// Inside the folder, before the layout's folders ("" for none).
+  public var subfolder: String
   /// Starts on its own whenever the app is open on Wi-Fi (§10b). On by default.
   public var automatic: Bool
   /// The screen may sleep during a backup (off by default: it stays awake).
@@ -113,7 +134,7 @@ public struct BackupSnapshot: Hashable, Sendable {
 
   public init(state: BackupState = .off, backedUp: Int = 0, total: Int = 0, currentName: String? = nil,
               currentFraction: Double = 0, folder: BackupFolder? = nil, layout: BackupLayout = .yearMonth,
-              automatic: Bool = true, allowsSleep: Bool = false, limitedAccess: Bool = false, isSample: Bool = false,
+              subfolder: String = "", automatic: Bool = true, allowsSleep: Bool = false, limitedAccess: Bool = false, isSample: Bool = false,
               failures: [BackupFailureRow] = [], space: BackupSpace? = nil) {
     self.state = state
     self.backedUp = backedUp
@@ -122,6 +143,7 @@ public struct BackupSnapshot: Hashable, Sendable {
     self.currentFraction = currentFraction
     self.folder = folder
     self.layout = layout
+    self.subfolder = subfolder
     self.automatic = automatic
     self.allowsSleep = allowsSleep
     self.limitedAccess = limitedAccess
@@ -160,9 +182,12 @@ public protocol BackupService: TransferMonitor {
   func updates() -> AsyncStream<BackupSnapshot>
   /// The backup folders the NAS offers (or the sample library's). Throws `BackupState`.
   func folders() async throws -> [BackupFolder]
+  /// The folders already inside `folder`, by name, to back up into one. Throws `BackupState`.
+  func subfolders(of folder: BackupFolder) async throws -> [String]
   /// Asks for Photos access if it was never asked; true once it is given (all or some).
   func requestPhotosAccess() async -> Bool
-  func choose(folder: BackupFolder, layout: BackupLayout) async
+  /// `subfolder`: inside the folder ("" for none), as `BackupSubfolder.clean` gives it.
+  func choose(folder: BackupFolder, subfolder: String, layout: BackupLayout) async
   func setAutomatic(_ on: Bool)
   func setAllowsSleep(_ on: Bool)
   /// Starts now. `overMobileData`: the person said so for this run.
@@ -203,8 +228,9 @@ public struct NoBackup: BackupService {
     AsyncStream { $0.yield(BackupSnapshot()); $0.finish() }
   }
   public func folders() async throws -> [BackupFolder] { [] }
+  public func subfolders(of folder: BackupFolder) async throws -> [String] { [] }
   public func requestPhotosAccess() async -> Bool { false }
-  public func choose(folder: BackupFolder, layout: BackupLayout) async {}
+  public func choose(folder: BackupFolder, subfolder: String, layout: BackupLayout) async {}
   public func setAutomatic(_ on: Bool) {}
   public func setAllowsSleep(_ on: Bool) {}
   public func start(overMobileData: Bool) {}

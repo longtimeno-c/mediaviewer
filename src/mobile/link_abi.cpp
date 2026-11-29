@@ -1099,6 +1099,21 @@ int32_t mv_backup_folders(mv_backup* b, mv_backup_folder_fn fn, void* ctx) {
   });
 }
 
+int32_t mv_backup_subfolders(mv_backup* b, const char* folder_id, mv_backup_subfolder_fn fn, void* ctx) {
+  return catch_all([&]() -> int32_t {
+    if (!b || !folder_id || !fn) return MV_LINK_INVALID;
+    auto listing = b->target->list(folder_id, "");
+    if (!listing) return listing.error() == status::not_found ? MV_LINK_OK : backup_status_of(listing.error());
+    std::vector<std::string> names;
+    for (const auto& e : *listing) {
+      if (e.dir && driftwire::safe_relative(e.name)) names.push_back(e.name);
+    }
+    std::sort(names.begin(), names.end());
+    for (const auto& n : names) fn(ctx, n.c_str());
+    return MV_LINK_OK;
+  });
+}
+
 int32_t mv_backup_space_of(mv_backup* b, const char* folder_id, mv_backup_space* out) {
   return catch_all([&]() -> int32_t {
     if (!b || !folder_id || !out) return MV_LINK_INVALID;
@@ -1147,15 +1162,18 @@ int32_t mv_backup_add_item(mv_backup* b, const char* key, const char* local_id, 
 
 int32_t mv_backup_cancelled(mv_cancel* c) { return c && c->flag && c->flag->stopped() ? 1 : 0; }
 
-int32_t mv_backup_run(mv_backup* b, const char* folder_id, int32_t layout, mv_cancel* cancel,
+int32_t mv_backup_run(mv_backup* b, const char* folder_id, int32_t layout, const char* subfolder, mv_cancel* cancel,
                       mv_backup_export_fn export_fn, mv_backup_status_fn status_fn, void* ctx, int32_t* state_out) {
   return catch_all([&]() -> int32_t {
     if (!b || !folder_id || !export_fn || !state_out || !backup::valid_layout(layout)) return MV_LINK_INVALID;
+    const std::string sub = subfolder ? subfolder : "";
+    if (!backup::valid_subfolder(sub)) return MV_LINK_INVALID;
     std::lock_guard run(b->run_m);
     backup::options o;
     o.library_id = b->library_id;
     o.root = folder_id;
     o.folders = static_cast<backup::layout>(layout);
+    o.subfolder = sub;
     o.scratch_dir = b->scratch;
     host_source src;
     src.fn = export_fn;

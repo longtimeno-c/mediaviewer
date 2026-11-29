@@ -383,6 +383,11 @@ typedef struct mv_backup_space {
   uint64_t used;
   uint64_t room;  /* what may still be written: the limit or the NAS's free space, whichever is less */
 } mv_backup_space;
+/* BLOCKS. The folders directly inside backup folder `folder_id`, by name, for choosing one to
+ * back up into; hidden ones (the meta folder) are not listed. */
+typedef void (*mv_backup_subfolder_fn)(void* ctx, const char* name);
+int32_t mv_backup_subfolders(mv_backup* b, const char* folder_id, mv_backup_subfolder_fn fn, void* ctx);
+
 /* BLOCKS. */
 int32_t mv_backup_space_of(mv_backup* b, const char* folder_id, mv_backup_space* out);
 
@@ -433,9 +438,11 @@ typedef struct mv_backup_status {
 typedef void (*mv_backup_status_fn)(void* ctx, const mv_backup_status* status);
 
 /* BLOCKS, until done, a state that stops it, or `cancel`. layout: 1 year, 2 year/month/day,
- * 4 one folder, 5 year/month (the default). MV_LINK_OK with the last mv_backup_state in *state_out,
- * or a mv_link_status for a bad argument. */
-int32_t mv_backup_run(mv_backup* b, const char* folder_id, int32_t layout, mv_cancel* cancel,
+ * 4 one folder, 5 year/month (the default). subfolder: a folder inside the backup folder that the
+ * layout's folders go under ("Anna/2026/09/..."), made as files are written; NULL or "" for none.
+ * MV_LINK_OK with the last mv_backup_state in *state_out, or a mv_link_status for a bad argument
+ * (a subfolder that is a path the service would refuse: "..", a hidden part, a leading '/'). */
+int32_t mv_backup_run(mv_backup* b, const char* folder_id, int32_t layout, const char* subfolder, mv_cancel* cancel,
                       mv_backup_export_fn export_fn, mv_backup_status_fn status_fn, void* ctx, int32_t* state_out);
 
 /* The last run's failures: the photo's key, the file, and why ("gone", "export", "hash", "error"). */

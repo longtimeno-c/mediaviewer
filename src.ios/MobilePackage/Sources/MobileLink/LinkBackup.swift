@@ -51,6 +51,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
 
   private enum Key {
     static let folderID = "backup.folderID", folderLabel = "backup.folderLabel", layout = "backup.layout"
+    static let subfolder = "backup.subfolder"
     static let automatic = "backup.automatic", allowsSleep = "backup.allowsSleep", library = "backup.library"
   }
 
@@ -72,6 +73,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     if defaults.string(forKey: Key.library) == LinkConnection.storedLibraryID,
        let id = defaults.string(forKey: Key.folderID), let label = defaults.string(forKey: Key.folderLabel) {
       s.folder = BackupFolder(id: id, label: label, writable: true)
+      s.subfolder = defaults.string(forKey: Key.subfolder) ?? ""
     }
     s.isSample = connection.current.isSample
     snapshot = s
@@ -131,13 +133,33 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     }
   }
 
+  public func subfolders(of folder: BackupFolder) async throws -> [String] {
+    guard let h = await openHandle() else { throw BackupState.unreachable }
+    return try await onQueue {
+      final class Box { var names: [String] = [] }
+      let box = Box()
+      let status = folder.id.withCString { id in
+        mv_backup_subfolders(h.raw, id, { ctx, name in
+          guard let ctx, let name else { return }
+          Unmanaged<Box>.fromOpaque(ctx).takeUnretainedValue().names.append(String(cString: name))
+        }, Unmanaged.passUnretained(box).toOpaque())
+      }
+      switch status {
+      case Int32(MV_LINK_OK.rawValue): return box.names
+      case Int32(MV_LINK_TOO_OLD.rawValue): throw BackupState.serviceTooOld
+      case Int32(MV_LINK_DENIED.rawValue): throw BackupState.folderNotAllowed
+      default: throw BackupState.unreachable
+      }
+    }
+  }
+
   public func requestPhotosAccess() async -> Bool {
     let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
     change { $0.limitedAccess = status == .limited }
     return status == .authorized || status == .limited
   }
 
-  public func choose(folder: BackupFolder, layout: BackupLayout) async {
+  public func choose(folder: BackupFolder, subfolder: String, layout: BackupLayout) async {
     let wasRunning = lock.withLock { () -> Bool in
       if running { restartPending = true }
       return running
@@ -146,9 +168,11 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     defaults.set(folder.id, forKey: Key.folderID)
     defaults.set(folder.label, forKey: Key.folderLabel)
     defaults.set(layout.rawValue, forKey: Key.layout)
+    defaults.set(subfolder, forKey: Key.subfolder)
     defaults.set(connection.libraryID, forKey: Key.library)
     change {
       $0.folder = folder
+      $0.subfolder = subfolder
       $0.layout = layout
       $0.state = .off
       $0.backedUp = 0
@@ -275,6 +299,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     if mv_backup_cancelled(cancel.raw) != 0 { finishStopped(); return }
     updateIdleTimer()
     let layout = current.layout
+    let subfolder = current.subfolder
     let b = h.raw
     let final: Int32 = await onQueue { [self] in
       let total = listPhotos(into: b)
@@ -282,8 +307,8 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       change { $0.total = total }
       let ctx = Unmanaged.passUnretained(self).toOpaque()
       var state: Int32 = 8  // unreachable, unless the run says otherwise
-      let status = folder.id.withCString { id in
-        mv_backup_run(b, id, Int32(layout.rawValue), cancel.raw, { ctx, localID, index, path, cancel, ymd in
+      let status = folder.id.withCString { id in subfolder.withCString { sub in
+        mv_backup_run(b, id, Int32(layout.rawValue), sub, cancel.raw, { ctx, localID, index, path, cancel, ymd in
           guard let ctx, let localID, let path else { return Int32(MV_LINK_INVALID.rawValue) }
           let me = Unmanaged<LinkBackup>.fromOpaque(ctx).takeUnretainedValue()
           return me.export(localID: String(cString: localID), index: Int(index), to: String(cString: path), cancel: cancel, ymd: ymd)
@@ -291,7 +316,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
           guard let ctx, let status else { return }
           Unmanaged<LinkBackup>.fromOpaque(ctx).takeUnretainedValue().report(status.pointee)
         }, ctx, &state)
-      }
+      } }
       return status == Int32(MV_LINK_OK.rawValue) ? state : 8
     }
     withExtendedLifetime(h) {}

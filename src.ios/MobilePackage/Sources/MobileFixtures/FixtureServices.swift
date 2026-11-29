@@ -683,9 +683,12 @@ final class FixtureBackup: BackupService, @unchecked Sendable {
     if world.backupSample { return [Self.sample] }
     return [Self.nas, BackupFolder(id: "d4d4d4d4d4d4d4d4", label: "Family backup", writable: false)]
   }
+  func subfolders(of folder: BackupFolder) async throws -> [String] {
+    folder.id == Self.nas.id ? ["Anna's iPhone", "Ben's iPhone"] : []
+  }
   func requestPhotosAccess() async -> Bool { true }
-  func choose(folder: BackupFolder, layout: BackupLayout) async {
-    change { $0.folder = folder; $0.layout = layout; $0.state = .off }
+  func choose(folder: BackupFolder, subfolder: String, layout: BackupLayout) async {
+    change { $0.folder = folder; $0.subfolder = subfolder; $0.layout = layout; $0.state = .off }
   }
   func setAutomatic(_ on: Bool) { change { $0.automatic = on } }
   func setAllowsSleep(_ on: Bool) { change { $0.allowsSleep = on } }

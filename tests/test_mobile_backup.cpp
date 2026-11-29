@@ -237,6 +237,13 @@ TEST_CASE("backup: the layouts file by the photo's own date", "[mobile-link]") {
   CHECK(bk::subdir(2026, 9, 21, bk::layout::flat).empty());
   CHECK(bk::valid_layout(5));
   CHECK_FALSE(bk::valid_layout(0));  // the desktop's year_day is not a phone layout
+  CHECK(bk::valid_subfolder(""));
+  CHECK(bk::valid_subfolder("Anna's iPhone"));
+  CHECK(bk::valid_subfolder("Family/Anna"));
+  CHECK_FALSE(bk::valid_subfolder(".."));
+  CHECK_FALSE(bk::valid_subfolder("a/../b"));
+  CHECK_FALSE(bk::valid_subfolder("/Anna"));
+  CHECK_FALSE(bk::valid_subfolder(".mediaviewer-phone-backup"));
 }
 
 TEST_CASE("backup: stopped at random points, every file arrives once and whole; deletes and reinstalls",
@@ -493,13 +500,34 @@ TEST_CASE("backup: the C ABI runs a backup the way the app does", "[mobile-link]
   };
   const auto status = [](void* c, const mv_backup_status* s) { static_cast<ctx_t*>(c)->seen.push_back(*s); };
   int32_t final_state = -1;
-  CHECK(mv_backup_run(b, kBackupRoot.c_str(), 5, nullptr, exporter, status, &ctx, &final_state) == MV_LINK_OK);
+  // Nothing inside the backup folder yet.
+  std::vector<std::string> subs;
+  const auto collect = [](void* c, const char* name) { static_cast<std::vector<std::string>*>(c)->push_back(name); };
+  REQUIRE(mv_backup_subfolders(b, kBackupRoot.c_str(), collect, &subs) == MV_LINK_OK);
+  CHECK(subs.empty());
+  // A subfolder that is a path the service would refuse is refused before anything runs.
+  for (const char* bad : {"../Anna", "/Anna", ".hidden", "Anna/", "Anna/../Ben"}) {
+    CHECK(mv_backup_run(b, kBackupRoot.c_str(), 5, bad, nullptr, exporter, status, &ctx, &final_state) == MV_LINK_INVALID);
+  }
+  CHECK(files_under(n.backup).empty());
+  CHECK(mv_backup_run(b, kBackupRoot.c_str(), 5, "Anna's iPhone", nullptr, exporter, status, &ctx, &final_state) == MV_LINK_OK);
   CHECK(final_state == MV_BACKUP_DONE);
   REQUIRE_FALSE(ctx.seen.empty());
   CHECK(ctx.seen.back().backed_up == roll.items.size());
-  CHECK(files_under(n.backup).size() == roll.resource_count());
+  const auto written = files_under(n.backup);
+  CHECK(written.size() == roll.resource_count());
+  // Every file is under the subfolder, then the year and month.
+  const auto& first = roll.items.front();
+  const std::string month = (first.month < 10 ? "0" : "") + std::to_string(first.month);
+  CHECK(fs::exists(n.backup / "Anna's iPhone" / std::to_string(first.year) / month / first.resources.front().name));
+  for (const auto& [rel, bytes] : written) CHECK(rel.rfind("Anna's iPhone/", 0) == 0);
+  // The subfolder is listed; the hidden meta folder (the ledger copy) is not.
+  subs.clear();
+  REQUIRE(mv_backup_subfolders(b, kBackupRoot.c_str(), collect, &subs) == MV_LINK_OK);
+  CHECK(subs == std::vector<std::string>{"Anna's iPhone"});
+  CHECK(mv_backup_subfolders(b, kBackupRoot.c_str(), nullptr, &subs) == MV_LINK_INVALID);
   // A bad layout is refused before anything runs.
-  CHECK(mv_backup_run(b, kBackupRoot.c_str(), 0, nullptr, exporter, status, &ctx, &final_state) == MV_LINK_INVALID);
+  CHECK(mv_backup_run(b, kBackupRoot.c_str(), 0, nullptr, nullptr, exporter, status, &ctx, &final_state) == MV_LINK_INVALID);
   CHECK(mv_backup_add_item(b, "k", "1", 2026, 1, 1, "[]") == MV_LINK_INVALID);
 
   mv_backup_space space{};
