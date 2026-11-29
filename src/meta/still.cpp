@@ -54,12 +54,25 @@ void add_property(metadata& out, origin space, const Datum& d, const Exiv2::Exif
   property p;
   p.space = space;
   p.raw_tag = d.key();
-  p.name = d.tagName();
-  const std::string label = d.tagLabel();
+  // A property whose namespace Exiv2 has not registered throws from its name and
+  // label (an iPhone's face regions: apple-fi:AngleInfoYaw inside mwg-rs:Regions).
+  // That row gets its key's last part, not the end of the whole read.
+  const std::size_t cut = p.raw_tag.find_last_of("./:");
+  const std::string tail = cut == std::string::npos ? p.raw_tag : p.raw_tag.substr(cut + 1);
+  std::string label;
+  try {
+    p.name = d.tagName();
+    label = d.tagLabel();
+  } catch (...) {
+    if (p.name.empty()) p.name = tail;
+  }
   p.label = label.empty() ? p.name : label;
   p.group = std::string(space == origin::exif ? "Exif." : space == origin::iptc ? "Iptc." : "Xmp.") +
             d.groupName();
-  p.raw = sanitise(cap(trim(d.toString())));
+  try {
+    p.raw = sanitise(cap(trim(d.toString())));
+  } catch (...) {
+  }
   std::string shown;
   try {
     // #402: Exiv2's vocabulary for this tag has five terms and prints any

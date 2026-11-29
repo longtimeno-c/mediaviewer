@@ -236,6 +236,51 @@ TEST_CASE("a JPEG with EXIF fills the summary card", "[meta]") {
   CHECK(m->display_orientation == 6);
 }
 
+TEST_CASE("an iPhone photo's face regions cost it nothing in the summary", "[meta]") {
+  // What iOS writes when the camera found a face: an MWG region whose
+  // extensions are in Apple's face-info namespace, which Exiv2 has not
+  // registered. Reading that row's label threw, and the whole summary (camera,
+  // date, location) went with it.
+  auto rgb = flat_rgb(64, 48);
+  auto jpeg = fixtures::jpeg_rgb(64, 48, rgb.data());
+  auto image = Exiv2::ImageFactory::open(jpeg.data(), jpeg.size());
+  Exiv2::ExifData exif;
+  exif["Exif.Image.Make"] = "Apple";
+  exif["Exif.Image.Model"] = "iPhone 18 Pro";
+  exif["Exif.Photo.DateTimeOriginal"] = "2024:06:01 12:00:00";
+  exif["Exif.GPSInfo.GPSLatitudeRef"] = "N";
+  exif["Exif.GPSInfo.GPSLatitude"] = "51/1 28/1 4012/100";
+  exif["Exif.GPSInfo.GPSLongitudeRef"] = "W";
+  exif["Exif.GPSInfo.GPSLongitude"] = "0/1 0/1 531/100";
+  image->setExifData(exif);
+  image->setXmpPacket(
+      R"(<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">)"
+      R"(<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/")"
+      R"( xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:apple-fi="http://ns.apple.com/faceinfo/1.0/">)"
+      R"(<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Seq><rdf:li>)"
+      R"(<rdf:Description mwg-rs:Type="Face"><mwg-rs:Area stArea:x="0.40" stArea:y="0.50" stArea:w="0.10")"
+      R"( stArea:h="0.10" stArea:unit="normalized"/><mwg-rs:Extensions apple-fi:AngleInfoYaw="40")"
+      R"( apple-fi:FaceID="1"/></rdf:Description></rdf:li></rdf:Seq></mwg-rs:RegionList></mwg-rs:Regions>)"
+      R"(</rdf:Description></rdf:RDF></x:xmpmeta>)");
+  image->writeXmpFromPacket(true);
+  image->writeMetadata();
+  temp_file f("faces.jpg");
+  f.write(bytes_of(*image));
+
+  auto m = mv::meta::read(f.utf8());
+  REQUIRE(m);
+  CHECK(m->s.camera == "Apple iPhone 18 Pro");
+  CHECK(m->s.date_taken == "2024-06-01 12:00:00");
+  REQUIRE(m->s.where);
+  CHECK(m->s.where->lat == Catch::Approx(51.47781).margin(1e-4));
+  CHECK(m->s.where->lon == Catch::Approx(-0.00148).margin(1e-4));
+  // The row itself is still listed, with its value.
+  const auto* yaw = find_tag(*m, "Xmp.mwg-rs.Regions/mwg-rs:RegionList[1]/mwg-rs:Extensions/apple-fi:AngleInfoYaw");
+  REQUIRE(yaw != nullptr);
+  CHECK_FALSE(yaw->label.empty());
+  CHECK(yaw->raw == "40");
+}
+
 TEST_CASE("the full tree keeps every tag with its origin", "[meta]") {
   temp_file f("tree.jpg");
   f.write(jpeg_with_exif());

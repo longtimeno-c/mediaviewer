@@ -509,6 +509,9 @@ struct app_state {
   bool main_active = true;  // the viewer's own WM_ACTIVATE (input.window_active also counts the editor)
   mv::shell::meta_store meta;
   std::shared_ptr<const mv::meta::metadata> meta_record;
+  // The item meta_record (and a read on its way) is for: a listing that lands
+  // on another file drops it (metadata_follow_selection).
+  std::string meta_path;
   // #345: the canvas's AI badge (shell/ai_badge.h) and the item it is for (its
   // path; a relist of the same file keeps it). Answered by meta.provenance.
   mv::shell::ai_badge ai_badge;
@@ -1779,6 +1782,7 @@ void metadata_selection_changed(app_state* app) {
   if (!app->window) return;
   ::KillTimer(app->window, kMetaTimerId);
   app->af_focus_pending = false;  // Shift+Z was for the item just left
+  app->meta_path = current_item_path(app);
   if (app->meta_record) {
     app->meta_record.reset();
     app->input.meta = mv::shell::meta_overlay{};
@@ -7989,6 +7993,12 @@ chrome_dispatch chrome_canvas_command(app_state* app, int command, float arg) {
       }
       refresh_item_info(app);
       refresh_mark_state(app);
+      // A folder opened on a file (from Explorer, the tree, a second launch) or a
+      // relist that lost the file on screen selects another item without
+      // folder_select: the pane and the AI badge must not keep the last one's
+      // facts (an AI image's badge, or no location, on the photo after it).
+      if (current_item_path(app) != app->meta_path) metadata_selection_changed(app);
+      ai_badge_selection_changed(app);
       // The watcher fires this for a folder that gained or lost a subfolder too.
       if (app->tree_visible) push_tree_root(app);
       edit_item_opened(app);
