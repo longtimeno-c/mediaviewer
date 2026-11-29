@@ -175,7 +175,7 @@ class dialer {
   [[nodiscard]] result<std::unique_ptr<link>> open_turn(const std::string& host, std::uint16_t port,
                                                         relay::forward_answer& said,
                                                         const std::shared_ptr<remote_slot>& remote, std::uint8_t kind,
-                                                        bool& closed_early);
+                                                        bool& closed_early, bool& not_taken);
   options opts_;
   relay_server_field server_;
   std::string sni_;         // the relay's name for TLS ("" for an address)
