@@ -6,10 +6,12 @@
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<!-- One window for 1.0: the app has one model of what is on screen. -->
-	<!-- The first copy, kept going after the person leaves the app on iOS 26 (docs/plans/mobile.md 8.4). -->
+	<!-- The first copy and a backup the person started, kept going after they leave the app on
+	     iOS 26 (docs/plans/mobile.md 8.4, 10b). -->
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>io.github.longtimeno-c.mediaviewer.mobile.first-copy</string>
+		<string>io.github.longtimeno-c.mediaviewer.mobile.backup</string>
 	</array>
 	<!-- The fixtures app's own folder in Files, holding a document for Add from Files to pick. -->
 	<key>UIFileSharingEnabled</key>

@@ -82,6 +82,17 @@ public struct BackupFolder: Hashable, Sendable, Identifiable {
   }
 }
 
+/// What happens to a run when the person leaves the app (iOS 26's continued processing, §10b).
+public enum BackupAfterLeaving: Hashable, Sendable {
+  /// It stops shortly after: older iOS, or the system refused.
+  case stops
+  /// It would stop, but the person can ask for it to keep going (an automatic run: the system's
+  /// background time is only for work the person started).
+  case canContinue
+  /// It keeps going, with the system's progress on the Lock Screen and in the Dynamic Island.
+  case continues
+}
+
 /// §11.1's states for the Backup screen.
 public enum BackupState: Hashable, Sendable {
   /// No folder chosen yet, or backup switched off.
@@ -162,6 +173,8 @@ public struct BackupSnapshot: Hashable, Sendable {
   public var space: BackupSpace?
   /// While a run looks through Photos (before `total` is known).
   public var listing: BackupListing?
+  /// While a run is under way: whether leaving the app stops it.
+  public var afterLeaving: BackupAfterLeaving = .stops
 
   public init(state: BackupState = .off, backedUp: Int = 0, total: Int = 0, currentName: String? = nil,
               currentFraction: Double = 0, folder: BackupFolder? = nil, layout: BackupLayout = .yearMonth,
@@ -228,6 +241,8 @@ public protocol BackupService: TransferMonitor {
   /// and none starts by itself (the app opened, Wi-Fi back) until they start one or choose a
   /// folder, or the app is launched afresh.
   func stop()
+  /// The person asks for the run under way to keep going after they leave the app (iOS 26).
+  func keepGoingAfterLeaving()
   /// The photos not backed up yet, as of the last check, newest first: their Photos identifiers.
   func notBackedUp() async -> [String]
   /// A small picture of one of them, from Photos.
@@ -235,6 +250,8 @@ public protocol BackupService: TransferMonitor {
 }
 
 public extension BackupService {
+  func keepGoingAfterLeaving() {}
+
   func activity() -> AsyncStream<TransferActivity?> {
     let source = updates()
     return AsyncStream { continuation in

@@ -11,7 +11,10 @@ import SwiftUI
 struct MediaViewerApp: App {
   @State private var model = AppModel(services: LiveServices.services(), scanner: CameraScanSurface())
 
-  init() { LinkConnection.registerBackgroundWork() }
+  init() {
+    LinkConnection.registerBackgroundWork()
+    LinkBackup.registerBackgroundWork()
+  }
 
   var body: some Scene {
     WindowGroup {

@@ -214,4 +214,18 @@ final class ContinuedCopyTests: XCTestCase {
     book.finished(success: false)
     XCTAssertEqual(task.completions, [false], "Completed once")
   }
+
+  func testHeldOnlyFromHandOverToFinish() {
+    let book = ContinuedCopy()
+    let task = FakeTask()
+    XCTAssertFalse(book.isLive)
+    book.submit {}
+    XCTAssertTrue(book.isLive)
+    XCTAssertFalse(book.isHeld)
+    book.adopt(task)
+    XCTAssertTrue(book.isHeld)
+    book.finished(success: true)
+    XCTAssertFalse(book.isHeld)
+    XCTAssertFalse(book.isLive)
+  }
 }
