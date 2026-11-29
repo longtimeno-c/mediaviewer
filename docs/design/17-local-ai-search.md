@@ -867,6 +867,10 @@ Shared, share only, named by hash: `thumbs/t-<hash>.pack`, `previews/p-*.pack` (
 `models/<spec>/<hash>-<name>`; listed in the manifest (`thumb_packs`, `preview_packs`,
 `model_files`), so everything parsed is signed.
 
+Each generation file of 64 KB or more also gets `<name>.z` (zlib) when that saves a tenth, named in
+its manifest row as `"packed"`; phones bring it instead (`catalogue/packed.*`; docs/plans/mobile.md
+M4 "Compressed copies").
+
 **Formats** (LE, binary-searchable: `find_tiny`, `find_thumb`): `tiny.pack` = `MVTINY01`, u32 count,
 u32 0, rows `(i64 asset, u64 offset, u32 length, u32 0)` by asset, then JPEGs. `thumbs.idx` =
 `MVTIDX01`, u32 packs, u32 rows, 40-byte NUL-padded pack names, rows `(i64 asset, u32 pack, u32

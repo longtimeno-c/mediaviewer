@@ -213,8 +213,9 @@ Written only by the publisher. Read-only to every phone.
   current.json                 library_id, epoch, generation, hash of its manifest, Ed25519 signature
   publisher.lease              machine name + heartbeat; one publisher at a time
   gen/000123/
-    manifest.json              every file: size, SHA-256 (the AI pack has no BLAKE3); schema, active_spec, counts, created
+    manifest.json              every file: size, SHA-256 (the AI pack has no BLAKE3), its compressed copy's; schema, active_spec, counts, created
     catalog.db                 SQLite, journal_mode=OFF, opened immutable=1
+    catalog.db.z …             a big file's compressed copy (zlib), when it saves a tenth (M4 "Compressed copies")
     tiny.pack                  64 px thumbnail for every asset, inside the phone's copy
     thumbs.idx                 asset → pack, offset, length
   models/<spec>/               content-addressed text tower; shared across generations
@@ -1011,6 +1012,18 @@ every file the new manifest names with the same name, size and SHA-256: whole fi
 from an older staging folder or the installed generation, and an older `.part` by a move, resumed.
 A staging folder keeps its manifest as `plan.json` for this, removed before the swap. Every file is
 still hashed before it is installed. Test: `"sync: a generation published mid-copy*"`.
+
+**Compressed copies (2026-11-29):** nothing on the link was compressed, and `catalog.db` (392 MB in
+one real library, changed by every new photo) is mostly text and padding: deflate keeps about 41 %
+of it (`tiny.pack` about 54 %, `faces.db` 23 %). The publisher writes `<name>.z` beside each file of
+64 KB or more that shrinks by a tenth (`catalogue/packed.*`, zlib level 6, ~40 MB/s), and the file's
+manifest row names it as `"packed":{name,size,sha256}`, under the signature. A phone that knows the
+key brings `<name>.z.part` (resumed, over lanes like any file), checks its hash, inflates it into
+`<name>.part` refusing anything but one stream of the row's size, and hashes that as before; one that
+does not ignores the key and brings the file. A `.part` of the file itself (a copy cut short by an
+older version) is finished as it is. `plan.total_bytes` is bytes over the link. Carrying files over
+between generations is unchanged (by the file's own name, size and hash). The share keeps both
+copies. Tests: `"sync: a file with a compressed copy*"`, `[catalogue][packed]`.
 
 Copy, verify, swap, resume, background task, first copy as a continued task on iOS 26, model copy,
 Wi-Fi by default.

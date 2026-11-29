@@ -21,6 +21,7 @@
 #include "addons/ai/faces.h"
 #include "addons/ai/index_db.h"
 #include "addons/ai/nfc.h"
+#include "catalogue/packed.h"
 #include "catalogue/sha256.h"
 #include "core/json.h"
 
@@ -584,6 +585,19 @@ void add_file_row(json::writer& w, const std::string& dir, const std::string& na
   w.key("name").string(name);
   w.key("size").integer(ec ? 0 : static_cast<std::int64_t>(size));
   w.key("sha256").string(hash.value_or(std::string()));
+  // Its compressed copy, when build() made one (catalogue/packed.h): a phone that knows the key
+  // brings this instead. Under the signature like the file itself.
+  const std::string packed = dir + "/" + name + kPackedSuffix;
+  std::error_code pec;
+  const auto packed_size = fs::file_size(fs_path(packed), pec);
+  const auto packed_hash = pec ? std::nullopt : sha256_file_hex(packed);
+  if (packed_hash) {
+    w.key("packed").begin_object();
+    w.key("name").string(name + kPackedSuffix);
+    w.key("size").integer(static_cast<std::int64_t>(packed_size));
+    w.key("sha256").string(*packed_hash);
+    w.end_object();
+  }
   w.end_object();
 }
 
@@ -620,6 +634,16 @@ result<build_counts> build(const build_options& o, const control& c) {
     names.push_back("labels.f32");
   }
   if (cancelled(c)) return fail(status::cancelled);
+  // Each large file's compressed copy beside it, where it saves a tenth or more.
+  for (const std::string& name : names) {
+    const std::string from = o.out_dir + "/" + name;
+    if (fs::file_size(fs_path(from), ec) < kPackedMinBytes || ec) {
+      ec.clear();
+      continue;
+    }
+    if (auto packed = pack_file(from, from + kPackedSuffix); !packed) return fail(packed.error());
+    if (cancelled(c)) return fail(status::cancelled);
+  }
 
   // Every shared file a reader uses goes under the signature: an ONNX model is
   // parsed by a native runtime, so nothing outside the manifest reaches a phone.
