@@ -792,15 +792,22 @@ TEST_CASE("vpn: the dialer opens many forwards at once, and falls back for an ol
     // A page's worth at once: more than the dialer opens together.
     constexpr int kAsks = tunnel::kOpensAtOnce + 4;
     std::vector<int> ok(kAsks, 0);
+    std::vector<int> how(kAsks, 0);  // an open not made: its status and what the relay said
     std::vector<std::thread> ts;
     for (int i = 0; i < kAsks; ++i) {
       ts.emplace_back([&, i] {
         relay::forward_answer said{};
         auto s = (*dialer)->open("127.0.0.1", echo_port, said);
         ok[static_cast<std::size_t>(i)] = s && said == relay::forward_answer::ok;
+        how[static_cast<std::size_t>(i)] = (s ? 0 : static_cast<int>(s.error()) * 100) + static_cast<int>(said);
       });
     }
     for (auto& t : ts) t.join();
+    for (int i = 0; i < kAsks; ++i) {
+      if (!ok[static_cast<std::size_t>(i)]) {
+        UNSCOPED_INFO("open " << i << " not made: status*100 + said = " << how[static_cast<std::size_t>(i)]);
+      }
+    }
     std::lock_guard lock(g->m);
     return std::pair{static_cast<int>(std::count(ok.begin(), ok.end(), 1)), g->most};
   };
@@ -848,6 +855,68 @@ TEST_CASE("vpn: a forward the relay closes before a word is asked once more", "[
   CHECK(connects.load() == 2);
   CHECK_FALSE(dial(2));  // closed again: given up, asked twice and no more
   CHECK(connects.load() == 2);
+}
+
+// Many connections at once can fill the relay's queue of those it has not taken yet, and
+// Windows then refuses the next outright (elsewhere it waits). Those opens were given up:
+// one of 16 lost on CI's Windows runs. They are asked again, in turn. A lone open to a port
+// nothing listens on is still told so after one ask.
+TEST_CASE("vpn: a connection the relay's port refuses while many open is asked again", "[vpn]") {
+  namespace tunnel = mv::driftwire::tunnel;
+  tcp_echo te;
+  udp_echo ue;
+  auto server = relay::server::start(relay_options(te.port(), ue.port()));
+  REQUIRE(server);
+  std::atomic<int> connects{0};
+  tunnel::dialer::options d;
+  d.relay = "127.0.0.1:" + std::to_string((*server)->port()) + "#" + kKey;
+  constexpr int kRefused = 5;
+  // The burst's first connects all begin before any is answered; the first few are refused.
+  struct gate {
+    std::mutex m;
+    std::condition_variable cv;
+    int in = 0;
+  };
+  auto g = std::make_shared<gate>();
+  d.connect = [&connects, g](const sp::net::endpoint& to, int timeout_ms) -> mv::result<std::unique_ptr<sp::link>> {
+    const int n = connects.fetch_add(1);
+    if (n < tunnel::kOpensAtOnce) {
+      std::unique_lock lock(g->m);
+      ++g->in;
+      g->cv.notify_all();
+      g->cv.wait_for(lock, std::chrono::seconds(10), [&] { return g->in >= tunnel::kOpensAtOnce; });
+    }
+    if (n < kRefused) return mv::err(mv::status::io);
+    return sp::net::connect(to, timeout_ms);
+  };
+  auto dialer = tunnel::dialer::make(d);
+  REQUIRE(dialer);
+  constexpr int kAsks = tunnel::kOpensAtOnce + 4;
+  std::vector<int> ok(kAsks, 0);
+  std::vector<std::thread> ts;
+  for (int i = 0; i < kAsks; ++i) {
+    ts.emplace_back([&, i] {
+      relay::forward_answer said{};
+      auto s = (*dialer)->open("127.0.0.1", te.port(), said);
+      ok[static_cast<std::size_t>(i)] = s && said == relay::forward_answer::ok;
+    });
+  }
+  for (auto& t : ts) t.join();
+  CHECK(std::count(ok.begin(), ok.end(), 1) == kAsks);
+  CHECK(connects.load() == kAsks + kRefused);
+
+  // Alone, to a port nothing takes: one ask, and the answer.
+  connects = 0;
+  tunnel::dialer::options lone = d;
+  lone.connect = [&connects](const sp::net::endpoint&, int) -> mv::result<std::unique_ptr<sp::link>> {
+    ++connects;
+    return mv::err(mv::status::io);
+  };
+  auto alone = tunnel::dialer::make(lone);
+  REQUIRE(alone);
+  relay::forward_answer said{};
+  CHECK_FALSE((*alone)->open("127.0.0.1", te.port(), said));
+  CHECK(connects.load() == 1);
 }
 
 namespace {
