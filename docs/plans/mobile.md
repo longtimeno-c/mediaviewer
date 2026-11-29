@@ -515,7 +515,7 @@ or a model waits for Wi-Fi unless the person taps to copy it now, and the app sh
 **The first copy** can be hundreds of megabytes, including the text model, and starts from an action
 the person just took. On iOS 26 and later it runs as a `BGContinuedProcessingTask`, so leaving the
 app does not stop it [Apple]. Older versions need the app kept open. That API is only for work the
-person started, so automatic sync does not use it.
+person started, so automatic sync does not use it. Phone backup uses it the same way (§10b).
 
 ## 9. Query on the phone
 
@@ -653,7 +653,10 @@ Mac-encoded phone proxies are in §17.
 
 The iPhone's photos and videos copied to a NAS folder the person picks. **It runs while the app is
 open** (owner, 2026-11-09), which keeps it simple: no background extension, and the app always
-knows what has been copied. Apple's background upload extension needs an HTTP upload server, which
+knows what has been copied. **Amended 2026-11-29 (owner):** on iOS 26 a backup the person started
+(Back up now, a folder chosen, or "Keep going when I leave" during an automatic run) goes on after
+they leave the app as a `BGContinuedProcessingTask`, with the system's progress on the Lock Screen
+and in the Dynamic Island; it is still the app's own process, so the app still knows what was copied. Apple's background upload extension needs an HTTP upload server, which
 the service is not [Apple].
 
 **What the person chooses** (Backup screen): the folder on the NAS, and how files are filed.
@@ -696,7 +699,7 @@ point is simply not done, and the next run does it again.
 | What | Originals: the photo or video as shot, a Live Photo's video, a RAW. Not Photos' edited versions. Same as the desktop backup. |
 | iCloud-only originals | Downloaded one at a time, copied, then dropped, so the phone never fills up |
 | The screen | Stays awake during a backup, with a switch to allow it to sleep |
-| Leaving the app | Goes on for the short time iOS gives an app that was just left (`beginBackgroundTask`, about 30 s), so a quick switch to another app does not stop it; when that runs out it stops after the current file, or between two listing batches, and picks up where it left off next time (2026-11-29; before, it stopped at once). |
+| Leaving the app | A backup the person started, on iOS 26: keeps going as a `BGContinuedProcessingTask` (identifier `…mobile.backup`; progress is Photos looked through, then files backed up) until it is done, the system takes the time back, or the person stops it from the system's progress view. An automatic run is not one the person started (Apple's rule for that API, as for the first copy in §8.4), so it gets the short time iOS gives an app that was just left (`beginBackgroundTask`, about 30 s) and the Backup screen offers "Keep going when I leave". Either way, when the time runs out it stops after the current file, or between two listing batches, and picks up where it left off next time. |
 | Same name, different photo | ` (2)`, never overwrites |
 | Same name and size already there | Hash the NAS file. If identical, record it and skip. This only helps in the same folder: the desktop's Photos backup does not do the same check and uses a different default layout, so running both into one tree can still make duplicates. |
 | Deleting | Never deletes from Photos. A photo deleted on the phone (Photos' persistent change history, full access only; never a photo merely missing from the listing, such as a hidden one) has its backed-up files moved into the backup folder's hidden trash on the next run, which only the owner empties (owner's call 2026-11-24; before, the NAS kept every copy). One put back from Recently Deleted is left alone. |
