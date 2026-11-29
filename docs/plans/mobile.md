@@ -772,9 +772,13 @@ picked up once by itself). The page updates in place. A refusal (a taken name, f
 connected, not allowed) is said on the page and nothing is replaced; in a batch, the rest still go
 and the page says how many did. Files going into a folder being moved or deleted are held first,
 and dropped only if it went. None of it shows for a "view" device, on a folder the device may not
-change, or with a service older than these changes. On a server, only file mode has it: a
-catalogue's folders are what the computer last published, so a change would not show there until
-the next publish. **The sample library** (a static copy on GitHub, no server) has it as a demo, said
+change, or with a service older than these changes. On a server, only a folder listed live has
+it: a catalogue's folders are what the computer last published, so a change would not show there
+until the next publish. So a catalogue folder this device may change (owner, 2026-11-29: "I can't
+manage things on my phone") shows **Select**, which opens its place on the server live
+(`mv_files_folder_place`, as its other files are found), in Select mode, with Add, Move, Rename
+and Delete there (`FolderChanges.liveFolder`, `LibraryModel.selectLive`). The catalogue's own page
+catches up with the computer's next publish. **The sample library** (a static copy on GitHub, no server) has it as a demo, said
 on its pages: the changes are kept on this iPhone in the library's own folder
 (`MobileKit/LocalChanges.swift`, `MobileLink/SampleChanges.swift`), laid over the sample, and go
 when the sample is opened again or forgotten; nothing is sent, and the published sample is

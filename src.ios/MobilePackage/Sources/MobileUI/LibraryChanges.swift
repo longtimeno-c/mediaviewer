@@ -79,7 +79,23 @@ extension LibraryModel {
       knownChangeable[folder.id] = can
       if page.changeable != can { page.changeable = can }
       if !can, page.selecting { setSelecting(false, on: page) }
+      // A catalogue folder: changed in its live place on the server, when this phone may.
+      var live: Folder?
+      if !can { live = await changes.liveFolder(for: folder) }
+      if let live { knownChangeable[live.id] = true }
+      if page.liveFolder != live { page.liveFolder = live }
     }
+  }
+
+  /// A catalogue folder's Select: its live place on the server opens, in Select mode, with Add,
+  /// Move, Rename and Delete. What the catalogue shows follows once the computer publishes again.
+  public func selectLive(from page: FolderPage) {
+    guard let live = page.liveFolder, current === page else { return }
+    enter(live)
+    let opened = current
+    guard opened !== page, opened.folder?.id == live.id else { return }
+    opened.changeable = true
+    setSelecting(true, on: opened)
   }
 
   // MARK: Selection

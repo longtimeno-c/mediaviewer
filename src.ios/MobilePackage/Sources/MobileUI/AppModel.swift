@@ -604,6 +604,9 @@ public final class FolderPage: Identifiable, Hashable {
   @ObservationIgnored var loading: Task<Void, Never>?
   /// This phone may change files here (FolderChanges): asked once the page has listed.
   public internal(set) var changeable = false
+  /// A catalogue folder's live place on the server, where this phone may change files: its
+  /// Select opens that page (FolderChanges.liveFolder). nil where `changeable`, or where it may not.
+  public internal(set) var liveFolder: Folder?
   /// Select mode: taps choose instead of opening, and the bottom bar acts on what is chosen.
   public internal(set) var selecting = false
   /// The ids (FolderEntry.id) chosen.

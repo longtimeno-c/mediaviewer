@@ -23,6 +23,14 @@ public struct FileModeChanges: FolderChanges {
     }
   }
 
+  /// A catalogue folder's place on the server, as a live folder, when this phone may change it.
+  public func liveFolder(for folder: Folder) async -> Folder? {
+    guard !folder.offline, FilePath(id: folder.id) == nil,
+          let place = await files.place(ofCatalogueFolder: folder.id) else { return nil }
+    let live = Folder(id: place.id, name: folder.name, itemCount: -1, hasSubfolders: true)
+    return await canChange(in: live) ? live : nil
+  }
+
   public func changeableRoots() async -> [Folder] {
     guard let link = await connection.awaitLink(), let roots = try? await files.roots() else { return [] }
     let writable = await onLinkQueue { Self.writableRoots(link) }
