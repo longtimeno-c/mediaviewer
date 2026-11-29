@@ -29,6 +29,9 @@ namespace serve = driftwire::serve;
 
 namespace {
 
+// How often a file's progress is reported while it is sent (its end is reported at once).
+constexpr std::chrono::milliseconds kFractionEvery{250};
+
 std::filesystem::path fs_path(const std::string& s) {
   return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
 }
@@ -971,6 +974,7 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
     for (const auto& u : sending) n += u->size;
     return n;
   };
+  std::chrono::steady_clock::time_point fraction_said{};  // the last file progress said
   // Settles what has finished; then, while `full()` holds, waits for more to (showing progress).
   const auto reap_while = [&](const std::function<bool()>& full) {
     for (;;) {
@@ -996,9 +1000,17 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
       std::unique_lock lock(um);
       ucv.wait(lock, [&] { return events != seen; });
       lock.unlock();
-      if (shown && shown->size) {
-        st_.current_fraction = static_cast<double>(shown->sent.load()) / static_cast<double>(shown->size);
-        say();
+      // A file's progress is said at most every kFractionEvery: each chunk sent wakes this loop,
+      // hundreds of times a second on Wi-Fi, and every report redrew the phone's tab bar strip
+      // (owner, 2026-11-29: scrolling lagged while a backup ran). Files done are said at once.
+      const auto t = std::chrono::steady_clock::now();
+      if (shown && shown->size && t - fraction_said >= kFractionEvery) {
+        const double fraction = static_cast<double>(shown->sent.load()) / static_cast<double>(shown->size);
+        if (fraction != st_.current_fraction) {
+          st_.current_fraction = fraction;
+          fraction_said = t;
+          say();
+        }
       }
     }
   };
