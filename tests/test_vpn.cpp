@@ -929,8 +929,9 @@ struct fake_vpn final : vpn::os_port {
   std::shared_ptr<std::unique_ptr<vpn::device>> os = std::make_shared<std::unique_ptr<vpn::device>>();
   std::string unavailable() override { return {}; }
   mv::result<std::unique_ptr<vpn::device>> start(const vpn::settings& s) override {
-    ++*starts;
+    // What it was told, then the count: a test that sees the count reads these settings.
     *last = s;
+    ++*starts;
     auto [a, b] = loopback_pair();
     *os = vpn::framed_device(std::move(b));
     return vpn::framed_device(std::move(a));
