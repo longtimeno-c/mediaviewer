@@ -38,19 +38,19 @@
 #include <thread>
 #include <vector>
 
-#include "addons/driftwire/admission.h"
-#include "addons/driftwire/channel.h"
+#include "wire/admission.h"
+#include "wire/channel.h"
 #include "addons/driftwire/eta.h"
 #include "addons/driftwire/handover.h"
 #include "addons/driftwire/internet.h"
-#include "addons/driftwire/known.h"
+#include "wire/known.h"
 #include "addons/driftwire/power.h"
 #include "addons/driftwire/prefs.h"
 #include "addons/driftwire/relay.h"
 #include "addons/driftwire/resume.h"
 #include "addons/driftwire/presence.h"
 #include "addons/driftwire/transfer.h"
-#include "addons/driftwire/udp_hub.h"
+#include "wire/udp_hub.h"
 
 namespace mv::driftwire {
 
@@ -196,6 +196,11 @@ struct view {
   // toggle on both): this side's hub is open and the DHT answered.
   bool out_handover_dht = false;
   bool in_handover_dht = false;
+
+  // The Tunnel was here until 2026-11-19; it is the VPN add-on's now
+  // (docs/plans/vpn-addon.md). True while driftwire.json says it was on:
+  // the page says where it went until the VPN add-on answers.
+  bool tunnel_moved = false;
 };
 
 // The selected peer is heard only on Bluetooth, speaks only protocol 1, and
@@ -208,6 +213,11 @@ struct view {
 // The settings page's tree (contribution API 8, place "settings"): the
 // window's settings with the same node ids, no transfer and no tiles. Pure; tested.
 [[nodiscard]] std::string build_settings_tree(const view& v);
+// The menu-bar item / tray icon's own rows (host table keep_menu,
+// docs/plans/driftwire-menu-and-tunnel.md): what is happening now, Cancel,
+// Send Files..., and the window's receiving / internet / background toggles
+// under the same ids. Pure; tested.
+[[nodiscard]] std::string build_menu(const view& v);
 
 // What the engine needs from the host.
 class engine_host {
@@ -272,6 +282,15 @@ class engine_host {
   // #510: a transfer is running ("" once it has ended), so the host's Restart
   // now and an update's reload wait for it rather than cut it off.
   virtual void post_busy(const std::string& what) { (void)what; }
+  // The kept menu's rows (build_menu), or "" for none. False when the host did
+  // not take them (not attached yet): the next post tries again.
+  virtual bool post_menu(const std::string& menu_json) {
+    (void)menu_json;
+    return true;
+  }
+  // Whether the VPN add-on is installed and loaded (its "status" request
+  // answers; docs/plans/vpn-addon.md). Blocks briefly: the control thread's.
+  [[nodiscard]] virtual bool vpn_addon_present() { return false; }
 };
 
 // The status text while Keep receiving is on.
@@ -322,8 +341,10 @@ class engine {
     // are kept (secrets::os_store() in the app; a folder in the tests).
     // Empty, or nullptr from it: a key per run, and nothing is remembered.
     std::function<std::unique_ptr<secrets::store>()> make_secrets;
-    // How often a remembered device's wait looks for a sender on the DHT.
-    int known_poll_ms = 15000;
+    // How often a remembered device's wait looks for a sender on the DHT: a send to this
+    // computer waits half of it on average before it is seen (15 s before 2026-11-28). Each look
+    // is one DHT get per remembered device, a few kilobytes.
+    int known_poll_ms = 5000;
     // The tests: every UDP socket of the engine's own DHT meetings (four
     // words sent, remembered devices, relays) goes through this (a stand-in
     // NAT). Empty: the sockets as opened.
@@ -348,6 +369,8 @@ class engine {
     // #502, the tests: on the transfer thread, right after a transfer ends
     // (another may start from then on), before the thread's way out.
     std::function<void()> after_end_transfer;
+    // #496, the tests: the receiver's way in opened at these places.
+    std::function<void(const std::vector<net::endpoint>&)> on_way_in;
     // #502, the tests: how long a sender's person has to confirm the code,
     // and how long a receive may move nothing after Accept.
     int confirm_ms = kConfirmMs;
@@ -356,6 +379,10 @@ class engine {
     // the beacon take (net::local_subnets() when empty). With loopback_only
     // and none given, every source is taken (the tests' made-up addresses).
     std::optional<std::vector<net::subnet>> local_subnets;
+    // #540, the benches: where each side's time goes (stages.h). Null:
+    // nothing is timed.
+    stage_times* send_stages = nullptr;
+    stage_times* receive_stages = nullptr;
   };
 
   engine(engine_host& host, options opts);
@@ -396,9 +423,19 @@ class engine {
     std::chrono::steady_clock::time_point wifi_seen{}, bt_seen{};
     std::uint32_t wifi_protocol = kProtocol1, bt_protocol = kProtocol1;  // what each announced
   };
+  // A link while a transfer runs, on its own thread (route_busy).
+  struct helper_state {
+    std::atomic<bool> done{false};
+    // #496: the link until its hello is read; closed (and `evicted`) to make
+    // room for a newer link, so idle connections cannot keep a rejoin out.
+    std::shared_ptr<link> unread;  // under threads_m_
+    bool evicted = false;          // under threads_m_
+    bool internet = false;
+    std::string source;
+  };
   struct helper {
     std::thread thread;
-    std::shared_ptr<std::atomic<bool>> done;
+    std::shared_ptr<helper_state> s;
   };
 
   // The control thread: starts and stops presence (the only thread that
@@ -519,7 +556,11 @@ class engine {
                std::string peer_id, std::optional<net::endpoint> internet_place, bool trusted = false);
   // The control thread: the internet receiver made or dropped with the toggle.
   void sync_internet();
-  void on_internet_link(std::unique_ptr<link> l, bool code = false);
+  // The control thread: once a run, while the Tunnel's line shows, whether the
+  // VPN add-on is there to take it (then the line goes).
+  void sync_moved();
+  // `source`: where it came from (source_of; "": not known).
+  void on_internet_link(std::unique_ptr<link> l, bool code = false, std::string source = {});
   // #472, the sender's side of a protocol 2 send, on its own thread while
   // the send runs: when the link is suspect or drops, races every bearer the
   // peer is heard on and rejoins over the first that connects; when the send
@@ -539,8 +580,14 @@ class engine {
   bool notice(const std::string& peer, std::size_t count, std::uint64_t bytes);
   void end_transfer();
   // A link while a transfer runs: a rejoin of it goes to it (#472); any
-  // other is answered busy.
-  void route_busy(std::shared_ptr<link> l, bool internet = false, bool code = false);
+  // other nearby is answered busy. #496: over the internet, anything but a
+  // rejoin is closed before a handshake (nothing of this machine is said).
+  void route_busy(std::shared_ptr<link> l, helper_state& st, bool internet = false, bool code = false);
+  // #496: room for one more busy link in its pool (nearby, or the
+  // internet's), closing a link still in its hello if need be (a random one:
+  // of `source`'s when it has its share, else of the source with the most).
+  // False: every link there is past its hello (this one is closed).
+  [[nodiscard]] bool make_helper_room_locked(bool internet, const std::string& source);
   // channel::open with `l` listed in opening_ meanwhile.
   // A handshake the engine can end (cancel, the destructor). The client
   // speaks `version`; the server answers the hello it read. #501: the static
@@ -551,6 +598,9 @@ class engine {
       std::shared_ptr<link> l, bool client, std::uint32_t version = kProtocolVersion, const hello* read = nullptr,
       const std::vector<std::uint8_t>* internet_secret = nullptr);
   void forget_opening(const std::shared_ptr<link>& l);
+  // "driftwire: <what> (<status>)" into the host's log: why a link closed (no
+  // address, name or path in it, rule 6).
+  void log_status(const char* what, status s);
   void fail_transfer(bool sending) noexcept;  // after an exception on a transfer thread
   // The files to send are read on one thread of the engine's (the folder
   // reader), never on the caller's: a set asked for replaces one waiting, and
@@ -640,6 +690,9 @@ class engine {
   std::unique_ptr<secrets::store> secrets_;  // under secrets_m_
   std::vector<known::device> devices_;       // under m_
   std::vector<resume_record> unfinished_;    // under m_ (#530)
+  // The sender whose receive is running: its record is kept as it goes, but
+  // it is not "unfinished" until it stops, so the window leaves it out.
+  std::string receiving_from_;               // under m_
   std::unique_ptr<power::stay_awake> awake_;  // under m_ (#530): held while bytes move, both ways
   void stay_awake(bool receiving);            // taken outside m_, kept under it
   std::mutex unfinished_io_m_;               // one write of the records at a time, outside m_
@@ -650,11 +703,19 @@ class engine {
   // #472 PR 5: the receiver's internet places, as it sent them, for the
   // send running now (the mover races them when the local link goes).
   std::vector<net::endpoint> handover_places_;  // under m_
+  // #500: this network's outside IPv4 as the remembered devices' DHT client
+  // last saw it (its votes): a relay for one of this person's computers never
+  // goes there (the router's own services answer on it from inside).
+  std::vector<net::address> outside_seen_;  // under m_
   // #472: the receiver said it meets on the DHT too, if both sides move.
   bool handover_dht_ = false;  // under m_
   // #472 PR 2: the receiver of codes while the toggle is on (made and dropped
   // on the control thread; a receive in flight keeps its own reference).
   std::shared_ptr<internet_receiver> internet_;  // under m_
+  // The Tunnel's settings as driftwire.json had them, written back untouched
+  // so the VPN add-on can take them whenever it is installed (prefs.h).
+  prefs moved_;  // under m_
+  bool moved_asked_ = false;  // under m_: sync_moved asked the host this run
   std::string code_entry_;                       // under m_: what the "send to a code" field holds
   std::uint64_t offer_seq_ = 0;                  // under m_: the receive now (or last), for its notices (#502)
   // #502: receives started and notifications shown, per source.
@@ -674,6 +735,7 @@ class engine {
   std::atomic<bool> stopping_{false};
 
   std::mutex post_m_;  // one post at a time, so trees arrive in order
+  std::string menu_shown_;   // under post_m_: the kept menu's rows the host has
   bool busy_shown_ = false;  // under post_m_: post_busy said a transfer runs (#510)
   std::atomic<std::chrono::steady_clock::time_point> last_post_{};
   std::mutex control_m_;

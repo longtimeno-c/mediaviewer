@@ -534,16 +534,19 @@ TEST_CASE("the folder pass waits for view jobs and gives a queued one its worker
   REQUIRE(wait_until([&] { return reads.load() > 0; }));
   // A view job arrives while the pass holds the only worker: it runs within
   // a file's read, not after the chunk or the folder.
+  // Counted in files read, not milliseconds: a loaded runner's scheduling
+  // stretched a wall-clock bound (58 ms against 40 on CI, 2026-11-03), while
+  // the claim is that the job waits for the read in progress, not the chunk.
   std::atomic<bool> ran{false};
-  const auto t0 = std::chrono::steady_clock::now();
-  std::atomic<std::int64_t> waited_ms{-1};
+  const int reads_at_submit = reads.load();
+  std::atomic<int> reads_at_run{-1};
   (void)jobs.submit([&](const mv::job_context&) {
-    waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    reads_at_run = reads.load();
     ran = true;
     return mv::status::ok;
   });
   REQUIRE(wait_until([&] { return ran.load(); }));
-  CHECK(waited_ms.load() < 40);
+  CHECK(reads_at_run.load() - reads_at_submit <= 2);
   CHECK(index.progress().reading);  // the pass is not done, it stepped aside
   REQUIRE(wait_until([&] { return !index.progress().reading; }));
   CHECK(reads.load() == 200);  // and resumed where it stopped: each file once
@@ -790,6 +793,10 @@ TEST_CASE("perf: a folder's date keys, the date scan against the tag pass", "[.p
     cold = secs(t);
     for (const auto& e : files) keyed += index.date_key(e) ? 1 : 0;
   }
+  std::size_t with_length = 0;  // clips whose header gave a length (the phone's catalogue)
+  for (const auto& e : files) {
+    if (auto row = cache.lookup(e.path_utf8, e.size, e.mtime_unix); row && row->facts.duration_ms > 0) ++with_length;
+  }
   {
     meta::tag_index index(&cache);
     t = std::chrono::steady_clock::now();
@@ -800,9 +807,9 @@ TEST_CASE("perf: a folder's date keys, the date scan against the tag pass", "[.p
   }
   jobs.shutdown();
   std::printf("[perf-pass] %zu files: date scan %.2f s (%.3f ms/file, %zu dated); tag pass cold %.2f s "
-              "(%.3f ms/file, %zu dated), warm %.3f s\n",
+              "(%.3f ms/file, %zu dated, %zu with a length), warm %.3f s\n",
               files.size(), date_scan, date_scan * 1000 / files.size(), dated.load(), cold, cold * 1000 / files.size(),
-              keyed, warm);
+              keyed, with_length, warm);
 }
 
 // #291 review: the bounded search read must say what the full read says.

@@ -60,15 +60,26 @@ class folder_model {
     std::int64_t mtime_unix = 0;  // virtual only
     std::uint64_t size = 0;       // virtual only
   };
+  // `subfolders` are the list's folder tiles (subfolders()), as given: another
+  // computer's folder lists its folders this way, by key ("remote:..."). A list
+  // of folders alone, with no items, is a list too.
   [[nodiscard]] expected open_list(std::string title_utf8, std::vector<list_entry> entries,
-                                   job_system& jobs) noexcept;
+                                   job_system& jobs, std::vector<io::subdir_entry> subfolders = {}) noexcept;
+  // S0 (docs/plans/edit-refresh.md §5): a virtual entry added to the open list
+  // right after `after_path`, as a new library photo made from that item is.
+  // False when no list is open, `after_path` is not in it, or the entry is not
+  // virtual or already listed. The change is published like a
+  // relist (consume_changed, the notify). Any thread; no I/O.
+  bool insert_virtual(std::string_view after_path, list_entry entry);
 
   // [pool thread] A JPEG tile (<= image::kThumbLongEdge) for a virtual item,
   // or an error. Called by request_thumb for a path under `prefix` when the
   // cache has no row for it; the result is stored under the item's key.
   using virtual_thumb_fn = std::function<result<std::vector<std::uint8_t>>(const std::string& path_utf8)>;
   // Paths starting with `prefix` are virtual items. Set before the first
-  // open_list that lists one; an empty prefix turns the provider off.
+  // open_list that lists one. One provider per prefix (the Photos library's
+  // "photos:", a remote folder's "remote:"); a null `thumb` removes that
+  // prefix's, an empty prefix removes every one.
   void set_virtual_items(std::string prefix, virtual_thumb_fn thumb) noexcept;
   [[nodiscard]] bool is_virtual_path(std::string_view path_utf8) const noexcept;
 
@@ -163,6 +174,20 @@ class folder_model {
   [[nodiscard]] std::string cached_page_thumb(const std::string& path_utf8, std::int64_t mtime_unix,
                                               std::uint64_t size, std::uint32_t page) const;
 
+  // #612 (docs/design/04 "Thumbnail cache upkeep"), the Mac twin of the
+  // session's sweep in abi/abi.cpp: queues the cache's sweep on `jobs` (the
+  // host's pool, the one open() takes) behind the view, opening the cache on
+  // that worker if no thumbnail has yet. `busy` is the present loop's
+  // should_yield flag. A sweep already under way makes this a no-op. Any
+  // thread; never blocks.
+  void start_thumb_sweep(job_system& jobs, std::uint64_t cap_bytes, std::function<bool()> busy);
+  // Before the host shuts its pool down (a sweep waiting out a busy viewer
+  // holds a worker the join waits for). Any thread.
+  void stop_thumb_sweep() noexcept;
+  // Settings -> Storage -> Clear: every cached thumbnail and its row. A worker
+  // only: it deletes thousands of files.
+  [[nodiscard]] expected clear_thumb_cache();
+
  private:
   // job_system's queue can outlive this object (jobs already submitted when
   // close()/~folder_model() runs are not retracted, only not-yet-started ones
@@ -179,8 +204,9 @@ class folder_model {
     std::string list_title;
     bool is_list = false;
     // docs/design/26 virtual items (set once, before any list; read on pool threads).
-    std::string virtual_prefix;
-    virtual_thumb_fn virtual_thumb;
+    // One per prefix ("photos:", "remote:"), first match wins.
+    std::vector<std::pair<std::string, virtual_thumb_fn>> virtual_providers;
+    [[nodiscard]] const virtual_thumb_fn* provider_of(std::string_view path) const noexcept;
     image::thumb_store thumbs;
     std::atomic<bool> changed{false};
     changed_fn notify = nullptr;

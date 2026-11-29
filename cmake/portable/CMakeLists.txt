@@ -3,20 +3,24 @@
 #
 # The headless portable core build: the parts of Milestone G that have no
 # window, no GPU and no codec (io's file / volume / verified-copy ports in
-# their POSIX form, the add-on host, and the Import engine), built and tested
-# on Linux. It exists so CI proves the shared engine on every pull request
-# without a Windows or Mac runner, and so a contributor on any POSIX machine
-# can run the Import tests. It is not a product build: MediaViewer ships on
-# Windows and macOS only (D9).
+# their POSIX form, the add-on host, the Import engine, and Driftwire with its
+# command line), built and tested on Linux. It exists so CI proves the shared
+# engine on every pull request without a Windows or Mac runner, and so a
+# contributor on any POSIX machine can run the Import tests. It is not a
+# product build: MediaViewer ships on Windows and macOS today (Linux is to be
+# a third host, D9 as the owner amended it on 2026-10-23), and Linux's first
+# product, the driftwire command line, is packaged by cmake/driftwire-cli
+# (docs/design/12, 2026-10-23).
 #
 #   cmake -S cmake/portable -B build-portable
 #   cmake --build build-portable && ctest --test-dir build-portable
 #
-# Dependencies: SQLite, libsodium, BLAKE3 and Catch2 v3, from vcpkg
-# (tools/portable/vcpkg.json, the root manifest's baseline) or the system.
-# Without an installed BLAKE3 / Catch2 package, point MV_BLAKE3_SOURCE_DIR at
-# BLAKE3's c/ directory and MV_CATCH2_AMALGAMATED_DIR at Catch2's
-# extras/ directory.
+# Dependencies: SQLite, libsodium, BLAKE3, Catch2 v3 and FTXUI (the driftwire
+# command line's terminal UI), from vcpkg (tools/portable/vcpkg.json, the
+# root manifest's baseline) or the system. Without an installed BLAKE3 /
+# Catch2 / FTXUI package, point MV_BLAKE3_SOURCE_DIR at BLAKE3's c/
+# directory, MV_CATCH2_AMALGAMATED_DIR at Catch2's extras/ directory and
+# MV_FTXUI_SOURCE_DIR at a checkout of FTXUI's pinned release.
 
 cmake_minimum_required(VERSION 3.28)
 project(mediaviewer_portable LANGUAGES C CXX)
@@ -32,7 +36,11 @@ option(MV_ASAN "Build with AddressSanitizer + UBSan" OFF)
 
 add_library(mv_project_options INTERFACE)
 target_compile_options(mv_project_options INTERFACE
-  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror -fno-rtti>)
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror -fno-rtti>
+  # GCC's -O2 flow analysis reports std::optional members read only behind
+  # has_value() as "may be used uninitialized" (transfer.cpp, mapping.cpp);
+  # clang and MSVC do not. Off for GCC only.
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wno-maybe-uninitialized>)
 if(MV_ASAN)
   target_compile_options(mv_project_options INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(mv_project_options INTERFACE -fsanitize=address,undefined)
@@ -86,6 +94,8 @@ add_library(mv_io STATIC
   "${MV_ROOT}/src/io/paths_mac.cpp"
   "${MV_ROOT}/src/io/replace_mac.cpp"
   "${MV_ROOT}/src/io/child_process_posix.cpp"
+  # Local search's tree watch (docs/plans/index-watcher.md): none on Linux yet.
+  "${MV_ROOT}/src/io/tree_watch_none.cpp"
   # The add-on host's log line (trace::addon_log); a no-op off the Mac. The
   # product builds take it from mv_core, which this build does not have.
   "${MV_ROOT}/src/core/trace_posix.cpp"
@@ -96,9 +106,16 @@ set_target_properties(mv_io PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # ---- the add-on host and the Import add-on --------------------------------------
 set(MV_SOURCE_ROOT "${MV_ROOT}")
+include("${MV_ROOT}/cmake/download.cmake")  # mv_download, for ai.cmake's ONNX Runtime
 include("${MV_ROOT}/cmake/import.cmake")
 # Milestone H: the AI pack (cmake/ai.cmake); its engine tests run here too.
 include("${MV_ROOT}/cmake/ai.cmake")
+# Enhance (#297): the engine and its suite run here too.
+include("${MV_ROOT}/cmake/enhance.cmake")
+# Driftwire (docs/design/28): the engine, the add-on and the relay tool, and
+# their suites, on Linux.
+include("${MV_ROOT}/cmake/driftwire.cmake")
+include("${MV_ROOT}/cmake/phone.cmake")
 
 # ---- tests ----------------------------------------------------------------------
 enable_testing()
@@ -120,16 +137,27 @@ add_executable(mv_import_tests
   "${MV_ROOT}/tests/test_addon_manifest.cpp"
   "${MV_ROOT}/tests/test_open_addons.cpp"
   "${MV_ROOT}/tests/test_ai_resume.cpp"
+  # #155: the AI pack's provider.txt rule, plain files (no runtime, no model).
+  "${MV_ROOT}/tests/test_ai_provider_verdict.cpp"
+  "${MV_ROOT}/src/addons/ai/provider_verdict.cpp"
   "${MV_ROOT}/tests/test_import_naming.cpp"
   "${MV_ROOT}/tests/test_import_engine.cpp"
+  # Check library (docs/plans/check-library.md).
+  "${MV_ROOT}/tests/test_check_library.cpp"
+  "${MV_ROOT}/src/shell/photos_backup.cpp"
+  "${MV_ROOT}/src/shell/photos_backup_library.cpp"
+  # photos_backup.cpp logs (mv::log, core/trace.h): its sink, as cmake/linux.cmake has it.
+  "${MV_ROOT}/src/core/trace_posix.cpp"
   "${MV_ROOT}/tests/test_json.cpp"
 )
 target_link_libraries(mv_import_tests PRIVATE mv_io mv_addon mv_import_engine
-  ${MV_SODIUM_TARGET} ${MV_CATCH2_TARGET})
+  ${MV_SODIUM_TARGET} ${MV_SQLITE_TARGET} ${MV_CATCH2_TARGET})
 target_include_directories(mv_import_tests PRIVATE "${MV_ROOT}/src" "${MV_ROOT}/tests")
 target_compile_definitions(mv_import_tests PRIVATE
   MV_IMPORT_MODULE_PATH="$<TARGET_FILE:mv_import>")
 add_dependencies(mv_import_tests mv_import)
+mv_driftwire_tests(mv_import_tests)
+mv_enhance_tests(mv_import_tests)
 add_test(NAME mv_import_tests COMMAND mv_import_tests)
 # The dateless-file fallback is local wall-clock time; pin the zone.
 set_tests_properties(mv_import_tests PROPERTIES ENVIRONMENT "TZ=UTC")
@@ -169,6 +197,16 @@ if(MV_FFMPEG_FOUND AND MV_SPNG_FOUND AND JPEG_FOUND)
     "${MV_ROOT}/src/edit/clip_copy.cpp"
     "${MV_ROOT}/src/edit/clip_encode.cpp"
     "${MV_ROOT}/src/edit/clip_sample.cpp"
+    "${MV_ROOT}/src/edit/clip_sound_write.cpp"
+    "${MV_ROOT}/src/edit/clip_audio_enc.cpp"
+    "${MV_ROOT}/src/edit/clip_convert.cpp"
+    "${MV_ROOT}/src/edit/clip_picture_io.cpp"
+    "${MV_ROOT}/src/edit/clip_look_run.cpp"
+    "${MV_ROOT}/src/edit/clip_look.cpp"
+    # The look's colour (edit::colour, uniforms_of) is the photo edit's: its
+    # two TUs need nothing else (edit/adjust.cpp calls edit_stack.cpp's invert).
+    "${MV_ROOT}/src/edit/adjust.cpp"
+    "${MV_ROOT}/src/edit/edit_stack.cpp"
     "${MV_ROOT}/src/edit/clip_run.cpp"
     "${MV_ROOT}/src/edit/clip_jobs.cpp"
     "${MV_ROOT}/src/edit/clip_wire.cpp"
@@ -192,6 +230,8 @@ if(MV_FFMPEG_FOUND AND MV_SPNG_FOUND AND JPEG_FOUND)
   add_executable(mv_clip_tests
     "${MV_ROOT}/tests/test_clip_helper.cpp"
     "${MV_ROOT}/tests/test_clip.cpp"
+    "${MV_ROOT}/tests/test_sound_writer.cpp"
+    "${MV_ROOT}/tests/test_picture_io.cpp"
     "${MV_ROOT}/tests/test_clip_session.cpp"
     "${MV_ROOT}/src/abi/clip_session.cpp")
   target_link_libraries(mv_clip_tests PRIVATE mv_clip PkgConfig::MV_SPNG ${MV_CATCH2_TARGET})
@@ -217,4 +257,24 @@ if(MV_FFMPEG_FOUND AND MV_SPNG_FOUND AND JPEG_FOUND)
   add_test(NAME mv_trim_tests COMMAND mv_trim_tests)
 else()
   message(STATUS "FFmpeg / libspng / libjpeg not found: the PR 13/14 clip tests are not built")
+endif()
+
+# ---- #288: Adjust Size's shared core ---------------------------------------------
+# The size and unit maths (edit/adjust_size.h), the stated resolution in the
+# edit stack, and the encoders writing it (JFIF density, pHYs, EXIF
+# X/YResolution), read back by libjpeg and libspng themselves. Needs no codec
+# registry; the export-path half (tests/test_adjust_size_export.cpp) runs in
+# mv_tests on Windows and the Mac.
+if(MV_SPNG_FOUND AND JPEG_FOUND)
+  add_executable(mv_adjust_size_tests
+    "${MV_ROOT}/tests/test_adjust_size.cpp"
+    "${MV_ROOT}/src/edit/edit_stack.cpp"
+    "${MV_ROOT}/src/edit/encode.cpp"
+    "${MV_ROOT}/src/codec/exif.cpp")
+  target_include_directories(mv_adjust_size_tests PRIVATE "${MV_ROOT}/src" "${MV_ROOT}/tests")
+  target_link_libraries(mv_adjust_size_tests PRIVATE mv_project_options PkgConfig::MV_SPNG JPEG::JPEG
+    ${MV_CATCH2_TARGET})
+  add_test(NAME mv_adjust_size_tests COMMAND mv_adjust_size_tests)
+else()
+  message(STATUS "libspng / libjpeg not found: the #288 Adjust Size tests are not built")
 endif()

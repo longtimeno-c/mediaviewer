@@ -74,6 +74,20 @@
 // a passage that goes (a changed file, a resumed read) takes its vectors
 // with it (ON DELETE CASCADE).
 //
+// Schema 11 (#606): `tracks(asset_id, points)`, a GoPro or DJI clip's GPS
+// route from its telemetry, at most kTrackPoints points evenly spaced along
+// it, as int32 microdegree pairs (lat, lon) little-endian in one BLOB. The
+// asset's own lat / lon stay its first fix. Filled by the tag backfill at
+// level 3 (kTagsLevel) from the host's route_of, only for files whose tag
+// facts say they have a route; the step leaves every non-clip row at level 3
+// so only clips are read again. An asset that goes takes its track.
+//
+// Schema 12: tags level 4 puts a clip's (and an audio file's) header length
+// in assets.duration_ms, so the phone's catalogue knows it before the content
+// pass reaches the clip. No new column; the step moves every level-3 row that
+// has nothing to add (not a clip or audio, or a length already known) to 4,
+// so only clips without a length are read again.
+//
 // docs/design/17 sketches one assets row per (path, mtime, size, spec); progress is
 // that row's per-model half, so two models' vectors live side by side while
 // a quality change migrates (PR 23: "old index kept until the new one
@@ -85,6 +99,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -98,6 +113,25 @@
 struct sqlite3;
 
 namespace mv::ai {
+
+// An sqlite3_open_v2 URI (SQLITE_OPEN_URI) for a database nothing can ever
+// change, in a generation the publisher signed (docs/plans/mobile.md §5):
+// immutable=1 takes no locks and looks for no journal.
+[[nodiscard]] inline std::string immutable_uri(const std::string& path_utf8) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string out = "file:";
+  for (const char ch : path_utf8) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c == '?' || c == '#' || c == '%' || c == ' ' || c < 0x20) {
+      out += '%';
+      out += kHex[c >> 4];
+      out += kHex[c & 0xF];
+    } else {
+      out += ch;
+    }
+  }
+  return out + "?immutable=1";
+}
 
 // 3: a document (#354, schema 9); 4: an audio file (#355, schema 8).
 enum class asset_kind : std::uint8_t { photo = 1, video = 2, document = 3, audio = 4 };
@@ -203,8 +237,18 @@ struct asset_row {
 };
 
 // What the tag backfill has read of an asset (assets.tags): 0 nothing, 1 the
-// schema 4 facts, 2 (#405, schema 5) rating, label and exposure too.
-inline constexpr int kTagsLevel = 2;
+// schema 4 facts, 2 (#405, schema 5) rating, label and exposure too, 3 (#606,
+// schema 11) a clip's telemetry route too, 4 (schema 12) a clip's or an audio
+// file's length from its header too.
+inline constexpr int kTagsLevel = 4;
+// #606: the most route points a track keeps (about one a kilometre on a
+// two-hour drive), and the place search reads.
+inline constexpr std::size_t kTrackPoints = 128;
+
+// #606: one point of a clip's route, WGS 84 degrees.
+struct track_point {
+  double lat = 0, lon = 0;
+};
 
 // #291 (schema 4): what an asset's tags say, as the host's tag_facts gave
 // them. `text` is the search fields folded (core/fold.h) and joined by spaces,
@@ -228,6 +272,13 @@ struct asset_tags {
   std::int32_t focal_mm = 0;
   std::int32_t shutter_den = 0;
   std::int64_t shutter_us = 0;
+  // #606 (level 3): the clip's route (at most kTrackPoints); empty for
+  // everything else.
+  std::vector<track_point> track;
+  // Level 4: a clip's or an audio file's length from its container header,
+  // so the phone's catalogue has it before the content pass opens the clip.
+  // 0 (a still, or a header that does not say) leaves assets.duration_ms be.
+  std::int64_t duration_ms = 0;
 };
 
 // One embedding to store. `emb` is float and L2-normalised; the store
@@ -287,10 +338,17 @@ class index_db {
   // snapshot while the app goes on indexing. A missing file (nothing indexed
   // yet) is status::not_found; an index of another schema is
   // status::unsupported_format.
-  [[nodiscard]] static result<std::unique_ptr<index_db>> open_read_only(const std::string& path_utf8);
+  [[nodiscard]] static result<std::unique_ptr<index_db>> open_read_only(const std::string& path_utf8, bool immutable = false);
   // PRAGMA data_version: changes when another connection commits. A reader
   // polls it to learn the app has indexed more.
   [[nodiscard]] std::int64_t data_version();
+  // What a phone's catalogue would carry, as one string: the rows that matter,
+  // never `seen`, so a walk that finds nothing leaves it the same.
+  // Only `roots`: a folder a generation does not carry changes nothing in it.
+  [[nodiscard]] std::string content_stamp(const std::string& spec, std::span<const std::int64_t> roots);
+  [[nodiscard]] std::vector<std::int64_t> asset_ids_in(std::span<const std::int64_t> roots);  // sorted
+  // A catalogue's stored place labels (docs/plans/mobile.md §5).
+  void each_place(const std::function<void(const std::string& path, const std::string& label)>& visit);
   [[nodiscard]] const std::string& path() const noexcept { return path_; }
 
   // ---- roots ------------------------------------------------------------------
@@ -339,7 +397,20 @@ class index_db {
                                                        std::int64_t generation);
   // Deletes `root`'s assets not seen in `generation` (removed files). Returns
   // their ids so the search matrix can drop them.
+  // The rows of `root` the walk of `generation` has not seen (with `trees`,
+  // only those under these folders), and a way to spare some of them from
+  // end_scan (a folder the walk was refused).
+  [[nodiscard]] result<std::vector<std::pair<std::int64_t, std::string>>> unseen_assets(
+      std::int64_t root, std::int64_t generation, const std::vector<std::string>* trees = nullptr);
+  [[nodiscard]] expected mark_seen(const std::vector<std::int64_t>& ids, std::int64_t generation);
   [[nodiscard]] result<std::vector<std::int64_t>> end_scan(std::int64_t root, std::int64_t generation);
+  // end_scan for a walk of some folders only (docs/plans/index-watcher.md):
+  // deletes `root`'s assets not seen in `generation` that are files of a
+  // folder in `dirs`, or anywhere below a folder in `trees`. The rest of the
+  // root is left as it is.
+  [[nodiscard]] result<std::vector<std::int64_t>> end_scan_dirs(std::int64_t root, std::int64_t generation,
+                                                                const std::vector<std::string>& dirs,
+                                                                const std::vector<std::string>& trees);
   [[nodiscard]] std::int64_t next_generation();
 
   // ---- work ---------------------------------------------------------------------
@@ -392,10 +463,16 @@ class index_db {
   [[nodiscard]] expected commit_speech(std::int64_t asset, const std::string& spec,
                                        std::span<const speech_in> segments, work_state state,
                                        std::int64_t resume_ms);
+  // Each clip's transcript, one Whisper's per clip: `preferred`'s where it
+  // wrote one, else the Whisper that wrote the most lines in the index (by
+  // name on a tie), so `said:` reads what was transcribed whichever model
+  // is chosen now. `visit` learns whether the line is `preferred`'s.
+  // `only_asset` > 0: that clip alone, by the same rule.
   [[nodiscard]] expected each_speech(
-      const std::string& spec,
-      const std::function<void(std::int64_t asset, std::int64_t start_ms, std::int64_t end_ms,
-                               const std::string& text)>& visit);
+      const std::string& preferred,
+      const std::function<void(std::int64_t asset, std::int64_t start_ms, std::int64_t end_ms, const std::string& text,
+                               bool preferred_spec)>& visit,
+      std::int64_t only_asset = 0);
   // #406: a clip's cues, with progress under kCueSpec, in one transaction.
   // `replace_from` other than -1 first drops the asset's cues starting at or
   // after it (a resumed pass sends them again; kAllCues drops every one).
@@ -503,6 +580,7 @@ class index_db {
     std::int64_t id = 0;
     std::string path;
     double lat = 0, lon = 0;
+    std::vector<track_point> track;  // #606: its route, from tracks; empty for most
   };
   [[nodiscard]] result<std::vector<located>> located_assets(std::int64_t after_id, std::size_t limit);
   // An FTS5 MATCH over asset_text (empty when the index has no FTS5). For a
@@ -533,6 +611,13 @@ class index_db {
                                        const std::string& after);
   std::mutex m_;
   sqlite3* db_ = nullptr;
+  // Lines per Whisper over the whole speech table, for each_speech's
+  // fallback on one clip (under m_): counted once, kept up to date by
+  // commit_speech, marked stale by every method that can remove lines.
+  std::map<std::string, std::int64_t> speech_totals_;
+  bool speech_totals_valid_ = false;
+  std::int64_t speech_totals_version_ = -1;
+  [[nodiscard]] const std::map<std::string, std::int64_t>& speech_totals_locked();
   std::string path_;
 };
 

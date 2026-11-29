@@ -27,9 +27,9 @@
 #include <vector>
 
 #include "addons/driftwire/engine.h"
-#include "addons/driftwire/known.h"
-#include "addons/driftwire/net.h"
-#include "addons/driftwire/secrets.h"
+#include "wire/known.h"
+#include "wire/net.h"
+#include "wire/secrets.h"
 #include "core/json.h"
 #include "io/file_port.h"
 
@@ -183,9 +183,21 @@ class host_bridge final : public mv::driftwire::engine_host {
     if (MV_SP_HAS(notice_authorize)) (void)h_->notice_authorize(h_->host);
   }
 
+  bool post_menu(const std::string& menu_json) override {
+    if (!MV_SP_HAS(keep_menu)) return true;  // an older host: the four fixed rows
+    return h_->keep_menu(h_->host, menu_json.c_str()) == MV_OK;
+  }
+
   bool keep_alive(bool on) override {
     if (!MV_SP_HAS(keep_alive)) return true;  // an older host: nothing to keep
     return h_->keep_alive(h_->host, on ? 1 : 0, kScreen, mv::driftwire::kReceivingStatus) == MV_OK;
+  }
+
+  // The VPN add-on's "status" (docs/plans/vpn-addon.md): answered means installed and loaded.
+  bool vpn_addon_present() override {
+    if (!MV_SP_HAS(addon_request)) return false;
+    const auto ignore = [](void*, const char*) {};
+    return h_->addon_request(h_->host, "vpn", "status", "{}", ignore, nullptr) == MV_OK;
   }
 
   void post_busy(const std::string& what) override {
@@ -223,7 +235,8 @@ struct addon_state {
       o.prefs_path = prefs_path;
       o.initial = std::move(initial);
       // #472 PR 4: the identity and remembered devices, in the Keychain /
-      // Credential Manager (none on other systems: nothing is remembered).
+      // Credential Manager / the Secret Service (none without one: nothing
+      // is remembered).
       if (!o.offline) o.make_secrets = [] { return mv::driftwire::secrets::os_store(); };
       eng = std::make_unique<engine>(*bridge, std::move(o));
     }
@@ -299,6 +312,24 @@ void MV_CALL on_event(void*, const mv_slot_event* e) {
       return MV_OK;
     }
     if (!e->screen_id || std::strcmp(e->screen_id, kScreen) != 0) return MV_OK;
+    if (e->kind == MV_SLOT_EVENT_MENU) {
+      // A row of the menu-bar item / tray icon's menu (build_menu). Its ids are
+      // the window's, so a toggle or Cancel is the window's own change; Send
+      // Files... puts the chosen files on the Send card and opens the window.
+      const std::string node = e->node_id;
+      const std::string value = e->value_json ? e->value_json : "";
+      if (node == "send_files") {
+        const auto paths = paths_of(e->value_json);
+        if (paths.empty()) return MV_OK;
+        g->get().set_files(paths);
+        (void)g->host->screen_show(g->host->host, kScreen, 1);
+      } else if (node == "out_cancel" || node == "in_cancel") {
+        g->get().on_event(node, MV_SLOT_EVENT_CLICK, "");
+      } else if (node == "receiving" || node == "internet" || node == "background") {
+        g->get().on_event(node, MV_SLOT_EVENT_CHANGE, value);
+      }
+      return MV_OK;
+    }
     if (e->kind == MV_SLOT_EVENT_NOTICE) {
       // #452: Decline in the system notification is the window's Decline.
       // "decline:<offer>" (#502) reaches only that offer; a bare "decline"
@@ -369,7 +400,14 @@ extern "C" MV_ADDON_EXPORT mv_status MV_CALL mv_addon_get(uint32_t host_api, con
 extern "C" MV_ADDON_EXPORT mv_status MV_CALL mv_addon_forget(const char* /*data_dir_utf8*/) {
   return guard([&] {
     auto store = mv::driftwire::secrets::os_store();
-    if (store && !mv::driftwire::known::forget(*store)) return MV_ERR_IO;
+    if (!store) return MV_OK;
+    // Phone access kept its items here before it moved into the app
+    // (2026-11-12, docs/plans/phone-in-the-app.md); the app takes them on
+    // first use, so these are only what was never taken.
+    for (const char* name : {"phone_desk_key", "phone_service", "phone_devices", "phone_revoke_pending"}) {
+      (void)store->erase(name);
+    }
+    if (!mv::driftwire::known::forget(*store)) return MV_ERR_IO;
     return MV_OK;
   });
 }

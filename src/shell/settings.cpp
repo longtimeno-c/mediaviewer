@@ -6,6 +6,7 @@
 #include "shell/settings.h"
 
 #include "io/sort_order.h"
+#include "shell/pane_width.h"
 #include "shell/os_integration.h"
 
 #include <algorithm>
@@ -19,6 +20,7 @@ constexpr char kView[] = "view";
 constexpr char kDestinations[] = "destinations";
 constexpr char kRecent[] = "recent";
 constexpr char kKeys[] = "keys";
+constexpr char kAddonKeys[] = "addon_keys";
 constexpr char kCrash[] = "crash";
 constexpr char kHints[] = "hints";
 
@@ -73,6 +75,9 @@ view_settings load_view_settings(const settings_store& store) noexcept {
   s.ai_badge = doc->get_int(kView, "ai_badge", s.ai_badge ? 1 : 0) != 0;
   // Normalised, so a hand-edited or future value cannot leave an unknown key.
   s.sort = io::pack_sort(io::unpack_sort(doc->get_int(kView, "sort", 0)));
+  // Normalised too: 0 (the default) or a width the column can take, rounded to 4.
+  const int pane = doc->get_int(kView, "right_pane_dip", 0);
+  s.right_pane_dip = pane > 0 ? stored_width(preferred_width(pane)) : 0;
   return s;
 }
 
@@ -88,6 +93,7 @@ void save_view_settings(settings_store& store, const view_settings& s) noexcept 
     // Issue #408: no canvas background. An old file's `background` stays as
     // it was (unread); nothing writes it again.
     d.set(kView, "sort", std::to_string(s.sort));
+    d.set(kView, "right_pane_dip", std::to_string(s.right_pane_dip));
   });
 }
 
@@ -153,6 +159,30 @@ void save_recent_folders(settings_store& store, const std::vector<std::string>& 
     d.erase_prefix(kRecent, "f");
     for (std::size_t i = 0; i < kMaxRecentFolders && i < list.size(); ++i) {
       if (!list[i].empty()) d.set(kRecent, "f" + std::to_string(i), list[i]);
+    }
+  });
+}
+
+std::vector<std::string> load_pinned_folders(const settings_store& store) noexcept {
+  try {
+    std::vector<std::string> out;
+    const auto doc = store.snapshot();
+    if (!doc) return out;
+    for (std::size_t i = 0; i < kMaxPinnedFolders; ++i) {
+      const std::string* v = doc->find(kRecent, "pinned" + std::to_string(i));
+      if (v && !v->empty()) out = pin_folder(std::move(out), *v);
+    }
+    return out;
+  } catch (...) {
+    return {};
+  }
+}
+
+void save_pinned_folders(settings_store& store, const std::vector<std::string>& list) noexcept {
+  store.update([&](settings_doc& d) {
+    d.erase_prefix(kRecent, "pinned");
+    for (std::size_t i = 0; i < kMaxPinnedFolders && i < list.size(); ++i) {
+      if (!list[i].empty()) d.set(kRecent, "pinned" + std::to_string(i), list[i]);
     }
   });
 }
@@ -234,6 +264,46 @@ void save_key_remaps(settings_store& store, std::span<const key_remap> list) noe
   } catch (...) {
   }
 }
+std::vector<addon_key_remap> load_addon_key_remaps(const settings_store& store) noexcept {
+  try {
+    std::vector<addon_key_remap> out;
+    const auto doc = store.snapshot();
+    if (!doc) return out;
+    const int n = doc->get_int(kAddonKeys, "n", 0);
+    for (int i = 0; i < n && i < 255; ++i) {
+      const std::string* v = doc->find(kAddonKeys, "r" + std::to_string(i));
+      if (!v || v->empty()) continue;
+      int k = 0, mods = 0, used = 0;
+      if (std::sscanf(v->c_str(), "%d,%d,%n", &k, &mods, &used) != 2 || used <= 0) continue;
+      if (k < 0 || k >= kKeyCount || mods < 0 || mods >= kModCombos) continue;
+      const std::string name = v->substr(static_cast<std::size_t>(used));
+      if (name.empty()) continue;
+      out.push_back(addon_key_remap{name, static_cast<key>(k), static_cast<std::uint8_t>(mods)});
+    }
+    return out;
+  } catch (...) {
+    return {};
+  }
+}
+void save_addon_key_remaps(settings_store& store, std::span<const addon_key_remap> list) noexcept {
+  try {
+    store.update([&](settings_doc& d) {
+      d.erase_prefix(kAddonKeys, "");
+      const std::size_t n = std::min<std::size_t>(list.size(), 255);
+      d.set(kAddonKeys, "n", std::to_string(n));
+      for (std::size_t i = 0; i < n; ++i) {
+        d.set(kAddonKeys, "r" + std::to_string(i),
+              std::to_string(static_cast<int>(list[i].k)) + "," + std::to_string(static_cast<int>(list[i].mods)) +
+                  "," + list[i].command);
+      }
+    });
+  } catch (...) {
+  }
+}
+std::vector<addon_key_remap> load_addon_key_remaps() noexcept { return load_addon_key_remaps(app_settings()); }
+void save_addon_key_remaps(std::span<const addon_key_remap> list) noexcept {
+  save_addon_key_remaps(app_settings(), list);
+}
 std::vector<key_remap> load_key_remaps() noexcept { return load_key_remaps(app_settings()); }
 void save_key_remaps(std::span<const key_remap> list) noexcept { save_key_remaps(app_settings(), list); }
 void save_key_overrides(std::span<const key_override> list) noexcept { save_key_overrides(app_settings(), list); }
@@ -247,6 +317,8 @@ std::vector<std::string> load_destinations() noexcept { return load_destinations
 void save_destinations(const std::vector<std::string>& list) noexcept { save_destinations(app_settings(), list); }
 std::vector<std::string> load_recent_folders() noexcept { return load_recent_folders(app_settings()); }
 void save_recent_folders(const std::vector<std::string>& list) noexcept { save_recent_folders(app_settings(), list); }
+std::vector<std::string> load_pinned_folders() noexcept { return load_pinned_folders(app_settings()); }
+void save_pinned_folders(const std::vector<std::string>& list) noexcept { save_pinned_folders(app_settings(), list); }
 crash_settings load_crash_settings() noexcept { return load_crash_settings(app_settings()); }
 void save_crash_consent(bool accepted) noexcept { save_crash_consent(app_settings(), accepted); }
 

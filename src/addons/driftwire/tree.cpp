@@ -15,7 +15,9 @@
 // 2026-10-19: a transfer under way is a card at the top with a picture of its
 // path (the `link` node: this computer, the other, the bearer's badge, dots
 // moving while bytes do), so Bluetooth, Wi-Fi and each kind of internet path
-// look different at a glance. The internet part reads in the order a person
+// look different at a glance. 2026-10-28: the card asks to be brought into
+// view (`reveal`) at each stage, so a send started from a code typed at the
+// foot of the page shows itself instead of waiting to be found. The internet part reads in the order a person
 // uses it: receive (a code to copy), send to a code, then the options.
 #include <algorithm>
 #include <cmath>
@@ -66,11 +68,12 @@ void folder_field(writer& w, const char* id, const char* label, const std::strin
 }
 
 void stack(writer& w, const char* id, int spacing, const char* axis = "vertical", const char* look = nullptr,
-           const char* align = nullptr) {
+           const char* align = nullptr, const char* reveal = nullptr) {
   w.begin_object().key("type").string("stack").key("id").string(id).key("axis").string(axis);
   w.key("spacing").integer(spacing);
   if (look) w.key("look").string(look);
   if (align) w.key("align").string(align);
+  if (reveal) w.key("reveal").string(reveal);
   w.key("children").begin_array();
 }
 
@@ -134,7 +137,7 @@ std::string moved_text(std::uint32_t files, std::uint32_t count, std::uint64_t b
   std::string out = std::to_string(files) + " of " + std::to_string(count) + " files, " + size_text(bytes) + " of " +
                     size_text(total);
   if (reconnecting) return out;
-  if (rate > 0) out += " \xC2\xB7 " + size_text(static_cast<std::uint64_t>(rate)) + "/s";
+  if (rate > 0) out += " \xC2\xB7 " + rate_text(rate);
   if (const std::string left = time_left_text(left_s); !left.empty()) out += " \xC2\xB7 " + left;
   return out;
 }
@@ -221,8 +224,30 @@ void link_picture(writer& w, const char* id, const path_kind& k, const char* sta
 
 // ---- what is offered to this computer -------------------------------------------------
 
+// A transfer card's `reveal` token: it moves at each stage a person must see
+// (the offer, the bytes moving, the end), so the window scrolls the card into
+// view and marks it then, wherever the person was on the page (the code typed
+// into "Send to a code" sits far below the card).
+const char* in_stage(view::in_phase p) {
+  switch (p) {
+    case view::in_phase::receiving: return "moving";
+    case view::in_phase::done:
+    case view::in_phase::ended: return "end";
+    default: return "offer";
+  }
+}
+
+const char* out_stage(view::out_phase p) {
+  switch (p) {
+    case view::out_phase::sending: return "moving";
+    case view::out_phase::done:
+    case view::out_phase::ended: return "end";
+    default: return "start";
+  }
+}
+
 void incoming(writer& w, const view& v) {
-  stack(w, "incoming", 10, "vertical", "card", "center");
+  stack(w, "incoming", 10, "vertical", "card", "center", in_stage(v.in));
   {
     const char* state = v.in == view::in_phase::receiving ? (v.in_reconnecting ? "paused" : "moving")
                         : v.in == view::in_phase::done    ? "done"
@@ -303,7 +328,7 @@ path_kind out_path(const view& v) {
 }
 
 void outgoing(writer& w, const view& v) {
-  stack(w, "outgoing", 10, "vertical", "card", "center");
+  stack(w, "outgoing", 10, "vertical", "card", "center", out_stage(v.out));
   const char* state = v.out == view::out_phase::sending ? (v.out_reconnecting ? "paused" : "moving")
                       : v.out == view::out_phase::done  ? "done"
                       : v.out == view::out_phase::ended ? "failed"
@@ -411,7 +436,7 @@ void files_card(writer& w, const view& v, bool sending) {
     // A strip of the first files, from the viewer's thumbnail cache.
     row(w, "files_strip");
     for (std::size_t i = 0; i < v.file_paths.size(); ++i) {
-      char id[24];
+      char id[32];  // "thumb" and any size_t
       std::snprintf(id, sizeof id, "thumb%zu", i);
       const std::string label = i < v.file_names.size() ? v.file_names[i] : std::string("File");
       w.begin_object().key("type").string("thumbnail").key("id").string(id).key("path").string(v.file_paths[i]);
@@ -594,6 +619,21 @@ void unfinished(writer& w, const view& v) {
   end(w);
 }
 
+// The Tunnel was Driftwire's until 2026-11-19 (docs/plans/vpn-addon.md):
+// while it was on here and the VPN add-on is not there to take it, one card
+// says where it went.
+void tunnel_moved_card(writer& w, const view& v) {
+  if (!v.tunnel_moved) return;
+  stack(w, "tunnel_moved", 8, "vertical", "card", "fill");
+  text(w, "tunnel_moved_title", "Tunnel", "heading");
+  text(w, "tunnel_moved_note",
+       "The Tunnel is now the VPN add-on, with Connect to a VPN host and All traffic. Add it in Settings "
+       "\xE2\x86\x92 Add-ons \xE2\x86\x92 VPN: it keeps your Tunnel's settings, and puts back this computer's "
+       "proxy setting if the Tunnel left it set.",
+       "caption");
+  end(w);
+}
+
 void internet_options(writer& w, const view& v) {
   stack(w, "internet_options", 10, "vertical", "card", "fill");
   text(w, "options_title", "Internet options", "heading");
@@ -719,6 +759,7 @@ std::string build_settings_tree(const view& v) {
     known_settings(w, v);
     internet_options(w, v);
   }
+  tunnel_moved_card(w, v);
   w.end_array().end_object();
   return w.take();
 }
@@ -750,9 +791,98 @@ std::string build_tree(const view& v) {
   files_card(w, v, sending);
   nearby(w, v);
   internet(w, v, sending);
+  tunnel_moved_card(w, v);
 
   end(w);                      // page
   w.end_array().end_object();  // root
+  return w.take();
+}
+
+namespace {
+// A device name in a menu line: at most 60 bytes, cut at a character.
+std::string menu_name(const std::string& name) {
+  if (name.size() <= 60) return name;
+  std::size_t n = 60;
+  while (n > 0 && (static_cast<unsigned char>(name[n]) & 0xC0) == 0x80) --n;
+  return name.substr(0, n) + "\xE2\x80\xA6";
+}
+
+std::string percent_text(std::uint64_t done, std::uint64_t total) {
+  if (total == 0) return {};
+  const auto pct = static_cast<unsigned>(std::min<std::uint64_t>(100, done * 100 / total));
+  return " \xC2\xB7 " + std::to_string(pct) + "%";
+}
+
+void menu_text(writer& w, const std::string& label) {
+  w.begin_object().key("kind").string("text").key("label").string(label).end_object();
+}
+void menu_row(writer& w, const char* kind, const char* id, const std::string& label) {
+  w.begin_object().key("kind").string(kind).key("id").string(id).key("label").string(label).end_object();
+}
+void menu_toggle(writer& w, const char* id, const std::string& label, bool value) {
+  w.begin_object().key("kind").string("toggle").key("id").string(id).key("label").string(label);
+  w.key("value").boolean(value).end_object();
+}
+void menu_separator(writer& w) { w.begin_object().key("kind").string("separator").end_object(); }
+}  // namespace
+
+std::string build_menu(const view& v) {
+  writer w;
+  w.begin_object().key("items").begin_array();
+  // What is happening now, and Cancel while it can be cancelled.
+  bool shown = false, cancel_out = false, cancel_in = false;
+  const std::string out_peer = menu_name(v.out_peer), in_peer = menu_name(v.in_peer);
+  switch (v.in) {
+    case view::in_phase::connecting:
+      menu_text(w, in_peer + " wants to send you files");
+      shown = true;
+      break;
+    case view::in_phase::asking:
+      menu_text(w, in_peer + " wants to send you " + count_text(v.in_count, v.in_total));
+      shown = true;
+      break;
+    case view::in_phase::receiving:
+      menu_text(w, v.in_reconnecting ? "Reconnecting to " + in_peer + "\xE2\x80\xA6"
+                                     : "Receiving from " + in_peer + percent_text(v.in_bytes, v.in_total));
+      shown = cancel_in = true;
+      break;
+    default:
+      break;
+  }
+  const std::string to = out_peer.empty() ? std::string("a code") : out_peer;
+  switch (v.out) {
+    case view::out_phase::waiting_wifi:
+    case view::out_phase::connecting:
+    case view::out_phase::reaching:
+      menu_text(w, "Connecting to " + to + "\xE2\x80\xA6");
+      shown = cancel_out = true;
+      break;
+    case view::out_phase::confirming:
+    case view::out_phase::naming:
+      menu_text(w, "Finish in Driftwire to send to " + to);
+      shown = cancel_out = true;
+      break;
+    case view::out_phase::waiting:
+      menu_text(w, "Waiting for " + to + " to accept");
+      shown = cancel_out = true;
+      break;
+    case view::out_phase::sending:
+      menu_text(w, v.out_reconnecting ? "Reconnecting to " + to + "\xE2\x80\xA6"
+                                      : "Sending to " + to + percent_text(v.out_bytes, v.out_total));
+      shown = cancel_out = true;
+      break;
+    default:
+      break;
+  }
+  if (cancel_out) menu_row(w, "button", "out_cancel", "Cancel Sending");
+  if (cancel_in) menu_row(w, "button", "in_cancel", "Cancel Receiving");
+  if (shown) menu_separator(w);
+  menu_row(w, "files", "send_files", "Send Files\xE2\x80\xA6");
+  menu_separator(w);
+  menu_toggle(w, "receiving", "Receive from Nearby", v.receiving);
+  menu_toggle(w, "internet", "Send and Receive over the Internet", v.internet);
+  menu_toggle(w, "background", kBackgroundLabel, v.background);
+  w.end_array().end_object();
   return w.take();
 }
 

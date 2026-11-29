@@ -62,9 +62,9 @@ over. With no hardware encoder the job fails with `unsupported_format`.
 | `remove_middle` | One file without `[in, out)`, both edges on keyframes. `_cut` | In process |
 | `remux` | MKV ↔ MP4, every stream the target can hold | In process |
 | `audio` | The first audio track: stream copy, WAV or FLAC. `_audio` | Copy in process; WAV / FLAC in the helper |
-| `frame` | The frame shown at `in`, as PNG or JPEG (quality 92), sRGB. `_frame` | Helper |
+| `frame` | The frame shown at `in`, as PNG or JPEG (quality 92), sRGB; with a look, its turn, mirror and crop (the Video Editor's Save frame). `_frame` | Helper |
 | `animation` | `[in, out)` as GIF (two-pass palette) or animated WebP; long edge 16–1920 px (480 default), 1–50 fps (15 default); refused over 60 s | Helper |
-| `keep_ranges` | The listed ranges in one file, on keyframes (copy) or exact (re-encoded like Path 2); up to 1000 ranges. `_edit`. Used by the Video Editor ([21](21-video-editor.md)) | Copy in process; exact in the helper |
+| `keep_ranges` | The listed ranges in one file, on keyframes (copy) or exact (re-encoded like Path 2); up to 1000 ranges. `_edit`. Used by the Video Editor ([21](21-video-editor.md)). With the editor's look (`request::look`, `edit/clip_look.h`): copy carries a turn and mute only; exact renders it frame by frame (`clip_look_run.cpp`) | Copy in process; exact in the helper |
 
 `split` and `remove_middle` are offered on a clip as `Ctrl+B` and `Ctrl+X` (in trim); the rest
 are in the **Clip tools** flyout (`Ctrl+S` on a clip).
@@ -77,6 +77,12 @@ are in the **Clip tools** flyout (`Ctrl+S` on a clip).
   `progress`, `encoder`, `output`, `written`, then `done` or `error`. A crash in a driver's
   encoder ends the helper, not the viewer, and cancelling is a kill after a grace period.
   Stream-copy jobs stay in process.
+- **The helper also converts for phones** (`clip_convert.h`, docs/plans/phone-clip-convert.md):
+  `--convert-check [OUT]`, `--convert-plan SRC SEG_MS OUT`, `--convert-segment SRC K SEG_MS OUT`,
+  run by the self-hosted server, one job per run at background priority. Segment k is source time
+  [k·SEG_MS, (k+1)·SEG_MS) as MPEG-TS, H.264 on a hardware encoder (no B-frames, long side ≤ 1920)
+  and AAC from the OS's encoder, timestamps on the source's timeline plus 10 s so segments from
+  separate runs play one after another; a tail under 250 ms joins the segment before it.
 - **One queue, one worker** (`clip_jobs.h`): FIFO, every job cancellable while queued or running.
   One worker because a keyframe trim is disk-bound and a re-encode owns the GPU encoder. The
   decode pool is not used, so an export never delays a photo decode. Submit, cancel, retry and

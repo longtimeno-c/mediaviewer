@@ -1,0 +1,223 @@
+// Copyright (C) 2026 longtimeno-c
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The seams. The screens talk only to these; the mv_mobile_* core (docs/plans/mobile.md §8.1)
+// implements them later, and MobileFixtures implements them for checking the interface today.
+// Nothing here may block its caller: main-thread methods return at once, everything else is async.
+import AVFoundation
+import UIKit
+
+public protocol LibraryStore: Sendable {
+  /// A folder's scope includes every folder beneath it, newest first. Honours cancellation:
+  /// switching folders drops a load in flight.
+  func list(in scope: LibraryScope) async throws -> any MediaList
+  /// nil: the library's top level.
+  func folders(under parent: Folder?) async throws -> [Folder]
+  /// Empty unless the Mac has named people; the People tab appears only when it is not.
+  func people() async throws -> [Person]
+  func details(for item: MediaItem) async throws -> MediaDetails
+  /// The server's folders whose drive is not connected now, for the top level to show beside its own
+  /// folders. Empty when none is, or the server can't be asked.
+  func offlineFolders() async -> [Folder]
+  /// A folder's tile: up to `count` pictures that stand for it, newest first, and what it holds when
+  /// that is known. Off the main thread, after what is on screen; never changes what the library or
+  /// search show. `.empty` when nothing can be had.
+  func preview(of folder: Folder, count: Int) async -> FolderPreview
+  /// The folder's files that are not photos or clips, by name. Empty for a catalogue's folders.
+  func otherFiles(in folder: Folder) async throws -> [OtherFile]
+  /// The whole file on the phone, under its own name so the phone's preview knows what it is.
+  /// `progress`: bytes done and in all, from any thread.
+  func download(_ file: OtherFile, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> URL
+}
+
+extension LibraryStore {
+  public func offlineFolders() async -> [Folder] { [] }
+  public func otherFiles(in folder: Folder) async throws -> [OtherFile] { [] }
+  public func download(_ file: OtherFile, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> URL {
+    throw MediaFailure.originalGone
+  }
+}
+
+extension FolderPreview {
+  /// The first `count` of a folder's own list (newest first), for a store whose folder list has no
+  /// side effects (a catalogue's; not file mode's, which moves search to that folder).
+  public static func newest(of list: any MediaList, count: Int) -> FolderPreview {
+    FolderPreview(items: (0..<min(count, list.count)).map { list.item(at: $0) }, files: nil, folders: nil)
+  }
+}
+
+/// One step of the §10 ladder.
+public enum LadderEvent: Sendable {
+  case image(UIImage, isOriginal: Bool)
+  /// The original is on its way; `totalBytes` nil while unknown.
+  case loading(doneBytes: Int64, totalBytes: Int64?)
+}
+
+public protocol ImageLadder: Sendable {
+  /// The best picture already in memory or `tiny.pack`. Called on the main thread for first paint,
+  /// so it must return within a frame.
+  func cachedImage(for id: MediaID) -> UIImage?
+  /// What is already on the phone, quickly and without the network, painted while `thumbnail`
+  /// is still on its way. nil when the ladder has nothing quicker than `thumbnail`.
+  func placeholder(for item: MediaItem) async -> UIImage?
+  /// A grid-sized picture.
+  func thumbnail(for item: MediaItem) async -> UIImage?
+  /// The person's own face for their round icon, when the desktop sent one (`Person.hasFace`).
+  func face(for person: Person) async -> UIImage?
+  /// `face(for:)` when it is already in memory. Called on the main thread for first paint.
+  func cachedFace(for person: Person) -> UIImage?
+  /// Each better picture as it arrives, in place of the last. Throws `MediaFailure` when the
+  /// original will not come; whatever was already sent stays on screen.
+  func ladder(for item: MediaItem, fittingPixels: CGSize) -> AsyncThrowingStream<LadderEvent, Error>
+  /// §8.2 net lane 2: the viewer's ±2.
+  func prefetch(_ items: [MediaItem], fittingPixels: CGSize)
+  /// A clip's length when the item does not carry one (a folder's clip, before anything measured
+  /// it). nil when it cannot be had.
+  func length(for item: MediaItem) async -> TimeInterval?
+}
+
+public extension ImageLadder {
+  func placeholder(for item: MediaItem) async -> UIImage? { nil }
+  func face(for person: Person) async -> UIImage? { nil }
+  func cachedFace(for person: Person) -> UIImage? { nil }
+  func length(for item: MediaItem) async -> TimeInterval? { nil }
+}
+
+public enum SearchCapability: Hashable, Sendable {
+  case ready
+  /// The library's meaning search needs a model this phone cannot run.
+  case unsupportedTower
+  /// No catalogue yet: the desktop's File search, by name and tag over the folder open in the
+  /// library (docs/plans/phone-in-the-app.md §4).
+  case filesOnly
+}
+
+public protocol SearchService: Sendable {
+  func capability() async -> SearchCapability
+  func recents() async -> [String]
+  func remember(_ query: String) async
+  func forget(_ query: String) async
+  func forgetAll() async
+  /// Honours cancellation: one query at a time, newest wins.
+  func search(_ query: String, filters: SearchFilters) async throws -> [SearchHit]
+  func filterOptions() async -> SearchFilterOptions
+  /// True while a search would be waiting for the model to load. Asked only after a search has
+  /// already taken a moment, so a quick answer never mentions it.
+  func isWarmingUp() async -> Bool
+  /// `search`, with what file search says about it. Honours cancellation as `search` does.
+  func answer(_ query: String, filters: SearchFilters) async throws -> SearchAnswer
+}
+
+public extension SearchService {
+  func answer(_ query: String, filters: SearchFilters) async throws -> SearchAnswer {
+    SearchAnswer(hits: try await search(query, filters: filters))
+  }
+}
+
+public protocol ConnectionService: Sendable {
+  /// What is known right now, without waiting, so launch paints the right screen first.
+  var current: ConnectionSnapshot { get }
+  /// The current state, then every change.
+  func updates() -> AsyncStream<ConnectionSnapshot>
+  /// Reads the scanned code without pairing, so the person can compare it with the desktop.
+  /// Throws `PairingFailure.codeExpired` or `.codeNotReadable`.
+  func identify(code: String) async throws -> LibraryIdentity
+  /// Called with the identity the person has confirmed matches the desktop, which the core checks
+  /// against what the code carries. Finishes when pairing is done; throws `PairingFailure`.
+  func pair(code: String, confirmed: LibraryIdentity) -> AsyncThrowingStream<PairingEvent, Error>
+  func retry() async
+  func forget() async
+  /// The sample library's stand-in for a server whose mirror lost a drive (docs/plans/self-host-drives.md
+  /// §4; owner 2026-11-12: every phone feature demoable in SAMPLE). Sample mode only; a no-op otherwise.
+  func showSampleLostDrive(_ lost: Bool) async
+}
+
+public extension ConnectionService {
+  func showSampleLostDrive(_ lost: Bool) async {}
+}
+
+public protocol CatalogueSync: Sendable {
+  /// iOS 26 and later keep a copy the person started going after they leave the app (§8.4).
+  var continuesAfterLeaving: Bool { get }
+  /// Finishes when the catalogue is on the phone; throws `CopyFailure`. Cancelling the iteration
+  /// stops the copy.
+  func firstCopy(overMobileData: Bool) -> AsyncThrowingStream<CopyEvent, Error>
+  /// Sound search's download (§9): now, over mobile data too when the person says so. Progress and
+  /// the outcome arrive as `ConnectionSnapshot.soundSearch`.
+  func downloadSoundSearch(overMobileData: Bool) async
+}
+
+public extension CatalogueSync {
+  func downloadSoundSearch(overMobileData: Bool) async {}
+}
+
+public enum ClipRoute {
+  /// AVPlayer can have it; the asset's loader reads from the NAS.
+  case stream(AVURLAsset)
+  case tooBigToStream(neededMbps: Int, availableMbps: Int, fileBytes: Int64)
+  /// A clip the phone can't play that the server converts as it plays (docs/plans/phone-clip-convert.md):
+  /// played as `.stream`, and the first wait says it is the server converting.
+  case converted(AVURLAsset)
+  /// MKV, WebM, AVI, TS, MPEG-2: moments as stills, and the file.
+  case notPlayableHere(containerName: String, fileBytes: Int64)
+  case unavailable(MediaFailure)
+}
+
+public protocol ClipService: Sendable {
+  func route(for item: MediaItem) async -> ClipRoute
+  func moments(for item: MediaItem) async -> [Moment]
+  func still(of item: MediaItem, at seconds: TimeInterval) async -> UIImage?
+  /// Copies the whole clip to the phone, ending with `.finished` and the local file.
+  func download(_ item: MediaItem) -> AsyncThrowingStream<DownloadEvent, Error>
+}
+
+public protocol PhotoSaver: Sendable {
+  /// Saves a copy to the phone's Photos library.
+  func save(_ item: MediaItem) -> AsyncThrowingStream<TransferProgress, Error>
+  /// The original on the phone under its own name, for the share sheet: ends with `.finished`.
+  func shareable(_ item: MediaItem) -> AsyncThrowingStream<DownloadEvent, Error>
+}
+
+/// Everything the screens need, handed in at launch.
+public struct Services: Sendable {
+  public let library: LibraryStore
+  public let images: ImageLadder
+  public let search: SearchService
+  public let connection: ConnectionService
+  public let sync: CatalogueSync
+  public let clips: ClipService
+  public let saver: PhotoSaver
+  /// Phone backup (1.1, §10b).
+  public private(set) var backup: BackupService = NoBackup()
+  /// Changing the files in the server's folders (file mode, a device that may): none by default.
+  public var changes: FolderChanges = NoFolderChanges()
+
+  /// The VPN through your server (docs/plans/phone-vpn.md). `NoVPN` until the tunnel extension ships.
+  public private(set) var vpn: VPNService = NoVPN()
+
+  /// The same services with this VPN.
+  public func with(vpn: VPNService) -> Services {
+    var copy = self
+    copy.vpn = vpn
+    return copy
+  }
+
+  public init(library: LibraryStore, images: ImageLadder, search: SearchService,
+              connection: ConnectionService, sync: CatalogueSync, clips: ClipService,
+              saver: PhotoSaver, backup: BackupService) {
+    self.init(library: library, images: images, search: search, connection: connection, sync: sync,
+              clips: clips, saver: saver)
+    self.backup = backup
+  }
+
+  public init(library: LibraryStore, images: ImageLadder, search: SearchService,
+              connection: ConnectionService, sync: CatalogueSync, clips: ClipService,
+              saver: PhotoSaver) {
+    self.library = library
+    self.images = images
+    self.search = search
+    self.connection = connection
+    self.sync = sync
+    self.clips = clips
+    self.saver = saver
+  }
+}

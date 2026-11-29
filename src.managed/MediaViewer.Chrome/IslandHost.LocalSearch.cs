@@ -81,8 +81,15 @@ public static partial class IslandHost
         && AiSlot.Usable;
 
     private const string AiStartingText = "Starting Local search…";
+    private const string AiOpeningText = "Opening Local search…";
+    // Settings asked for a held attach: the wait line and pill say Opening,
+    // not Starting (the towers stay closed).
+    private static bool _aiModelsHeldLoad;
+    // That attach failed (the alert and the row say why). Settings does not ask
+    // again by itself: every refresh of its panel would start another load.
+    private static bool _aiHeldAttachFailed;
 
-    // The first search after launch, or Settings' Start now: the pack loads.
+    // The first search after launch, or Settings' Start indexing: the pack loads.
     // `open`: its panel opens once it attaches. True when a load is on its way.
     private static bool StartAiOnDemand(bool open)
     {
@@ -105,6 +112,13 @@ public static partial class IslandHost
     private static void OnSearchLoadChanged()
     {
         if (SearchChrome is null && !AiStarting()) _searchOpenPending = false;
+        // The load Faces started settled (attached or not): its faces are read again.
+        if (_facesAwaitAi && !AiStarting())
+        {
+            _facesAwaitAi = false;
+            _facesPeopleRetries = 10;
+            SendFaces(FacesOp.Retry);
+        }
         UpdatePathSearchButton();
         // Settings says "Starting Local search…" while it does.
         if (_settingsVisible) RefreshLocalSearch();
@@ -298,18 +312,16 @@ public static partial class IslandHost
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(7) };
         row.Children.Add(_indexingRing.Root);
         row.Children.Add(_indexingText);
-        // Starting (issue #292) or indexing: what Ctrl+F does.
+        // Starting (issue #292) or indexing: what Ctrl+F does. The pill is the
+        // button's own fill (the Mac's capsule: the text colour at a low
+        // alpha, a step deeper under the pointer), one shape with no outline
+        // and no second wash around it (docs/design/20 "Craft rules").
         _indexingPill = TextButton("", OpenSearchFromPath);
-        _indexingPill.Content = new Border
-        {
-            Child = row,
-            Background = Brush(ChromeColour.Surface),
-            BorderBrush = Brush(Hairline),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),  // a pill (the Mac's Capsule), not a theme radius
-            Padding = Pad(10, 3, 12, 3),
-        };
-        _indexingPill.Padding = Pad(4, 0, 4, 0);
+        FillSettingsButton(_indexingPill, accent: false);
+        _indexingPill.Content = row;
+        _indexingPill.CornerRadius = new CornerRadius(12);  // a pill (the Mac's Capsule), not a theme radius
+        _indexingPill.Padding = Pad(10, 3, 12, 3);
+        _indexingPill.Margin = Pad(4, 0, 4, 0);
         _indexingPill.Visibility = Visibility.Collapsed;
         _indexingPill.Opacity = 0;
         _indexingShown = false;
@@ -547,7 +559,7 @@ public static partial class IslandHost
         // The pack's line ("Paused on battery", Look.StatusLine): say where the override is.
         bool battery = _indexingOnBattery || _indexingText.Text.Contains("battery", StringComparison.OrdinalIgnoreCase);
         string key = KeyNote(Command.SearchOpen);
-        ToolTipService.SetToolTip(_indexingPill, _indexingText.Text == AiStartingText
+        ToolTipService.SetToolTip(_indexingPill, _indexingText.Text is AiStartingText or AiOpeningText
             ? $"Local search is starting. Click to search{key}; the panel opens once it is ready."
             : battery
             ? (_indexingOnBattery
@@ -731,7 +743,7 @@ public static partial class IslandHost
             Padding = Pad(14),
             Background = Brush(ChromeColour.Surface),
             BorderBrush = Brush(Hairline),
-            BorderThickness = new Thickness(1),
+            BorderThickness = new Thickness(HighContrastOn ? 1 : 0),  // the fill alone marks it
             CornerRadius = Corner(RadiusSheet),
         };
         TextBlock what = Note("Find photos and moments in videos by describing them: “dog on a beach”, “birthday cake”.");
@@ -832,15 +844,14 @@ public static partial class IslandHost
             Child = pieces,
             Background = Brush(ChromeColour.Surface),
             BorderBrush = Brush(Hairline),
-            BorderThickness = new Thickness(1),
+            BorderThickness = new Thickness(HighContrastOn ? 1 : 0),
             CornerRadius = Corner(RadiusCard),
         });
 
         if (_confirmCoreRemove) _localSearchPanel.Children.Add(BuildCoreRemoveConfirm());
         else if (_confirmPieceRemove is AddonSlot asked && asked.State.Installed && !asked.Removing)
             _localSearchPanel.Children.Add(BuildPieceRemoveConfirm(asked));
-        // Installed, verified and being loaded: say so (the Mac's).
-        if (AiStarting()) _localSearchPanel.Children.Add(Note("Starting Local search…"));
+        // Installed, verified and being loaded: AddAiSettingsPanel says so, once.
 
         if (AiSlot.State.Installed && AiSlot.State.State != "ok")
         {
@@ -861,24 +872,41 @@ public static partial class IslandHost
     }
 
     // The add-on's own management panel, once it is loaded (docs/design/17 PR 23).
-    // Before that (issue #292): "Starting Local search…" while it loads, or
-    // Start now while it waits for the first search. Opening Settings alone
-    // does not start it.
+    // Settings attaches the pack without opening the towers (issue #292,
+    // 2026-11-14): folders and settings show; search and indexing wait.
     private static void AddAiSettingsPanel()
     {
         if (_localSearchPanel is null) return;
         if (SearchChrome is null && AiStarting())
         {
-            _localSearchPanel.Children.Add(WrappedLabel(AiStartingText));
+            // Loading takes seconds (it verifies its files): the shared line
+            // on its calm sweep, not a bare label (docs/design/20 "Craft rules").
+            _localSearchPanel.Children.Add(WaitLine(
+                _aiModelsHeldLoad ? "Opening Local search" : "Starting Local search", 320));
             return;
         }
         if (AiOnDemand())
         {
+            // Only while its page is the one on screen: this panel is built with
+            // the rest of Settings and refreshed while another page, or nothing
+            // of Settings, shows (OpenAddonPage refreshes it when it opens).
+            if (!_settingsVisible || _addonPage != LocalSearchPageId) return;
+            if (!_aiHeldAttachFailed)
+            {
+                // A load that starts redraws this panel itself, with the wait
+                // line above (LoadAddon → RefreshLocalSearch): nothing to add here.
+                LoadAddon(AiSlot, holdModels: true);
+                if (AiSlot.Busy) return;
+            }
             _localSearchPanel.Children.Add(WrappedLabel(
-                "Local search starts the first time you search. Start it now to see its folders and settings."));
-            Button start = SettingsButton("Start now", () => StartAiOnDemand(open: false));
-            start.HorizontalAlignment = HorizontalAlignment.Left;
-            _localSearchPanel.Children.Add(start);
+                "Local search did not open, so its folders and settings are not shown."));
+            Button again = SettingsButton("Try again", () =>
+            {
+                _aiHeldAttachFailed = false;
+                RefreshLocalSearch();
+            });
+            again.HorizontalAlignment = HorizontalAlignment.Left;
+            _localSearchPanel.Children.Add(again);
             return;
         }
         if (SearchChrome is ISearchChrome search)
@@ -895,6 +923,18 @@ public static partial class IslandHost
                 _localSearchPanel.Children.Add(_aiSettingsPanel);
             }
         }
+    }
+
+    // A wait of more than a second with no fraction (docs/design/20 "Craft
+    // rules"): the shared progress line, its calm sweep and one line ("Starting
+    // Local search…"). The Mac twin is LocalSearchSection.startingLine.
+    private static FrameworkElement WaitLine(string verb, double width)
+    {
+        var line = new ProgressLine();
+        line.Root.Width = width;
+        line.Root.HorizontalAlignment = HorizontalAlignment.Left;
+        line.Show(verb, null);
+        return line.Root;
     }
 
     private static TextBlock Small(string text)
@@ -956,9 +996,10 @@ public static partial class IslandHost
         else if (slot.Removing)
         {
             // Removing: said at once, not a greyed Remove (owner report,
-            // 2026-09-27); Install comes back when it has gone.
-            var removing = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(8) };
-            removing.Children.Add(Small("Removing…"));
+            // 2026-09-27); Install comes back when it has gone. Unloading and
+            // deleting up to gigabytes is a wait of seconds: the shared line in
+            // the install bar's slot (the Mac's).
+            FrameworkElement removing = WaitLine("Removing", 200);
             AutomationProperties.SetName(removing, $"Removing {title}");
             action = removing;
         }
@@ -1161,7 +1202,7 @@ public static partial class IslandHost
         Padding = Pad(12),
         Background = Brush(ChromeColour.Surface),
         BorderBrush = Brush(Hairline),
-        BorderThickness = new Thickness(1),
+        BorderThickness = new Thickness(HighContrastOn ? 1 : 0),
         CornerRadius = Corner(RadiusCard),
     };
 

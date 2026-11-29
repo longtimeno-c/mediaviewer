@@ -9,9 +9,11 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <string>
 
 #include "abi/guard.h"
+#include "addon/index_locations.h"
 #include "addon/slots.h"
 
 namespace {
@@ -81,6 +83,19 @@ MV_API mv_status MV_CALL mv_slots_screens_json(char* out, uint32_t cap, uint32_t
   }));
 }
 
+MV_API mv_status MV_CALL mv_slots_index_unavailable(void) {
+  return static_cast<mv_status>(mv::abi::guard("mv_slots_index_unavailable", [&] {
+    mv::addon::decline_index_request();
+    return mv::status::ok;
+  }));
+}
+
+MV_API mv_status MV_CALL mv_slots_open_list_json(char* out, uint32_t cap, uint32_t* needed) {
+  return static_cast<mv_status>(mv::abi::guard("mv_slots_open_list_json", [&] {
+    return write_out(mv::addon::default_slots().open_list_json(), out, cap, needed);
+  }));
+}
+
 MV_API mv_status MV_CALL mv_slots_search_json(uint32_t scope, char* out, uint32_t cap, uint32_t* needed) {
   return static_cast<mv_status>(mv::abi::guard("mv_slots_search_json", [&] {
     return write_out(mv::addon::default_slots().search_json(scope), out, cap, needed);
@@ -109,6 +124,13 @@ MV_API mv_status MV_CALL mv_slots_notice_action(const char* addon, const char* n
   return static_cast<mv_status>(mv::abi::guard("mv_slots_notice_action", [&] {
     MV_REQUIRE(addon && notice_id && action_id, "addon, notice and action required");
     return mv::addon::default_slots().notice_action(addon, notice_id, action_id);
+  }));
+}
+
+MV_API mv_status MV_CALL mv_slots_menu_action(const char* addon, const char* item, const char* value_json) {
+  return static_cast<mv_status>(mv::abi::guard("mv_slots_menu_action", [&] {
+    MV_REQUIRE(addon && item, "addon and item required");
+    return mv::addon::default_slots().menu_action(addon, item, value_json ? std::string(value_json) : std::string());
   }));
 }
 
@@ -178,6 +200,25 @@ MV_API mv_status MV_CALL mv_slots_invoke(const char* addon, const char* item, co
   return static_cast<mv_status>(mv::abi::guard("mv_slots_invoke", [&] {
     MV_REQUIRE(addon && item, "addon and item required");
     return mv::addon::default_slots().invoke_item(addon, item, paths_json ? std::string(paths_json) : "[]");
+  }));
+}
+
+MV_API mv_status MV_CALL mv_slots_editor_item(const char* addon, const char* item, const char* path_utf8,
+                                              const int64_t* ranges_ns, uint32_t range_count) {
+  return static_cast<mv_status>(mv::abi::guard("mv_slots_editor_item", [&] {
+    MV_REQUIRE(addon && item && path_utf8, "addon, item and path required");
+    MV_REQUIRE(range_count == 0 || ranges_ns, "ranges required");
+    return mv::addon::default_slots().invoke_editor_item(
+        addon, item, path_utf8, std::span<const std::int64_t>(ranges_ns, std::size_t{range_count} * 2));
+  }));
+}
+
+MV_API mv_status MV_CALL mv_slots_screen_command(const char* addon, const char* screen, const char* path_utf8,
+                                                 const char* value_json, float width_pt, float scale) {
+  return static_cast<mv_status>(mv::abi::guard("mv_slots_screen_command", [&] {
+    MV_REQUIRE(addon && screen && value_json, "addon, screen and value required");
+    return mv::addon::default_slots().screen_command(addon, screen, path_utf8 ? std::string(path_utf8) : std::string(),
+                                                     value_json, width_pt, scale);
   }));
 }
 

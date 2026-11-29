@@ -35,9 +35,22 @@ import sys
 import zlib
 
 SCHEMA = 2
-API = 3  # the contribution API this SDK knows: 1 themes; 2 settings, keymaps, shape; 3 scripts, permissions, commands
+# The contribution API this SDK knows, the host's kContributionApi (src/addon/
+# open_manifest.h): 1 themes; 2 settings, keymaps, shape; 3 scripts, permissions,
+# commands; 4 screens; 5 chrome slots and search providers; 6-10 screen
+# vocabulary only (link, copy, opens, a settings place, reveal, glow), no new
+# point; 11 editor_items (the Video Editor's bar); 12 a surface with "fill"
+# (the Places world map), no new point; 13 a screen in place "edit" (docked in
+# the Edit workspace), no new point; 14 a progress bar's detail and timed (the
+# one progress line, 2026-11-05), no new point; 15 a text field's "secure" (the Phone
+# access add-on's passphrase, 2026-11-14), no new point; 16 a text's "symbol" and the
+# glyphs phone, drive, lock, computer and sync (Phone access's section headings,
+# 2026-11-18), no new point. A stranger's add-on cannot fill screens or slots yet: they are filled by
+# code and scripts have no binding for them, so the app says code_not_allowed.
+API = 16
 THEME_API = 1  # what a theme-only add-on claims, so it installs on every MediaViewer with themes
 SCRIPT_API = 3  # the API that introduced code (PR 57)
+SCREENS_API = 4  # the first point filled by code: screens (PR 58), then the slots (PR 59)
 PACKAGE_MAX_BYTES = 64 << 20
 PACKAGE_MAX_ENTRIES = 2048
 MANIFEST_MAX_BYTES = 256 << 10
@@ -55,7 +68,8 @@ TOP_LEVEL_KEYS = {"schema", "id", "name", "version", "description", "licence", "
 # (src/addon/open_manifest.h kContributionPoints).
 CONTRIBUTION_POINTS = {"themes": 1, "settings": 2, "keymaps": 2, "commands": 3, "screens": 4,
                        "info_sections": 5, "search_providers": 5, "bar_items": 5,
-                       "path_items": 5, "context_menu": 5, "status_items": 5, "tile_badges": 5}
+                       "path_items": 5, "context_menu": 5, "status_items": 5, "tile_badges": 5,
+                       "editor_items": 11}
 THEME_SCHEMA = 2  # 2 adds "shape"
 SHAPE_RANGES = {"radius": (0.0, 2.0), "density": (0.75, 1.25), "type_scale": (0.85, 1.25)}
 # Native code, by any name: refused by every MediaViewer. Other makers' code
@@ -661,6 +675,10 @@ def check_manifest(data: bytes, signature, api: int = API) -> dict:
             if high < CONTRIBUTION_POINTS[name]:
                 raise Refused("malformed", f"{name} needs \"api\" max {CONTRIBUTION_POINTS[name]}")
             (check_settings if name == "settings" else check_keymaps)(value)
+        elif CONTRIBUTION_POINTS.get(name, 0) >= SCREENS_API and CONTRIBUTION_POINTS[name] <= api:
+            # Screens and slots (PRs 58-59) are filled by code: a stranger's
+            # add-on gets them with bindings for its scripts, not before (#400).
+            raise Refused("code_not_allowed", name)
         elif name == "commands" and api >= SCRIPT_API:
             if not scripts or not isinstance(value, list) or not value or len(value) > MAX_COMMANDS:
                 raise Refused("malformed", "commands")

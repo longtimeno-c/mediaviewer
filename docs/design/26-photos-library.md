@@ -62,9 +62,65 @@ sort-free list order, duplicate names) works on it unchanged; three things learn
   first-picture-then-full-resolution refinement, over the network. Navigating away cancels the
   fetch and removes its part file.
 - **Writes.** `shell/write_guard.h` protects the key itself and everything under the cache
-  folder: Move, Trash, ratings, every metadata edit, rotate / flip, Save copy and trims are
-  refused with the docs/design/17 notice. **Copy To** and drag-out copy the original, fetched from
-  iCloud for it if this Mac does not hold it (the user asked for the file).
+  folder: Move, Trash, ratings, every metadata edit and trims are refused with the
+  docs/design/17 notice; rotate / flip stay edits (never written into the library). **Copy To**
+  and drag-out copy the original, fetched from iCloud for it if this Mac does not hold it (the
+  user asked for the file). A saved edit is a new photo in the library: see below.
+
+## Edits of a library photo (owner 2026-11-04; docs/plans/edit-refresh.md S0)
+
+Save copy, Enhance (Detail, Restyle, Remove, Extend), Open closed eyes and Improve faces work on a
+library item, and what they make goes **into the library as a new photo**; nothing already there
+changes (rule 5). One sink, `abi/addon_media.h`, which the Mac host feeds through two hooks set at
+launch (`set_photos_hooks`):
+
+- **resolve(key, ctx)** gives the file to read: the current rendition in place, or the original
+  fetched from iCloud into the cache folder. Every writer reads through it (`readable_path`):
+  `full_still` (Enhance's `open_still`, so Detail, Restyle, Remove and Extend), the faces jobs
+  (target and donors) and Save copy (`save_copy_to_library`).
+- **add(file, source)** hands a file staged in `staging_dir()` (`$TMPDIR/MediaViewer Saves/`, never
+  beside a library file) to PhotoKit (`creationRequestForAssetFromImageAtFileURL`) and returns the
+  new asset's key, `"photos:" + placeholderForCreatedAsset.localIdentifier`. `add_to_library`
+  removes the staged file whatever the outcome, so the staging folder is empty afterwards.
+
+**Where the result goes.** The add hook tells the host (`-photosAdded:source:`): when the list on
+screen holds the source, the new photo is listed right after it (`folder_model::insert_virtual`,
+named and stamped by one PhotoKit `describe`), so → reaches it, and the notice says *Added to your
+Photos library, next to this photo*. Otherwise the notice is *Added to your Photos library as a
+new photo*. The Enhance sheet says the same instead of a file name, the faces notes say
+*added to your Photos library*, and a key is never shown (rule 6). The Edit pane's result row
+(docs/plans/edit-refresh.md S5) is to select the new key in that listing; until it lands, the notice and the arrow are how to reach it.
+
+**Permission.** Adding needs read-write access (full or limited) or add-only access
+(`photos::can_add`). A library item is only listed with read access, so this holds in practice;
+when neither was ever asked, Save copy asks for add-only access on the click
+(`NSPhotoLibraryAddUsageDescription`). A refusal is a notice, never a silent failure; Enhance's
+sheet says how to allow it.
+
+**iCloud-only originals.** The fetch reports progress (`PHAssetResourceRequestOptions.progressHandler`)
+to the notice, *Downloading from iCloud… 40 %*, for the viewer's own refinement and for a
+writer's read alike, and clears it when the fetch ends. A job's cancel stops a writer's fetch at
+its next progress report when the writer passes its `job_context` to the hook (Open closed eyes,
+Improve faces, Save copy); Enhance's reads go through `full_still`, whose host-table row carries no
+context, so its Cancel does not stop the download yet. Navigating away stops the viewer's fetch.
+Two fetches of one original never write at once: the second waits for the first's file (a writer
+waiting behind the viewer's fetch cannot be cancelled until that fetch ends). The Edit pane's sliders wait for the
+original as they wait for a RAW's develop (*Preparing…*): a preview never becomes the working
+image; when the fetch fails the pane says it could not be prepared and the notice says the
+picture is a preview.
+
+**Windows** has no library. A OneDrive or iCloud-for-Windows placeholder
+(`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`, `io::file_stat::cloud_placeholder`) is hydrated by the
+worker's read for Save copy and the working image, the status line saying *Downloading this file
+from the cloud…* meanwhile; the result is written beside the original and the sync client uploads
+it. The Mac shows the same notice for an evicted iCloud Drive file (`SF_DATALESS`).
+
+Tests: `mv_ai_tests "[photos]"`, whose writer audit (`[audit]`) runs every writer above on a
+`photos:` key with fake hooks and checks that each calls add exactly once, from the source's key,
+with its file staged outside the library, that nothing is written beside the source (bytes and
+stamp unchanged) and that the staging folder is left empty; and `mv_tests "[photos]"` (Save copy
+into another folder writes nothing beside the source; a new photo is listed right after its
+source, never twice).
 
 **Search results use the same path.** The AI chrome used to resolve every Photos result into a
 file before opening the list ("Getting N items from your Photos library…", previews written
@@ -123,6 +179,7 @@ the deep network path once docs/design/24's PR 49 lands, since the copy goes thr
   |---|---|
   | Year | `<destination>/YYYY/<original name>` (Import has no such layout) |
   | Year and day (default) | `<destination>/YYYY/YYYY-MM-DD/<original name>` |
+  | Year and month | `<destination>/YYYY/MM/<original name>` |
   | Year, month and day | `<destination>/YYYY/MM/DD/<original name>` |
   | Day | `<destination>/YYYY-MM-DD/<original name>` |
   | Flat | `<destination>/<original name>` |
@@ -136,7 +193,7 @@ the deep network path once docs/design/24's PR 49 lands, since the copy goes thr
   that remounts elsewhere (`/Volumes/photos-1`) or a drive whose letter moved is still the same
   backup (rows from before 2026-10-05 held absolute paths, all in the year/day layout; their last
   three components rebase the same way). The next run skips a recorded file that is still there (one
-  stat), copies one the user deleted again, and a cancelled run picks up where it stopped.
+  stat), holds one the user deleted (below), and a cancelled run picks up where it stopped.
   Zero bytes are written for an asset already backed up. `last-run.txt` beside it lists what
   did not make it. If the destination itself disappears mid-run (the NAS drops off the
   network, the drive is unplugged), the run stops as failed rather than failing — and
@@ -152,10 +209,75 @@ the deep network path once docs/design/24's PR 49 lands, since the copy goes thr
   buffers and leaves no part file. Progress (counts, bytes, the file being copied) is polled by
   Settings at 2 Hz; the last run is remembered.
 
+- **Photos already in the library (Check library, 2026-11-14; [18](18-import.md#check-library-2026-11-14)).**
+  With Import installed, Back Up Now first checks the folder against the Photos library: the folder
+  is walked, and a library file is hashed only when its size is one a Photos original has (the size
+  comes from PhotoKit without a download), into Import's index, so later runs are a walk and
+  lookups. An asset whose bytes are already anywhere in the folder (or, with *Skip photos already
+  in → Every library Import knows*, in any library Import knows) is **not copied**: the manifest
+  records it as `found`, with where, and the next run confirms it by content, so a file moved or
+  renamed inside the library stays found. A manifest file no longer where it was put but whose
+  bytes are elsewhere in the library is found, not copied again. A new copy joins Import's index.
+  Without Import the backup is as before, and Settings says Import is needed.
+  **Check library** (the button beside the scope) runs the same comparison and changes nothing:
+  how many originals are already in the folder (and where, for the ones under another name or
+  folder), how many would be copied and their size, how many iCloud-only originals have a size the
+  folder has (never downloaded to answer; settled when backed up), the manifest's files no longer
+  where they were backed up (deleted, or moved and where to), and the duplicates the folder already
+  holds. It creates nothing in the destination.
+  **Deleted on purpose (owner, 2026-11-14):** a file backed up and then removed from the folder (and
+  not found elsewhere in it) is **held**: Back Up Now does not copy it back, says how many it held,
+  and offers *Review…*. Check library lists them with **Copy again** (the next backup copies it) and
+  **Leave deleted** (its hash goes into the manifest's `left_deleted`; those bytes are never copied
+  to this folder again, whatever asset or name they come back as, until Copy again). The choice is
+  written by `backup::decide_deleted` off the main thread. A file counts as removed only when the
+  destination answers with its manifest; one found in another library, only when its own folder
+  answers, and only when nothing is there (a stat that is refused or fails holds nothing). Works
+  without Import too (without Import a moved file cannot be told from a deleted one). An asset whose
+  bytes are left deleted is recorded with an empty place, so it is not fetched from iCloud again
+  each run. A MediaViewer older than this, backing up into the same folder from another Mac, does
+  not know `left_deleted` and copies those photos back.
+
+### Backup to a server
+
+The destination can also be a shared folder on a self-hosted server this Mac is paired with
+(File → Connect to a Server…; [desktop-client](../plans/desktop-client.md) §6), so the library is
+backed up to the hosting computer from another one with no share mounted. Settings → *Photos
+Library* → *Change…* lists each paired server's shared folders under *On a server*; one this Mac
+may only view is listed disabled (the host's owner gives the device the `change` role).
+Choosing one opens a sheet (`ServerFolderSheet.swift`): back up to that folder, or open and pick a
+folder inside it, or make one with *New Folder…* (`mv_chrome_make_folder`, the service's `mkdir`).
+A family sharing one server gives each person a folder this way, as the phone's backup does
+([mobile](../plans/mobile.md) §10b "A folder each"); each folder has its own manifest, so another
+person's folder is backed up afresh.
+
+- The destination is then the folder's key (`remote:<server>/<folder>/`), kept in
+  `mv.photosBackup.destination` like a path. `backup::options::server` is a
+  `backup::server_folder` (`shell/photos_backup_server.h`, over `remote::library`): the originals
+  are **sent** with the service's `write` op (resumable; the service checks the bytes against
+  their hash before a file takes its name; a taken name gets ` (2)`, nothing is replaced), into
+  the same layout folders, made with `mkdir` as needed.
+- **The manifest stays on this Mac**: `~/Library/Application Support/MediaViewer/Photos Backup
+  Servers/<hash of the key>/.mediaviewer-photos-backup/`, with `last-run.txt`. Nothing but the
+  photos is written to the server. A second Mac backing up the same library to the same folder has
+  its own manifest and sends its own copies (` (2)`).
+- A later run asks the server once per recorded file whether it is still there. Gone: held, as a
+  file deleted from a folder is. "Not there" is believed only from a folder that answers at that
+  moment: a refused stat is never a deletion, and a server that drops away (or whose drive is
+  unplugged, which reads as not found) or access taken back stops the run as failed, at the first
+  such answer; the next run goes on. Cancel stops a send in flight (`server_folder::stop`).
+- **Not there for a server:** Check library, *Skip photos already in* and the Review of held files
+  (Import's index knows folders on this machine, and a server's folder is not read back); a file
+  is hashed once by the backup and once more by the upload.
+
+**Windows** has no Photos library to back up: OneDrive and iCloud for Windows keep photos as
+ordinary folders of placeholders. Dropping such a folder onto a server's folder
+([16](16-commands.md#folder-navigation)) uploads it, each placeholder downloaded by the read.
+
 **Not done:** a schedule (run it from Settings); moving an existing backup into a newly chosen
 layout; a mirror (a file deleted in Photos stays in
-the backup); hashing an existing destination file against the source when the manifest was
-lost (such a run copies beside it as ` (2)`); Photos' edited renditions as an option.
+the backup); without Import, hashing an existing destination file against the source when the
+manifest was lost (such a run copies beside it as ` (2)`); Photos' edited renditions as an option.
 
 ## Clips with a display matrix (both platforms)
 
@@ -179,7 +301,10 @@ iPhone portrait clip sat pinned left and ran off the bottom).
 - In a Mac build: a 640×360 clip with a 90° matrix shows 360×640, upright, with the fixture's
   flat half on the left; with the library added, the tree shows **Photos Library**, opening it
   lists the library in the gallery, an iCloud-only item opens as a preview and becomes the
-  original after a moment, Move / Trash / edits are refused, Copy To copies the original;
+  original after a moment, Move / Trash / metadata edits are refused, Copy To copies the original;
+  Save copy, Detail and Open eyes on an iCloud-only photo each add one asset (the source asset's
+  modification date unchanged, the staging folder empty), the progress notice shows while the
+  original comes, and the new photo is listed next to its source;
   Settings → Photos Library backs up to a chosen folder, a second run writes nothing; the Mac
   PR 1 present-loop gate still holds.
 

@@ -131,6 +131,8 @@ struct ScreenNodeView: View {
       }
       // "look": "card" (#442): a rounded surface, as Settings' cards.
       .modifier(CardLook(on: node.string("look") == "card"))
+      // "reveal" (API 9): brought into view and marked when its token moves.
+      .modifier(RevealLook(id: node.id, token: node.string("reveal"), card: node.string("look") == "card"))
     case "grid":
       LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: max(1, node.int("columns") ?? 2)),
                 alignment: .leading, spacing: CGFloat(node.int("spacing") ?? 8)) {
@@ -170,14 +172,18 @@ struct ScreenNodeView: View {
         if node.string("look") == "ring" {
           // #442: a ring that fills, its percentage in the middle.
           ScreenRing(value: value, size: CGFloat(node.int("size") ?? 64))
-        } else if value < 0 {
-          ProgressView().controlSize(.small)
         } else {
-          ProgressView(value: value).tint(MVTheme.accent)
+          // docs/design/20 "Craft rules": a bar ("bar" or API 10's "glow")
+          // is the one progress line, its label the verb. API 13: `detail`
+          // ("48 of 161 MB") in place of the percentage, and `timed` for the
+          // time left, estimated here from how the value moves (by node id,
+          // so it survives the tree's rebuilds).
+          ProgressLine(verb: node.label, fraction: value < 0 ? nil : value, detail: node.string("detail"),
+                       key: "\(address.addon)/\(address.screen)/\(node.id)", timed: node.bool("timed"))
         }
       }
       .accessibilityLabel(node.label)
-      .accessibilityValue(value < 0 ? "In progress" : "\(Int((value * 100).rounded())) percent")
+      .accessibilityValue(value < 0 ? "In progress" : ProgressWords.percent(value))
     case "separator":
       Rectangle().fill(MVTheme.hairline).frame(height: 1).accessibilityHidden(true)
     case "surface":
@@ -242,6 +248,26 @@ private struct ScreenRootInsetKey: EnvironmentKey {
   static let defaultValue: EdgeInsets? = nil
 }
 
+/// docs/plans/edit-refresh.md S5: a host that draws a screen inside its own
+/// page (Enhance's docked panel) answers some buttons itself: navigating is the
+/// viewer's. True when it took the click; the add-on then never hears of it.
+struct ScreenButtonHook {
+  var take: @MainActor (ScreenAddress, String) -> Bool = { _, _ in false }
+}
+
+private struct ScreenButtonHookKey: EnvironmentKey {
+  static let defaultValue = ScreenButtonHook()
+}
+
+/// The nearest scroller's way to bring a node into view, by its id.
+struct ScreenScrollTo {
+  var go: @MainActor (String) -> Void = { _ in }
+}
+
+private struct ScreenScrollToKey: EnvironmentKey {
+  static let defaultValue = ScreenScrollTo()
+}
+
 extension EnvironmentValues {
   /// Inside a vertical stack with "align": "center".
   var screenCentered: Bool {
@@ -260,6 +286,18 @@ extension EnvironmentValues {
   var screenRootInset: EdgeInsets? {
     get { self[ScreenRootInsetKey.self] }
     set { self[ScreenRootInsetKey.self] = newValue }
+  }
+
+  /// S5: the docked panel's host buttons (Show, Keep editing).
+  var screenButtonHook: ScreenButtonHook {
+    get { self[ScreenButtonHookKey.self] }
+    set { self[ScreenButtonHookKey.self] = newValue }
+  }
+
+  /// "reveal": the enclosing scroller, to bring a stack into view.
+  var screenScrollTo: ScreenScrollTo {
+    get { self[ScreenScrollToKey.self] }
+    set { self[ScreenScrollToKey.self] = newValue }
   }
 }
 
@@ -284,21 +322,32 @@ private struct ScrollNode: View {
   let address: ScreenAddress
   let revision: Int
   @Environment(\.screenRootInset) private var rootInset
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     let height = node.int("height") ?? 0
-    ScrollView(node.string("axis") == "horizontal" ? .horizontal : .vertical) {
-      VStack(alignment: .leading, spacing: MVTheme.space(8)) {
-        ForEach(node.children) { ScreenNodeView(node: $0, address: address, revision: revision) }
-      }
-      .padding(rootInset ?? EdgeInsets(top: MVTheme.space(2), leading: MVTheme.space(2),
-                                       bottom: MVTheme.space(2), trailing: MVTheme.space(2)))
-      .background {
-        if rootInset != nil {
-          GeometryReader { g in Color.clear.preference(key: ScreenContentHeight.self, value: g.size.height) }
+    let horizontal = node.string("axis") == "horizontal"
+    ScrollViewReader { proxy in
+      ScrollView(horizontal ? .horizontal : .vertical) {
+        VStack(alignment: .leading, spacing: MVTheme.space(8)) {
+          ForEach(node.children) { ScreenNodeView(node: $0, address: address, revision: revision) }
         }
+        .padding(rootInset ?? EdgeInsets(top: MVTheme.space(2), leading: MVTheme.space(2),
+                                         bottom: MVTheme.space(2), trailing: MVTheme.space(2)))
+        .background {
+          if rootInset != nil {
+            GeometryReader { g in Color.clear.preference(key: ScreenContentHeight.self, value: g.size.height) }
+          }
+        }
+        .environment(\.screenRootInset, nil)
+        // "reveal": a glide to the stack's marker (a little above it), a jump
+        // with Reduce Motion.
+        .environment(\.screenScrollTo, ScreenScrollTo { id in
+          withAnimation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 1)) {
+            proxy.scrollTo(RevealLook.marker(id), anchor: horizontal ? .leading : .top)
+          }
+        })
       }
-      .environment(\.screenRootInset, nil)
     }
     .frame(maxHeight: height > 0 ? CGFloat(height) : .infinity)
   }
@@ -313,7 +362,10 @@ private struct TextNode: View {
   var body: some View {
     let style = node.string("style") ?? "body"
     let lines = node.int("lines") ?? 0
-    let text = Text(node.string("text") ?? "")
+    // "symbol" (contribution API 16): a glyph before the text, in its font and colour.
+    let words = Text(node.string("text") ?? "")
+    let line = node.string("symbol").map { Text(Image(systemName: slotSymbol($0))) + Text("  ") + words } ?? words
+    let text = line
       .font(font(style))
       .foregroundStyle(style == "secondary" || style == "caption" ? MVTheme.body : MVTheme.title)
       .lineLimit(lines > 0 ? lines : nil)
@@ -396,18 +448,94 @@ struct ScreenButtonStyle: ButtonStyle {
 
 // MARK: #442 additions: card, ring, tiles, code entry
 
-/// "look": "card" on a stack: padding on a rounded surface with a hairline.
+/// "look": "card" on a stack: padding on a rounded surface. The fill alone marks
+/// it (docs/design/20 "Craft rules": no redundant tonal border); with Increase
+/// Contrast, where a theme's surface may sit close to its canvas, the hairline
+/// edge comes back. The Windows twin is ScreenCard.
 private struct CardLook: ViewModifier {
   let on: Bool
+  @Environment(\.colorSchemeContrast) private var contrast
   func body(content: Content) -> some View {
     if on {
       content
         .padding(MVTheme.space(14))
         .frame(maxWidth: .infinity)
         .background(RoundedRectangle(cornerRadius: MVTheme.radius(10)).fill(MVTheme.surface))
-        .overlay(RoundedRectangle(cornerRadius: MVTheme.radius(10)).stroke(MVTheme.hairline, lineWidth: 1))
+        .overlay {
+          if contrast == .increased {
+            RoundedRectangle(cornerRadius: MVTheme.radius(10)).stroke(MVTheme.hairline, lineWidth: 1)
+          }
+        }
     } else {
       content
+    }
+  }
+}
+
+/// "reveal" on a stack (API 9, 2026-10-28; Driftwire's transfer card): when
+/// its token first shows or changes, the nearest scroller glides it into view
+/// (it may have appeared far above where the person was, as a send started
+/// from a code typed at the foot of the page) and an accent outline glows on
+/// it and fades. A stack that is new also rises into place. With Reduce
+/// Motion the scroll jumps and nothing moves; the outline still fades.
+private struct RevealLook: ViewModifier {
+  let id: String
+  let token: String?
+  let card: Bool
+  @Environment(\.screenScrollTo) private var scrollTo
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var glow = 0.0
+  @State private var risen = false
+  @State private var shown: String?
+  @State private var pulse = 0
+
+  static func marker(_ id: String) -> String { "reveal:" + id }
+
+  func body(content: Content) -> some View {
+    if token == nil {
+      content
+    } else {
+      content
+        .overlay {
+          RoundedRectangle(cornerRadius: MVTheme.radius(card ? 10 : 6))
+            .stroke(MVTheme.accent, lineWidth: 2)
+            .shadow(color: MVTheme.accent.opacity(0.5), radius: 8)
+            .opacity(glow)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .opacity(risen ? 1 : 0)
+        .offset(y: risen || reduceMotion ? 0 : 14)
+        .scaleEffect(risen || reduceMotion ? 1 : 0.98)
+        // What the scroller aims at: a point a margin above the stack, so it
+        // does not land flush with the window's edge.
+        .background(alignment: .top) {
+          Color.clear.frame(width: 1, height: 1).offset(y: -MVTheme.space(14)).id(Self.marker(id))
+        }
+        .onAppear { reveal() }
+        .onChange(of: token) { _, _ in reveal() }
+    }
+  }
+
+  private func reveal() {
+    guard let token, token != shown else { return }
+    let first = shown == nil
+    shown = token
+    pulse += 1
+    let mine = pulse
+    Task { @MainActor in
+      // After this layout pass, once the stack has a place to scroll to.
+      await Task.yield()
+      scrollTo.go(id)
+      if first {
+        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.45, dampingFraction: 0.82)) {
+          risen = true
+        }
+      }
+      withAnimation(.easeOut(duration: 0.25)) { glow = 1 }
+      try? await Task.sleep(for: .milliseconds(first ? 1000 : 800))
+      guard mine == pulse else { return }  // a newer stage glows instead
+      withAnimation(.easeOut(duration: 1.4)) { glow = 0 }
     }
   }
 }
@@ -418,6 +546,8 @@ private struct CardLook: ViewModifier {
 private struct ScreenRing: View {
   let value: Double
   let size: CGFloat
+  @Environment(\.screenWindow) private var window
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     let line = max(3, size / 14)
@@ -429,9 +559,14 @@ private struct ScreenRing: View {
         .rotationEffect(.degrees(-90))
         .animation(.easeOut(duration: 0.2), value: value)
       if value >= 0 && size >= 40 {
-        Text("\(Int((value * 100).rounded()))%")
-          .font(.system(size: size / 4.5, weight: .semibold, design: .rounded).monospacedDigit())
+        // The screen's own face (as the Windows twin's), proportional figures so
+        // the number centres on its digits, rolling in place as it climbs.
+        let pct = Int((value * 100).rounded())
+        Text("\(pct)%")
+          .font(screenFont(size / 4.5, .semibold, window: window))
           .foregroundStyle(MVTheme.title)
+          .contentTransition(.numericText(value: Double(pct)))
+          .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: pct)
       }
     }
     .frame(width: size, height: size)
@@ -459,7 +594,8 @@ private struct TilesNode: View {
         // Shown, not chosen (a sender on an offer): centred, no button.
         HStack(spacing: MVTheme.space(12)) {
           ForEach(items.indices, id: \.self) { i in
-            Tile(item: items[i], size: size, selected: false).accessibilityElement(children: .combine)
+            Tile(item: items[i], size: size, selected: false, interactive: false)
+              .accessibilityElement(children: .combine)
           }
         }
       } else {
@@ -498,8 +634,11 @@ private struct Tile: View {
   let item: [String: Any]
   let size: CGFloat
   let selected: Bool
+  /// A "static" set is shown, not chosen: no wash under the pointer.
+  var interactive = true
   @State private var hovered = false
   @Environment(\.isEnabled) private var enabled
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   static func name(_ item: [String: Any]) -> String {
     let text = item["text"] as? String ?? ""
@@ -512,9 +651,8 @@ private struct Tile: View {
     let mark = item["mark"] as? String
     VStack(spacing: MVTheme.space(6)) {
       ZStack {
-        Circle()
-          .fill(LinearGradient(colors: [MVTheme.accent.opacity(0.85), MVTheme.accent.opacity(0.55)],
-                               startPoint: .top, endPoint: .bottom))
+        // One opaque accent, as the Windows twin (no translucent gradient).
+        Circle().fill(MVTheme.accent)
         Text(item["initials"] as? String ?? "?")
           .font(.system(size: size * 0.36, weight: .semibold, design: .rounded))
           .foregroundStyle(.white)
@@ -526,8 +664,10 @@ private struct Tile: View {
             .rotationEffect(.degrees(-90))
             .padding(-6)
             .animation(.easeOut(duration: 0.2), value: progress)
-        } else if selected || hovered {
-          Circle().stroke(MVTheme.accent.opacity(selected ? 1 : 0.5), lineWidth: 2).padding(-5)
+        } else if selected {
+          // The chosen computer's ring; the pointer gets a wash, not a ring
+          // (docs/design/20 "Craft rules": a ring is not a hover state).
+          Circle().stroke(MVTheme.accent, lineWidth: 2).padding(-5)
         }
         if let mark {
           Image(systemName: mark == "done" ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
@@ -546,8 +686,13 @@ private struct Tile: View {
       }
     }
     .frame(width: size + 40)
+    .padding(.vertical, MVTheme.space(4))
+    // The Windows twin's flat button: a wash under the pointer, faded in.
+    .background(RoundedRectangle(cornerRadius: MVTheme.radius(8))
+      .fill(hovered && enabled && interactive ? MVTheme.hoverWash : Color.clear))
     .opacity(enabled ? 1 : 0.55)
     .onHover { hovered = $0 }
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovered)
   }
 }
 
@@ -579,7 +724,7 @@ private struct ImageNode: View {
 ///
 /// An "interactive" surface (owner, 2026-10-12: zoom the map with the trackpad
 /// or the mouse) reports a pinch or a mouse wheel as a zoom (scale and anchor),
-/// a drag as a pan and a double-click, each to the add-on's worker once the
+/// a drag as a pan, a double-click and a click (#601), each to the add-on's worker once the
 /// gesture ends. A trackpad two-finger scroll is not taken: the pane scrolls.
 /// While a gesture runs the current pixels are scaled / moved at once, until
 /// the add-on posts new ones. None of this presents the canvas.
@@ -606,6 +751,17 @@ private struct SurfaceNode: View {
   // Wheel steps shown but not reported yet: one zoom about one anchor.
   @State private var wheelStep: CGFloat = 1
   @State private var wheelAnchor: CGPoint = .zero
+  // A surface that fills (contribution API 12, the Places world map): a
+  // two-finger trackpad scroll pans it (nothing else scrolls there), shown at
+  // once and reported 150 ms after the last; and its laid-out size goes to
+  // the add-on once a resize settles.
+  @State private var scrollPan: CGSize = .zero
+  @State private var scrollFlush: DispatchWorkItem?
+  @State private var resizeFlush: DispatchWorkItem?
+  @State private var reported: CGSize = .zero
+  @State private var reportedScale: Float = 0
+
+  private var fills: Bool { node.bool("fill") }
 
   private var live: Bool {
     (node.props["interactive"] is [String: Any] || node.bool("interactive")) && !node.disabled
@@ -668,6 +824,12 @@ private struct SurfaceNode: View {
         guard live, geo.size.width > 0, geo.size.height > 0 else { return }
         send(12, ["x": clamp(at.x / geo.size.width), "y": clamp(at.y / geo.size.height)])
       }
+      // #601: a click (after the double-click above has failed, so the first
+      // click of a double is not one), for a Places folder-map dot.
+      .onTapGesture(count: 1, coordinateSpace: .local) { at in
+        guard live, geo.size.width > 0, geo.size.height > 0 else { return }
+        send(14, ["x": clamp(at.x / geo.size.width), "y": clamp(at.y / geo.size.height)])
+      }
       .onContinuousHover { phase in
         guard live else { return }
         switch phase {
@@ -682,19 +844,27 @@ private struct SurfaceNode: View {
       .onChange(of: pixels?.revision ?? 0) { _, now in
         // The add-on's answer: its pixels replace what was reported. Revisions
         // only grow (registry-wide), so an older one never resets. A gesture
-        // still under the fingers keeps going; wheel steps not reported yet
-        // are not in these pixels, so they stay shown.
+        // still under the fingers keeps going; wheel steps and a scroll pan
+        // not reported yet are not in these pixels, so they stay shown.
         guard now > shownRevision else { return }
         shownRevision = now
-        committed = wheelStep != 1 ? Self.zoom(wheelStep, about: point(wheelAnchor)) : .identity
+        committed = (wheelStep != 1 ? Self.zoom(wheelStep, about: point(wheelAnchor)) : .identity)
+          .concatenating(CGAffineTransform(translationX: scrollPan.width, y: scrollPan.height))
       }
-      .onAppear { size = geo.size }
-      .onChange(of: geo.size) { _, now in size = now }
+      .onAppear {
+        size = geo.size
+        reportSize(geo.size)
+      }
+      .onChange(of: geo.size) { _, now in
+        size = now
+        reportSize(now)
+      }
     }
-    .frame(width: width > 0 ? width : nil, height: height)
-    .frame(maxWidth: width > 0 ? nil : .infinity)
+    .frame(width: !fills && width > 0 ? width : nil, height: fills ? nil : height)
+    .frame(maxWidth: fills || width <= 0 ? .infinity : nil, maxHeight: fills ? .infinity : nil)
     .clipShape(RoundedRectangle(cornerRadius: MVTheme.radius(6)))
     .overlay(RoundedRectangle(cornerRadius: MVTheme.radius(6)).strokeBorder(MVTheme.hairline, lineWidth: 1))
+    .modifier(GlowEdge(state: node.string("glow"), radius: MVTheme.radius(6)))
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(node.label)
     .accessibilityAddTraits(.isImage)
@@ -759,7 +929,14 @@ private struct SurfaceNode: View {
   private func installWheel() {
     guard wheelMonitor == nil else { return }
     wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-      guard !event.hasPreciseScrollingDeltas, let at = hover else { return event }
+      guard let at = hover else { return event }
+      if event.hasPreciseScrollingDeltas {
+        // A trackpad's two-finger scroll: the pane's own in a section, a pan
+        // over a surface that fills its window.
+        guard fills else { return event }
+        MainActor.assumeIsolated { scrollBy(event.scrollingDeltaX, event.scrollingDeltaY) }
+        return nil
+      }
       MainActor.assumeIsolated {
         if wheelStep != 1 && at != wheelAnchor { flushWheel() }
         let s = step(pow(1.1, event.scrollingDeltaY))
@@ -787,6 +964,45 @@ private struct SurfaceNode: View {
   private func removeWheel() {
     if let m = wheelMonitor { NSEvent.removeMonitor(m) }
     wheelMonitor = nil
+  }
+
+  private func scrollBy(_ dx: CGFloat, _ dy: CGFloat) {
+    committed = committed.concatenating(CGAffineTransform(translationX: dx, y: dy))
+    scrollPan.width += dx
+    scrollPan.height += dy
+    scrollFlush?.cancel()
+    let work = DispatchWorkItem { MainActor.assumeIsolated { flushScroll() } }
+    scrollFlush = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+  }
+
+  private func flushScroll() {
+    scrollFlush?.cancel()
+    scrollFlush = nil
+    guard scrollPan != .zero, size.width > 0, size.height > 0 else { return }
+    send(11, ["dx": Double(max(-10, min(10, scrollPan.width / size.width))),
+              "dy": Double(max(-10, min(10, scrollPan.height / size.height)))])
+    scrollPan = .zero
+  }
+
+  // MV_SLOT_EVENT_RESIZE, for a surface that fills: once at first layout and
+  // 150 ms after a resize stops, never per frame of a drag.
+  private func reportSize(_ now: CGSize) {
+    guard fills, now.width >= 1, now.height >= 1 else { return }
+    resizeFlush?.cancel()
+    let work = DispatchWorkItem {
+      MainActor.assumeIsolated {
+        let scale = SlotStore.scale
+        guard abs(size.width - reported.width) >= 0.5 || abs(size.height - reported.height) >= 0.5 ||
+                scale != reportedScale else { return }
+        reported = size
+        reportedScale = scale
+        send(15, ["width": Double(min(20000, size.width.rounded())), "height": Double(min(20000, size.height.rounded())),
+                  "scale": Double(min(8, max(0.5, scale)))])
+      }
+    }
+    resizeFlush = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + (reported == .zero ? 0 : 0.15), execute: work)
   }
 }
 
@@ -833,12 +1049,18 @@ private struct ChoiceNode: View {
   @State private var value = ""
 
   var body: some View {
+    let options = node.rows("options")
+    // "disabled" (2026-11-04): shown, never chosen (Enhance's quality above the
+    // performance level says what it needs).
+    let off = Set(options.filter { ($0["disabled"] as? Bool) == true }.compactMap { $0["id"] as? String })
     Picker(node.label, selection: Binding(get: { value }, set: { v in
+      guard !off.contains(v) else { return }
       value = v
       SlotStore.shared.send(address, node: node.id, kind: 2, value: v)
     })) {
-      ForEach(node.rows("options").compactMap { $0["id"] as? String }, id: \.self) { id in
-        Text(node.rows("options").first { ($0["id"] as? String) == id }?["text"] as? String ?? id).tag(id)
+      ForEach(options.compactMap { $0["id"] as? String }, id: \.self) { id in
+        Text(options.first { ($0["id"] as? String) == id }?["text"] as? String ?? id).tag(id)
+          .disabled(off.contains(id))
       }
     }
     .font(screenFont(14, window: window))
@@ -857,8 +1079,16 @@ private struct SliderNode: View {
   var body: some View {
     let lo = node.double("min") ?? 0
     let hi = max(lo + 1e-9, node.double("max") ?? 1)
-    VStack(alignment: .leading, spacing: MVTheme.space(2)) {
-      Text("\(node.label): \(format(value))").font(screenFont(13, window: window)).foregroundStyle(MVTheme.body)
+    VStack(alignment: .leading, spacing: MVTheme.space(4)) {
+      // docs/design/20 "Craft rules": the label left, the value right, in
+      // tabular digits (SliderWords: a percentage of the range, or a count).
+      HStack(spacing: MVTheme.space(8)) {
+        Text(node.label).foregroundStyle(MVTheme.title)
+        Spacer(minLength: MVTheme.space(8))
+        Text(format(value)).monospacedDigit().foregroundStyle(MVTheme.body)
+      }
+      .font(screenFont(13, window: window))
+      .lineLimit(1)
       Group {
         if let step = node.double("step"), step > 0 {
           Slider(value: $value, in: lo...hi, step: step) { Text(node.label) } onEditingChanged: { editing in
@@ -879,7 +1109,9 @@ private struct SliderNode: View {
     .onChange(of: revision) { _, _ in value = node.double("value") ?? lo }
   }
 
-  private func format(_ v: Double) -> String { v == v.rounded() ? String(Int(v)) : String(format: "%.2f", v) }
+  private func format(_ v: Double) -> String {
+    SliderWords.value(v, min: node.double("min") ?? 0, max: node.double("max") ?? 1, step: node.double("step"))
+  }
 }
 
 private struct NumberNode: View {
@@ -897,8 +1129,9 @@ private struct NumberNode: View {
       value = min(hi, max(lo, v))
       SlotStore.shared.send(address, node: node.id, kind: 2, value: value)
     }), in: lo...hi, step: step) {
+      // A number that changes: tabular digits, so the stepper does not shift.
       Text("\(node.label): \(value == value.rounded() ? String(Int(value)) : String(value))")
-        .font(screenFont(14, window: window)).foregroundStyle(MVTheme.title)
+        .font(screenFont(14, window: window)).monospacedDigit().foregroundStyle(MVTheme.title)
     }
     .accessibilityLabel(node.label)
     .accessibilityValue(String(value))
@@ -993,7 +1226,11 @@ private struct TextFieldNode: View {
 
   private var field: some View {
     Group {
-      if node.bool("multiline") {
+      // "secure" (contribution API 15, Phone access): dots, and nothing kept in
+      // the tree; what is typed goes to the add-on on Return or leaving the field.
+      if node.bool("secure") {
+        SecureField(node.string("placeholder") ?? node.label, text: $text)
+      } else if node.bool("multiline") {
         TextField(node.string("placeholder") ?? node.label, text: $text, axis: .vertical).lineLimit(3...8)
       } else {
         TextField(node.string("placeholder") ?? node.label, text: $text)
@@ -1010,7 +1247,13 @@ private struct TextFieldNode: View {
     }
     .accessibilityLabel(node.label)
     .onAppear { text = node.string("value") ?? "" }
-    .onChange(of: revision) { _, _ in if !focused { text = node.string("value") ?? "" } }
+    // Typed and not sent yet: a button's click sends it first (SlotStore.noteTyping). A secure
+    // field's text is only ever the person's (the tree never fills it), and macOS can leave
+    // `focused` false for a SecureField: a code pasted there and Connect clicked arrived empty.
+    .onChange(of: text) { _, now in
+      if focused || node.bool("secure") { SlotStore.shared.noteTyping(address, node: node.id, text: now) }
+    }
+    .onChange(of: revision) { _, _ in if !focused && !node.bool("secure") { text = node.string("value") ?? "" } }
   }
 }
 
@@ -1289,8 +1532,9 @@ final class SlotWindows: NSObject, NSWindowDelegate {
   }
 
   func sync(_ screens: [SlotScreen]) {
-    // A settings page is drawn in Settings (AddonSettingsScreen), not here.
-    let screens = screens.filter { $0.place != "settings" }
+    // A settings page is drawn in Settings (AddonSettingsScreen), a docked Edit
+    // screen in the Enhance tab (EnhanceHubView, S5): not here.
+    let screens = screens.filter { $0.place != "settings" && $0.place != "edit" }
     let wanted = Set(screens.map { ScreenAddress(addon: $0.addon, screen: $0.screen) })
     for (address, window) in windows where !wanted.contains(address) {
       closingFromCore.insert(address)
@@ -1355,10 +1599,21 @@ final class SlotWindows: NSObject, NSWindowDelegate {
       w.contentView = host
       w.isReleasedWhenClosed = false
       w.delegate = self
+      // Its own full-screen Space (the Places world map); never taken for a
+      // viewer window (viewerWindow skips the windows held here).
+      w.collectionBehavior.insert(.fullScreenPrimary)
       w.center()
       windows[address] = w
       w.makeKeyAndOrderFront(nil)
     }
+  }
+
+  /// 0.38: brings a viewer window forward (an add-on window showed files in
+  /// it as a list), leaving the add-on's window open behind it.
+  func showViewer() {
+    guard let viewer = Self.viewerWindow(preferring: NSApp.mainWindow) else { return }
+    viewer.makeKeyAndOrderFront(nil)
+    NSApp.activate()
   }
 
   // MARK: the docked pane
@@ -1369,7 +1624,7 @@ final class SlotWindows: NSObject, NSWindowDelegate {
   /// add-on window or a panel: `preferring` if it is one, else the main or first visible one.
   private static func viewerWindow(preferring w: NSWindow?) -> NSWindow? {
     func isViewer(_ w: NSWindow) -> Bool {
-      !(w is NSPanel) && w.isVisible && w.sheetParent == nil &&
+      !(w is NSPanel) && w.isVisible && w.sheetParent == nil && !shared.windows.values.contains(w) &&
         w.collectionBehavior.contains(.fullScreenPrimary)
     }
     if let w, isViewer(w) { return w }
@@ -1466,16 +1721,21 @@ private struct ButtonNode: View {
   let address: ScreenAddress
   @State private var copied = false
   @Environment(\.screenWindow) private var window
+  @Environment(\.screenButtonHook) private var hook
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     Button {
+      if hook.take(address, node.id) { return }
       if let text = node.string("copy") {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        copied = true
+        // The label crossfades on the button itself, and back (Craft rules).
+        let fade: Animation? = reduceMotion ? nil : .easeOut(duration: 0.15)
+        withAnimation(fade) { copied = true }
         Task { @MainActor in
           try? await Task.sleep(nanoseconds: 1_500_000_000)
-          copied = false
+          withAnimation(fade) { copied = false }
         }
       }
       SlotStore.shared.send(address, node: node.id, kind: 1, value: nil)
@@ -1519,6 +1779,7 @@ private struct LinkNode: View {
     case "wifi": return Color(nsColor: .systemTeal)
     case "internet": return Color(nsColor: .systemIndigo)
     case "dht": return Color(nsColor: .systemOrange)
+    case "tunnel": return Color(nsColor: .systemGreen)  // Driftwire's Tunnel: this computer's web traffic
     default: return Color(nsColor: .systemPurple)  // relay, server
     }
   }
@@ -1530,6 +1791,7 @@ private struct LinkNode: View {
     case "internet": return "globe"
     case "dht": return "point.3.connected.trianglepath.dotted"
     case "relay": return "desktopcomputer"
+    case "tunnel": return "lock.shield"
     default: return "server.rack"
     }
   }
@@ -1550,7 +1812,9 @@ private struct LinkNode: View {
         }
         .frame(height: 64)
         .padding(.top, 24 - 32)
-        device(symbol: nil, name: node.string("to") ?? "", mark: state == "done" ? "checkmark.circle.fill"
+        // The VPN's Tunnel ends at the web, not a computer: a globe, not initials.
+        device(symbol: via == "tunnel" ? "globe" : nil, name: node.string("to") ?? "",
+               mark: state == "done" ? "checkmark.circle.fill"
                : state == "failed" ? "exclamationmark.circle.fill" : nil)
       }
       HStack(spacing: MVTheme.space(6)) {
@@ -1629,7 +1893,7 @@ private struct LinkNode: View {
   /// How far the path bows up in the middle (an arc for the internet).
   private var arcLift: CGFloat {
     switch via {
-    case "internet", "dht", "relay", "server": return 22
+    case "internet", "dht", "relay", "server", "tunnel": return 22
     default: return 0
     }
   }
@@ -1697,3 +1961,78 @@ private struct LinkNode: View {
     return s.isEmpty ? "?" : s
   }
 }
+
+// ---- contribution API 10: the glow (2026-10-28, Enhance) ----------------------------
+
+/// The glow's colours: violet, pink, amber, teal and blue, the same on both
+/// hosts (IslandHost.Screens.cs GlowColors).
+enum GlowPalette {
+  static let colors: [Color] = [
+    Color(red: 0.55, green: 0.36, blue: 0.96), Color(red: 0.98, green: 0.36, blue: 0.62),
+    Color(red: 1.00, green: 0.62, blue: 0.25), Color(red: 0.25, green: 0.78, blue: 0.85),
+    Color(red: 0.36, green: 0.52, blue: 1.00), Color(red: 0.55, green: 0.36, blue: 0.96),
+  ]
+}
+
+/// The glow's timing, the same on both hosts (GlowMath.cs): seconds for each
+/// layer of the edge to go once round, and for the halo to breathe in and
+/// out. (A progress bar's "glow" look is drawn as every bar since 2026-11-05:
+/// ProgressLine, docs/design/20 "Craft rules".)
+enum GlowTiming {
+  static let turn = 6.0       // the crisp ring
+  static let midTurn = 9.0    // the soft glow, the other way round
+  static let haloTurn = 13.0  // the wide halo
+  static let breath = 2.2
+
+  /// 0 up to 1 over `period` seconds.
+  static func phase(_ t: Double, _ period: Double) -> Double { t.truncatingRemainder(dividingBy: period) / period }
+  /// The halo's breath, 0 to 1 and back, eased.
+  static func breathe(_ t: Double) -> Double { 0.5 - 0.5 * cos(phase(t, breath) * 2 * .pi) }
+}
+
+/// A multicolour edge round a surface ("glow"), after Apple Intelligence's:
+/// a crisp ring, a soft glow and a wide halo, each turning at its own pace
+/// (the middle one the other way), the halo breathing. "moving" animates it,
+/// at 30 fps at most and never with Reduce Motion; "still" holds one quiet
+/// ring. The canvas is never touched: this is the sheet's own drawing, and it
+/// stops when the node does.
+private struct GlowEdge: ViewModifier {
+  let state: String?
+  let radius: CGFloat
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  func body(content: Content) -> some View {
+    if let state {
+      let moving = state == "moving" && !reduceMotion
+      content.background {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !moving)) { tl in
+          let t = moving ? tl.date.timeIntervalSinceReferenceDate : 0
+          let shape = RoundedRectangle(cornerRadius: radius + 3)
+          ZStack {
+            if moving {
+              let breath = GlowTiming.breathe(t)
+              shape.fill(ring(GlowTiming.phase(t, GlowTiming.haloTurn)))
+                .blur(radius: 18 + 8 * breath).opacity(0.35 + 0.25 * breath)
+                .padding(-4 - 3 * breath)
+              shape.fill(ring(-GlowTiming.phase(t, GlowTiming.midTurn)))
+                .blur(radius: 6).opacity(0.75)
+                .padding(-2)
+            } else {
+              shape.fill(ring(0)).blur(radius: 10).opacity(0.3)
+            }
+            shape.fill(ring(GlowTiming.phase(t, GlowTiming.turn)))
+          }
+          .padding(-3)
+        }
+        .accessibilityHidden(true)
+      }
+    } else {
+      content
+    }
+  }
+
+  private func ring(_ turn: Double) -> AngularGradient {
+    AngularGradient(colors: GlowPalette.colors, center: .center, angle: .degrees(turn * 360))
+  }
+}
+

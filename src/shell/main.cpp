@@ -51,6 +51,7 @@
 
 #include "abi/guard.h"
 #include "shell/app_icon.h"
+#include "remote/key.h"
 #include "core/boot_timeline.h"
 #include "core/trace.h"
 #include "mediaviewer/mediaviewer.h"
@@ -59,16 +60,33 @@
 #include "canvas/document_scroll.h"
 #include "canvas/refinement.h"
 #include "shell/adjust_pane.h"
+#include "shell/brush_mask.h"
+#include "shell/canvas_tool.h"
+#include "shell/crop_drag.h"
+#include "shell/faces_tool.h"
 #include "shell/ai_badge.h"
 #include "shell/browse_path.h"
+#include "shell/abi_text.h"
+#include "shell/browse_history.h"
+#include "shell/file_drop.h"
+#include "shell/file_transfer.h"
 #include "shell/chrome_host.h"
 #include "shell/edit_session.h"
 #include "shell/text_in_image.h"
 #include "shell/text_select.h"
 #include "shell/edit_view.h"
 #include "shell/edit_workspace.h"
+#include "shell/compare_source.h"
+#include "shell/enhance_run.h"
+#include "shell/pane_width.h"
+#include "edit/clip_auto_light.h"
+#include "edit/clip_sample.h"
+#include "shell/clip_look_abi.h"
 #include "shell/video_timeline.h"
+#include "edit/auto_adjust.h"
 #include "edit/clip_strip.h"
+#include "edit/detail.h"
+#include "edit/prompt.h"
 #include "shell/trim_state.h"
 #include "shell/transport_autohide.h"
 #include "shell/file_jobs.h"
@@ -100,8 +118,10 @@
 #include "shell/navigation.h"
 #include "shell/slideshow.h"
 #include "shell/present_lab.h"
+#include "shell/print_layout.h"
 #include "shell/settings.h"
 #include "shell/shellext_install.h"
+#include "shell/close_policy.h"
 #include "shell/login_item_win.h"
 #include "shell/single_instance_win.h"
 #include "shell/open_with_win.h"
@@ -143,6 +163,9 @@ constexpr UINT kMsgSiblingsReady = WM_APP + 0x73;  // parent listing for Ctrl+Le
 constexpr UINT_PTR kHistogramTimerId = 0x7701;
 constexpr UINT kHistogramDebounceMs = 120;
 constexpr UINT kMsgAdjustJobDone = WM_APP + 0x74;
+// Slice 4: the detail pass waits for its sliders to settle too.
+constexpr UINT_PTR kDetailTimerId = 0x7703;
+constexpr UINT kDetailDebounceMs = 150;
 // PR 15 (docs/design/10 "OS integration").
 constexpr UINT kMsgFlattenDone = WM_APP + 0x76;     // Ctrl+Alt+C's bake finished (any thread posts)
 constexpr UINT kMsgJumpListPruned = WM_APP + 0x77;  // folders the user removed from the jump list
@@ -156,12 +179,36 @@ constexpr UINT kMsgOpenWithReady = WM_APP + 0x7B;
 // stopped (wparam 2). Posted by the core's listener, on any thread.
 constexpr UINT kMsgScripts = WM_APP + 0x7C;
 constexpr UINT kMsgTextRead = WM_APP + 0x7E;  // text in images: a still was read (any thread posts)
+// docs/design/16 "Drag and drop into folders": a drop's / paste's transfer, and
+// New Folder, finished on the pool (lparam: an owned result).
+constexpr UINT kMsgTransferDone = WM_APP + 0x62;
+constexpr UINT kMsgNewFolderDone = WM_APP + 0x63;
+constexpr UINT kMsgRemoteTrashDone = WM_APP + 0x64;  // plan §6: Delete on a server's files
 constexpr UINT kMsgShareReady = WM_APP + 0x7F;  // issue #444: a share's files were gathered (pool posts)
 // #452 (docs/design/28 "In the background"): the notification-area icon's
 // callback, and the chrome saying the add-ons' keep-alive list changed
 // (IslandHost.Notices.cs posts it).
 constexpr UINT kMsgTray = WM_APP + 0x80;
 constexpr UINT kMsgBackgroundChanged = WM_APP + 0x81;
+constexpr UINT kMsgRunTask = WM_APP + 0x82;  // issue #617: a first start's --task, once the loop runs
+// Issue #614: Ctrl+P's job finished (wparam 1 printed, 0 not; the pool posts).
+constexpr UINT kMsgPrintDone = WM_APP + 0x83;
+// S0 (docs/plans/edit-refresh.md §5): a worker began (wparam 1) or ended (0)
+// reading a cloud placeholder (OneDrive, iCloud for Windows), which comes
+// down with that read. The status line says so meanwhile.
+constexpr UINT kMsgCloudFetch = WM_APP + 0x8D;
+// docs/plans/desktop-client.md: the paired servers have loaded (a worker saw
+// mv_remote_generation move), so a server's pin on the welcome card can be named.
+constexpr UINT kMsgRemoteNames = WM_APP + 0x8E;
+// A server's pin was opened: its named folders, listed on a worker (the network),
+// LPARAM a remote_top_result the handler owns.
+constexpr UINT kMsgRemoteTop = WM_APP + 0x8F;  // 0x84 is the Video Editor's Auto light (kMsgEditorAutoLight)
+// docs/plans/edit-refresh.md S3: a canvas-tool job finished, the eyes of a
+// still or Find eyes' fixes (LPARAM: a tool_job_result the handler owns).
+constexpr UINT kMsgToolJob = WM_APP + 0x85;
+// docs/design/20 "Compare": the stat of an Enhance result's possible sources
+// finished (LPARAM: a compare_source_result the handler owns; the pool posts).
+constexpr UINT kMsgCompareSource = WM_APP + 0x8C;
 // #452: a --background start (sign-in) that no add-on has kept by now removes its
 // Run entry and quits. Driftwire asks within ~10 s of its load.
 constexpr UINT_PTR kBackgroundStartTimerId = 0x7D01;
@@ -229,6 +276,12 @@ constexpr UINT kBrowseTickMs = 50;
 constexpr ULONGLONG kBrowseDwellMs = 3000;
 constexpr ULONGLONG kBrowseStepTimeoutMs = 20000;
 constexpr ULONGLONG kBrowseOpenTimeoutMs = 60000;
+// docs/plans/edit-refresh.md §2.4: a column-edge move held back by the
+// once-per-refresh throttle lands when this fires (the pointer stopped).
+constexpr UINT_PTR kPaneEdgeTimerId = 0x7E01;
+// --pane-drag-soak (docs/plans/edit-refresh.md §7 S1): the scripted drag's tick.
+constexpr UINT_PTR kPaneDragSoakTimerId = 0x7E02;
+constexpr UINT kPaneDragSoakTickMs = 8;
 
 struct app_state {
   present_lab lab;
@@ -257,6 +310,13 @@ struct app_state {
   int gallery_columns = 1;
   std::string gallery_if_empty_dir;
   std::string reveal_child;   // path of the folder we left, selected after Up
+  // docs/design/16 "Folder navigation": Back / Forward with each folder's
+  // selection; history_move while one of them opens its folder.
+  mv::shell::browse_history history;
+  bool history_move = false;
+  std::string history_reveal;
+  // "Drag and drop into folders": drops and pastes in flight (and done).
+  mv::shell::transfer_board transfers;
   std::vector<std::string> siblings;
   int sibling_index = -1;
   std::uint64_t sibling_generation = 0;
@@ -294,6 +354,91 @@ struct app_state {
   // finishes for a photo no longer on screen.
   mv::shell::adjust_pane adjust;
   std::shared_ptr<const mv::image::linear_image> working;
+  // Slice 7: the Remove brush's strokes over the shown still, the ring under
+  // the pointer, a count of changes the canvas redraws on, and whether a
+  // stroke is down.
+  mv::shell::remove_brush brush;
+  float brush_cursor[3] = {-1.0f, -1.0f, 0.0f};
+  // docs/plans/edit-refresh.md S4a: what the canvas's tint texture of the
+  // committed strokes holds, the worker-side builder (one build at a time),
+  // and whether the lab may hold a texture (dropped when the brush empties).
+  mv::shell::brush_mask_sync brush_mask;
+  std::shared_ptr<mv::shell::brush_mask_builder> brush_mask_builder;
+  bool brush_mask_held = false;
+  // docs/plans/edit-refresh.md S3: the canvas tool armed (shell/canvas_tool.h),
+  // the twin of main_mac.mm's _tool: the brush, red-eye or the white-balance
+  // picker, their sizes in DIP, Space / Alt held, the Erase toggle and the
+  // size label's deadline. The context bar's band is reserved below the photo
+  // while `tool_band`. The red-eye fix under the pointer (+ 1, 0 none), the
+  // ring snapped to an eye (shown uv, r over the long side; r 0 none) and a fix
+  // just made (its pulse). The eyes the AI pack found on `eyes_item`.
+  mv::shell::tool_state tool;
+  bool tool_band = false;
+  int tool_hover_plus1 = 0;
+  float tool_snap[3] = {0.0f, 0.0f, 0.0f};
+  float tool_pulse[3] = {-1.0f, -1.0f, 0.0f};
+  std::uint64_t tool_pulse_until = 0;
+  std::vector<mv::shell::eye_point> eyes;
+  std::uint64_t eyes_item = 0;
+  bool eyes_fetching = false;
+  // docs/plans/edit-refresh.md S8: the Faces tool's faces of the photo on
+  // screen (shell/faces_tool.h), and what the Faces panel was last sent.
+  mv::shell::faces_tool faces;
+  std::uint32_t faces_pushed_rev = ~0u;
+  bool faces_pushed_armed = false;
+  bool find_eyes_busy = false;
+  std::uint32_t brush_rev = 0;
+  bool brush_stroke = false;
+  // docs/plans/edit-refresh.md S6: Extend's frame (shell/edit_workspace.h), the
+  // edges a press holds with the draft and point it started from, and the
+  // edges under the pointer.
+  mv::shell::extend_draft extend;
+  mv::shell::extend_draft extend_start;
+  float extend_press[2] = {0.0f, 0.0f};
+  std::uint8_t extend_grab = 0;
+  std::uint8_t extend_hover = 0;
+  // Extend's ratio (2026-11-05): the one the bar's Ratio menu or a ratio chip
+  // holds, and what the last choice grew (shell/edit_workspace.h extend_lock).
+  mv::shell::extend_lock extend_lock;
+  // docs/design/20 Behaviour 4: crop mode's handles (shell/crop_drag.h): the
+  // edges a press holds with the draft and point it started from, and the
+  // edges under the pointer (WM_SETCURSOR picks their cursor).
+  mv::edit::rect crop_start{};
+  float crop_press[2] = {0.0f, 0.0f};
+  std::uint8_t crop_grab = 0;
+  std::uint8_t crop_hover = 0;
+  // docs/plans/edit-refresh.md §2.4: the right column's edge. Its preferred
+  // width is settings.right_pane_dip (0 = 360); while it is dragged that holds
+  // the live width and is saved on release. The grab offset keeps the edge
+  // under the pointer; a move inside one refresh interval waits (pane_pending_x).
+  bool pane_edge_drag = false;
+  int pane_grab_dx = 0;
+  std::chrono::steady_clock::time_point pane_last_layout{};
+  bool pane_move_pending = false;
+  int pane_pending_x = 0;
+  DWORD pane_click_time = 0;  // the last press on the edge, for a double-click
+  int pane_click_x = 0;
+  double pane_refresh_s = 1.0 / 60.0;  // the display's refresh, read once per press
+  // docs/plans/edit-refresh.md S2: the Edit header's height as the island
+  // measured it (chrome_cmd_edit_strip_height, DIP, [72, 220]); the theme's
+  // narrowest inspector (chrome_cmd_inspector_min, DIP); the edge's feedback
+  // as last sent (chrome_cmd_pane_edge_state: 0 idle, 1 hot, 2 drag).
+  int edit_strip_dip = 140;
+  float inspector_min_dip = 300.0f;
+  int pane_edge_state = 0;
+  bool folded_sent = false;  // the rail last heard the inspector was folded
+  // ✦ Auto (auto_enhance): its job's token, and a press waiting for the
+  // working image.
+  std::uint64_t auto_enhance_token = 0;
+  bool auto_enhance_pending = false;
+  std::uint64_t auto_enhance_item = 0;  // the adjust item the waiting press was for
+  // Slice 4: the working image as built, before the detail pass; the pass on
+  // the canvas (`working` is its result), and the one in flight.
+  std::shared_ptr<const mv::image::linear_image> working_base;
+  mv::edit::detail_params detail_shown;
+  std::uint64_t detail_token = 0;
+  std::vector<mv::edit::adjust_section> pending_autos;  // slice 5b: a typed request's Autos still to run
+  bool eyes_running = false;  // slice 6: Open closed eyes is on the pool
   std::atomic<mv::generation> adjust_generation{1};
   // PR 13 / 14 (docs/design/08): trim mode on the current clip, the keyframe-index
   // request in flight for it, and the Jobs pane's wish. The jobs themselves
@@ -306,8 +451,30 @@ struct app_state {
   // the Mac host) and Show original. `ws_shown` is what the panes were last
   // synced to, so closing the workspace closes only the panes it opened.
   mv::shell::edit_workspace ws;
+  // docs/plans/edit-refresh.md S5: the photo Enhance's docked panel (place
+  // "edit") was opened on; "" while it is closed.
+  std::string enhance_dock_path;
+  // One-click Enhance (docs/design/29 "One click"): the run the cards' "run"
+  // node describes (the glow, the tool bar's band, the result opened once),
+  // and the photo it works on.
+  mv::shell::enhance_run_follow enhance_run;
+  std::string enhance_run_path;
   bool ws_shown = false;
-  bool show_original = false;
+  bool show_original = false;  // Y held: the before alone (docs/design/20 "Compare")
+  // docs/design/20 "Compare" (shell/compare_source.h), the Mac's _compare*: the
+  // split is up (the header's or the rail's Compare); for an Enhance result,
+  // what its source is (source, missing, looking; none for any other photo),
+  // its path and place in the result, the side still's token (0 not asked),
+  // and the lookup's seq. The divider is held, or under the pointer.
+  bool compare_on = false;
+  bool compare_dragging = false;
+  bool compare_cursor = false;
+  mv::shell::compare_kind compare_result = mv::shell::compare_kind::none;
+  std::string compare_source;
+  mv::shell::compare_rect compare_rect;
+  std::uint64_t compare_token = 0;
+  std::uint64_t compare_tokens = 0;
+  std::uint64_t compare_seq = 0;
   // PR 30 (docs/design/21): the Video Editor window. While it is open it owns the
   // canvas (input.canvas_window) and the keys aimed at it. `token` bumps on
   // open and close, so a strip job that lands for an older clip is dropped;
@@ -342,6 +509,9 @@ struct app_state {
   bool main_active = true;  // the viewer's own WM_ACTIVATE (input.window_active also counts the editor)
   mv::shell::meta_store meta;
   std::shared_ptr<const mv::meta::metadata> meta_record;
+  // The item meta_record (and a read on its way) is for: a listing that lands
+  // on another file drops it (metadata_follow_selection).
+  std::string meta_path;
   // #345: the canvas's AI badge (shell/ai_badge.h) and the item it is for (its
   // path; a relist of the same file keeps it). Answered by meta.provenance.
   mv::shell::ai_badge ai_badge;
@@ -361,6 +531,7 @@ struct app_state {
   bool focus_comment_next = false;  // Ctrl+I: the next pane push focuses the comment
   std::wstring notice;
   ULONGLONG notice_until = 0;
+  int cloud_fetches = 0;  // S0: placeholder reads in flight (kMsgCloudFetch)
   // Pages of the selected stop (docs/plans/audio-and-documents.md §2.3): the page
   // on screen, the folder index it belongs to (another stop starts at page 0)
   // and the last page count the core reported for it (0 unknown).
@@ -487,13 +658,32 @@ struct app_state {
   std::string gallery_range_anchor;
   // Issue #444: the latest share request; an older gather is dropped.
   std::uint64_t share_seq = 0;
+  // Issue #614: Ctrl+P. The Options page's last answer (this run only), and
+  // whether a print is still being prepared (one at a time).
+  mv::shell::print_options print_options;
+  bool print_busy = false;
   // Issue #206: View > Show. For this run only; the core filters the listing.
   mv::io::kind_filter kind_filter = mv::io::kind_filter::all;
   mv::shell::file_jobs files;
   bool rename_pending = false;  // issue #210: one F2 rename at a time
   std::vector<std::string> destinations;  // F7 / F8, most recent first
-  // PR 15: the jump list's recent folders (settings.ini [recent]), most recent first.
+  // PR 15: the folders the jump list, the welcome card and Open > Recent folders
+  // show: issue #617's pins first, then the recents (pinned_then_recent). Every
+  // row index is into this list; it is rebuilt from the two below, never edited.
   std::vector<std::string> recent_folders;
+  // settings.ini [recent]: the MRU list (f0..f9), most recent first, and the
+  // pins (pinned0..pinned4), oldest pin first (shell/os_integration.h).
+  std::vector<std::string> recent_mru;
+  std::vector<std::string> pinned_folders;
+  // docs/plans/desktop-client.md: the last pairing pinned (mv_remote_pair_state_json's
+  // seq), the last server pin opened (its folders are listed on a worker), and
+  // whether a worker has waited (once a run) for the servers to load to name a pin.
+  std::uint64_t remote_pair_seq = 0;
+  std::uint64_t remote_top_seq = 0;  // the pin opened last; an older listing is dropped
+  bool remote_names_waited = false;
+  // Issue #617: a jump-list task this start was asked for (--task), run once the
+  // window is up ("open-folder") or once Import has loaded ("import").
+  std::wstring pending_task;
   // The OneDrive folder this user has set up (the OneDrive client's %OneDrive%),
   // "" for none: the welcome card's cloud row above the recent folders, as the
   // Mac's iCloud Photos (2026-10-07). Read once from the environment, no I/O.
@@ -524,7 +714,12 @@ struct app_state {
   // the notification-area icon shows while the add-on asks for it.
   bool in_background = false;
   bool quit_for_real = false;  // the icon's Quit, an update's restart
-  bool tray_shown = false;
+  bool harness_run = false;    // a soak, self-test or --boot-report: its own close always quits
+  // One icon per kept entry (docs/plans/self-hosted.md "Tray": the host's
+  // server menu is its own, as Driftwire's is): the entry's id -> the icon's uID.
+  std::map<std::string, UINT> tray_icons;
+  UINT next_tray_id = 1;
+  bool keep_was_shell_only = false;  // the last non-empty keep list held the app's own entry alone
   // Started hidden at sign-in (--background) and not yet kept by an add-on:
   // an empty keep list then means "not loaded yet", not "show the window".
   bool background_start = false;
@@ -571,6 +766,9 @@ struct pending_restore {
 // PR 15: `--new-instance` runs a second, independent window (docs/design/09
 // "overridable"); without it a second start hands its paths to the first.
 bool g_new_instance = false;
+// Issue #617: `--task open-folder|import`, a jump-list task. Forwarded to the
+// running viewer with the paths; a first start runs it once its window is up.
+std::wstring g_start_task;
 // Issue #486: `--boot-report <path>` writes the boot timeline (core/boot_timeline.h)
 // as JSON once the launch is ready, then closes the window: a measuring run,
 // repeated by tools/perf/boot.ps1. It implies --new-instance and keeps
@@ -655,6 +853,25 @@ struct browse_run {
   int nrows = 0;
 } g_browse;
 
+// --pane-drag-soak (pane_drag_tick).
+enum class pane_drag_phase { wait_media, dwell, drag, settle, measure, finish };
+struct pane_drag_run {
+  bool enabled = false;
+  std::wstring json_path;
+  pane_drag_phase step = pane_drag_phase::wait_media;
+  bool started = false;
+  std::chrono::steady_clock::time_point t0{};
+  std::chrono::steady_clock::time_point phase_t{};
+  std::vector<float> layout_ms;
+  std::uint64_t presents_before = 0;
+  std::uint64_t presents_after_settle = 0;
+} g_pane_drag;
+constexpr double kPaneDragSweepSeconds = 20.0;
+constexpr double kPaneDragLegSeconds = 2.0;
+constexpr double kPaneDragDwellSeconds = 2.0;
+constexpr double kPaneDragSettleSeconds = 1.5;
+constexpr double kPaneDragMeasureSeconds = 2.0;
+
 void confirm_update_start_async() noexcept {
   if (g_start_confirmed || !g_install.installed()) return;
   g_start_confirmed = true;
@@ -714,12 +931,64 @@ std::string onedrive_where(const app_state* app) noexcept {
   }
 }
 
+// docs/plans/desktop-client.md: the paired servers as (key, name), from the
+// core's list (never blocks: an empty list until they have loaded). `loaded`:
+// they have (mv_remote_generation moved), so a pin missing here is a server gone.
+std::vector<std::pair<std::string, std::string>> remote_servers(bool* loaded = nullptr) {
+  std::vector<std::pair<std::string, std::string>> out;
+  std::uint64_t gen = 0;
+  if (loaded) *loaded = mv_remote_generation(&gen) == MV_OK && gen > 0;
+  std::uint32_t need = 0;
+  (void)mv_remote_servers_json(nullptr, 0, &need);
+  if (need == 0) return out;
+  std::string text(need, '\0');
+  if (mv_remote_servers_json(text.data(), need, &need) != MV_OK) return out;
+  text.resize(std::strlen(text.c_str()));
+  if (const auto doc = mv::json::parse(text); doc && doc->k == mv::json::kind::array) {
+    for (const auto& e : doc->a) {
+      const std::string* key = e.str("key");
+      const std::string* name = e.str("name");
+      if (key && !key->empty()) out.emplace_back(*key, name ? *name : std::string());
+    }
+  }
+  return out;
+}
+
+// What a server's pin is called: its name, or "Paired server" until the
+// servers have loaded. "" for a folder.
+std::string remote_pin_name(const std::vector<std::pair<std::string, std::string>>& servers,
+                            const std::string& dir) {
+  const std::string key = mv::remote::server_key_of_pin(dir);
+  if (key.empty()) return {};
+  for (const auto& [k, name] : servers) {
+    if (k == key && !name.empty()) return name;
+  }
+  return "Paired server";
+}
+
 // The card's rows: OneDrive first when it is set up, then the recent folders.
+// The pins lead app->recent_folders (issue #617), so their rows are the first.
+// A paired server's pin is named by the server, "Paired server" its place.
 void fill_welcome_card(const app_state* app, mv::shell::welcome_recents& out) noexcept {
+  const std::size_t pinned = app->pinned_folders.size();
   if (app->onedrive_utf8.empty()) {
-    mv::shell::fill_welcome_recents(app->recent_folders, app->home_utf8, out);
+    mv::shell::fill_welcome_recents(app->recent_folders, app->home_utf8, out, false, pinned);
   } else {
-    mv::shell::fill_welcome_recents(app->recent_folders, app->home_utf8, out, "OneDrive", onedrive_where(app));
+    mv::shell::fill_welcome_recents(app->recent_folders, app->home_utf8, out, "OneDrive", onedrive_where(app),
+                                    pinned);
+  }
+  try {
+    if (std::none_of(app->recent_folders.begin(), app->recent_folders.end(),
+                     [](const std::string& d) { return mv::remote::is_key(d); })) {
+      return;
+    }
+    const auto servers = remote_servers();
+    const int first = out.icloud ? 1 : 0;
+    for (std::size_t k = 0; k < app->recent_folders.size() && first + static_cast<int>(k) < out.count; ++k) {
+      const std::string name = remote_pin_name(servers, app->recent_folders[k]);
+      if (!name.empty()) mv::shell::set_welcome_row(out, first + static_cast<int>(k), name, "Paired server");
+    }
+  } catch (...) {
   }
 }
 
@@ -727,6 +996,29 @@ void fill_welcome_card(const app_state* app, mv::shell::welcome_recents& out) no
 void refresh_welcome_recents(app_state* app) noexcept {
   mv::shell::welcome_recents next;
   if (welcome_lists_recents(app)) fill_welcome_card(app, next);
+  // A server's pin drawn before the servers loaded (abi.cpp starts that with the
+  // session): one worker waits for them, a few seconds at most, then the card
+  // again. Once a run: with no servers.json the generation never moves.
+  std::uint64_t gen = 0;
+  if (!app->remote_names_waited && app->window &&
+      std::any_of(app->recent_folders.begin(), app->recent_folders.end(),
+                  [](const std::string& d) { return mv::remote::is_key(d); }) &&
+      mv_remote_generation(&gen) == MV_OK && gen == 0) {
+    app->remote_names_waited = true;
+    const HWND hwnd = app->window;
+    try {
+      app->jobs.submit_at(mv::background_generation, [hwnd](const mv::job_context&) -> mv::status {
+        for (int i = 0; i < 50; ++i) {
+          std::uint64_t g = 0;
+          if (mv_remote_generation(&g) == MV_OK && g > 0) break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        ::PostMessageW(hwnd, kMsgRemoteNames, 0, 0);
+        return mv::status::ok;
+      });
+    } catch (...) {
+    }
+  }
   if (std::memcmp(&next, &app->input.recents, sizeof(next)) == 0) return;
   app->input.recents = next;
   ++app->input.activity_seq;
@@ -746,7 +1038,7 @@ int welcome_row_at_pointer(const app_state* app, bool* on_remove = nullptr) noex
   const mv::shell::welcome_geometry g =
       mv::shell::layout_welcome(static_cast<float>(in.width), static_cast<float>(in.height),
                                 static_cast<float>(in.chrome_height_px), scale, in.recents.count, 0.0f,
-                                in.recents.icloud);
+                                mv::shell::welcome_lead_rows(in.recents));
   const int row = mv::shell::welcome_row_at(g, in.mouse_x, in.mouse_y);
   // OneDrive's row has no remove button: it leaves when OneDrive does.
   if (row >= 0 && on_remove && !(in.recents.icloud && row == 0)) *on_remove = mv::shell::welcome_on_remove(g, in.mouse_x);
@@ -813,7 +1105,12 @@ void note_recent_folder(app_state* app, const std::string& utf8_dir);
 void open_welcome_row(app_state* app, int row);
 void open_recent_folder(app_state* app, int index);
 void remove_welcome_row(app_state* app, int row);
+void show_welcome_row_menu(app_state* app, int card_row, POINT at);  // issue #617
+void run_pending_task(app_state* app);                                // issue #617
+void sync_jump_list_tasks(app_state* app);                            // issue #617
+bool run_session_command(app_state* app, mv::shell::command_id command) noexcept;
 void push_recent_folders(app_state* app);
+void remote_pins_changed(app_state* app);
 void trim_item_opened(app_state* app) noexcept;
 void set_jobs_pane(app_state* app, bool on, bool focus = true) noexcept;
 void focus_canvas(app_state* app) noexcept;
@@ -824,11 +1121,24 @@ void open_dropped_wide_list(app_state* app, std::wstring_view blob) noexcept;
 void persist_live_keys() noexcept;
 void publish_command_table(app_state* app) noexcept;
 void set_settings_open(app_state* app, bool on) noexcept;
+void editor_request_close(app_state* app);
+void stop_slideshow(app_state* app) noexcept;
+void close_workspace(app_state* app);
 void refresh_contributed_commands(app_state* app) noexcept;
 void stop_motion(app_state* app) noexcept;
 // PR 29 (docs/design/20): the Edit workspace.
 void push_edit_view(app_state* app) noexcept;
 void workspace_item_changed(app_state* app) noexcept;
+void enhance_dock_close(app_state* app) noexcept;
+void enhance_tool(app_state* app, std::string_view photo, bool run, const std::vector<float>& faces = {});
+// One-click Enhance: the Enhance tab's cards on the photo on screen, and
+// Enhance's palette rows / strip entry on a photo landing on that tab.
+void enhance_cards_sync(app_state* app) noexcept;
+void enhance_cards_follow(app_state* app, const std::string& path) noexcept;
+bool enhance_open_tab_for(app_state* app, const std::vector<std::string>& paths);
+void enhance_open_result(app_state* app, const std::string& path, bool keep = true);
+void faces_result_open(app_state* app, const std::string& written, const std::string& source,
+                       std::vector<float> boxes);
 void set_editor_open(app_state* app, bool open);  // PR 30
 
 std::string subfolder_path_at(app_state* app, std::uint32_t index);
@@ -838,12 +1148,61 @@ void refresh_siblings(app_state* app);
 bool navigate_sibling(app_state* app, int delta);
 int chrome_bar_px(app_state* app, std::uint32_t dpi) noexcept;
 
+std::string current_item_path(app_state* app);
+
+// The folder on screen and what is selected in it, for Back / Forward. A
+// result list is no place (its items live in other folders).
+mv::shell::browse_place here_place(app_state* app) {
+  mv::shell::browse_place p;
+  if (!app->list_title.empty()) return p;
+  p.dir = app->current_dir;
+  p.item = current_item_path(app);
+  if (app->gallery_visible && app->folder_cursor >= 0) {
+    p.folder = subfolder_path_at(app, static_cast<std::uint32_t>(app->folder_cursor));
+  }
+  return p;
+}
+
 void open_folder(app_state* app, std::wstring_view wide_dir, std::wstring_view wide_select,
                  bool navigation = false) {
   if (!app || !app->session || wide_dir.empty()) return;
   const std::string dir = utf8_from_wide(wide_dir);
   if (dir.empty()) return;
+  // Back / Forward (browse_history.h): every way to another folder lands here.
+  if (!app->history_move && app->list_title.empty() && !app->current_dir.empty() && dir != app->current_dir) {
+    app->history.visit(here_place(app), dir);
+  }
   const std::string select = utf8_from_wide(wide_select);
+  if (mv::remote::is_key(dir)) {
+    // 0.44 (docs/plans/desktop-client.md): another computer's folder is a list
+    // from its server. No siblings or trail (nothing on this disk to walk);
+    // the folder tree keeps its pinned row lit. Back / Forward land on the
+    // folder tile they left.
+    app->reveal_child = app->history_move ? app->history_reveal : std::string();
+    app->folder_find = false;
+    app->folder_query.clear();
+    app->list_title.clear();
+    app->list_return_select.clear();
+    app->early_open_dir.clear();
+    app->early_open_select.clear();
+    // Up and the sibling keys must not walk the local folder left behind.
+    app->siblings.clear();
+    app->sibling_index = -1;
+    app->trail.reset(dir);
+    uint64_t job_id = 0;
+    (void)mv_folder_open(app->session, dir.c_str(), nullptr, &job_id);
+    ++app->folder_token;
+    app->current_dir = dir;
+    app->folder_cursor = -1;
+    app->gallery_if_empty_dir = dir;
+    push_tree_root(app);
+    push_browse_state(app);
+    ++app->input.activity_seq;
+    publish(app);
+    apply_view_state(app);
+    layout_chrome(app);
+    return;
+  }
   // Moving up into a folder that contains the one we are leaving: remember
   // that child so its tile is selected when the parent listing arrives.
   if (navigation && !app->current_dir.empty() && dir != app->current_dir &&
@@ -852,6 +1211,8 @@ void open_folder(app_state* app, std::wstring_view wide_dir, std::wstring_view w
   } else {
     app->reveal_child.clear();
   }
+  // Back / Forward land on the tile the keyboard was on when it was left.
+  if (app->history_move) app->reveal_child = app->history_reveal;
   seed_siblings_for(app, dir);
   app->folder_find = false;
   app->folder_query.clear();
@@ -1029,7 +1390,7 @@ void open_file_dialog(app_state* app, HWND hwnd) {
   ofn.hwndOwner = hwnd;
   ofn.lpstrFile = file;
   ofn.nMaxFile = MAX_PATH;
-  ofn.lpstrFilter = L"Photos and video\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.mp4;*.mov;*.mkv;*.webm;*.avi;*.ts\0All files\0*.*\0";
+  ofn.lpstrFilter = L"Photos and video\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.mp4;*.mov;*.mkv;*.webm;*.avi;*.ts;*.mts;*.m2ts;*.mpg;*.mpeg\0All files\0*.*\0";
   ofn.nFilterIndex = 1;
   ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
   if (::GetOpenFileNameW(&ofn)) open_path(app, file);
@@ -1311,7 +1672,13 @@ void refresh_item_info(app_state* app) noexcept {
 
 void ai_badge_refresh(app_state* app);
 void layout_ai_badge(app_state* app) noexcept;
-int right_pane_px(int client_width, std::uint32_t dpi) noexcept;
+int right_pane_px(const app_state& app, int client_width, std::uint32_t dpi) noexcept;
+// docs/plans/edit-refresh.md S2: the rail and the folded inspector (defined with
+// the right column, below).
+bool inspector_folded(const app_state& app, int client_width, std::uint32_t dpi) noexcept;
+int filmstrip_width_px(const app_state& app, int client_width, std::uint32_t dpi) noexcept;
+void layout_panels(app_state* app) noexcept;
+void pane_relayout(app_state* app) noexcept;
 
 // ---- PR 9: metadata for the overlays ---------------------------------------
 
@@ -1415,6 +1782,7 @@ void metadata_selection_changed(app_state* app) {
   if (!app->window) return;
   ::KillTimer(app->window, kMetaTimerId);
   app->af_focus_pending = false;  // Shift+Z was for the item just left
+  app->meta_path = current_item_path(app);
   if (app->meta_record) {
     app->meta_record.reset();
     app->input.meta = mv::shell::meta_overlay{};
@@ -1488,10 +1856,11 @@ void layout_ai_badge(app_state* app) noexcept {
   const bool chrome_hidden = app->fullscreen && !app->fullscreen_reveal;
   const bool covered = app->gallery_visible || app->settings_open || app->editor.open || chrome_hidden;
   const bool right_pane = app->chrome.meta_pane_visible() || app->chrome.adjust_pane_visible() ||
-                          app->chrome.jobs_pane_visible() || app->chrome.edit_pane_visible();
+                          app->chrome.jobs_pane_visible() || app->chrome.edit_pane_visible() ||
+                          app->chrome.edit_rail_visible();  // S2: the rail alone when folded
   const int strip = app->chrome.filmstrip_visible() ? mv::shell::chrome_filmstrip_height_px(dpi) : 0;
   const mv::shell::chrome_rect at = mv::shell::ai_badge_rect(
-      width, height, strip, right_pane ? right_pane_px(width, dpi) : 0, app->chrome.transport_visible(), dpi);
+      width, height, strip, right_pane ? right_pane_px(*app, width, dpi) : 0, app->chrome.transport_visible(), dpi);
   const bool want = app->ai_badge.shown && !covered;
   // Hidden: parked below the client area, so it never takes the canvas's clicks.
   const mv::shell::chrome_rect parked{at.x, height + 1, at.width, at.height};
@@ -2121,17 +2490,51 @@ struct sibling_job_result {
   int index = -1;
 };
 
+// docs/plans/edit-refresh.md S3 (the canvas tools, below).
+bool brush_active(app_state* app) noexcept;
+void sync_brush_mask(app_state* app);
+void tool_apply_view(app_state* app) noexcept;
+void push_tool_bar(app_state* app) noexcept;
+// docs/design/20 "Compare" (below set_show_original).
+void compare_publish(app_state* app) noexcept;
+mv::shell::compare_kind compare_kind_of(app_state* app) noexcept;
+void compare_item_changed(app_state* app, const std::string& path) noexcept;
+
 void publish_edit(app_state* app) noexcept {
-  if (app->show_original && app->edits.has_item() && app->edit_key != 0) {
-    // PR 29 Show original (Y held, the strip's toggle): the item with no
-    // geometry and no colour, on the same blit. The stack is untouched.
-    mv::shell::edit_view v;
-    v.item = app->edit_key;
-    v.generation = app->edit_generation;
-    app->input.edit[0] = v;
-  } else {
+  // docs/design/20 "Compare": the before (Y held, or the split) is the lab's
+  // second draw (input_snapshot::before_after); the edit view stays the edit.
+  {
+    const mv::shell::edit_view before = app->input.edit[0];
     app->input.edit[0] = mv::shell::view_of(app->edits, app->edit_key, app->edit_generation);
+    // Slice 7: strokes lie over what was brushed only while the item and its
+    // geometry stay; otherwise they go (and Enhance's copy of them).
+    if (!app->brush.pristine() &&
+        (before.item != app->edit_key || !mv::shell::same_geometry(before, app->input.edit[0]) ||
+         app->edits.crop_active())) {
+      app->brush.reset();       // S4a: forgotten with its history, not an undoable Clear
+      app->brush_mask.reset();  // whatever the lab holds or builds is stale
+      (void)mv_edit_still_mask(nullptr, nullptr, 0);
+    }
+    sync_brush_mask(app);
+    mv::shell::apply_brush(app->input.edit[0], app->brush, app->brush_mask, brush_active(app), ++app->brush_rev,
+                           app->brush_cursor);
+    tool_apply_view(app);  // S3: the tool's ring and red-eye fixes survive the new view
+    push_tool_bar(app);    // the bar's "2 fixed" follows any undo, from any control
   }
+  // Slice 5: Enhance's copy of the photo being edited carries its edit. The
+  // add-on media layer is in mediaviewer_core.dll: through its C entry, the
+  // edit as this build lays it out.
+  if (app->edits.has_item() && !app->edit_path.empty() &&
+      !(app->edits.export_geometry().identity() && app->edits.colour().identity())) {
+    struct {
+      mv::edit::geometry g;
+      mv::edit::colour c;
+    } blob{app->edits.export_geometry(), app->edits.colour()};
+    (void)mv_edit_still_set(app->edit_path.c_str(), &blob, static_cast<std::uint32_t>(sizeof blob));
+  } else {
+    (void)mv_edit_still_set(nullptr, nullptr, 0);
+  }
+  compare_publish(app);
   push_edit_view(app);  // the strip's edit count, the Crop pane's draft
 }
 
@@ -2141,6 +2544,9 @@ void schedule_rotation_write(app_state* app) noexcept {
 
 void adjust_item_changed(app_state* app);
 void adjust_colour_changed(app_state* app);
+void schedule_detail(app_state* app) noexcept;
+void adjust_build_if(app_state* app, std::optional<std::uint64_t> token);
+void set_adjust_from_pane(app_state* app, mv::edit::adjust_param p, float value);
 void strip_hint_show(app_state* app);
 bool sync_page_stop(app_state* app, bool opened);
 void page_sidebar_changed(app_state* app);
@@ -2155,9 +2561,11 @@ void edit_item_opened(app_state* app) {
     if (app->edits.has_item()) {
       app->edits.clear_item();
       app->input.edit[1] = app->input.edit[0];
+      enhance_dock_close(app);
       app->edit_path.clear();
       app->edit_key = 0;
       app->show_original = false;
+      compare_item_changed(app, std::string());
       publish_edit(app);
       adjust_item_changed(app);
       workspace_item_changed(app);
@@ -2172,6 +2580,9 @@ void edit_item_opened(app_state* app) {
   }
   app->input.edit[1] = app->input.edit[0];
   app->edit_path = entry.path_utf8;
+  // One-click: the Enhance tab's cards follow the photo (a run on the last
+  // one stops, as leaving it always did).
+  enhance_cards_follow(app, entry.path_utf8);
   app->edit_size = entry.size;
   app->edit_mtime = entry.mtime_unix;
   app->edit_key = mv::canvas::item_key_for(entry.path_utf8.data(), entry.path_utf8.size());
@@ -2194,6 +2605,7 @@ void edit_item_opened(app_state* app) {
   }
   const bool carried_turn = app->edits.set_item(e);
   app->show_original = false;
+  compare_item_changed(app, entry.path_utf8);
   publish_edit(app);
   if (carried_turn) schedule_rotation_write(app);
   adjust_item_changed(app);
@@ -2253,15 +2665,56 @@ void start_rotation_write(app_state* app) {
                       });
 }
 
+// S0: [worker] before a read of `path`: when it is a cloud placeholder, the
+// status line says it is coming down (kMsgCloudFetch). Returns whether it
+// was, for cloud_fetch_end after the read.
+bool cloud_fetch_begin(HWND hwnd, const std::string& path) {
+  const auto st = mv::io::stat_path(path);
+  if (!st || !st->cloud_placeholder) return false;
+  return ::PostMessageW(hwnd, kMsgCloudFetch, 1, 0) != 0;
+}
+
+void cloud_fetch_end(HWND hwnd, bool began) noexcept {
+  if (began) ::PostMessageW(hwnd, kMsgCloudFetch, 0, 0);
+}
+
+// [UI] The notice stays while any such read is in flight, then goes (unless
+// another notice has replaced it meanwhile).
+void on_cloud_fetch(app_state* app, bool began) noexcept {
+  if (began) {
+    ++app->cloud_fetches;
+    notice_show(app, std::string(mv::shell::kCloudFetchNotice));
+    app->notice_until = ~0ULL;
+    update_title(app);
+    if (app->cloud_fetches == 1) push_edit_view(app);  // S2: the Edit header's cloud chip
+    return;
+  }
+  if (app->cloud_fetches > 0) --app->cloud_fetches;
+  if (app->cloud_fetches != 0) return;
+  push_edit_view(app);
+  try {
+    if (app->notice != wide_from_utf8(std::string(mv::shell::kCloudFetchNotice))) return;
+  } catch (...) {
+    return;
+  }
+  app->notice.clear();
+  app->notice_until = 0;
+  update_title(app);
+}
+
 // Ctrl+S: the stack baked into "<name>-edit.jpg" beside the original (never
 // over it). `opt` comes from the export dialog, or the defaults without chrome.
+// A cloud placeholder is hydrated by this read (the status line says so) and
+// the copy is written beside it, where the sync client uploads it.
 void start_export(app_state* app, const mv::edit::export_options& opt) {
   if (app->edit_path.empty()) return;
   const HWND hwnd = app->window;
   app->jobs.submit_at(mv::background_generation,
                       [path = app->edit_path, g = app->edits.export_geometry(), opt,
                        c = app->edits.colour(), hwnd](const mv::job_context&) -> mv::status {
+                        const bool fetching = cloud_fetch_begin(hwnd, path);
                         const mv::result<std::string> out = mv::shell::run_export(path, g, opt, c);
+                        cloud_fetch_end(hwnd, fetching);
                         auto* r = new (std::nothrow) edit_job_result{};
                         if (r) {
                           r->export_job = true;
@@ -2355,12 +2808,22 @@ bool run_edit_command(app_state* app, mv::shell::command_id command) {
 
 // What an adjust job posts back (kMsgAdjustJobDone's LPARAM, owned by the handler).
 struct adjust_job_result {
-  bool histogram = false;  // else a working-image build
+  bool histogram = false;  // else a working-image build (or an Auto, below)
+  bool auto_section = false;  // a section's Auto: `value` is its result
+  bool detail = false;        // slice 4: a detail pass; `working` is its result
+  bool eyes = false;          // slice 6: Open closed eyes finished; `note` says how
+  bool faces_run = false;     // S8: with `eyes`, the Faces tool's fix finished
+  std::string note;
+  std::string written;        // with `eyes`: the fix's new file ("" none), opened at once
+  std::string source;         // the photo it was made from
+  std::vector<float> boxes;   // the faces it ran on (the new photo chooses them again)
+  mv::edit::detail_params params;
   std::uint64_t token = 0;
   bool ok = false;
   bool from_raw = false;
   std::shared_ptr<const mv::image::linear_image> working;
   mv::edit::histogram hist;
+  mv::edit::colour value;
 };
 
 void post_adjust_result(HWND hwnd, adjust_job_result* r) noexcept {
@@ -2385,7 +2848,13 @@ std::uint64_t adjust_item_id(app_state* app) noexcept {
 
 void push_adjust_pane(app_state* app) noexcept {
   if (!app->chrome.adjust_pane_visible()) return;
-  app->chrome.set_adjust_view(app->adjust.view(app->edits.colour()));
+  mv::shell::adjust_view v = app->adjust.view(app->edits.colour());
+  // docs/plans/edit-refresh.md S3: the armed canvas tool is what a click on the
+  // photo does (the pane's Pick / Fix red eyes / Brush chips light from it).
+  v.picking = static_cast<std::int32_t>(mv::shell::pick_of_tool(app->tool.tool));
+  v.brush_strokes = static_cast<std::int32_t>(app->brush.strokes());
+  v.brush_full = app->brush.full() ? 1 : 0;
+  app->chrome.set_adjust_view(v);
 }
 
 // Read, develop (for a RAW: LibRaw's linear 16-bit develop — docs/design/07 waits for
@@ -2395,6 +2864,9 @@ void push_adjust_pane(app_state* app) noexcept {
 void start_working_build(app_state* app, std::uint64_t token) {
   if (!app->window) return;
   app->working.reset();
+  app->working_base.reset();
+  app->detail_shown = {};
+  ++app->detail_token;  // a detail pass for the item left is dropped when it lands
   app->lab.drop_working();
   const mv::generation gen = app->adjust_generation.load(std::memory_order_relaxed);
   const HWND hwnd = app->window;
@@ -2407,7 +2879,9 @@ void start_working_build(app_state* app, std::uint64_t token) {
         if (!r) return mv::status::out_of_memory;
         r->token = token;
         mv::status st = mv::status::ok;
+        const bool fetching = cloud_fetch_begin(hwnd, path);  // S0: a placeholder comes down here
         auto bytes = mv::io::read_all(path);
+        cloud_fetch_end(hwnd, fetching);
         if (!bytes) {
           st = bytes.error();
         } else if (auto full = mv::image::decode_linear(*bytes, &ctx); !full) {
@@ -2446,7 +2920,7 @@ void start_histogram(app_state* app) {
   if (!token) return;
   const HWND hwnd = app->window;
   app->jobs.submit_at(mv::background_generation,
-                      [working = app->working, u = mv::edit::uniforms_of(app->edits.colour()),
+                      [working = app->working, u = app->edits.colour(),
                        t = *token, hwnd](const mv::job_context&) -> mv::status {
                         auto* r = new (std::nothrow) adjust_job_result{};
                         if (!r) return mv::status::out_of_memory;
@@ -2460,16 +2934,1550 @@ void start_histogram(app_state* app) {
                       });
 }
 
+// A section's Auto (edit/auto_adjust.h): read on the pool from the working
+// image, landed on the UI thread as one op if nothing moved meanwhile.
+void start_adjust_auto(app_state* app, int section) {
+  if (section < 0 || section >= mv::edit::kAdjustSectionCount ||
+      !mv::edit::has_auto(static_cast<mv::edit::adjust_section>(section))) {
+    return;
+  }
+  if (!app->working || !adjust_still(app)) return;
+  const auto sec = static_cast<mv::edit::adjust_section>(section);
+  const std::optional<std::uint64_t> token = app->adjust.request_auto_tone(sec);
+  if (!token) return;
+  push_adjust_pane(app);  // the section's Auto shows it is running
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(mv::background_generation,
+                      [working = app->working, current = app->edits.colour(), sec, t = *token,
+                       hwnd](const mv::job_context& ctx) -> mv::status {
+                        auto* r = new (std::nothrow) adjust_job_result{};
+                        if (!r) return mv::status::out_of_memory;
+                        r->auto_section = true;
+                        r->token = t;
+                        auto a = mv::edit::compute_auto(*working, current, sec, &ctx);
+                        r->ok = static_cast<bool>(a);
+                        if (a) r->value = a->value;
+                        post_adjust_result(hwnd, r);
+                        return a ? mv::status::ok : a.error();
+                      });
+}
+
+// docs/plans/edit-refresh.md S2 (auto_enhance, the header's ✦ Auto): tone, then
+// white balance, read on the pool from the working image and landed as one
+// op. Right after it landed (the stack still exactly that), a press undoes it.
+// The Mac twin is -[MvLabApp autoEnhance].
+void run_auto_enhance(app_state* app) {
+  if (!adjust_still(app)) {
+    ::MessageBeep(MB_ICONWARNING);
+    return;
+  }
+  if (app->adjust.auto_enhance_on(app->edits.edit_count(), app->edits.colour())) {
+    (void)run_edit_command(app, mv::shell::command_id::undo_edit);  // one step: Auto's own
+    push_edit_view(app);
+    return;
+  }
+  if (app->adjust.auto_busy()) return;
+  if (!app->working) {
+    // The working image is not there yet (Adjust builds it): ask for it and
+    // run once it lands, on this photo only (auto_enhance_settle).
+    adjust_build_if(app, app->adjust.show(app->adjust.visible(), true));
+    if (app->adjust.readiness() != mv::shell::adjust_readiness::preparing) {
+      ::MessageBeep(MB_ICONWARNING);  // it cannot be read: nothing will land
+      return;
+    }
+    app->auto_enhance_pending = true;
+    app->auto_enhance_item = app->adjust.item();
+    notice_show(app, "Preparing the photo for Auto…");
+    push_edit_view(app);
+    return;
+  }
+  const std::optional<std::uint64_t> token = app->adjust.request_auto(mv::edit::kAutoEnhanceSections);
+  if (!token) return;
+  app->auto_enhance_token = *token;
+  push_edit_view(app);  // the header's ✦ shows it is working
+  push_adjust_pane(app);
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(mv::background_generation,
+                      [working = app->working, current = app->edits.colour(), t = *token,
+                       hwnd](const mv::job_context& ctx) -> mv::status {
+                        auto* r = new (std::nothrow) adjust_job_result{};
+                        if (!r) return mv::status::out_of_memory;
+                        r->auto_section = true;
+                        r->token = t;
+                        auto a = mv::edit::compute_auto_sections(*working, current, mv::edit::kAutoEnhanceSections,
+                                                                 &ctx);
+                        r->ok = static_cast<bool>(a);
+                        if (a) r->value = a->value;
+                        post_adjust_result(hwnd, r);
+                        return a ? mv::status::ok : a.error();
+                      });
+}
+
+// ✦ Auto waiting for the working image: it runs once the image is ready for
+// the photo it was pressed on; when the build stopped instead (another photo,
+// the pane dropped the image, it failed), the wait ends and nothing runs.
+void auto_enhance_settle(app_state* app) {
+  if (!app->auto_enhance_pending) return;
+  const bool same = app->adjust.item() == app->auto_enhance_item;
+  const mv::shell::adjust_readiness r = app->adjust.readiness();
+  if (same && r == mv::shell::adjust_readiness::preparing) return;
+  app->auto_enhance_pending = false;
+  if (same && r == mv::shell::adjust_readiness::ready && app->working) {
+    run_auto_enhance(app);
+  } else {
+    push_edit_view(app);
+  }
+}
+
+// Slice 2: a curve from the pane, parked as "channel\tx,y;x,y;...". A drag of a
+// point is one op; no push back (the pane already shows it).
+void set_curve_from_pane(app_state* app) {
+  std::string parked;
+  if (!app->chrome.take_parked_text(parked)) return;
+  if (!app->adjust.working_ready() || !adjust_still(app)) return;
+  const std::size_t tab = parked.find('\t');
+  if (tab == std::string::npos) return;
+  const int ch = std::atoi(parked.substr(0, tab).c_str());
+  if (ch < 0 || ch >= mv::edit::kCurveChannels) return;
+  mv::edit::curve k;
+  std::size_t at = tab + 1;
+  while (at < parked.size() && k.n < mv::edit::kCurvePoints) {
+    std::size_t end = parked.find(';', at);
+    if (end == std::string::npos) end = parked.size();
+    float x = 0.0f, y = 0.0f;
+    if (std::sscanf(parked.substr(at, end - at).c_str(), "%f,%f", &x, &y) == 2) {
+      k.x[k.n] = x;
+      k.y[k.n] = y;
+      ++k.n;
+    }
+    at = end + 1;
+  }
+  if (app->edits.set_curve(static_cast<mv::edit::curve_channel>(ch), k) != mv::shell::edit_effect::redraw) {
+    return;
+  }
+  publish_edit(app);
+  ++app->input.activity_seq;
+  publish(app);
+  const bool has_colour = !app->edits.colour().identity();
+  adjust_build_if(app, app->adjust.colour_changed(has_colour));
+  schedule_histogram(app);
+  schedule_detail(app);
+}
+
+// ---- docs/plans/edit-refresh.md S3: canvas tools (the twin of main_mac.mm's) -------
+//
+// shell/canvas_tool.h holds the shared maths; this is the host: what a press on
+// the photo does while a tool is armed, the ring under the pointer (the cursor
+// over the canvas), the red-eye fixes and their snap, Find eyes, the tool keys
+// and the context bar in the transport's island.
+
+static_assert(sizeof(mv::shell::chrome_tool_bar_args) == sizeof(mv::shell::tool_bar),
+              "chrome_tool_bar_args mirrors shell::tool_bar");
+static_assert(offsetof(mv::shell::chrome_tool_bar_args, size_px) == offsetof(mv::shell::tool_bar, size_px));
+static_assert(offsetof(mv::shell::chrome_tool_bar_args, eyes) == offsetof(mv::shell::tool_bar, eyes));
+static_assert(offsetof(mv::shell::chrome_tool_bar_args, can_undo) == offsetof(mv::shell::tool_bar, can_undo));  // S4a
+static_assert(offsetof(mv::shell::chrome_tool_bar_args, extend_preset) == offsetof(mv::shell::tool_bar, extend_preset));  // S6
+static_assert(offsetof(mv::shell::chrome_tool_bar_args, extend_short) == offsetof(mv::shell::tool_bar, extend_short));  // the ratio
+
+void brush_move(app_state* app, int x, int y);
+void sync_workspace(app_state* app);
+void edit_select_tab(app_state* app, int tab);
+mv::shell::edit_subject edit_subject_of(app_state* app) noexcept;
+
+// What a tool job posts back (kMsgToolJob's LPARAM, owned by the handler):
+// the eyes the AI pack found on `item`, or Find eyes' spots.
+struct tool_job_result {
+  bool found = false;  // Find eyes finished; else the eyes landed
+  // S4a: a brush tint build finished (`mask_ok`: the lab took its texture).
+  bool mask = false;
+  bool mask_ok = false;
+  mv::shell::brush_mask_tag mask_tag;
+  std::uint64_t item = 0;
+  std::vector<mv::shell::eye_point> eyes;
+  std::vector<mv::edit::red_eye_spot> spots;
+  // S8: the Faces tool's read of `item` landed.
+  bool faces = false;
+  mv::shell::faces_scan scan;
+};
+
+// The tool a press on the photo uses now: armed, on a still, not cropping.
+mv::shell::canvas_tool active_tool(app_state* app) noexcept {
+  if (app->tool.tool == mv::shell::canvas_tool::none || !adjust_still(app) || app->edits.crop_active()) {
+    return mv::shell::canvas_tool::none;
+  }
+  return app->tool.tool;
+}
+bool tool_armed(app_state* app) noexcept { return active_tool(app) != mv::shell::canvas_tool::none; }
+// Strokes not yet applied: A / D, Space and the walks are refused (owner call G).
+bool tool_pending(app_state* app) noexcept {
+  const mv::shell::canvas_tool t = active_tool(app);
+  if (t == mv::shell::canvas_tool::extend) return !mv::shell::extend_empty(app->extend);  // S6: a frame not filled
+  return t == mv::shell::canvas_tool::remove_brush && !app->brush.empty();
+}
+bool brush_active(app_state* app) noexcept { return active_tool(app) == mv::shell::canvas_tool::remove_brush; }
+
+// The ring's radius in physical pixels (half the size, at the window's scale).
+float tool_ring_px(const app_state* app) noexcept {
+  return mv::shell::ring_radius_px(mv::shell::tool_px(app->tool), app->input.dpi_scale);
+}
+
+// The pointer is over the picture's rect: not the bar, the filmstrip, the tool
+// bar's band, a docked pane or the page sidebar.
+bool pointer_over_canvas(const app_state* app) noexcept {
+  const auto& in = app->input;
+  return in.mouse_in_client && in.mouse_x >= static_cast<float>(in.chrome_left_px) &&
+         in.mouse_x < static_cast<float>(in.width) - static_cast<float>(in.chrome_right_px) &&
+         in.mouse_y >= static_cast<float>(in.chrome_height_px) &&
+         in.mouse_y < static_cast<float>(in.height) - static_cast<float>(in.chrome_bottom_px);
+}
+
+// The armed tool onto the canvas's edit view (shell/canvas_tool.h apply_tool):
+// the ring in screen pixels, the red-eye fixes, the one under the pointer, the
+// pulse and the size label's deadline.
+void tool_apply_view(app_state* app) noexcept {
+  const mv::shell::canvas_tool active = active_tool(app);
+  mv::shell::tool_view_in in;
+  in.tool = active;
+  in.erase = active == mv::shell::canvas_tool::remove_brush && mv::shell::erasing(app->tool);
+  in.dim = active != mv::shell::canvas_tool::remove_brush && !app->brush.empty();
+  if (app->brush_cursor[0] > -1.0f && mv::shell::sized(active) && !app->tool.pan_held) {
+    in.ring_px = tool_ring_px(app);
+    if (active == mv::shell::canvas_tool::red_eye && app->tool_snap[2] > 0.0f) {
+      in.ring_px = app->tool_snap[2] * app->lab.still_map().screen_long_px();
+    }
+  }
+  in.label_px = mv::shell::tool_px(app->tool);
+  in.label_until_ms = app->tool.hud_until_ms;
+  in.hover_spot = app->tool_hover_plus1 - 1;
+  in.pulse = {app->tool_pulse[0], app->tool_pulse[1], app->tool_pulse[2]};
+  in.pulse_until_ms = app->tool_pulse_until;
+  in.extend = app->extend;
+  in.extend_handle = app->extend_grab != 0 ? app->extend_grab : app->extend_hover;
+  // One-click Enhance: the working glow, on the photo the run works on only.
+  if (!app->enhance_run_path.empty() && app->edit_path == app->enhance_run_path) {
+    in.work_glow_on_ms = app->enhance_run.glow_on_ms;
+    in.work_glow_off_ms = app->enhance_run.glow_off_ms;
+  }
+  const mv::edit::placement p = app->edits.preview_placement();
+  mv::shell::apply_tool(app->input.edit[0], in, p, app->edits.colour());
+  // S8: the faces' boxes (only for the photo they were read from).
+  if (app->faces.item == app->edit_key) mv::shell::apply_faces(app->input.edit[0], app->faces, p);
+  else mv::shell::apply_faces(app->input.edit[0], mv::shell::faces_tool{}, p);
+}
+
+// The strokes, the ring, the red-eye fixes and the pulse onto the canvas's
+// edit view (a redraw, no decode).
+void brush_publish(app_state* app) noexcept {
+  if (app->input.edit[0].item != app->edit_key) return;
+  sync_brush_mask(app);
+  mv::shell::apply_brush(app->input.edit[0], app->brush, app->brush_mask, brush_active(app), ++app->brush_rev,
+                         app->brush_cursor);
+  tool_apply_view(app);
+  ++app->input.activity_seq;
+  publish(app);
+}
+
+// What the bar below the photo shows (IslandHost.ToolBar.cs).
+mv::shell::tool_bar tool_bar_of(app_state* app) noexcept {
+  mv::shell::tool_bar b;
+  const mv::shell::canvas_tool active = active_tool(app);
+  b.visible = active != mv::shell::canvas_tool::none ? 1 : 0;
+  b.tool = static_cast<std::int32_t>(active);
+  b.size_px = mv::shell::tool_px(app->tool);
+  b.erase = app->tool.erase ? 1 : 0;
+  b.strokes = static_cast<std::int32_t>(app->brush.strokes());
+  b.spots = app->edits.has_item() ? app->edits.colour().spot_count : 0;
+  b.full = app->brush.full() ? 1 : 0;
+  b.can_redo = app->brush.can_redo() ? 1 : 0;
+  b.can_undo = app->brush.can_undo() ? 1 : 0;
+  b.busy = app->find_eyes_busy ? 1 : 0;
+  b.eyes = app->eyes_item == app->edit_key ? static_cast<std::int32_t>(app->eyes.size()) : 0;
+  if (active == mv::shell::canvas_tool::remove_brush) {
+    b.can_apply = !app->brush.empty() && mv::shell::find_addon_command("enhance", "open") != mv::shell::command_id::none;
+  } else if (active == mv::shell::canvas_tool::red_eye) {
+    b.can_apply = b.eyes > 0 && !app->find_eyes_busy;
+  } else if (active == mv::shell::canvas_tool::faces) {
+    // S8: `eyes` the faces found, `spots` the chosen, `busy` a read or a fix
+    // on the pool (shell/canvas_tool.h tool_bar).
+    const bool mine = app->faces.item == app->edit_key;
+    b.eyes = mine ? app->faces.count() : 0;
+    b.spots = mine ? app->faces.chosen_count() : 0;
+    b.busy = mine && (app->faces.running_here() || app->faces.status == mv::shell::faces_status::looking) ? 1 : 0;
+    b.can_apply = mine && app->faces.status == mv::shell::faces_status::ready && b.spots > 0 &&
+                          !app->faces.running && !app->eyes_running
+                      ? 1
+                      : 0;
+  } else if (active == mv::shell::canvas_tool::extend) {
+    // S6: the readout, the chip, and Fill: any frame; past the edges only with Enhance.
+    mv::shell::apply_extend_bar(b, app->extend, app->edits.preview_placement(), app->extend_lock);
+    b.can_apply = !mv::shell::extend_empty(app->extend) &&
+                  (!mv::shell::extend_overhangs(app->extend) ||
+                   mv::shell::find_addon_command("enhance", "open") != mv::shell::command_id::none);
+  }
+  return b;
+}
+
+// S8: the Faces panel (IslandHost.Faces.cs), sent when what it shows changed:
+// the faces' revision, or the tool armed or put down.
+void sync_faces_panel(app_state* app) noexcept {
+  const bool armed = active_tool(app) == mv::shell::canvas_tool::faces;
+  const bool mine = app->faces.item == app->edit_key;
+  const std::uint32_t rev = mine ? app->faces.revision : 0u;
+  if (rev == app->faces_pushed_rev && armed == app->faces_pushed_armed) return;
+  try {
+    static const mv::shell::faces_tool none;
+    const mv::shell::faces_tool& f = mine ? app->faces : none;
+    std::vector<std::string> sources;
+    sources.reserve(f.faces.size());
+    for (const mv::shell::face_card& c : f.faces) sources.push_back(mv::shell::face_source_line(c));
+    // S10's Restore face, a row while Enhance has its "faces" command.
+    const bool restore = mv::shell::find_addon_command("enhance", "faces") != mv::shell::command_id::none;
+    std::vector<mv::shell::chrome_face_card_args> cards(f.faces.size());
+    for (std::size_t i = 0; i < f.faces.size(); ++i) {
+      const mv::shell::face_card& c = f.faces[i];
+      cards[i].rgba = c.thumb.empty() ? nullptr : c.thumb.data();
+      cards[i].name = c.name.c_str();
+      cards[i].source = sources[i].c_str();
+      cards[i].person = c.person;
+      cards[i].thumb_w = static_cast<std::int32_t>(c.thumb_w);
+      cards[i].thumb_h = static_cast<std::int32_t>(c.thumb_h);
+      cards[i].actions = static_cast<std::int32_t>(mv::shell::actions_of(c, restore));
+      cards[i].shut = c.shut ? 1 : 0;
+    }
+    mv::shell::chrome_faces_args a{};
+    a.cards = cards.empty() ? nullptr : cards.data();
+    a.count = static_cast<std::int32_t>(cards.size());
+    a.armed = armed ? 1 : 0;
+    a.status = static_cast<std::int32_t>(f.status);
+    a.chosen = static_cast<std::int32_t>(f.chosen);
+    a.running = f.running_here() ? 1 : 0;  // not a fix left running on another photo
+    a.running_face = f.running_face;
+    a.running_action = f.running_action;
+    a.revision = rev;
+    app->chrome.set_faces_panel(a);
+    app->faces_pushed_rev = rev;
+    app->faces_pushed_armed = armed;
+  } catch (...) {
+    // Out of memory: the panel keeps what it showed; the canvas still works.
+  }
+}
+
+mv::shell::chrome_tool_bar_args tool_bar_args_of(app_state* app) noexcept {
+  const mv::shell::tool_bar b = tool_bar_of(app);
+  mv::shell::chrome_tool_bar_args a{};
+  std::memcpy(&a, &b, sizeof(a));
+  // One-click Enhance: the bar also shows a run's line (the chrome draws it
+  // from the cards' run node, IslandHost.EnhanceRun.cs).
+  if (app->enhance_run.band && !app->gallery_visible && !app->settings_open && !app->editor.open) a.visible = 1;
+  return a;
+}
+
+// The bar's content changed (a stroke, a size, a fix): refreshed in place.
+void push_tool_bar(app_state* app) noexcept {
+  if (app->chrome.tool_bar_visible()) app->chrome.set_tool_bar(tool_bar_args_of(app));
+}
+
+// The bar shows and the band is reserved while a tool is armed on a still and
+// nothing covers the canvas. A change of the band refits the picture
+// (apply_view_state: refit_seq, never a swapchain resize).
+bool tool_bar_wanted(app_state* app) noexcept {
+  return (tool_armed(app) || app->enhance_run.band) && !app->gallery_visible && !app->settings_open &&
+         !app->editor.open;
+}
+void sync_tool_bar(app_state* app) noexcept {
+  if (tool_bar_wanted(app) == app->tool_band) {
+    push_tool_bar(app);
+    return;
+  }
+  apply_view_state(app);  // sets tool_band, places the bar, refits the picture
+}
+
+// layout_panels' part: the bar in the transport's island, centred on the canvas
+// between `left` and `right` (client x), 8 above the filmstrip or the bottom edge.
+void layout_tool_bar(app_state* app, int width, int height, int bottom, int left, int right, UINT dpi) noexcept {
+  const mv::shell::chrome_tool_bar_args args = tool_bar_args_of(app);
+  if (!app->tool_band || args.visible == 0) {
+    mv::shell::chrome_tool_bar_args none{};
+    app->chrome.show_tool_bar(none, 0, 0, 1, 1, height);
+    return;
+  }
+  const auto px = [dpi](int dip) { return ::MulDiv(dip, static_cast<int>(dpi), 96); };
+  const int canvas_w = std::max(right - left, 1);
+  const int w = std::max(1, std::min(px(mv::shell::kToolBarMaxWidthDip), canvas_w - 2 * px(mv::shell::kToolBarMarginDip)));
+  const int h = px(mv::shell::kToolBarDip);
+  const int x = left + (canvas_w - w) / 2;
+  const int y = std::max(0, height - bottom - px(mv::shell::kToolBarMarginDip) - h);
+  (void)width;
+  app->chrome.show_tool_bar(args, x, y, w, h, height);
+}
+
+// After any change of the armed tool: the pane's picker state, the bar, the
+// band, the overlay and the ring where the pointer already is.
+void tool_changed(app_state* app) noexcept {
+  app->brush_cursor[0] = -1.0f;
+  sync_tool_bar(app);
+  push_tool_bar(app);
+  if (tool_armed(app) && pointer_over_canvas(app)) {
+    brush_move(app, static_cast<int>(app->input.mouse_x), static_cast<int>(app->input.mouse_y));
+  } else {
+    brush_publish(app);
+  }
+  push_adjust_pane(app);
+  push_edit_view(app);  // the rail's Remove / Red-eye, the Enhance tab's card
+  sync_faces_panel(app);  // S8: the Faces panel follows the tool
+}
+
+// Esc, Done, a second click on the armed tool: the tool goes down; the
+// brush's strokes stay, dimmed, for Remove later (a walk away clears them).
+void extend_reset(app_state* app) noexcept;
+
+void tool_down(app_state* app) noexcept {
+  if (app->tool.tool == mv::shell::canvas_tool::none) return;
+  const bool extending = app->tool.tool == mv::shell::canvas_tool::extend;
+  (void)mv::shell::arm_tool(app->tool, app->ws, mv::shell::canvas_tool::none);
+  // S6: Extend's Cancel (Esc, Done): the frame goes and the camera frames the photo again.
+  if (extending) extend_reset(app);
+  app->tool_hover_plus1 = 0;
+  app->tool_snap[2] = 0.0f;
+  tool_changed(app);
+}
+
+void tool_fetch_eyes(app_state* app);
+void faces_fetch(app_state* app);
+
+// Arms `t`: the workspace opens on its home tab (Remove on Enhance, red-eye on
+// Adjust), a crop draft is applied first (a tool and crop are exclusive), the
+// context bar takes the band below the photo, and the OS cursor gives way to
+// the ring over the canvas.
+void arm_tool(app_state* app, mv::shell::canvas_tool t) {
+  if (t == mv::shell::canvas_tool::none) {
+    tool_down(app);
+    return;
+  }
+  if (!adjust_still(app)) {
+    ::MessageBeep(MB_ICONWARNING);
+    return;
+  }
+  if (app->edits.crop_active()) (void)run_edit_command(app, mv::shell::command_id::crop_commit);
+  const bool was_extend = app->tool.tool == mv::shell::canvas_tool::extend;
+  const bool changed = mv::shell::arm_tool(app->tool, app->ws, t);
+  app->tool_hover_plus1 = 0;
+  app->tool_snap[2] = 0.0f;
+  if (changed) sync_workspace(app);
+  if (t == mv::shell::canvas_tool::red_eye) tool_fetch_eyes(app);
+  if (t == mv::shell::canvas_tool::faces) faces_fetch(app);
+  // S6: a new frame, room past the edges; another tool taking over from
+  // Extend drops its frame and the room with it.
+  if (t == mv::shell::canvas_tool::extend || was_extend) extend_reset(app);
+  if (t == mv::shell::canvas_tool::extend) {
+    // Zoomed in, the room past the edges would be off screen: Fit (0) at once.
+    ++app->input.fit_seq;
+    ++app->input.activity_seq;
+    publish(app);
+  }
+  tool_changed(app);
+}
+
+// The island's adjust pick (chrome_cmd adjust_pick): mode * 1000 + (size + 100),
+// mode a shell::adjust_pick. The pick is a canvas tool now; the size travels
+// apart (the bar, `[` `]`), so it is ignored. None puts the tool down.
+void set_adjust_pick(app_state* app, float arg) {
+  const int packed = static_cast<int>(std::lround(arg));
+  const int mode = packed / 1000;
+  if (mode < 0 || mode > static_cast<int>(mv::shell::adjust_pick::remove)) return;
+  arm_tool(app, mv::shell::tool_of_pick(static_cast<mv::shell::adjust_pick>(mode)));
+}
+
+// A click on the photo with a tool that clicks: the white-balance picker (one
+// click: client pixel → the shown image's uv → the source's uv through the
+// edit's map → the working image; a 5 x 5 read of memory already decoded,
+// fine on the UI thread), or red-eye: a click on a fix takes it off, else a fix
+// lands there (at the ring, or snapped to the eye) with a short pulse. Each is
+// one undo step.
+void adjust_pick_at(app_state* app, int x, int y) {
+  float u = 0, v = 0;
+  if (!app->lab.still_map().to_uv(static_cast<float>(x), static_cast<float>(y), u, v) || u < 0 || u > 1 ||
+      v < 0 || v > 1) {
+    return;
+  }
+  const mv::edit::placement p = app->edits.preview_placement();
+  mv::shell::edit_effect e = mv::shell::edit_effect::none;
+  const mv::shell::canvas_tool tool = active_tool(app);
+  if (tool == mv::shell::canvas_tool::wb_pick) {
+    if (!app->working) {
+      notice_show(app, "Preparing the photo — click again in a moment");
+      return;
+    }
+    const float* m = p.map.m;
+    const float su = m[0] * u + m[1] * v + m[2], sv = m[3] * u + m[4] * v + m[5];
+    const auto mean = mv::edit::sample_mean(*app->working, su, sv);
+    if (!mean) return;
+    const std::array<float, 2> wb = mv::edit::neutral_balance(*mean);
+    mv::edit::colour c = app->edits.colour();
+    c.v[static_cast<std::size_t>(mv::edit::adjust_param::temperature)] = wb[0];
+    c.v[static_cast<std::size_t>(mv::edit::adjust_param::tint)] = wb[1];
+    e = app->edits.set_colour(c);
+    tool_down(app);  // one click
+  } else if (tool == mv::shell::canvas_tool::faces) {
+    // S8: a click on a box chooses that face or leaves it out.
+    if (app->faces.item != app->edit_key || app->faces.running) return;
+    if (!app->faces.toggle(mv::shell::face_at(app->faces, p, u, v))) return;
+    brush_publish(app);
+    push_tool_bar(app);  // "2 chosen"
+    sync_faces_panel(app);
+    return;
+  } else if (tool == mv::shell::canvas_tool::red_eye) {
+    const float ring = mv::shell::radius_over_long(tool_ring_px(app), app->lab.still_map());
+    const int hit = mv::shell::spot_at(p, app->edits.colour(), u, v, ring * 0.5f);
+    if (hit >= 0) {
+      e = app->edits.remove_red_eye(hit);
+      app->tool_hover_plus1 = 0;
+    } else {
+      float cu = u, cv = v, r = ring;
+      if (app->tool_snap[2] > 0.0f) {
+        cu = app->tool_snap[0];
+        cv = app->tool_snap[1];
+        r = app->tool_snap[2];
+      }
+      mv::edit::red_eye_spot spot;
+      if (!mv::shell::shown_to_spot(p, cu, cv, r, spot)) return;
+      e = app->edits.add_red_eye(spot);
+      if (e == mv::shell::edit_effect::refused) {
+        notice_show(app, "Eight fixes is the most a photo holds");
+        return;
+      }
+      app->tool_pulse[0] = cu;
+      app->tool_pulse[1] = cv;
+      app->tool_pulse[2] = r;
+      app->tool_pulse_until = mv::shell::steady_ms() + mv::shell::kToolPulseMs;
+    }
+  } else {
+    return;
+  }
+  if (e == mv::shell::edit_effect::redraw) {
+    publish_edit(app);
+    ++app->input.activity_seq;
+    publish(app);
+  }
+  adjust_colour_changed(app);
+  brush_publish(app);
+  push_tool_bar(app);
+}
+
+bool brush_press(app_state* app, int x, int y) {
+  float u = 0, v = 0;
+  if (!app->lab.still_map().to_uv(static_cast<float>(x), static_cast<float>(y), u, v) || u < 0 || u > 1 || v < 0 ||
+      v > 1) {
+    return false;
+  }
+  const mv::edit::placement p = app->edits.preview_placement();
+  app->brush.set_frame(p.cropped.w, p.cropped.h);
+  // Alt held at the press erases this stroke.
+  app->tool.erase_held = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+  // The size is in screen pixels: the dab's radius over the shown long side.
+  const float r = mv::shell::radius_over_long(tool_ring_px(app), app->lab.still_map());
+  if (app->brush.full()) {
+    notice_show(app, "Brush full: Remove, then brush more");  // says why, instead of a beep
+    return false;
+  }
+  if (!app->brush.begin(u, v, r, mv::shell::erasing(app->tool))) return false;
+  app->brush_cursor[0] = u;
+  app->brush_cursor[1] = v;
+  app->brush_cursor[2] = r;
+  brush_publish(app);
+  push_adjust_pane(app);
+  return true;
+}
+
+// A move: paints while a stroke is down, else moves the ring (it is the cursor
+// over the canvas). The red-eye ring snaps to an eye the pack found, and a fix
+// under it shows the cross a click acts on. The Windows twin of Mac
+// -brushHoverX:y: (the ring follows whatever tool is armed).
+void extend_drag_to(app_state* app, int x, int y);
+void extend_hover_at(app_state* app, int x, int y);
+
+void brush_move(app_state* app, int x, int y) {
+  // S6: Extend's frame follows a held edge; otherwise the edge under the pointer lights.
+  if (app->extend_grab != 0) {
+    extend_drag_to(app, x, y);
+    return;
+  }
+  if (active_tool(app) == mv::shell::canvas_tool::extend) {
+    extend_hover_at(app, x, y);
+    return;
+  }
+  float u = 0, v = 0;
+  const bool on = app->lab.still_map().to_uv(static_cast<float>(x), static_cast<float>(y), u, v);
+  // Alt held erases while it is down (the ring dashes).
+  app->tool.erase_held = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+  if (app->brush_stroke) {
+    if (!on) return;
+    (void)app->brush.drag(u, v);
+    app->brush_cursor[0] = u;
+    app->brush_cursor[1] = v;
+    brush_publish(app);
+    return;
+  }
+  const bool inside = on && pointer_over_canvas(app);
+  if (active_tool(app) == mv::shell::canvas_tool::faces) {
+    // S8: the box under the pointer lights up (a redraw only when it changes).
+    const int face = inside && app->faces.item == app->edit_key
+                         ? mv::shell::face_at(app->faces, app->edits.preview_placement(), u, v)
+                         : -1;
+    if (app->faces.set_hover(face)) brush_publish(app);
+    return;
+  }
+  if (!inside && app->brush_cursor[0] <= -1.0f) return;
+  app->brush_cursor[0] = inside ? u : -1.0f;
+  app->brush_cursor[1] = v;
+  if (active_tool(app) == mv::shell::canvas_tool::red_eye && inside) {
+    const mv::edit::placement p = app->edits.preview_placement();
+    const float ring = mv::shell::radius_over_long(tool_ring_px(app), app->lab.still_map());
+    app->tool_hover_plus1 = mv::shell::spot_at(p, app->edits.colour(), u, v, ring * 0.5f) + 1;
+    app->tool_snap[2] = 0.0f;
+    if (app->tool_hover_plus1 == 0 && !app->eyes.empty() && app->eyes_item == app->edit_key) {
+      std::vector<std::array<float, 3>> shown;
+      shown.reserve(app->eyes.size());
+      for (const mv::shell::eye_point& e : app->eyes) shown.push_back(mv::shell::spot_to_shown(p, {e.x, e.y, e.r}));
+      const float aspect =
+          p.cropped.h > 0 ? static_cast<float>(p.cropped.w) / static_cast<float>(p.cropped.h) : 1.0f;
+      if (auto snapped = mv::shell::snap_eye(shown, u, v, ring, aspect)) {
+        app->brush_cursor[0] = (*snapped)[0];
+        app->brush_cursor[1] = (*snapped)[1];
+        app->tool_snap[0] = (*snapped)[0];
+        app->tool_snap[1] = (*snapped)[1];
+        app->tool_snap[2] = (*snapped)[2];
+      }
+    }
+  }
+  brush_publish(app);
+}
+
+// 0 the last stroke off, 1 all of them, 2 Remove: Enhance's sheet takes it.
+void adjust_brush(app_state* app, int action) {
+  if (action == 0) {
+    (void)app->brush.undo_stroke();
+  } else if (action == 1) {
+    app->brush.clear();
+    (void)mv_edit_still_mask(nullptr, nullptr, 0);
+  } else if (action == 2) {
+    if (app->brush.empty() || app->edit_path.empty()) {
+      notice_show(app, "Brush over what to remove first");
+      return;
+    }
+    // S5: Enhance's docked panel runs it with the dabs handed over (its sheet
+    // when the Enhance installed has no docked panel).
+    enhance_tool(app, "remove", true);
+  }
+  brush_publish(app);
+  push_adjust_pane(app);
+  push_edit_view(app);  // S2: the Enhance tab's card counts strokes too
+  push_tool_bar(app);
+}
+
+// The eyes of the photo on screen, once per item, on the pool: the ring snaps
+// to them and Find eyes reads them. Nothing without the AI pack or with People
+// off (the pack says so; the ring then stays where the pointer is). The pack is
+// in mediaviewer_core.dll: through mv_eyes_json.
+void tool_fetch_eyes(app_state* app) {
+  if (app->eyes_item == app->edit_key || app->eyes_fetching || app->edit_path.empty() || !app->window) return;
+  app->eyes_fetching = true;
+  float w = 0, h = 0;
+  if (app->working) {
+    w = static_cast<float>(app->working->width);
+    h = static_cast<float>(app->working->height);
+  } else {
+    const mv::edit::placement p = app->edits.preview_placement();
+    w = static_cast<float>(p.oriented.w);
+    h = static_cast<float>(p.oriented.h);
+  }
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(mv::background_generation, [path = app->edit_path, item = app->edit_key, w, h,
+                                                  hwnd](const mv::job_context& ctx) -> mv::status {
+    auto* r = new (std::nothrow) tool_job_result{};
+    if (!r) return mv::status::out_of_memory;
+    r->item = item;
+    if (!ctx.cancelled()) {
+      std::uint32_t needed = 0;
+      std::string json(4096, '\0');
+      mv_status st = mv_eyes_json(path.c_str(), json.data(), static_cast<std::uint32_t>(json.size()), &needed);
+      if (st != MV_OK && needed > json.size()) {  // too small: `needed` says how much
+        json.assign(needed, '\0');
+        st = mv_eyes_json(path.c_str(), json.data(), static_cast<std::uint32_t>(json.size()), &needed);
+      }
+      if (st == MV_OK) {
+        json.resize(std::strlen(json.c_str()));
+        r->eyes = mv::shell::parse_eyes(json, w, h);
+      }
+    }
+    if (!::PostMessageW(hwnd, kMsgToolJob, 0, reinterpret_cast<LPARAM>(r))) delete r;
+    return mv::status::ok;
+  });
+}
+
+// docs/plans/edit-refresh.md S8: the faces of the photo on screen, once per
+// item, on the pool (the twin of Mac -facesFetch): the pack's answer through
+// mv_eyes_json (People's names and counts with it), then the still for each
+// face's thumbnail and whether its eyes look shut. Without the pack, or with
+// People off, the panel says so (and offers to turn People on).
+void faces_fetch(app_state* app) {
+  if (app->edit_path.empty() || !app->window) return;
+  // Read (or reading) already; a failure or a refusal (People off) reads again.
+  if (!app->faces.needs_read(app->edit_key)) return;
+  app->faces.looking(app->edit_key);
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(mv::background_generation, [path = app->edit_path, item = app->edit_key,
+                                                  hwnd](const mv::job_context& ctx) -> mv::status {
+    auto* r = new (std::nothrow) tool_job_result{};
+    if (!r) return mv::status::out_of_memory;
+    r->faces = true;
+    r->item = item;
+    try {
+      std::uint32_t needed = 0;
+      std::string json(16 * 1024, '\0');
+      mv_status st = mv_eyes_json(path.c_str(), json.data(), static_cast<std::uint32_t>(json.size()), &needed);
+      if (st != MV_OK && needed > json.size()) {  // too small: `needed` says how much
+        json.assign(needed, '\0');
+        st = mv_eyes_json(path.c_str(), json.data(), static_cast<std::uint32_t>(json.size()), &needed);
+      }
+      if (st == MV_OK) json.resize(std::strlen(json.c_str()));
+      std::optional<mv::image::linear_image> still;
+      if (st == MV_OK && json.find("\"lm\"") != std::string::npos && !ctx.cancelled()) {
+        if (auto bytes = mv::io::read_all(path)) {
+          if (auto img = mv::image::decode_linear(*bytes, &ctx)) still = std::move(*img);
+        }
+      }
+      r->scan = mv::shell::read_faces(static_cast<mv::status>(st), json, still ? &*still : nullptr);
+    } catch (...) {
+      r->scan = {};  // failed: the panel offers to try again
+    }
+    if (!::PostMessageW(hwnd, kMsgToolJob, 0, reinterpret_cast<LPARAM>(r))) delete r;
+    return mv::status::ok;
+  });
+}
+
+// The Faces tool's fixes and the wand's (the twin of Mac -adjustFaces: and
+// -facesRun:action:): `fix` (shell::face_action, or kFaceDoAll) on `face`, on
+// the chosen faces for -1, or on every face for `all` (the wand: Open closed
+// eyes, Improve faces). On the pool through mediaviewer_core's mv_adjust_faces:
+// the same moment's frames and the pack's donors (People), matched to the boxes
+// the canvas chose, then "<stem>-eyes.jpg" / "<stem>-faces.jpg" beside the
+// photo. The note says what happened.
+void adjust_faces(app_state* app, int face, int fix, bool all) {
+  if (app->eyes_running || app->faces.running || !adjust_still(app) || app->edit_path.empty() || !app->window) return;
+  if (fix < mv::shell::kFaceDoAll || fix >= mv::shell::kFaceActionCount) return;
+  if (fix == static_cast<int>(mv::shell::face_action::restore)) {
+    // S10's model through Enhance's docked panel (its progress and result
+    // row), on these faces only; never mv_adjust_faces. The Mac's -facesRun:.
+    if (all || app->faces.item != app->edit_key) return;
+    const std::vector<float> chosen = app->faces.run_boxes(face);
+    if (chosen.empty()) {
+      notice_show(app, "Choose a face first: click its box on the photo");
+      return;
+    }
+    enhance_tool(app, "faces", true, chosen);
+    return;
+  }
+  std::vector<float> boxes;
+  if (!all) {
+    if (app->faces.item != app->edit_key) return;
+    boxes = app->faces.run_boxes(face);
+    if (boxes.empty()) {
+      notice_show(app, "Choose a face first: click its box on the photo");
+      return;
+    }
+    app->faces.start_run(face, fix);
+    brush_publish(app);
+  }
+  app->eyes_running = true;
+  app->adjust.set_prompt_note(fix == static_cast<int>(mv::shell::face_action::open_eyes)
+                                  ? "Looking for open eyes in this person's photos…"
+                                  : "Looking through this person's photos for a better face…");
+  push_adjust_pane(app);
+  push_edit_view(app);
+  push_tool_bar(app);
+  sync_faces_panel(app);
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(mv::background_generation, [path = app->edit_path, fix, all, boxes = std::move(boxes),
+                                                  hwnd](const mv::job_context&) -> mv::status {
+    auto* r = new (std::nothrow) adjust_job_result{};
+    if (!r) return mv::status::out_of_memory;
+    r->eyes = true;
+    r->faces_run = !all;
+    try {
+      // One call: the fix runs once (a short buffer comes back "", never "call again").
+      std::uint32_t needed = 0, written_needed = 0;
+      std::string note(2048, '\0'), written(32768, '\0');
+      const float* b = all ? nullptr : boxes.data();
+      const auto count = static_cast<std::uint32_t>(all ? 0 : boxes.size() / 4);
+      const mv_status st = mv_adjust_faces_to(path.c_str(), fix, b, count, note.data(),
+                                              static_cast<std::uint32_t>(note.size()), &needed, written.data(),
+                                              static_cast<std::uint32_t>(written.size()), &written_needed);
+      if (st == MV_OK) {
+        note.resize(std::strlen(note.c_str()));
+        written.resize(std::strlen(written.c_str()));
+        if (note.empty()) note = "Faces fixed";
+      } else {
+        note = "Could not fix the faces of this photo";
+        written.clear();
+      }
+      r->note = std::move(note);
+      r->written = std::move(written);
+      r->source = path;
+      r->boxes = boxes;
+    } catch (...) {
+      r->note = "Could not fix the faces of this photo";
+    }
+    post_adjust_result(hwnd, r);
+    return mv::status::ok;
+  });
+}
+
+// The Faces panel's controls (chrome_cmd_faces, shell::pack_faces_op).
+void faces_from_island(app_state* app, float arg) {
+  const std::optional<mv::shell::faces_op_args> a = mv::shell::unpack_faces_op(static_cast<std::int32_t>(std::lround(arg)));
+  if (!a) return;
+  switch (a->op) {
+    case mv::shell::faces_op::run: adjust_faces(app, a->face, a->action, false); return;
+    case mv::shell::faces_op::toggle:
+      if (app->faces.running || !app->faces.toggle(a->face)) return;
+      break;
+    case mv::shell::faces_op::choose_all:
+      if (app->faces.running) return;
+      app->faces.choose_all();
+      break;
+    case mv::shell::faces_op::choose_none:
+      if (app->faces.running) return;
+      app->faces.choose_none();
+      break;
+    case mv::shell::faces_op::people:
+      // The island opens Local search's settings. The panel keeps saying
+      // People is off until a read says otherwise: the next arm, a walk, or
+      // Check again (retry) reads again.
+      return;
+    case mv::shell::faces_op::retry:
+      if (active_tool(app) == mv::shell::canvas_tool::faces) {
+        faces_fetch(app);
+        sync_faces_panel(app);
+      }
+      return;
+    case mv::shell::faces_op::hover:
+      // The panel's row under the pointer lights its box on the photo.
+      if (app->faces.item == app->edit_key && app->faces.set_hover(a->face)) brush_publish(app);
+      return;
+  }
+  brush_publish(app);
+  push_tool_bar(app);
+  sync_faces_panel(app);
+}
+
+// Find eyes: every detected eye red enough is fixed, as one undo step.
+void tool_find_eyes(app_state* app) {
+  if (active_tool(app) != mv::shell::canvas_tool::red_eye || app->find_eyes_busy || !app->window) return;
+  if (app->eyes_item != app->edit_key || app->eyes.empty()) {
+    notice_show(app, app->eyes_fetching ? "Looking for eyes…"
+                                        : "Find eyes needs People in Local search (Settings → Add-ons)");
+    return;
+  }
+  if (!app->working) {
+    notice_show(app, "Preparing the photo — try again in a moment");
+    return;
+  }
+  app->find_eyes_busy = true;
+  push_tool_bar(app);
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(mv::background_generation, [working = app->working, eyes = app->eyes, item = app->edit_key,
+                                                  hwnd](const mv::job_context&) -> mv::status {
+    auto* r = new (std::nothrow) tool_job_result{};
+    if (!r) return mv::status::out_of_memory;
+    r->found = true;
+    r->item = item;
+    r->spots = mv::shell::find_red_eyes(*working, eyes);
+    if (!::PostMessageW(hwnd, kMsgToolJob, 0, reinterpret_cast<LPARAM>(r))) delete r;
+    return mv::status::ok;
+  });
+}
+
+// S4a: the committed strokes onto the canvas's tint texture
+// (shell/brush_mask.h), the twin of Mac -brushMaskSync. Nothing brushed drops
+// it; otherwise the build the sync asks for starts on the pool (one at a
+// time): the worker rasterises the dabs at 1024 on the long side, the lab
+// creates one immutable texture from them, and kMsgToolJob brings the tag
+// back so the live tail shrinks to what the texture lacks.
+void sync_brush_mask(app_state* app) {
+  if (app->brush.empty()) {
+    if (app->brush_mask_held) {
+      app->brush_mask_held = false;
+      app->lab.drop_brush_mask();
+      app->brush_mask.dropped();
+    }
+    return;
+  }
+  if (!app->window) return;
+  const mv::edit::placement p = app->edits.preview_placement();
+  std::optional<mv::shell::brush_mask_tag> started;
+  try {
+    std::optional<mv::shell::brush_mask_job> job =
+        app->brush_mask.next(app->brush, app->edit_key, p.cropped.w, p.cropped.h, app->input.home.accent);
+    if (!job) return;
+    started = job->tag;
+    if (!app->brush_mask_builder) app->brush_mask_builder = std::make_shared<mv::shell::brush_mask_builder>();
+    auto shared_job = std::make_shared<const mv::shell::brush_mask_job>(std::move(*job));
+    app->brush_mask_held = true;
+    const HWND hwnd = app->window;
+    const mv::job_id id = app->jobs.submit_at(mv::background_generation, [builder = app->brush_mask_builder, shared_job,
+                                                                           hwnd, app](const mv::job_context&) -> mv::status {
+      auto* r = new (std::nothrow) tool_job_result{};
+      if (!r) return mv::status::out_of_memory;
+      r->mask = true;
+      r->mask_tag = shared_job->tag;
+      try {
+        mv::shell::brush_mask_pixels px;
+        if (builder->build(*shared_job, px)) {
+          r->mask_ok = app->lab.upload_brush_mask(px.rgba.data(), px.width, px.height, shared_job->tag.item,
+                                                  shared_job->tag.epoch);
+        }
+      } catch (...) {
+        r->mask_ok = false;
+      }
+      const bool ok = r->mask_ok;
+      if (!::PostMessageW(hwnd, kMsgToolJob, 0, reinterpret_cast<LPARAM>(r))) delete r;
+      return ok ? mv::status::ok : mv::status::internal;
+    });
+    if (id == mv::invalid_job) app->brush_mask.landed(*started, false);  // the pool is not running
+  } catch (...) {
+    // Out of memory: the dabs stay drawn live (the newest kBrushDabs).
+    if (started) app->brush_mask.landed(*started, false);
+  }
+}
+
+void on_tool_job(app_state* app, std::unique_ptr<tool_job_result> r) {
+  if (!r) return;
+  if (r->mask) {
+    app->brush_mask.landed(r->mask_tag, r->mask_ok);
+    if (r->mask_ok) app->brush_mask_held = true;  // even a stale one: the next empty sync drops it
+    brush_publish(app);  // the live tail shrinks; the next build, if one is owed, starts
+    return;
+  }
+  if (r->faces) {
+    // S8: dropped when it is another photo's (a walk while it was read).
+    if (app->faces.landed(r->item, std::move(r->scan))) {
+      brush_publish(app);
+      push_tool_bar(app);
+      sync_faces_panel(app);
+    }
+    return;
+  }
+  if (!r->found) {
+    app->eyes_fetching = false;
+    if (r->item != app->edit_key) {
+      // The photo changed while these were read (its own fetch was skipped as
+      // one was in flight): read the one on screen now.
+      if (app->tool.tool == mv::shell::canvas_tool::red_eye) tool_fetch_eyes(app);
+      return;
+    }
+    app->eyes_item = r->item;
+    app->eyes = std::move(r->eyes);
+    push_tool_bar(app);  // "2 eyes found", Find eyes enabled
+    return;
+  }
+  app->find_eyes_busy = false;
+  push_tool_bar(app);
+  if (r->item != app->edit_key) return;
+  if (r->spots.empty()) {
+    notice_show(app, "No red eyes found");
+    return;
+  }
+  const mv::edit::colour now = app->edits.colour();
+  const mv::edit::colour with = mv::shell::with_spots(now, r->spots);
+  const int added = static_cast<int>(with.spot_count) - static_cast<int>(now.spot_count);
+  if (added <= 0 || app->edits.set_colour(with) != mv::shell::edit_effect::redraw) {
+    notice_show(app, "Those eyes are already fixed");
+    return;
+  }
+  publish_edit(app);
+  ++app->input.activity_seq;
+  publish(app);
+  adjust_colour_changed(app);
+  brush_publish(app);
+  push_tool_bar(app);
+  notice_show(app, added == 1 ? std::string("Fixed 1 red eye") : "Fixed " + std::to_string(added) + " red eyes");
+}
+
+// What tool mode refused (key_router.h blocked_in_tool): say why.
+void tool_blocked(app_state* app) {
+  if (active_tool(app) == mv::shell::canvas_tool::extend && tool_pending(app)) {
+    notice_show(app, "Fill or cancel the new frame first");  // S6
+    return;
+  }
+  notice_show(app, tool_pending(app) ? "Remove or clear the strokes first" : "Put the tool down first (Esc)");
+}
+
+// ---- docs/plans/edit-refresh.md S6: Extend on the canvas --------------------------
+//
+// The twin of the Mac's -extend* methods. The frame is shell state
+// (shell/edit_workspace.h extend_draft), never an edit: past the photo's
+// edges it is new picture Enhance fills, inside them a crop. The camera frames
+// the photo and the frame with room around them (input_snapshot::fit_rect_uv,
+// refit_seq) once a drag ends, so a held edge does not run away.
+
+// The camera frames the photo and the frame (a refit, never a resize).
+void extend_refit(app_state* app) noexcept {
+  // Only while Extend is active on a still: a clip under an armed tool fits as itself.
+  std::array<float, 4> f{0.0f, 0.0f, 1.0f, 1.0f};
+  if (active_tool(app) == mv::shell::canvas_tool::extend) f = mv::shell::extend_fit(app->extend);
+  if (std::equal(f.begin(), f.end(), app->input.fit_rect_uv)) return;
+  std::copy(f.begin(), f.end(), app->input.fit_rect_uv);
+  ++app->input.refit_seq;
+  ++app->input.activity_seq;
+  publish(app);
+}
+
+// A new frame (none), nothing held, and the camera framing it.
+void extend_reset(app_state* app) noexcept {
+  app->extend = {};
+  app->extend.on = app->tool.tool == mv::shell::canvas_tool::extend;
+  app->extend_grab = 0;
+  app->extend_hover = 0;
+  app->extend_lock.aspect = mv::shell::crop_aspect::free;  // each frame starts free; the turn is kept
+  (void)mv_edit_still_extend(nullptr, nullptr);  // a frame not filled is not Enhance's
+  extend_refit(app);
+}
+
+// The grab distance in the shown picture's uv, from screen pixels.
+void extend_reach(const app_state* app, float& ru, float& rv) noexcept {
+  const auto map = app->lab.still_map();
+  const float px = mv::shell::kExtendGrabPx * (app->input.dpi_scale > 0.0f ? app->input.dpi_scale : 1.0f);
+  ru = map.zoom > 0.0f && map.width > 0.0f ? px / (map.width * map.zoom) : 0.0f;
+  rv = map.zoom > 0.0f && map.height > 0.0f ? px / (map.height * map.zoom) : 0.0f;
+}
+
+bool extend_press(app_state* app, int x, int y) {
+  float u = 0, v = 0, ru = 0, rv = 0;
+  if (!app->lab.still_map().to_uv(static_cast<float>(x), static_cast<float>(y), u, v)) return false;
+  extend_reach(app, ru, rv);
+  const std::uint8_t grab = mv::shell::extend_hit(app->extend, u, v, ru, rv);
+  if (grab == mv::shell::extend_none) return false;
+  app->extend_grab = grab;
+  app->extend_start = app->extend;
+  app->extend_press[0] = u;
+  app->extend_press[1] = v;
+  brush_publish(app);
+  return true;
+}
+
+void extend_drag_to(app_state* app, int x, int y) {
+  float u = 0, v = 0;
+  if (!app->lab.still_map().to_uv(static_cast<float>(x), static_cast<float>(y), u, v)) return;
+  // A ratio held keeps the frame at it (Free: the free drag).
+  const mv::edit::placement p = app->edits.preview_placement();
+  const mv::shell::extend_draft d = mv::shell::extend_drag_aspect(
+      app->extend_start, app->extend_grab, u - app->extend_press[0], v - app->extend_press[1], p.cropped.w,
+      p.cropped.h, mv::shell::extend_lock_ratio(app->extend_lock, p.cropped.w, p.cropped.h));
+  if (d.l == app->extend.l && d.t == app->extend.t && d.r == app->extend.r && d.b == app->extend.b) return;
+  app->extend = d;
+  app->extend.on = true;
+  brush_publish(app);
+  push_tool_bar(app);  // the readout follows the drag
+}
+
+void extend_release(app_state* app) {
+  app->extend_grab = 0;
+  extend_refit(app);
+  brush_publish(app);
+  push_tool_bar(app);
+}
+
+void extend_hover_at(app_state* app, int x, int y) {
+  float u = 0, v = 0, ru = 0, rv = 0;
+  std::uint8_t hover = 0;
+  if (app->lab.still_map().to_uv(static_cast<float>(x), static_cast<float>(y), u, v) && pointer_over_canvas(app)) {
+    extend_reach(app, ru, rv);
+    hover = mv::shell::extend_hit(app->extend, u, v, ru, rv);
+  }
+  if (hover == app->extend_hover) return;
+  app->extend_hover = hover;
+  brush_publish(app);  // the edge lights under the pointer (WM_SETCURSOR picks its cursor)
+}
+
+// ---- docs/design/20 Behaviour 4: crop mode's handles on the canvas -------------
+//
+// The twin of the Mac's -crop* methods. A press on the draft's edge or corner
+// (shell/crop_drag.h crop_hit, Extend's grab distance) resizes it, one inside
+// moves it; edit_session::drag_crop keeps a locked ratio and the straightened
+// source's covered area. Anywhere else the press is the canvas's as before.
+
+// Crop mode on a still on screen: the handles take presses.
+bool crop_handles(app_state* app) noexcept {
+  return app->edits.crop_active() && !app->show_original &&
+         edit_subject_of(app) == mv::shell::edit_subject::still;
+}
+
+std::uint8_t crop_hit_at(app_state* app, int x, int y) noexcept {
+  float u = 0, v = 0, ru = 0, rv = 0;
+  if (!crop_handles(app) || !pointer_over_canvas(app) ||
+      !app->lab.still_map().to_uv(static_cast<float>(x), static_cast<float>(y), u, v)) {
+    return mv::shell::extend_none;
+  }
+  extend_reach(app, ru, rv);
+  return mv::shell::crop_hit(app->edits.crop_overlay(), u, v, ru, rv);
+}
+
+bool crop_press(app_state* app, int x, int y) {
+  const std::uint8_t grab = crop_hit_at(app, x, y);
+  if (grab == mv::shell::extend_none) return false;
+  float u = 0, v = 0;
+  (void)app->lab.still_map().to_uv(static_cast<float>(x), static_cast<float>(y), u, v);
+  app->crop_grab = grab;
+  app->crop_hover = grab;
+  app->crop_start = app->edits.crop_overlay();
+  app->crop_press[0] = u;
+  app->crop_press[1] = v;
+  return true;
+}
+
+void crop_drag_to(app_state* app, int x, int y) {
+  float u = 0, v = 0;
+  if (app->crop_grab == 0 ||
+      !app->lab.still_map().to_uv(static_cast<float>(x), static_cast<float>(y), u, v)) {
+    return;
+  }
+  // Only the draft moves: the overlay redraws, the Crop pane's size follows.
+  if (app->edits.drag_crop(app->crop_start, app->crop_grab, u - app->crop_press[0], v - app->crop_press[1]) ==
+      mv::shell::edit_effect::redraw) {
+    publish_edit(app);
+    ++app->input.activity_seq;
+  }
+}
+
+void crop_release(app_state* app) noexcept { app->crop_grab = 0; }
+
+void crop_hover_at(app_state* app, int x, int y) noexcept { app->crop_hover = crop_hit_at(app, x, y); }
+
+// A chip on the bar: the add-on's preset as a frame (0 Original: none), and
+// the ratio it holds (Free for Original, Wider, Taller and All round).
+void extend_preset(app_state* app, int i) {
+  if (active_tool(app) != mv::shell::canvas_tool::extend) return;
+  const mv::edit::placement p = app->edits.preview_placement();
+  app->extend.on = true;
+  mv::shell::extend_choose_preset(app->extend_lock, app->extend, i, p.cropped.w, p.cropped.h);
+  app->extend_grab = 0;
+  extend_refit(app);
+  brush_publish(app);
+  push_tool_bar(app);
+}
+
+// The bar's Ratio menu (the twin of the Mac's -extendAspect:turn:): Crop's
+// ratios (Free lets drags go free), the frame grown to the one chosen; `turn`
+// is its Landscape / Portrait swap. Out of reach past the 50 % stop, the bar
+// says so (tool_bar::extend_short).
+void extend_aspect(app_state* app, int aspect, bool turn) {
+  if (active_tool(app) != mv::shell::canvas_tool::extend) return;
+  const mv::edit::placement p = app->edits.preview_placement();
+  app->extend.on = true;
+  if (turn) {
+    if (!mv::shell::extend_turn_aspect(app->extend_lock, app->extend, p.cropped.w, p.cropped.h)) return;
+  } else {
+    if (aspect < 0 || aspect >= mv::shell::kCropAspectCount) return;
+    (void)mv::shell::extend_choose_aspect(app->extend_lock, app->extend, static_cast<mv::shell::crop_aspect>(aspect),
+                                          app->extend_lock.portrait, p.cropped.w, p.cropped.h);
+  }
+  app->extend_grab = 0;
+  extend_refit(app);
+  brush_publish(app);
+  push_tool_bar(app);
+}
+
+// Fill (Enter): the part of the frame over the photo lands as an ordinary crop
+// (one undo step); the rest is margins Enhance fills from the edited picture
+// (still_extend), in its docked panel on the Enhance tab (S5), or in its sheet,
+// which opens on Extend, with an Enhance that has no panel.
+void extend_fill(app_state* app) {
+  if (active_tool(app) != mv::shell::canvas_tool::extend) return;
+  if (mv::shell::extend_empty(app->extend)) {
+    notice_show(app, "Drag the frame's edges past the photo first");
+    return;
+  }
+  const bool over = mv::shell::extend_overhangs(app->extend);
+  const mv::shell::command_id enhance = mv::shell::find_addon_command("enhance", "open");
+  if (over && enhance == mv::shell::command_id::none) {
+    notice_show(app, "Extending past the edges needs the Enhance add-on (Settings → Add-ons).");
+    return;
+  }
+  if (app->edit_path.empty()) return;
+  const std::string path = app->edit_path;
+  const mv::shell::extend_draft d = app->extend;
+  if (mv::shell::extend_crops(d)) {
+    const std::array<float, 4> c = mv::shell::extend_crop(d);
+    std::uint32_t w = 0, h = 0;
+    if (app->lab.still_size(app->edit_key, &w, &h)) app->edits.set_size(w, h);
+    // One crop op; publish_edit hands Enhance's copy the crop (mv_edit_still_set).
+    apply_edit_effect(app, app->edits.crop_inside({c[0], c[1], c[2], c[3]}));
+  }
+  tool_down(app);  // the frame goes; the camera frames the picture again
+  if (!over) return;
+  const std::array<float, 4> o = mv::shell::extend_overhang(d);
+  // The add-on media layer is in mediaviewer_core.dll: through its C entry.
+  (void)mv_edit_still_extend(path.c_str(), o.data());
+  // Enhance's docked panel under the Extend card runs it on the frame (S5's
+  // enhance/tool); an Enhance without the panel opens its sheet on Extend.
+  enhance_tool(app, "extend", true);
+}
+
+// The tool keys (docs/design/16, shell/canvas_tool.h), routed in tool mode.
+bool run_tool_command(app_state* app, mv::shell::command_id command) {
+  using enum mv::shell::command_id;
+  using mv::shell::canvas_tool;
+  switch (command) {
+    case tool_brush:
+      if (!adjust_still(app)) return false;
+      if (app->tool.tool != canvas_tool::remove_brush) arm_tool(app, canvas_tool::remove_brush);
+      return true;
+    case tool_red_eye:
+      if (!adjust_still(app)) return false;
+      if (app->tool.tool == canvas_tool::red_eye) tool_down(app);
+      else arm_tool(app, canvas_tool::red_eye);
+      return true;
+    case tool_faces:
+      // S8: Faces is a canvas tool (a box per face, the Faces panel).
+      if (!adjust_still(app)) return false;
+      if (app->tool.tool == canvas_tool::faces) tool_down(app);
+      else arm_tool(app, canvas_tool::faces);
+      return true;
+    case tool_extend:
+      // S6: Extend is a canvas tool: its frame is dragged past the photo's
+      // edges (a crop-only frame needs no add-on; Fill says when one is
+      // needed). With Enhance, its docked panel opens under the Extend card
+      // (S5): Fill runs there, on the frame. The Mac's -editTool:3.
+      if (!adjust_still(app)) return false;
+      if (app->tool.tool == canvas_tool::extend) {
+        tool_down(app);
+      } else {
+        arm_tool(app, canvas_tool::extend);
+        if (app->tool.tool == canvas_tool::extend &&
+            mv::shell::find_addon_command("enhance", "open") != mv::shell::command_id::none) {
+          enhance_tool(app, "extend", false);
+        }
+      }
+      return true;
+    default:
+      break;
+  }
+  const canvas_tool active = active_tool(app);
+  if (active == canvas_tool::none) return false;
+  switch (command) {
+    case tool_smaller:
+    case tool_bigger:
+      if (!mv::shell::sized(active)) return false;
+      (void)mv::shell::set_tool_px(app->tool,
+                                   mv::shell::step_tool_px(mv::shell::tool_px(app->tool), command == tool_bigger ? 1 : -1),
+                                   mv::shell::steady_ms());
+      brush_publish(app);
+      push_tool_bar(app);
+      return true;
+    case tool_undo:
+      if (active == canvas_tool::remove_brush) {
+        // No stroke left: Ctrl+Z is the edit's own undo again (the last Auto,
+        // a slider), so an armed brush never makes it dead.
+        if (!app->brush.undo_stroke()) return run_edit_command(app, undo_edit);
+        brush_publish(app);
+        push_adjust_pane(app);
+        push_tool_bar(app);
+        push_edit_view(app);
+        return true;
+      }
+      // A red-eye fix (or its removal) is one op on the stack.
+      return run_edit_command(app, undo_edit);
+    case tool_redo:
+      if (active != canvas_tool::remove_brush || !app->brush.redo_stroke()) return false;
+      brush_publish(app);
+      push_adjust_pane(app);
+      push_tool_bar(app);
+      push_edit_view(app);
+      return true;
+    case tool_clear:
+      if (active == canvas_tool::remove_brush) {
+        if (!app->brush.empty()) adjust_brush(app, 1);
+        return true;
+      }
+      if (active == canvas_tool::red_eye && app->edits.colour().spot_count > 0) {
+        // Every fix off, one op (r 0 clears them all).
+        if (app->edits.add_red_eye({0.0f, 0.0f, 0.0f}) == mv::shell::edit_effect::redraw) {
+          publish_edit(app);
+          ++app->input.activity_seq;
+          publish(app);
+          adjust_colour_changed(app);
+          brush_publish(app);
+          push_tool_bar(app);
+        }
+      }
+      if (active == canvas_tool::extend) extend_preset(app, 0);  // S6: back to the photo's own frame
+      return true;
+    case tool_apply:
+      if (active == canvas_tool::remove_brush) adjust_brush(app, 2);
+      else if (active == canvas_tool::extend) extend_fill(app);  // S6: Fill ↵
+      else tool_down(app);
+      return true;
+    case tool_pan:
+    case tool_pan_release:
+      app->tool.pan_held = command == tool_pan;
+      brush_publish(app);  // the ring hides while panning
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The bar's buttons and controls (chrome_cmd_canvas_tool, _tool_size_set,
+// _tool_erase_set).
+void tool_from_island(app_state* app, int command, float arg) {
+  using mv::shell::tool_bar_action;
+  using enum mv::shell::command_id;
+  if (command == mv::shell::chrome_cmd_tool_size_set) {
+    if (mv::shell::set_tool_px(app->tool, arg, mv::shell::steady_ms())) {
+      brush_publish(app);
+      push_tool_bar(app);
+    }
+    return;
+  }
+  if (command == mv::shell::chrome_cmd_tool_erase_set) {
+    app->tool.erase = arg != 0.0f;
+    brush_publish(app);
+    push_tool_bar(app);
+    return;
+  }
+  const int packed = static_cast<int>(std::lround(arg));
+  if (packed < 0 && mv::shell::extend_preset_of_action(-packed - 1) >= 0) {
+    extend_preset(app, mv::shell::extend_preset_of_action(-packed - 1));  // S6: a chip on Extend's bar
+    return;
+  }
+  if (packed < 0 && mv::shell::extend_aspect_of_action(-packed - 1) >= 0) {
+    extend_aspect(app, mv::shell::extend_aspect_of_action(-packed - 1), false);  // the Ratio menu
+    return;
+  }
+  if (packed < 0) {
+    switch (static_cast<tool_bar_action>(-packed - 1)) {
+      case tool_bar_action::done: tool_down(app); break;
+      case tool_bar_action::undo: (void)run_tool_command(app, tool_undo); break;
+      case tool_bar_action::redo: (void)run_tool_command(app, tool_redo); break;
+      case tool_bar_action::clear: (void)run_tool_command(app, tool_clear); break;
+      case tool_bar_action::apply: (void)run_tool_command(app, tool_apply); break;
+      case tool_bar_action::find_eyes: tool_find_eyes(app); break;
+      // S8: the Faces bar, on the chosen faces.
+      case tool_bar_action::faces_open_eyes:
+        adjust_faces(app, -1, static_cast<int>(mv::shell::face_action::open_eyes), false);
+        break;
+      case tool_bar_action::faces_improve:
+        adjust_faces(app, -1, static_cast<int>(mv::shell::face_action::improve), false);
+        break;
+      case tool_bar_action::faces_do_all: adjust_faces(app, -1, mv::shell::kFaceDoAll, false); break;
+      case tool_bar_action::extend_aspect_swap: extend_aspect(app, 0, true); break;
+      case tool_bar_action::extend_preset: break;  // handled above
+      case tool_bar_action::extend_aspect: break;
+    }
+    return;
+  }
+  const int t = packed / 1000;
+  if (t < 0 || t > static_cast<int>(mv::shell::canvas_tool::extend)) return;
+  const auto tool = static_cast<mv::shell::canvas_tool>(t);
+  if (tool == mv::shell::canvas_tool::none) {
+    tool_down(app);
+    return;
+  }
+  if (packed % 1000 > 0) {
+    float* px = nullptr;
+    if (tool == mv::shell::canvas_tool::remove_brush) px = &app->tool.brush_px;
+    if (tool == mv::shell::canvas_tool::red_eye) px = &app->tool.redeye_px;
+    if (px) *px = mv::shell::clamp_tool_px(static_cast<float>(packed % 1000));
+  }
+  // S8: the Faces card and the rail toggle the tool (the Mac's -editTool:).
+  if (tool == mv::shell::canvas_tool::faces && app->tool.tool == tool) {
+    tool_down(app);
+    return;
+  }
+  // S6: the Extend card toggles its frame and, armed, opens Enhance's docked
+  // panel under the card (S5): tool_extend's path.
+  if (tool == mv::shell::canvas_tool::extend) {
+    (void)run_tool_command(app, tool_extend);
+    return;
+  }
+  arm_tool(app, tool);
+}
+
+// Slice 3: a parameter from the island as parked "param\tvalue" (selective
+// colour's 24 sliders; chrome_cmd_adjust_param).
+void set_param_from_pane(app_state* app) {
+  std::string parked;
+  if (!app->chrome.take_parked_text(parked)) return;
+  const std::size_t tab = parked.find('\t');
+  if (tab == std::string::npos) return;
+  const int param = std::atoi(parked.substr(0, tab).c_str());
+  if (param < 0 || param >= mv::edit::kAdjustParamCount) return;
+  set_adjust_from_pane(app, static_cast<mv::edit::adjust_param>(param),
+                       static_cast<float>(std::atof(parked.c_str() + tab + 1)));
+}
+
+// Slice 6: Open closed eyes (the pane's and the wand's), on every face: the
+// Faces tool's path (adjust_faces) with no boxes.
+void start_open_eyes(app_state* app) {
+  adjust_faces(app, -1, static_cast<int>(mv::shell::face_action::open_eyes), true);
+}
+
+void next_pending_auto(app_state* app) {
+  if (app->pending_autos.empty() || app->adjust.auto_running()) return;
+  const mv::edit::adjust_section s = app->pending_autos.front();
+  app->pending_autos.erase(app->pending_autos.begin());
+  start_adjust_auto(app, static_cast<int>(s));
+}
+
+// Slice 5b (edit/prompt.h): a typed request, parked by the island. Its slider
+// moves land as one op; the Autos it asked for run one after another.
+// adjust_pane::prompt decides, as on the Mac: a request it cannot run now (no
+// still, the working image still building) is said in the note, never dropped
+// without a word (owner 2026-11-05).
+void run_adjust_prompt(app_state* app, const std::string& text) {
+  const std::optional<mv::edit::prompt_result> r = app->adjust.prompt(text, app->edits.colour(), adjust_still(app));
+  if (!r) {
+    push_adjust_pane(app);  // the note
+    return;
+  }
+  if (r->changed(app->edits.colour()) && app->edits.set_colour(r->value) == mv::shell::edit_effect::redraw) {
+    publish_edit(app);
+    ++app->input.activity_seq;
+    publish(app);
+  }
+  app->pending_autos.assign(r->autos.begin(), r->autos.end());
+  adjust_colour_changed(app);
+  next_pending_auto(app);
+}
+
+void prompt_from_pane(app_state* app) {
+  std::string text;
+  if (!app->chrome.take_parked_text(text)) return;
+  run_adjust_prompt(app, text);
+}
+
+// A section's Reset: its sliders back to 0, one undo step.
+void reset_adjust_section(app_state* app, int section) {
+  if (section < 0 || section >= mv::edit::kAdjustSectionCount) return;
+  if (!app->adjust.working_ready() || !adjust_still(app)) return;
+  const mv::edit::colour c = mv::edit::without_section(
+      app->edits.colour(), static_cast<mv::edit::adjust_section>(section));
+  if (app->edits.set_colour(c) != mv::shell::edit_effect::redraw) return;
+  publish_edit(app);
+  ++app->input.activity_seq;
+  publish(app);
+  adjust_colour_changed(app);
+}
+
+// Slice 4 (edit/detail.h): when the detail sliders differ from the pass on
+// the canvas, run it again on the pool once they settle, from the working
+// image as built, and upload the result as the working texture.
+void schedule_detail(app_state* app) noexcept {
+  if (!app->window || !app->working_base) return;
+  if (mv::edit::detail_of(app->edits.colour()) == app->detail_shown) return;
+  ::SetTimer(app->window, kDetailTimerId, kDetailDebounceMs, nullptr);
+}
+
+void start_detail(app_state* app) {
+  if (app->window) ::KillTimer(app->window, kDetailTimerId);
+  if (!app->working_base) return;
+  const mv::edit::detail_params d = mv::edit::detail_of(app->edits.colour());
+  if (d == app->detail_shown) return;
+  const std::uint64_t token = ++app->detail_token;
+  const mv::generation gen = app->adjust_generation.load(std::memory_order_relaxed);
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(
+      mv::background_generation,
+      [base = app->working_base, d, token, gen, hwnd, item = app->edit_key, view_gen = app->edit_generation,
+       app](const mv::job_context&) -> mv::status {
+        const mv::job_context ctx(0, gen, &app->adjust_generation, 0);
+        std::shared_ptr<const mv::image::linear_image> shown = base;
+        if (!d.identity()) {
+          auto out = mv::edit::apply_detail(*base, d, &ctx);
+          if (!out) return out.error();
+          try {
+            shown = std::make_shared<const mv::image::linear_image>(std::move(out).value());
+          } catch (...) {
+            return mv::status::out_of_memory;
+          }
+        }
+        if (ctx.cancelled()) return mv::status::cancelled;
+        auto* r = new (std::nothrow) adjust_job_result{};
+        if (!r) return mv::status::out_of_memory;
+        r->detail = true;
+        r->token = token;
+        r->params = d;
+        r->ok = app->lab.upload_working(*shown, item, view_gen);
+        r->working = std::move(shown);
+        post_adjust_result(hwnd, r);
+        return r->ok ? mv::status::ok : mv::status::internal;
+      });
+}
+
 void on_adjust_job_done(app_state* app, std::unique_ptr<adjust_job_result> r) {
   if (!r) return;
+  if (r->eyes) {
+    app->eyes_running = false;
+    app->adjust.set_prompt_note(r->note);
+    push_adjust_pane(app);
+    push_edit_view(app);  // the wand's busy chip
+    if (r->faces_run) {
+      app->faces.run_done();
+      brush_publish(app);
+      push_tool_bar(app);
+      sync_faces_panel(app);
+    }
+    notice_show(app, r->note);  // seen on any tab (the bar or the wand ran it)
+    faces_result_open(app, r->written, r->source, std::move(r->boxes));
+    return;
+  }
+  if (r->detail) {
+    if (!r->ok || r->token != app->detail_token || !app->working_base) return;
+    app->working = std::move(r->working);
+    app->detail_shown = r->params;
+    ++app->input.activity_seq;
+    publish(app);
+    schedule_histogram(app);
+    schedule_detail(app);  // a slider that moved while this ran
+    return;
+  }
+  if (r->auto_section) {
+    const bool enhance = r->token != 0 && r->token == app->auto_enhance_token;
+    if (enhance) app->auto_enhance_token = 0;
+    if (!app->adjust.auto_tone_landed(r->token)) {
+      app->pending_autos.clear();  // the colour moved meanwhile: the rest of a typed request's too
+      if (enhance) push_edit_view(app);
+      return;
+    }
+    if (r->ok && adjust_still(app) &&
+        app->edits.set_colour(r->value) == mv::shell::edit_effect::redraw) {
+      publish_edit(app);
+      ++app->input.activity_seq;
+      publish(app);
+      adjust_colour_changed(app);
+      // ✦ Auto is one undo step; a second press right after takes it back.
+      if (enhance) app->adjust.auto_enhance_landed(app->edits.edit_count(), app->edits.colour());
+    } else {
+      if (enhance && r->ok) notice_show(app, "Auto found nothing to change in this photo");
+      push_adjust_pane(app);  // the Auto stops showing; nothing changed
+    }
+    if (enhance) push_edit_view(app);
+    next_pending_auto(app);
+    return;
+  }
   if (r->histogram) {
     if (r->ok && app->adjust.histogram_landed(r->token, r->hist)) push_adjust_pane(app);
     return;
   }
   if (app->adjust.working_landed(r->token, r->ok, r->from_raw)) {
     app->working = std::move(r->working);
+    app->working_base = app->working;
+    app->detail_shown = {};
     schedule_histogram(app);
+    schedule_detail(app);
   }
+  auto_enhance_settle(app);  // ✦ Auto pressed before the photo was ready
   push_adjust_pane(app);
 }
 
@@ -2487,12 +4495,15 @@ void adjust_item_changed(app_state* app) {
     // Left the item: stop its build and release its textures.
     app->adjust_generation.fetch_add(1, std::memory_order_relaxed);
     app->working.reset();
+    app->working_base.reset();
+    ++app->detail_token;
     app->lab.drop_working();
   }
   if (token) {
     app->adjust_generation.fetch_add(1, std::memory_order_relaxed);
     start_working_build(app, *token);
   }
+  auto_enhance_settle(app);  // a ✦ Auto waiting for another photo ends
   push_adjust_pane(app);
 }
 
@@ -2500,6 +4511,7 @@ void adjust_colour_changed(app_state* app) {
   const bool has_colour = app->edits.has_item() && !app->edits.colour().identity();
   adjust_build_if(app, app->adjust.colour_changed(has_colour));
   schedule_histogram(app);
+  schedule_detail(app);
   push_adjust_pane(app);
 }
 
@@ -2524,8 +4536,11 @@ void set_adjust_pane(app_state* app, bool on) {
     // Nothing on the canvas needs the working image now; a reopen rebuilds it.
     app->adjust_generation.fetch_add(1, std::memory_order_relaxed);
     app->working.reset();
+    app->working_base.reset();
+    ++app->detail_token;
     app->lab.drop_working();
     app->adjust.working_dropped();
+    auto_enhance_settle(app);  // its build went with it
   }
   app->focus_adjust_next = on;  // docs/design/16 "Pane": opening focuses it; Esc returns to the canvas
   apply_view_state(app);
@@ -2550,6 +4565,7 @@ void set_adjust_from_pane(app_state* app, mv::edit::adjust_param p, float value)
   const bool has_colour = !app->edits.colour().identity();
   adjust_build_if(app, app->adjust.colour_changed(has_colour));
   schedule_histogram(app);
+  schedule_detail(app);
 }
 
 void reset_adjust_from_pane(app_state* app) {
@@ -3117,6 +5133,9 @@ bool submit_clip_job(app_state* app, const mv::edit::clip::request& r) noexcept 
     q.range_count = static_cast<std::uint32_t>(r.ranges.size());
     q.option = r.ranges_exact ? 2u : 1u;
   }
+  // ABI 0.36: the Video Editor's look (its pieces' export, Save frame).
+  const mv_clip_look look = mv::shell::abi_look(r.look);
+  if (!r.look.identity()) q.look = &look;
   std::uint64_t job = 0;
   if (mv_clip_submit(app->session, r.source.c_str(), &q, &job) != MV_OK) {
     ::MessageBeep(MB_ICONWARNING);
@@ -3278,8 +5297,10 @@ void run_clip_tool(app_state* app, std::int32_t packed) noexcept {
 // it (input.chrome_right_px) instead of under it. The Mac host's twin is
 // main_mac.mm "PR 29".
 
-// DIP height of the strip (title, tabs, actions) at the top of the right column.
-constexpr int kEditStripDip = 140;
+// The header's height at the top of the right column is the island's own
+// (app_state::edit_strip_dip, docs/plans/edit-refresh.md S2), within these.
+constexpr int kEditStripMinDip = 72;
+constexpr int kEditStripMaxDip = 220;
 
 mv::shell::edit_subject edit_subject_of(app_state* app) noexcept {
   if (!app || app->mode == open_mode::none || app->edit_path.empty()) return mv::shell::edit_subject::none;
@@ -3349,7 +5370,8 @@ void push_edit_view(app_state* app) noexcept {
     a.portrait = app->edits.aspect_portrait() ? 1 : 0;
     a.straighten = app->edits.crop_active() ? app->edits.crop_angle() : app->edits.export_geometry().straighten;
     a.edit_count = static_cast<std::int32_t>(app->edits.edit_count());
-    a.show_original = app->show_original ? 1 : 0;
+    a.show_original = app->compare_on || app->show_original ? 1 : 0;
+    a.compare = static_cast<std::int32_t>(compare_kind_of(app));
     if (subject == mv::shell::edit_subject::still && app->edits.has_item()) {
       std::uint32_t w = 0, h = 0;
       if (app->lab.still_size(app->edit_key, &w, &h)) {
@@ -3380,6 +5402,29 @@ void push_edit_view(app_state* app) noexcept {
     a.trim_label_len = static_cast<std::int32_t>(label.size());
     // A document: the bar's "Open in <app>" rows, one name a line, default first.
     std::string apps;
+    a.enhance = mv::shell::find_addon_command("enhance", "open") != mv::shell::command_id::none ? 1 : 0;
+    // The wand (adjust_pane.h kWand*): the Remove brush, what Enhance offers,
+    // the faces, and docs/plans/edit-refresh.md S2's ✦ Auto. S3: the brush is a
+    // canvas tool of its own (shell/canvas_tool.h), not the adjust pane's pick.
+    a.wand = (app->tool.tool == mv::shell::canvas_tool::remove_brush ? mv::shell::kWandBrushOn : 0) |
+             (app->brush.empty() ? 0 : mv::shell::kWandBrushStrokes) |
+             (app->brush.full() ? mv::shell::kWandBrushFull : 0) |
+             (mv::shell::find_addon_command("enhance", "restyle") != mv::shell::command_id::none
+                  ? mv::shell::kWandRestyle : 0) |
+             (app->eyes_running ? mv::shell::kWandEyesBusy : 0) |
+             (a.enhance != 0 ? mv::shell::kWandExtend | mv::shell::kWandDetail : 0) |
+             (mv::shell::addon_commands_available(mv::shell::addon_family::ai) ? mv::shell::kWandFacesReady : 0) |
+             (app->adjust.auto_enhance_on(app->edits.edit_count(), app->edits.colour()) ? mv::shell::kWandAutoOn
+                                                                                       : 0) |
+             (app->auto_enhance_token != 0 || app->auto_enhance_pending ? mv::shell::kWandAutoBusy : 0) |
+             (mv::shell::find_addon_command("enhance", "faces") != mv::shell::command_id::none
+                  ? mv::shell::kWandRestoreFaces : 0);  // S10
+    a.chips = app->cloud_fetches > 0 ? mv::shell::kEditChipCloud : 0;
+    if (app->window) {
+      RECT rc{};
+      ::GetClientRect(app->window, &rc);
+      a.collapsed = inspector_folded(*app, rc.right - rc.left, ::GetDpiForWindow(app->window)) ? 1 : 0;
+    }
     if (mv::io::is_document_name(app->edit_path)) {
       a.document = 1;
       refresh_open_with(app);
@@ -3402,6 +5447,12 @@ void sync_workspace(app_state* app) {
   using mv::shell::edit_tab;
   const bool open = app->ws.open;
   const edit_tab tab = app->ws.tab;
+  // docs/design/20 "Compare": the split belongs to Edit; closing takes it down.
+  if (!open && app->compare_on) {
+    compare_publish(app);
+    ++app->input.activity_seq;
+    publish(app);
+  }
   // A crop draft belongs to the Crop tab: leaving it applies the draft
   // (Lightroom's rule), so no crop is lost to a tab click.
   if (app->edits.crop_active() && !(open && tab == edit_tab::crop)) {
@@ -3420,12 +5471,23 @@ void sync_workspace(app_state* app) {
     if (jobs) set_jobs_pane(app, true, false);
   }
   app->ws_shown = open;
+  // Enhance's cards go with Edit: a run still going stops.
+  if (!open) enhance_dock_close(app);
+  // One-click: the Enhance tab shows its cards on the photo on screen.
+  if (open && tab == edit_tab::enhance) enhance_cards_sync(app);
+  // A canvas tool belongs to Edit: closing it puts the tool down (S3).
+  if (!open && app->tool.tool != mv::shell::canvas_tool::none) {
+    (void)mv::shell::arm_tool(app->tool, app->ws, mv::shell::canvas_tool::none);
+    app->brush_cursor[0] = -1.0f;
+    brush_publish(app);
+  }
   // The strip and its pane move in, and the canvas refits into the rect beside
   // them (or back): one layout, one resize_seq, the same swapchain.
   apply_view_state(app);
   push_edit_view(app);
-  // Crop and Trim keys are the canvas's: keep the keyboard there.
-  if (open && (tab == edit_tab::crop || tab == edit_tab::trim)) focus_canvas(app);
+  // Crop and Trim keys are the canvas's (and a folded inspector has nothing
+  // to type into): keep the keyboard there.
+  if (open && (tab == edit_tab::crop || tab == edit_tab::trim || app->ws.collapsed)) focus_canvas(app);
 }
 
 void close_workspace(app_state* app) {
@@ -3456,6 +5518,16 @@ void workspace_item_changed(app_state* app) noexcept {
     if (app->window) ::KillTimer(app->window, kWorkspaceFollowTimerId);
     if (mv::shell::follow_subject(app->ws, subject)) sync_workspace(app);
     else push_edit_view(app);
+    // docs/plans/edit-refresh.md S3: an armed tool stays armed on the next still
+    // (the bar and its band go on a clip); red-eye reads the new photo's eyes.
+    if (app->tool.tool == mv::shell::canvas_tool::red_eye) tool_fetch_eyes(app);
+    // S8: Faces reads the new photo's faces; the panel follows.
+    if (app->tool.tool == mv::shell::canvas_tool::faces && adjust_still(app)) faces_fetch(app);
+    sync_faces_panel(app);
+    if (app->tool.tool == mv::shell::canvas_tool::extend) extend_reset(app);  // S6: a frame is the photo's own
+    app->tool_hover_plus1 = 0;
+    app->tool_snap[2] = 0.0f;
+    sync_tool_bar(app);
   } catch (...) {
   }
 }
@@ -3471,12 +5543,22 @@ void workspace_follow_settled(app_state* app) noexcept {
   }
 }
 
-// The strip's tab row.
+// A tab chosen from code (the self-test, a card): select it, unfolding a folded inspector.
 void edit_select_tab(app_state* app, int tab) {
   if (tab < 0 || tab >= static_cast<int>(mv::shell::edit_tab::count)) return;
   const auto t = static_cast<mv::shell::edit_tab>(tab);
   if (!mv::shell::tab_offered(edit_subject_of(app), t)) return;
   if (mv::shell::apply_step(app->ws, {mv::shell::workspace_action::select, t})) sync_workspace(app);
+}
+
+// docs/plans/edit-refresh.md S2: the rail's icons (chrome_cmd_edit_tab). Another
+// tab selects it; the active one folds the inspector to the rail; a folded
+// rail unfolds on the tab clicked (shell/edit_workspace.h rail_pick).
+void edit_rail_pick(app_state* app, int tab) {
+  if (tab < 0 || tab >= static_cast<int>(mv::shell::edit_tab::count)) return;
+  const mv::shell::workspace_step step =
+      mv::shell::rail_pick(app->ws, edit_subject_of(app), static_cast<mv::shell::edit_tab>(tab));
+  if (mv::shell::apply_step(app->ws, step)) sync_workspace(app);
 }
 
 // The Crop pane's buttons and slider: stills only, once the pixels are known.
@@ -3506,12 +5588,413 @@ void edit_set_straighten(app_state* app, float degrees) {
   apply_edit_effect(app, app->edits.set_straighten(degrees));
 }
 
+// ---- Compare (docs/design/20 "Compare", shell/compare_source.h) -------------
+
+// What a lookup of an Enhance result's source posts back (kMsgCompareSource).
+struct compare_source_result {
+  std::uint64_t seq = 0;
+  std::string source;  // "" when none of the candidates is on disk
+};
+
+void compare_found(app_state* app, std::string source, mv::shell::compare_rect where) noexcept {
+  app->compare_result = mv::shell::compare_kind::source;
+  app->compare_source = std::move(source);
+  app->compare_rect = where;
+  app->compare_token = 0;
+}
+
+// What the photo on screen compares with: an Enhance result's source, else its
+// edits, else why not.
+mv::shell::compare_kind compare_kind_of(app_state* app) noexcept {
+  using mv::shell::compare_kind;
+  if (edit_subject_of(app) != mv::shell::edit_subject::still || !app->edits.has_item()) return compare_kind::none;
+  if (app->compare_result != compare_kind::source && !app->edit_path.empty()) {
+    // note_result may come after the open (the one-click flow): a few strings.
+    try {
+      mv::shell::compare_rect where;
+      std::string noted = mv::shell::noted_source(app->edit_path, &where);
+      if (!noted.empty()) compare_found(app, std::move(noted), where);
+    } catch (...) {
+    }
+  }
+  if (app->compare_result == compare_kind::source) return compare_kind::source;
+  if (app->edits.edit_count() > 0) return compare_kind::edits;
+  return app->compare_result;
+}
+
+// A new photo: the split goes down, and an Enhance result's source is looked
+// for: the noted one, else the listing's neighbours (no I/O: a result sorts
+// beside its photo), else a stat of each candidate on the pool.
+void compare_item_changed(app_state* app, const std::string& path) noexcept {
+  using mv::shell::compare_kind;
+  app->compare_on = false;
+  app->compare_dragging = false;
+  app->input.before_split = 0.5f;
+  app->input.before_hot = false;
+  app->input.before_layout = static_cast<std::uint8_t>(mv::shell::result_layout(path));
+  const std::uint64_t seq = ++app->compare_seq;
+  app->compare_result = compare_kind::none;
+  app->compare_source.clear();
+  app->compare_rect = {};
+  app->compare_token = 0;
+  if (path.empty()) return;
+  try {
+    mv::shell::compare_rect where;
+    std::string noted = mv::shell::noted_source(path, &where);
+    if (!noted.empty()) {
+      compare_found(app, std::move(noted), where);
+      return;
+    }
+    if (!mv::shell::looks_like_result(path)) return;
+    std::uint32_t at = 0, count = 0;
+    if (selected_index(app, at) && mv_folder_count(app->session, &count) == MV_OK) {
+      constexpr std::uint32_t kNear = 8;  // each one an ABI read: the neighbours only
+      for (std::uint32_t d = 1; d <= kNear; ++d) {
+        const std::uint32_t picks[2] = {at >= d ? at - d : count, at + d};
+        for (const std::uint32_t i : picks) {
+          if (i >= count) continue;
+          std::string other = item_path_at(app, i);
+          if (!mv::shell::is_source_name(path, other)) continue;
+          compare_found(app, std::move(other), {});
+          return;
+        }
+      }
+    }
+    app->compare_result = compare_kind::looking;
+    const HWND hwnd = app->window;
+    app->jobs.submit_at(mv::background_generation, [path, seq, hwnd](const mv::job_context&) -> mv::status {
+      auto* r = new (std::nothrow) compare_source_result{};
+      if (!r) return mv::status::out_of_memory;
+      r->seq = seq;
+      r->source = mv::shell::source_of(path, [](const std::string& p) { return mv::io::file_exists(p); });
+      if (!hwnd || !::PostMessageW(hwnd, kMsgCompareSource, 0, reinterpret_cast<LPARAM>(r))) delete r;
+      return mv::status::ok;
+    });
+  } catch (...) {
+    app->compare_result = compare_kind::none;
+  }
+}
+
+void on_compare_source(app_state* app, std::unique_ptr<compare_source_result> r) {
+  if (!app || !r || r->seq != app->compare_seq) return;  // the user has moved on
+  if (r->source.empty()) {
+    app->compare_result = mv::shell::compare_kind::source_missing;
+  } else {
+    compare_found(app, std::move(r->source), {});
+  }
+  compare_publish(app);
+  push_edit_view(app);
+  ++app->input.activity_seq;
+  publish(app);
+}
+
+// The split as the snapshot says it: the before's kind, Y held, the divider.
+// A result's source is asked of the session's pool once it is wanted.
+void compare_publish(app_state* app) noexcept {
+  const mv::shell::compare_kind kind = compare_kind_of(app);
+  if (!mv::shell::can_compare(kind) || !app->ws.open) app->compare_on = false;
+  if (!mv::shell::can_compare(kind)) app->show_original = false;
+  const bool show = (app->compare_on || app->show_original) && !app->edits.crop_active();
+  const bool by_source = kind == mv::shell::compare_kind::source;
+  if (show && by_source && app->compare_token == 0 && !app->compare_source.empty()) {
+    app->compare_token = ++app->compare_tokens;
+    mv::abi::request_side_still(app->session, app->compare_source.c_str(), app->compare_token);
+  }
+  app->input.before_after = static_cast<std::uint8_t>(show ? (by_source ? 2 : 1) : 0);
+  app->input.before_whole = app->show_original;
+  app->input.before_token = app->compare_token;
+  app->input.before_rect[0] = app->compare_rect.x;
+  app->input.before_rect[1] = app->compare_rect.y;
+  app->input.before_rect[2] = app->compare_rect.w;
+  app->input.before_rect[3] = app->compare_rect.h;
+  if (!show || app->show_original) {
+    app->input.before_hot = false;
+    app->compare_dragging = false;
+  }
+}
+
+// The header's and the rail's Compare: the split on or off.
+void compare_set(app_state* app, bool on) noexcept {
+  if (on && !mv::shell::can_compare(compare_kind_of(app))) {
+    notice_show(app, mv::shell::compare_unavailable_reason(compare_kind_of(app)));
+    push_edit_view(app);
+    return;
+  }
+  if (app->compare_on == on) return;
+  app->compare_on = on;
+  if (on) app->input.before_split = 0.5f;
+  compare_publish(app);
+  push_edit_view(app);
+  ++app->input.activity_seq;
+  publish(app);
+}
+
+// The divider under the pointer (or held): the left-right cursor and the accent.
+bool compare_over_divider(app_state* app, int x, int y) noexcept {
+  if (app->input.before_after == 0 || app->input.before_whole) return false;
+  return mv::shell::divider_hit(app->lab.compare_frame_now(), static_cast<float>(x), static_cast<float>(y),
+                                app->input.dpi_scale);
+}
+
+void compare_hover(app_state* app, int x, int y) noexcept {
+  const bool over = app->compare_dragging || compare_over_divider(app, x, y);
+  app->compare_cursor = over;
+  if (app->input.before_hot == over) return;
+  app->input.before_hot = over;
+  ++app->input.activity_seq;
+}
+
+bool compare_press(app_state* app, int x, int y) noexcept {
+  if (!compare_over_divider(app, x, y)) return false;
+  app->compare_dragging = true;
+  app->compare_cursor = true;
+  app->input.before_hot = true;
+  ++app->input.activity_seq;
+  publish(app);
+  return true;
+}
+
+void compare_drag(app_state* app, int x) noexcept {
+  const mv::shell::compare_frame f = app->lab.compare_frame_now();
+  if (!f.valid) return;
+  const float split = mv::shell::split_at(f, static_cast<float>(x));
+  if (split == app->input.before_split) return;
+  app->input.before_split = split;
+  ++app->input.activity_seq;
+  publish(app);
+}
+
+void compare_release(app_state* app, int x, int y) noexcept {
+  app->compare_dragging = false;
+  compare_hover(app, x, y);
+  publish(app);
+}
+
+// Y held (and MV_EDIT_SELFTEST): the before alone while held.
 void set_show_original(app_state* app, bool on) noexcept {
+  if (on && !mv::shell::can_compare(compare_kind_of(app))) {
+    // Nothing to compare: say why instead of showing the same picture.
+    if (!app->show_original) notice_show(app, mv::shell::compare_unavailable_reason(compare_kind_of(app)));
+    return;
+  }
   if (app->show_original == on) return;
   app->show_original = on;
   publish_edit(app);
   ++app->input.activity_seq;
   publish(app);
+}
+
+// docs/plans/edit-refresh.md S5 (owner call B): an Enhance tool inside the
+// Edit pane, the Mac's -enhanceTool:run:. Enhance's docked panel (place
+// "edit") opens on the photo under the tool's card on the Enhance tab and gets
+// the workspace's enhance/tool command; `run` starts it (Remove hands the
+// brushed dabs over first, as the sheet's Remove did). An Enhance without the
+// panel opens its sheet instead. The slots registry is in
+// mediaviewer_core.dll: through mv_slots_screen_command / _close_screen.
+std::uint32_t folder_count(app_state* app) noexcept;
+
+// `faces` (S8's Faces panel, Restore face): the chosen faces' boxes, x, y, w,
+// h quads 0..1 of the upright photo; Enhance restores only those. Empty: every face.
+void enhance_tool(app_state* app, std::string_view photo, bool run, const std::vector<float>& faces) {
+  if (edit_subject_of(app) != mv::shell::edit_subject::still || app->edit_path.empty()) {
+    ::MessageBeep(MB_ICONWARNING);
+    return;
+  }
+  const std::string path = app->edit_path;
+  if (photo == "remove" && run) {
+    if (app->brush.empty()) {
+      notice_show(app, "Brush over what to remove first");
+      return;
+    }
+    // The painted dabs, minus any a later erase dab took back.
+    const std::vector<float> flat = app->brush.handoff();
+    (void)mv_edit_still_mask(path.c_str(), flat.data(), static_cast<std::uint32_t>(flat.size() / 3));
+  }
+  // A crop draft goes into the copy, as Enhance… applies it.
+  if (app->edits.crop_active()) (void)run_edit_command(app, mv::shell::command_id::crop_commit);
+  std::string command = "{\"photo\":\"";
+  command.append(photo);
+  command += run ? "\",\"run\":true" : "\"";
+  if (!faces.empty()) {
+    command += ",\"faces\":[";
+    char num[32];
+    for (std::size_t i = 0; i < faces.size(); ++i) {
+      std::snprintf(num, sizeof(num), "%s%.6g", i ? "," : "", static_cast<double>(faces[i]));
+      command += num;
+    }
+    command += "]";
+  }
+  command += "}";
+  // The panel's content width in DIPs: the column less the rail, the pane's
+  // and the card's margins (the preview is drawn at it).
+  const std::uint32_t dpi = app->window ? ::GetDpiForWindow(app->window) : 96u;
+  const float scale = dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
+  const int column = right_pane_px(*app, static_cast<int>(app->input.width), dpi);
+  const float width = std::max(200.0f, static_cast<float>(column) / scale - 44.0f - 2 * 14.0f - 2 * 12.0f);
+  const mv_status st = mv_slots_screen_command("enhance", "tool", path.c_str(), command.c_str(), width, scale);
+  if (st == MV_OK) {
+    app->enhance_dock_path = path;
+    const mv::shell::workspace_action a =
+        app->ws.open ? mv::shell::workspace_action::select : mv::shell::workspace_action::open;
+    if (mv::shell::apply_step(app->ws, {a, mv::shell::edit_tab::enhance})) sync_workspace(app);
+    push_edit_view(app);
+    return;
+  }
+  // One-click (owner 2026-11-05): never the sheet for a photo. An Enhance
+  // without the cards screen is one to update.
+  notice_show(app, mv::shell::find_addon_command("enhance", "open") == mv::shell::command_id::none
+                       ? "This needs the Enhance add-on (Settings → Add-ons)."
+                       : "Update Enhance (Settings → Add-ons) to run its tools here.");
+}
+
+// One-click: the Enhance tab's cards (Enhance's "tool" screen) on the photo
+// on screen, opened while the tab shows; the Mac's -enhanceCardsSync.
+void enhance_cards_sync(app_state* app) noexcept {
+  if (!app || !app->ws.open || app->ws.tab != mv::shell::edit_tab::enhance ||
+      edit_subject_of(app) != mv::shell::edit_subject::still || app->edit_path.empty()) {
+    return;
+  }
+  if (mv::shell::find_addon_command("enhance", "open") == mv::shell::command_id::none) return;
+  if (app->edit_path == app->enhance_dock_path) return;
+  try {
+    mv::json::writer w;
+    w.begin_object().key("path").string(app->edit_path).end_object();
+    const std::uint32_t dpi = app->window ? ::GetDpiForWindow(app->window) : 96u;
+    const float scale = dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
+    const int column = right_pane_px(*app, static_cast<int>(app->input.width), dpi);
+    const float width = std::max(200.0f, static_cast<float>(column) / scale - 44.0f - 2 * 14.0f - 2 * 12.0f);
+    if (mv_slots_screen_command("enhance", "tool", app->edit_path.c_str(), w.str().c_str(), width, scale) == MV_OK) {
+      app->enhance_dock_path = app->edit_path;
+    }
+  } catch (...) {
+  }
+}
+
+// Another photo: on the Enhance tab the cards follow it (Enhance stops a run
+// on the last one); elsewhere they close (a run stops the same way).
+void enhance_cards_follow(app_state* app, const std::string& path) noexcept {
+  if (!app) return;
+  if (app->enhance_dock_path.empty()) {
+    enhance_cards_sync(app);  // the tab showing with nothing open yet (no add-on then)
+    return;
+  }
+  if (app->enhance_dock_path == path) return;
+  if (app->enhance_run.reset(mv::shell::steady_ms(), path)) {
+    sync_tool_bar(app);
+    brush_publish(app);
+  }
+  if (app->ws.open && app->ws.tab == mv::shell::edit_tab::enhance) {
+    enhance_cards_sync(app);  // edit_path is the new photo by now
+  } else {
+    enhance_dock_close(app);
+  }
+}
+
+// The cards' run, as the chrome read it ("<state>\t<id>\t<result>",
+// IslandHost.EnhanceRun.cs): the glow over the photo while it works, the tool
+// bar's band while it has a line, and its result opened once with Edit kept
+// on the Enhance tab. The Mac's -enhanceRunState:run:result:.
+void enhance_run_state(app_state* app) {
+  mv::shell::enhance_run_report r;
+  if (!mv::shell::parse_enhance_run(app->chrome.take_tree_path(), r)) return;
+  if ((r.state == mv::shell::enhance_run_state::running && app->enhance_run.glow_on_ms == 0) ||
+      (r.state == mv::shell::enhance_run_state::downloading && r.id != app->enhance_run.seen_running)) {
+    app->enhance_run_path = app->enhance_dock_path;
+  }
+  const mv::shell::enhance_run_follow::step step = app->enhance_run.update(r, mv::shell::steady_ms());
+  if (step.changed) {
+    sync_tool_bar(app);
+    brush_publish(app);
+  }
+  if (!step.open.empty()) {
+    // docs/design/20 "Compare": the result compares with the photo it was made from.
+    if (!app->enhance_run_path.empty()) mv::shell::note_result(step.open, app->enhance_run_path);
+    // The payoff (docs/design/20 "Craft rules"): the new photo cross-fades in
+    // over this one as the glow fades, in the render thread (canvas/refinement.h).
+    app->input.result_fade_ms = mv::shell::steady_ms();
+    publish(app);
+    enhance_open_result(app, step.open);
+  }
+}
+
+// Enhance's palette rows and the strip's Enhance… on the photo on screen: the
+// Edit pane opens on its Enhance tab. false for anything else (a clip, an
+// audio file, several files): Enhance's sheet takes those.
+bool enhance_open_tab_for(app_state* app, const std::vector<std::string>& paths) {
+  if (!app || edit_subject_of(app) != mv::shell::edit_subject::still || app->edit_path.empty()) return false;
+  if (paths.size() > 1 || (paths.size() == 1 && paths.front() != app->edit_path)) return false;
+  const mv::shell::workspace_action a =
+      app->ws.open ? mv::shell::workspace_action::select : mv::shell::workspace_action::open;
+  if (mv::shell::apply_step(app->ws, {a, mv::shell::edit_tab::enhance})) sync_workspace(app);
+  else enhance_cards_sync(app);
+  push_edit_view(app);
+  return true;
+}
+
+// The docked panel belongs to the photo it opened on: another photo, or Edit
+// closing, closes it (a run still going stops, as the sheet's does).
+void enhance_dock_close(app_state* app) noexcept {
+  if (!app || app->enhance_dock_path.empty()) return;
+  app->enhance_dock_path.clear();
+  (void)mv_slots_close_screen("enhance", "tool");
+}
+
+// The result row: Show leaves Edit and shows the new file; Keep editing shows
+// it with Edit still open on the Enhance tab. Every result is a file beside
+// the original (no Photos library on Windows); one the listing has not caught
+// yet opens through its folder, selected.
+// The result row's Show / Keep editing (S5), and one-click's result opened:
+// the new file (or folder listing) selected; kept editing, Edit stays on the
+// Enhance tab.
+void enhance_open_result(app_state* app, const std::string& path, bool keep) {
+  if (path.empty()) return;
+  if (!keep) close_workspace(app);
+  // Kept editing, the cards follow the new photo when it shows (its notice
+  // stays: "Saved as …").
+  if (!keep) enhance_dock_close(app);
+  bool found = false;
+  const std::uint32_t n = folder_count(app);
+  for (std::uint32_t i = 0; i < n; ++i) {
+    if (item_path_at(app, i) != path) continue;
+    folder_select(app, i);
+    found = true;
+    break;
+  }
+  if (!found) {
+    const std::wstring wide = wide_from_utf8(path);
+    if (wide.empty()) return;
+    open_path(app, wide);
+  }
+  if (keep) {
+    const mv::shell::workspace_action a =
+        app->ws.open ? mv::shell::workspace_action::select : mv::shell::workspace_action::open;
+    if (mv::shell::apply_step(app->ws, {a, mv::shell::edit_tab::enhance})) sync_workspace(app);
+  }
+}
+
+void enhance_show_result(app_state* app, bool keep) { enhance_open_result(app, app->chrome.take_tree_path(), keep); }
+
+// A face fix's new file (the Faces tool's or the wand's; the Mac's
+// -facesResultOpen:from:boxes:): it opens at once, Edit, its tab and the Faces
+// tool kept as they are, the same faces chosen (`boxes`), Compare against the
+// photo it was made from, the result cross-fading in. Walked away while it
+// ran, the notice says where it went and nothing jumps.
+void faces_result_open(app_state* app, const std::string& written, const std::string& source,
+                       std::vector<float> boxes) {
+  if (written.empty()) return;
+  mv::shell::note_result(written, source);
+  if (current_item_path(app) != source) return;
+  app->faces.carry = std::move(boxes);
+  app->input.result_fade_ms = mv::shell::steady_ms();
+  publish(app);
+  const std::uint32_t n = folder_count(app);
+  for (std::uint32_t i = 0; i < n; ++i) {
+    if (item_path_at(app, i) != written) continue;
+    folder_select(app, i);
+    return;
+  }
+  const std::wstring wide = wide_from_utf8(written);
+  if (!wide.empty()) open_path(app, wide);
 }
 
 void run_edit_action(app_state* app, int action) {
@@ -3525,14 +6008,59 @@ void run_edit_action(app_state* app, int action) {
       return;
     case mv::shell::chrome_edit_action::original_off:
     case mv::shell::chrome_edit_action::original_on:
+      // docs/design/20 "Compare": the header's and the rail's Compare put the
+      // before/after split up or down (Y held is the before alone).
       if (edit_subject_of(app) != mv::shell::edit_subject::still) return;
-      set_show_original(app, action == static_cast<int>(mv::shell::chrome_edit_action::original_on));
+      compare_set(app, action == static_cast<int>(mv::shell::chrome_edit_action::original_on));
       return;
     case mv::shell::chrome_edit_action::save_copy:
       // Save copy…: apply a crop draft, then PR 10's export (a new file).
       if (app->edits.crop_active()) (void)run_edit_command(app, mv::shell::command_id::crop_commit);
       (void)run_edit_command(app, mv::shell::command_id::export_image);
       return;
+    case mv::shell::chrome_edit_action::enhance:
+    case mv::shell::chrome_edit_action::restyle:
+      // One-click (owner 2026-11-05): the strip's Enhance…, the wand's rows
+      // and the viewer's context entry open the Enhance tab for a photo,
+      // whose cards run each tool; never the sheet. A clip or an audio file
+      // (no Edit pane for it) keeps Enhance's sheet.
+      if (!enhance_open_tab_for(app, {})) {
+        const mv::shell::command_id id = mv::shell::find_addon_command("enhance", "open");
+        if (id != mv::shell::command_id::none) (void)run_command(app, id);
+      }
+      return;
+    case mv::shell::chrome_edit_action::enhance_run: enhance_run_state(app); return;
+    case mv::shell::chrome_edit_action::arm_brush:
+    case mv::shell::chrome_edit_action::arm_red_eye: {
+      // docs/plans/edit-refresh.md S2 / S3: the Remove and Red-eye cards, the
+      // rail and the wand. Canvas tools of their own (shell/canvas_tool.h), not
+      // the Colour pane's pick: the brush opens on Enhance, red-eye on Adjust,
+      // and a second click on the armed one puts it down (the Mac's -editTool:).
+      if (edit_subject_of(app) != mv::shell::edit_subject::still) {
+        ::MessageBeep(MB_ICONWARNING);
+        return;
+      }
+      const mv::shell::canvas_tool t = action == static_cast<int>(mv::shell::chrome_edit_action::arm_brush)
+                                           ? mv::shell::canvas_tool::remove_brush
+                                           : mv::shell::canvas_tool::red_eye;
+      if (app->tool.tool == t) tool_down(app);
+      else arm_tool(app, t);
+      return;
+    }
+    case mv::shell::chrome_edit_action::show_enhance:
+      edit_select_tab(app, static_cast<int>(mv::shell::edit_tab::enhance));
+      return;
+    // S5: the Enhance tab's cards, the docked panel and its result row.
+    case mv::shell::chrome_edit_action::enhance_remove: enhance_tool(app, "remove", false); return;
+    case mv::shell::chrome_edit_action::enhance_restyle: enhance_tool(app, "restyle", false); return;
+    // One-click: the flyout's Enhance image and Restore faces run at once
+    // with the cards' choices (downloading first when the model is not here).
+    case mv::shell::chrome_edit_action::enhance_detail: enhance_tool(app, "detail", true); return;
+    case mv::shell::chrome_edit_action::enhance_extend: enhance_tool(app, "extend", false); return;
+    // S10: Restore faces, docked under the Faces card (the sheet on "faces" without it).
+    case mv::shell::chrome_edit_action::restore_faces: enhance_tool(app, "faces", true); return;
+    case mv::shell::chrome_edit_action::enhance_result_show: enhance_show_result(app, false); return;
+    case mv::shell::chrome_edit_action::enhance_result_keep: enhance_show_result(app, true); return;
   }
 }
 
@@ -3730,8 +6258,10 @@ void push_browse_state(app_state* app) {
     blob += "\t\n";
   }
   const bool finding = folder_find_live(app);
-  app->chrome.apply_browse(app->folder_cursor, list || !app->trail.parent().empty(), blob, finding,
-                           app->folder_query);
+  // Bit 0 Up, bit 1 Back, bit 2 Forward (IslandHost.Gallery.cs ApplyBrowse).
+  const std::int32_t moves = (list || !app->trail.parent().empty() ? 1 : 0) |
+                             (app->history.can_back() ? 2 : 0) | (app->history.can_forward() ? 4 : 0);
+  app->chrome.apply_browse(app->folder_cursor, moves, blob, finding, app->folder_query);
 }
 
 // A result list opened from the empty window (a search from the welcome)
@@ -3762,6 +6292,28 @@ void return_to_welcome(app_state* app) {
   apply_view_state(app);
   layout_chrome(app);
   refresh_welcome_recents(app);
+}
+
+// The bar's Home (owner 2026-11-18): whatever is open closes -- the Video
+// Editor, a slideshow, the Edit workspace, Settings, the folder or list -- and
+// the welcome card lists the pinned and recent folders again. Nothing on disk
+// changes. An edit not yet exported in the Video Editor asks first, and Home
+// stops there if it is kept.
+void go_home(app_state* app) {
+  if (!app || !app->session) return;
+  if (app->editor.open) {
+    editor_request_close(app);
+    if (app->editor.open) return;
+  }
+  stop_slideshow(app);
+  close_workspace(app);
+  if (app->settings_open) set_settings_open(app, false);
+  app->current_dir.clear();
+  app->siblings.clear();
+  app->sibling_index = -1;
+  app->early_open_dir.clear();
+  app->early_open_select.clear();
+  return_to_welcome(app);
 }
 
 // Milestone H: back from a result list to the folder it was opened over, on
@@ -3808,6 +6360,293 @@ bool navigate_folder_up(app_state* app) {
   const std::string parent = app->trail.parent();
   if (parent.empty()) return false;
   open_utf8_dir(app, parent, true);
+  return true;
+}
+
+// Ctrl+[ / Ctrl+] (and the bar's arrows): the folder before, with the item
+// and tile it had selected; it opens as any navigation does.
+bool navigate_history(app_state* app, int direction) {
+  if (!app) return false;
+  const mv::shell::browse_place here = here_place(app);
+  std::optional<mv::shell::browse_place> next = direction < 0 ? app->history.back(here) : app->history.forward(here);
+  if (!next) return false;
+  app->history_move = true;
+  app->history_reveal = next->folder;
+  app->mode = open_mode::folder;
+  open_folder(app, wide_from_utf8(next->dir), wide_from_utf8(next->item), true);
+  app->history_move = false;
+  app->history_reveal.clear();
+  return true;
+}
+
+// What a folder is to a drop (file_drop.h). Another computer's folder is
+// read-only until the service says this PC may change it (plan §6).
+mv::shell::place_kind win_place_kind(std::string_view path) {
+  if (mv::remote::is_key(path)) {
+    // Plan §6: where the server lets this PC change files (mv_remote_can_write, no I/O).
+    uint8_t can = 0;
+    const std::string key(path);
+    return mv_remote_can_write(key.c_str(), &can) == MV_OK && can ? mv::shell::place_kind::remote_writable
+                                                                  : mv::shell::place_kind::remote_read_only;
+  }
+  return mv::shell::place_kind::writable;
+}
+
+// The server's own words for why this PC may not change files at `key`.
+std::string remote_write_problem(const std::string& key) {
+  std::string words(512, '\0');
+  uint32_t need = 0;
+  if (mv_remote_write_problem(key.c_str(), words.data(), static_cast<uint32_t>(words.size()), &need) != MV_OK) {
+    return mv::shell::drop_refusal_words(mv::shell::drop_refusal::remote_target);
+  }
+  words.resize(need > 0 ? need - 1 : 0);
+  return words.empty() ? std::string(mv::shell::drop_refusal_words(mv::shell::drop_refusal::remote_target)) : words;
+}
+
+// What a place is called in a notice: a remote folder is "the server's folder" (its key
+// names nothing a person knows), a local one its leaf.
+std::string place_name(const std::string& path) {
+  return mv::remote::is_key(path) ? std::string("the server's folder") : mv::shell::browse_path::leaf(path);
+}
+
+// The remote side of the transfer seam (file_transfer.h) over the core's mv_remote_* calls;
+// each blocks, on the pool.
+// Called once (shell/abi_text.h): a change is never repeated to size a buffer.
+std::string abi_text(const std::function<mv_status(char*, uint32_t, uint32_t*)>& call, mv_status& st) {
+  const auto r = mv::shell::abi_text_once([&](char* b, uint32_t c, uint32_t* n) -> std::int32_t {
+    return static_cast<std::int32_t>(call(b, c, n));
+  });
+  st = static_cast<mv_status>(r.status);
+  return r.text;
+}
+
+struct abi_progress {
+  const std::atomic<bool>* cancel = nullptr;
+  std::atomic<std::uint64_t>* done = nullptr;
+  std::uint64_t last = 0;
+  static int32_t MV_CALL call(uint64_t bytes, void* user) {
+    auto* p = static_cast<abi_progress*>(user);
+    if (p->done && bytes > p->last) p->done->fetch_add(bytes - p->last);
+    p->last = std::max(p->last, bytes);
+    return p->cancel && p->cancel->load() ? 1 : 0;
+  }
+};
+
+mv::shell::remote_ops win_remote_ops() {
+  mv::shell::remote_ops o;
+  o.exists = [](const std::string& key) -> mv::result<bool> {
+    uint8_t there = 0;
+    const mv_status st = mv_remote_exists(key.c_str(), &there);
+    if (st != MV_OK) return mv::err(static_cast<mv::status>(st));
+    return there != 0;
+  };
+  o.make_folder = [](const std::string& parent, const std::string& name) -> mv::result<std::string> {
+    mv_status st = MV_OK;
+    std::string key = abi_text([&](char* b, uint32_t c, uint32_t* n) {
+      return mv_remote_make_folder(parent.c_str(), name.c_str(), b, c, n);
+    }, st);
+    if (st != MV_OK) return mv::err(static_cast<mv::status>(st));
+    return key;
+  };
+  o.add = [](const std::string& parent, const std::string& local, const std::string& name,
+             const std::atomic<bool>* cancel, std::atomic<std::uint64_t>* done) -> mv::result<std::string> {
+    abi_progress prog{cancel, done};
+    mv_status st = MV_OK;
+    std::string key = abi_text([&](char* b, uint32_t c, uint32_t* n) {
+      return mv_remote_add(parent.c_str(), local.c_str(), name.c_str(), &abi_progress::call, &prog, b, c, n);
+    }, st);
+    if (st != MV_OK) return mv::err(static_cast<mv::status>(st));
+    return key;
+  };
+  o.move = [](const std::string& key, const std::string& to, const std::string& name,
+              bool& taken) -> mv::result<std::string> {
+    uint8_t t = 0;
+    mv_status st = MV_OK;
+    std::string moved = abi_text([&](char* b, uint32_t c, uint32_t* n) {
+      return mv_remote_move(key.c_str(), to.c_str(), name.c_str(), &t, b, c, n);
+    }, st);
+    taken = t != 0;
+    if (st != MV_OK) return mv::err(static_cast<mv::status>(st));
+    return moved;
+  };
+  o.remove = [](const std::string& key) -> mv::result<std::string> {
+    const mv_status st = mv_remote_remove(key.c_str());
+    if (st != MV_OK) return mv::err(static_cast<mv::status>(st));
+    return std::string();
+  };
+  o.fetch = [](const std::string& key, const std::atomic<bool>* cancel,
+               std::atomic<std::uint64_t>* done) -> mv::result<std::string> {
+    abi_progress prog{cancel, done};
+    mv_status st = MV_OK;
+    std::string path = abi_text([&](char* b, uint32_t c, uint32_t* n) {
+      return mv_remote_fetch(key.c_str(), &abi_progress::call, &prog, b, c, n);
+    }, st);
+    if (st != MV_OK) return mv::err(static_cast<mv::status>(st));
+    return path;
+  };
+  return o;
+}
+
+struct transfer_done {
+  std::shared_ptr<mv::shell::transfer_board::job> job;
+  mv::shell::transfer_result result;
+  std::string target;
+};
+
+// The file work of a drop or a paste: the pool, at background priority (a copy
+// the user started finishes even if they browse on); the result comes back as
+// kMsgTransferDone. Never on the UI thread.
+void start_transfer(app_state* app, mv::shell::drop_verb verb, std::vector<std::string> sources,
+                    std::string target) {
+  const bool move = verb == mv::shell::drop_verb::move;
+  const std::string what = sources.size() == 1 ? mv::shell::browse_path::leaf(sources[0])
+                                               : std::to_string(sources.size()) + " items";
+  const std::string title = std::string(move ? "Moving " : "Copying ") + what;
+  auto job = app->transfers.add(title, target, static_cast<std::int64_t>(::GetTickCount64()));
+  notice_show(app, title + " to " + place_name(target) + "…");
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(mv::background_generation,
+                      [job, verb, sources = std::move(sources), target, hwnd](const mv::job_context&) -> mv::status {
+                        job->state.store(2);
+                        // Local paths as they are; a server's through its service (plan §6).
+                        auto local = mv::shell::mixed_target(win_remote_ops());
+                        auto done = std::make_unique<transfer_done>();
+                        done->job = job;
+                        done->target = target;
+                        done->result = mv::shell::run_transfer(verb, sources, target, *local, job->progress, &job->cancel);
+                        const bool ok = done->result.failed() == 0;
+                        if (::PostMessageW(hwnd, kMsgTransferDone, 0, reinterpret_cast<LPARAM>(done.get()))) {
+                          (void)done.release();
+                        }
+                        return ok ? mv::status::ok : mv::status::io;
+                      });
+}
+
+void on_transfer_done(app_state* app, std::unique_ptr<transfer_done> done) {
+  if (!done) return;
+  app->transfers.finish(done->job, done->result, static_cast<std::int64_t>(::GetTickCount64()));
+  // Back / Forward find a moved folder where it went (browse_history.h renamed).
+  if (done->result.verb == mv::shell::drop_verb::move) {
+    for (const auto& item : done->result.items) {
+      if (item.status == mv::status::ok) app->history.renamed(item.source, item.dest);
+    }
+  }
+  if (done->result.failed() > 0) ::MessageBeep(MB_ICONWARNING);
+  // The folder watcher relists what moved in or out; a server's folder has none, so it is
+  // listed again, as a reopen does.
+  notice_show(app, mv::shell::transfer_summary(done->result, place_name(done->target)));
+  if (mv::remote::is_key(app->current_dir)) open_utf8_dir(app, app->current_dir, true);
+}
+
+// A drop on a folder tile, a crumb or the grid (IslandHost.DragDrop.cs), or
+// Paste: shell/file_drop.h decides, the pool does it. `flags` as the Mac's:
+// 1 from this window, 2 copy key (Ctrl), 4 move key (Shift).
+mv::shell::drop_decision drop_decision_for(const std::vector<std::string>& paths, const std::string& target,
+                                           int flags) {
+  mv::shell::drop_request r;
+  r.sources = paths;
+  r.target_dir = target;
+  r.from_app = (flags & 1) != 0;
+  r.copy_key = (flags & 2) != 0;
+  r.move_key = (flags & 4) != 0;
+  return mv::shell::decide_drop(r, win_place_kind);
+}
+
+bool drop_files(app_state* app, std::vector<std::string> paths, const std::string& target, int flags) {
+  const mv::shell::drop_decision d = drop_decision_for(paths, target, flags);
+  if (!d.allowed()) {
+    if (d.refusal != mv::shell::drop_refusal::nothing && d.refusal != mv::shell::drop_refusal::none) {
+      ::MessageBeep(MB_ICONWARNING);
+      notice_show(app, d.refusal == mv::shell::drop_refusal::remote_target ? remote_write_problem(target)
+                                                                           : std::string(mv::shell::drop_refusal_words(d.refusal)));
+    }
+    return false;
+  }
+  start_transfer(app, d.verb, std::move(paths), target);
+  return true;
+}
+
+// The island's drop payload: flags, then the folder, then one path per line.
+bool parse_drop_payload(std::wstring_view blob, int& flags, std::string& target, std::vector<std::string>& paths) {
+  const std::string text = utf8_from_wide(blob);
+  std::size_t start = 0;
+  int field = 0;
+  while (start <= text.size()) {
+    std::size_t end = text.find('\n', start);
+    if (end == std::string::npos) end = text.size();
+    const std::string line = text.substr(start, end - start);
+    if (field == 0) {
+      flags = std::atoi(line.c_str());
+    } else if (field == 1) {
+      target = line;
+    } else if (!line.empty()) {
+      paths.push_back(line);
+    }
+    ++field;
+    start = end + 1;
+  }
+  return field >= 2;
+}
+
+// Ctrl+Shift+N: "New folder" (then "New folder (2)"…) in the folder on screen,
+// made on the pool, then selected as a tile when the listing shows it.
+bool new_folder_here(app_state* app) {
+  if (!app || !app->list_title.empty() || app->current_dir.empty()) return false;
+  const auto kind = win_place_kind(app->current_dir);
+  if (kind != mv::shell::place_kind::writable && kind != mv::shell::place_kind::remote_writable) {
+    ::MessageBeep(MB_ICONWARNING);
+    notice_show(app, remote_write_problem(app->current_dir));
+    return true;
+  }
+  const std::string parent = app->current_dir;
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(mv::background_generation, [parent, hwnd](const mv::job_context&) -> mv::status {
+    auto local = mv::shell::mixed_target(win_remote_ops());
+    auto made = std::make_unique<std::pair<std::string, std::string>>(
+        parent, mv::shell::make_new_folder(parent, "New folder", *local));
+    const bool ok = !made->second.empty();
+    if (::PostMessageW(hwnd, kMsgNewFolderDone, 0, reinterpret_cast<LPARAM>(made.get()))) (void)made.release();
+    return ok ? mv::status::ok : mv::status::io;
+  });
+  return true;
+}
+
+void on_new_folder_done(app_state* app, std::unique_ptr<std::pair<std::string, std::string>> made) {
+  if (!made) return;
+  if (made->second.empty()) {
+    ::MessageBeep(MB_ICONWARNING);
+    notice_show(app, "Could not make the folder");
+    return;
+  }
+  notice_show(app, "Made “" + mv::shell::browse_path::leaf(made->second) + "”");
+  // Selected once the watcher's relist lists it, as Up lands on the tile it left.
+  if (app->current_dir == made->first) app->reveal_child = made->second;
+}
+
+// Ctrl+V: the files on the clipboard (Ctrl+C here or in Explorer) are copied
+// into the folder on screen, as a drop from Explorer is. An in-memory list.
+bool paste_files_here(app_state* app) {
+  if (!app || !app->list_title.empty() || app->current_dir.empty()) return false;
+  std::vector<std::string> paths;
+  if (::OpenClipboard(app->window)) {
+    if (HANDLE h = ::GetClipboardData(CF_HDROP)) {
+      auto drop = reinterpret_cast<HDROP>(h);
+      const UINT count = ::DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+      for (UINT i = 0; i < count; ++i) {
+        const UINT len = ::DragQueryFileW(drop, i, nullptr, 0);
+        if (len == 0) continue;
+        std::wstring path(len, L'\0');
+        if (::DragQueryFileW(drop, i, path.data(), len + 1) == len) paths.push_back(utf8_from_wide(path));
+      }
+    }
+    ::CloseClipboard();
+  }
+  if (paths.empty()) {
+    ::MessageBeep(MB_ICONWARNING);
+    notice_show(app, "Nothing to paste: copy files first");
+    return true;
+  }
+  (void)drop_files(app, std::move(paths), app->current_dir, 0);
   return true;
 }
 
@@ -3977,6 +6816,7 @@ constexpr UINT_PTR kEditorReleaseTimerId = 0x7B02;
 constexpr UINT kEditorReleaseMs = 16;
 constexpr int kEditorReleaseTries = 120;
 constexpr UINT kMsgEditorLoaded = WM_APP + 0x79;  // the probe + strip job finished (any thread posts)
+constexpr UINT kMsgEditorAutoLight = WM_APP + 0x84;  // the Video Editor's Auto read its frame (any thread posts)
 
 struct editor_load_result {
   std::uint64_t token = 0;
@@ -3987,7 +6827,9 @@ struct editor_load_result {
 };
 
 void update_client_metrics(app_state* app, HWND hwnd) noexcept;
-int right_pane_px(int client_width, std::uint32_t dpi) noexcept;
+int right_pane_px(const app_state& app, int client_width, std::uint32_t dpi) noexcept;
+void pane_step(app_state* app, int direction) noexcept;
+void pane_drag_to_for_test(app_state* app, float width) noexcept;
 void enable_dark_titlebar(HWND hwnd) noexcept;
 void set_editor_open(app_state* app, bool open);
 bool share_request_run(app_state* app, mv::shell::share_request request);
@@ -4052,6 +6894,19 @@ void push_editor_view(app_state* app, bool edit) noexcept {
     a.frame_rate_milli = static_cast<std::int32_t>(std::lround(ed.fps * 1000.0));
     a.mark_in_ns = ed.timeline.marked_in();
     a.mark_out_ns = ed.timeline.marked_out();
+    const mv::edit::clip::look& lk = ed.timeline.look();
+    a.look_turns = lk.turns;
+    a.look_mirror = (lk.flip_h ? 1 : 0) | (lk.flip_v ? 2 : 0);
+    a.look_crop = static_cast<std::int32_t>(lk.crop);
+    a.look_copyable = lk.copyable() ? 1 : 0;
+    // PR 11's five sliders only (kLookLightParams): light.v is every photo
+    // parameter now (edit-adjust), and look_light holds five (MSVC C4789).
+    for (std::size_t i = 0; i < mv::edit::clip::kLookLightParams; ++i) a.look_light[i] = lk.light.v[i];
+    a.look_mute = lk.mute ? 1 : 0;
+    a.look_volume = lk.volume;
+    a.look_fade_in_ms = lk.fade_in_ms;
+    a.look_fade_out_ms = lk.fade_out_ms;
+    a.look_speed = lk.speed;
     app->chrome.set_editor_view(a);
   } catch (...) {
   }
@@ -4127,7 +6982,7 @@ void layout_editor(app_state* app, bool focus = false) noexcept {
                             app->chrome.adjust_pane_visible();
     const int left =
         app->chrome.folder_tree_visible() ? std::min(vw / 2, ::MulDiv(280, static_cast<int>(vdpi), 96)) : 0;
-    const int right = right_pane ? right_pane_px(vw, vdpi) : 0;
+    const int right = right_pane ? right_pane_px(*app, vw, vdpi) : 0;
     a.away_visible = 1;
     a.away_x = left;
     a.away_y = bar;
@@ -4166,11 +7021,17 @@ void editor_set_rate(app_state* app, double rate) noexcept {
   ed.rate_changed = rate != 1.0;
 }
 
+// The editor's playback at the edit's speed (the look, slice 4): Space and
+// J K L ask for 1x, 2x, 4x of it. Leaving the editor uses editor_set_rate.
+void editor_play_rate(app_state* app, double rate) noexcept {
+  editor_set_rate(app, rate * static_cast<double>(app->editor.timeline.look().speed));
+}
+
 void editor_toggle_play(app_state* app) noexcept {
   auto& ed = app->editor;
   if (!ed.timeline.loaded() || !app->session) return;
   ed.shuttle.stop();
-  editor_set_rate(app, 1.0);  // Space plays at 1x
+  editor_play_rate(app, 1.0);  // Space plays at 1x
   const bool playing = editor_playing(app);
   // At the end, Play starts the program again.
   if (!playing && ed.timeline.next_play_start(clip_position(app), kEditorLeadNs) < 0) {
@@ -4204,6 +7065,116 @@ void editor_follow_playback(app_state* app) noexcept {
 // 1 split at the playhead, 2 delete (the marked range, else the selected
 // piece), 3 set in, 4 set out, 5 undo, 6 redo, 14 mark in, 15 mark out,
 // 16 clear the marks (chrome_editor_action, and the Mac bridge's codes).
+// The look's geometry on the canvas (docs/plans/video-editor-look.md); none
+// once the editor closes.
+void editor_publish_look(app_state* app) noexcept {
+  const auto& ed = app->editor;
+  const mv::edit::clip::look& l = ed.timeline.look();
+  const bool on = ed.open && ed.timeline.loaded();
+  app->input.video_look_turns = on ? l.turns : 0;
+  app->input.video_look_mirror = on ? static_cast<std::uint8_t>((l.flip_h ? 1 : 0) | (l.flip_v ? 2 : 0)) : 0;
+  app->input.video_look_crop = on ? static_cast<std::uint8_t>(l.crop) : 0;
+  app->input.video_look_light = on ? l.light.v : decltype(l.light.v){};
+  publish(app);
+  // Its sound, in playback: the pieces place the fades (mv_video_set_sound_look).
+  if (app->session) {
+    if (on && ed.timeline.sound_shaped()) {
+      try {
+        const std::vector<std::int64_t> flat = ed.timeline.flat_pieces();
+        (void)mv_video_set_sound_look(app->session, flat.data(), static_cast<std::uint32_t>(flat.size() / 2),
+                                      l.mute ? 0.0f : l.volume, l.fade_in_ms, l.fade_out_ms);
+      } catch (...) {
+      }
+    } else {
+      (void)mv_video_set_sound_look(app->session, nullptr, 0, 1.0f, 0, 0);
+    }
+  }
+}
+
+// The frame at the playhead as a JPEG beside the clip, with the look's turn,
+// mirror and crop (op::frame in the helper; the Jobs pane shows it).
+void editor_save_frame(app_state* app) noexcept {
+  auto& ed = app->editor;
+  if (!ed.timeline.loaded() || ed.path.empty()) return;
+  try {
+    mv::edit::clip::request r;
+    r.kind = mv::edit::clip::op::frame;
+    r.source = ed.path;
+    r.in_ns = ed.timeline.to_source(editor_timeline_position(app));
+    r.frame = mv::edit::clip::frame_format::jpeg;
+    r.look = ed.timeline.look();
+    (void)submit_clip_job(app, r);
+  } catch (...) {
+    ::MessageBeep(MB_ICONWARNING);
+  }
+}
+
+// A light and colour slider (param: edit::adjust_param) moved to `value`.
+void editor_set_light(app_state* app, int param, float value) noexcept {
+  auto& ed = app->editor;
+  if (!ed.timeline.loaded() || param < 0 || param >= mv::edit::kAdjustParamCount) return;
+  mv::edit::clip::look l = ed.timeline.look();
+  l.light.v[static_cast<std::size_t>(param)] = value;
+  if (ed.timeline.set_look(l)) {
+    editor_publish_look(app);
+    push_editor_view(app, true);
+  }
+}
+
+// The sound: param 0 volume (0..2), 1 fade in, 2 fade out (milliseconds).
+void editor_set_sound(app_state* app, int param, float value) noexcept {
+  auto& ed = app->editor;
+  if (!ed.timeline.loaded()) return;
+  mv::edit::clip::look l = ed.timeline.look();
+  if (param == 0) l.volume = value;
+  if (param == 1) l.fade_in_ms = static_cast<std::int32_t>(std::lround(value));
+  if (param == 2) l.fade_out_ms = static_cast<std::int32_t>(std::lround(value));
+  if (ed.timeline.set_look(l)) {
+    editor_publish_look(app);
+    push_editor_view(app, true);
+  }
+}
+
+struct editor_auto_light_result {
+  std::uint64_t token = 0;
+  bool changed = false;
+  mv::edit::colour light;
+};
+
+// Auto: auto tone (#289) on the frame at the playhead, read on a worker.
+void editor_auto_light(app_state* app) noexcept {
+  auto& ed = app->editor;
+  if (!ed.timeline.loaded() || ed.path.empty()) return;
+  const HWND hwnd = app->window;
+  const std::int64_t at_ms = ed.timeline.to_source(editor_timeline_position(app)) / 1'000'000;
+  app->jobs.submit_at(mv::background_generation,
+                      [path = ed.path, token = ed.token, at_ms, current = ed.timeline.look().light,
+                       hwnd](const mv::job_context&) -> mv::status {
+                        auto frame = mv::edit::clip::frame_rgb_at(path, at_ms, 512);
+                        if (!frame) return frame.error();
+                        auto* r = new (std::nothrow) editor_auto_light_result{};
+                        if (!r) return mv::status::out_of_memory;
+                        r->token = token;
+                        r->light = mv::edit::clip::auto_light(frame->rgb, current, r->changed);
+                        if (!::PostMessageW(hwnd, kMsgEditorAutoLight, 0, reinterpret_cast<LPARAM>(r))) delete r;
+                        return mv::status::ok;
+                      });
+}
+
+void on_editor_auto_light(app_state* app, std::unique_ptr<editor_auto_light_result> r) noexcept {
+  auto& ed = app->editor;
+  if (!r || r->token != ed.token || !ed.open) return;  // another clip, or closed
+  mv::edit::clip::look l = ed.timeline.look();
+  l.light = r->light;
+  if (!r->changed || !ed.timeline.set_look(l)) {
+    ::MessageBeep(MB_ICONWARNING);  // a flat frame, or one that already fills the range
+    return;
+  }
+  editor_publish_look(app);
+  push_editor_view(app, true);
+}
+
+// what: chrome_editor_action's edit codes (1-6, 14-16) and the look (17-26, 29).
 void editor_edit(app_state* app, int what) noexcept {
   auto& ed = app->editor;
   if (!ed.timeline.loaded()) return;
@@ -4243,8 +7214,50 @@ void editor_edit(app_state* app, int what) noexcept {
       ed.timeline.clear_marks();
       push_editor_view(app, true);
       return;
+    case 17:
+    case 18:
+    case 19:
+    case 20:
+    case 21:
+    case 22:
+    case 23:
+    case 24:
+    case 25:
+    case 26: {
+      mv::edit::clip::look l = ed.timeline.look();
+      if (what == 17) l.turns = static_cast<std::uint8_t>((l.turns + 3) & 3);
+      if (what == 18) l.turns = static_cast<std::uint8_t>((l.turns + 1) & 3);
+      if (what == 19) l.flip_h = !l.flip_h;
+      if (what == 20) l.flip_v = !l.flip_v;
+      if (what >= 21) l.crop = static_cast<mv::edit::clip::crop_ratio>(what - 21);
+      changed = ed.timeline.set_look(l);
+      break;
+    }
+    case 29: {
+      mv::edit::clip::look l = ed.timeline.look();
+      l.light = {};
+      changed = ed.timeline.set_look(l);
+      break;
+    }
+    case 30: {
+      mv::edit::clip::look l = ed.timeline.look();
+      l.mute = !l.mute;
+      changed = ed.timeline.set_look(l);
+      break;
+    }
+    case 31:
+    case 32:
+    case 33: {
+      // The speed: 0.5x, 1x, 2x. Playback follows at once.
+      mv::edit::clip::look l = ed.timeline.look();
+      l.speed = what == 31 ? 0.5f : what == 32 ? 1.0f : 2.0f;
+      changed = ed.timeline.set_look(l);
+      if (changed) editor_play_rate(app, ed.shuttle.rate());
+      break;
+    }
     default: break;
   }
+  editor_publish_look(app);
   if (!changed) ::MessageBeep(MB_ICONWARNING);
   if (ed.selected >= static_cast<std::int32_t>(ed.timeline.pieces().size())) ed.selected = -1;
   push_editor_view(app, true);
@@ -4261,7 +7274,13 @@ void editor_export(app_state* app, bool exact) noexcept {
   if (!ed.timeline.loaded() || ed.path.empty()) return;
   if (!ed.timeline.edited()) {
     ::MessageBeep(MB_ICONWARNING);
-    notice_show(app, "Nothing has been cut yet");
+    notice_show(app, "Nothing has been changed yet");
+    return;
+  }
+  if (!exact && !ed.timeline.look().copyable()) {
+    // Packet copy carries a turn and mute only (docs/plans/video-editor-look.md).
+    ::MessageBeep(MB_ICONWARNING);
+    notice_show(app, "Crop, mirror, colour, sound and speed need Export exact");
     return;
   }
   try {
@@ -4295,6 +7314,7 @@ void editor_trim_grab(app_state* app, int code) noexcept {
       editor_seek_source(app, editor_edge_frame(app, ed.trim_in ? p.in_ns : p.out_ns));
     }
     ed.trim_index = -1;
+    editor_publish_look(app);  // the fades follow the program's new ends
     push_editor_view(app, true);
     return;
   }
@@ -4333,7 +7353,7 @@ void editor_shuttle_key(app_state* app, int key, bool down, bool repeat) noexcep
         return;
       }
       if (editor_playing(app)) (void)mv_video_pause(app->session);
-      editor_set_rate(app, 1.0);
+      editor_play_rate(app, 1.0);
       const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now().time_since_epoch()).count();
       const std::int64_t to = ed.shuttle.back(editor_timeline_position(app), now, repeat);
@@ -4349,12 +7369,12 @@ void editor_shuttle_key(app_state* app, int key, bool down, bool repeat) noexcep
       if (!down || repeat) return;
       ed.shuttle.stop();
       if (editor_playing(app)) (void)mv_video_pause(app->session);
-      editor_set_rate(app, 1.0);
+      editor_play_rate(app, 1.0);
       push_editor_view(app, false);
       return;
     case 'L': {
       if (!down || repeat) return;
-      const double rate = ed.shuttle.forward();
+      const double rate = ed.shuttle.forward() * static_cast<double>(ed.timeline.look().speed);
       (void)mv_video_set_rate(app->session, rate);
       ed.rate_changed = rate != 1.0;
       if (!editor_playing(app)) {
@@ -4399,7 +7419,24 @@ void editor_run_action(app_state* app, int action) {
     case chrome_editor_action::redo:
     case chrome_editor_action::mark_in:
     case chrome_editor_action::mark_out:
-    case chrome_editor_action::clear_marks: editor_edit(app, action); break;
+    case chrome_editor_action::clear_marks:
+    case chrome_editor_action::turn_left:
+    case chrome_editor_action::turn_right:
+    case chrome_editor_action::mirror_h:
+    case chrome_editor_action::mirror_v:
+    case chrome_editor_action::crop_original:
+    case chrome_editor_action::crop_16_9:
+    case chrome_editor_action::crop_9_16:
+    case chrome_editor_action::crop_1_1:
+    case chrome_editor_action::crop_4_3:
+    case chrome_editor_action::crop_4_5:
+    case chrome_editor_action::reset_light:
+    case chrome_editor_action::toggle_mute:
+    case chrome_editor_action::speed_half:
+    case chrome_editor_action::speed_normal:
+    case chrome_editor_action::speed_double: editor_edit(app, action); break;
+    case chrome_editor_action::auto_light: editor_auto_light(app); break;
+    case chrome_editor_action::save_frame: editor_save_frame(app); break;
     case chrome_editor_action::toggle_play: editor_toggle_play(app); break;
     case chrome_editor_action::step_back:
     case chrome_editor_action::step_forward:
@@ -4457,6 +7494,7 @@ bool editor_key(app_state* app, const MSG& msg) {
     case 'Z': if (ctrl) editor_edit(app, shift ? 6 : 5); return true;
     case 'Y': if (ctrl) editor_edit(app, 6); return true;
     case 'E': if (ctrl) editor_export(app, shift); return true;
+    case 'S': if (ctrl && shift) editor_save_frame(app); return true;
     case 'W': if (ctrl) editor_request_close(app); return true;
     default: return false;
   }
@@ -4678,6 +7716,7 @@ void set_editor_open(app_state* app, bool open) {
     ::SetTimer(hwnd, kEditorTickTimerId, kEditorTickMs, nullptr);
     push_editor_view(app, true);
     push_edit_view(app);  // the command bar's button reads Done
+    editor_publish_look(app);
   } else {
     const HWND hwnd = ed.window;
     editor_set_rate(app, 1.0);  // the viewer gets its clip back at 1x
@@ -4706,6 +7745,7 @@ void set_editor_open(app_state* app, bool open) {
     }
     apply_view_state(app);  // metrics back to the viewer's window, and a resize
     push_edit_view(app);
+    editor_publish_look(app);  // the viewer shows the clip as it is
   }
 }
 
@@ -4914,6 +7954,21 @@ chrome_dispatch chrome_canvas_command(app_state* app, int command, float arg) {
     case mv::shell::chrome_cmd_open_recent:
       open_recent_folder(app, static_cast<int>(arg));
       return chrome_dispatch::done;
+    case mv::shell::chrome_cmd_remote_changed:
+      remote_pins_changed(app);
+      return chrome_dispatch::done;
+    case mv::shell::chrome_cmd_go_home:
+      go_home(app);
+      return chrome_dispatch::done;
+    case mv::shell::chrome_cmd_folder_cursor: {
+      // One click on a folder tile selects it (Finder, Explorer); two open it.
+      const int index = static_cast<int>(arg);
+      if (index >= -1 && (index < 0 || !subfolder_path_at(app, static_cast<std::uint32_t>(index)).empty())) {
+        app->folder_cursor = index;
+        push_browse_state(app);
+      }
+      return chrome_dispatch::done;
+    }
     case mv::shell::chrome_cmd_folder_ready: {
       // The island owns the completion drain (docs/design/12 2026-09-07), so this is
       // how the native side learns that a listing landed.
@@ -4938,6 +7993,12 @@ chrome_dispatch chrome_canvas_command(app_state* app, int command, float arg) {
       }
       refresh_item_info(app);
       refresh_mark_state(app);
+      // A folder opened on a file (from Explorer, the tree, a second launch) or a
+      // relist that lost the file on screen selects another item without
+      // folder_select: the pane and the AI badge must not keep the last one's
+      // facts (an AI image's badge, or no location, on the photo after it).
+      if (current_item_path(app) != app->meta_path) metadata_selection_changed(app);
+      ai_badge_selection_changed(app);
       // The watcher fires this for a folder that gained or lost a subfolder too.
       if (app->tree_visible) push_tree_root(app);
       edit_item_opened(app);
@@ -5065,8 +8126,25 @@ bool chrome_edit_command(app_state* app, int command, float arg) {
     // PR 29 (docs/design/20): the Edit workspace's strip, and the Crop pane's presets
     // (arg = preset, + 16 portrait) and straighten slider (arg = degrees).
     case mv::shell::chrome_cmd_edit_tab:
-      edit_select_tab(app, static_cast<int>(arg));
+      edit_rail_pick(app, static_cast<int>(arg));
       return true;
+    // docs/plans/edit-refresh.md S2: the header's own height, and the theme's
+    // narrowest inspector; each re-lays the column only when it moved.
+    case mv::shell::chrome_cmd_edit_strip_height: {
+      const int dip = std::clamp(static_cast<int>(std::lround(arg)), kEditStripMinDip, kEditStripMaxDip);
+      if (std::abs(dip - app->edit_strip_dip) <= 1) return true;
+      app->edit_strip_dip = dip;
+      if (app->ws.open) layout_panels(app);
+      return true;
+    }
+    case mv::shell::chrome_cmd_inspector_min: {
+      const mv::shell::pane_width_limits limits{};
+      const float dip = std::clamp(arg, limits.min, limits.max);
+      if (std::fabs(dip - app->inspector_min_dip) < 1.0f) return true;
+      app->inspector_min_dip = dip;
+      pane_relayout(app);
+      return true;
+    }
     // A document's "Open in <app>": arg is the row SetEditView listed, -1 the default.
     case mv::shell::chrome_cmd_open_in_app:
       open_document_with(app, static_cast<int>(arg));
@@ -5080,6 +8158,26 @@ bool chrome_edit_command(app_state* app, int command, float arg) {
       return true;
     case mv::shell::chrome_cmd_editor_action:
       editor_run_action(app, static_cast<int>(arg));
+      return true;
+    case mv::shell::chrome_cmd_editor_light_exposure:
+    case mv::shell::chrome_cmd_editor_light_contrast:
+    case mv::shell::chrome_cmd_editor_light_saturation:
+    case mv::shell::chrome_cmd_editor_light_temperature:
+    case mv::shell::chrome_cmd_editor_light_tint:
+      editor_set_light(app, command - static_cast<int>(mv::shell::chrome_cmd_editor_light_exposure), arg);
+      return true;
+    case mv::shell::chrome_cmd_editor_sound_volume:
+    case mv::shell::chrome_cmd_editor_sound_fade_in:
+    case mv::shell::chrome_cmd_editor_sound_fade_out:
+      editor_set_sound(app, command - static_cast<int>(mv::shell::chrome_cmd_editor_sound_volume), arg);
+      return true;
+    case mv::shell::chrome_cmd_editor_light_drag:
+      if (arg != 0.0f) {
+        app->editor.timeline.begin_look_drag();
+      } else {
+        app->editor.timeline.end_look_drag();
+        push_editor_view(app, true);
+      }
       return true;
     case mv::shell::chrome_cmd_editor_trim_grab:
       editor_trim_grab(app, static_cast<int>(arg));
@@ -5121,8 +8219,80 @@ bool chrome_edit_command(app_state* app, int command, float arg) {
                                command - static_cast<int>(mv::shell::command_id::adjust_exposure)),
                            arg);
       return true;
+    // The full Adjust list (docs/plans/edit-adjust.md slice 1): appended ids,
+    // in edit::adjust_param order from highlights.
+    case static_cast<int>(mv::shell::command_id::adjust_highlights):
+    case static_cast<int>(mv::shell::command_id::adjust_shadows):
+    case static_cast<int>(mv::shell::command_id::adjust_whites):
+    case static_cast<int>(mv::shell::command_id::adjust_blacks):
+    case static_cast<int>(mv::shell::command_id::adjust_vibrance):
+    case static_cast<int>(mv::shell::command_id::adjust_mono):
+    case static_cast<int>(mv::shell::command_id::adjust_mono_filter):
+    case static_cast<int>(mv::shell::command_id::adjust_mono_tone):
+    case static_cast<int>(mv::shell::command_id::adjust_vignette):
+    case static_cast<int>(mv::shell::command_id::adjust_vignette_radius):
+    case static_cast<int>(mv::shell::command_id::adjust_vignette_softness):
+      set_adjust_from_pane(
+          app,
+          static_cast<mv::edit::adjust_param>(
+              static_cast<int>(mv::edit::adjust_param::highlights) + command -
+              static_cast<int>(mv::shell::command_id::adjust_highlights)),
+          arg);
+      return true;
     case static_cast<int>(mv::shell::command_id::adjust_reset):
       reset_adjust_from_pane(app);
+      return true;
+    case static_cast<int>(mv::shell::command_id::adjust_levels_black):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_mid):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_white):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_red_black):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_red_mid):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_red_white):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_green_black):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_green_mid):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_green_white):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_blue_black):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_blue_mid):
+    case static_cast<int>(mv::shell::command_id::adjust_levels_blue_white):
+      set_adjust_from_pane(
+          app,
+          static_cast<mv::edit::adjust_param>(
+              static_cast<int>(mv::edit::adjust_param::levels_black) + command -
+              static_cast<int>(mv::shell::command_id::adjust_levels_black)),
+          arg);
+      return true;
+    case mv::shell::chrome_cmd_adjust_curve:
+      set_curve_from_pane(app);
+      return true;
+    case mv::shell::chrome_cmd_adjust_param:
+      set_param_from_pane(app);
+      return true;
+    case mv::shell::chrome_cmd_adjust_prompt:
+      prompt_from_pane(app);
+      return true;
+    case static_cast<int>(mv::shell::command_id::adjust_pick):
+      set_adjust_pick(app, arg);
+      return true;
+    case static_cast<int>(mv::shell::command_id::adjust_open_eyes):
+      start_open_eyes(app);
+      return true;
+    case mv::shell::chrome_cmd_adjust_brush:
+      adjust_brush(app, static_cast<int>(arg));
+      return true;
+    // docs/plans/edit-refresh.md S3: the context bar (IslandHost.ToolBar.cs).
+    case mv::shell::chrome_cmd_canvas_tool:
+    case mv::shell::chrome_cmd_tool_size_set:
+    case mv::shell::chrome_cmd_tool_erase_set:
+      tool_from_island(app, command, arg);
+      return true;
+    case mv::shell::chrome_cmd_faces:  // S8: the Faces panel (IslandHost.Faces.cs)
+      faces_from_island(app, arg);
+      return true;
+    case static_cast<int>(mv::shell::command_id::adjust_auto):
+      start_adjust_auto(app, static_cast<int>(arg));
+      return true;
+    case static_cast<int>(mv::shell::command_id::adjust_reset_section):
+      reset_adjust_section(app, static_cast<int>(arg));
       return true;
     // PR 12: the pane's comment field and Revert button. Return hands the
     // keyboard back to the canvas; leaving the field by mouse already did.
@@ -5227,6 +8397,12 @@ bool chrome_session_command(app_state* app, int command, float arg) {
       const int v = static_cast<int>(arg);
       mv::shell::set_addon_commands_available(
           v >= 2 ? mv::shell::addon_family::ai : mv::shell::addon_family::import, (v & 1) != 0);
+      if (v < 2) {
+        // Issue #617: the jump list's Import… follows the add-on, and a
+        // start's --task import ran ahead of it.
+        sync_jump_list_tasks(app);
+        run_pending_task(app);
+      }
       // docs/design/25: the rows the loaded add-ons' manifests contribute, from the
       // core (it holds the verified manifests); they supersede the built-in
       // rows of the same add-on. The router re-reads the live table.
@@ -5438,6 +8614,9 @@ mv::shell::view_state view_state_of(app_state* app) noexcept {
   // (leave_result_list's own condition, so the key is never swallowed).
   s.list_open = !app->list_title.empty();
   s.text_selected = app->text.has_selection();
+  // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
+  s.tool = tool_armed(app);
+  s.tool_pending = tool_pending(app);
   return s;
 }
 
@@ -5919,6 +9098,7 @@ void browse_tick(app_state* app) noexcept {
 void persist_live_keys() noexcept {
   try {
     mv::shell::save_key_remaps(mv::shell::live_key_remaps());
+    mv::shell::save_addon_key_remaps(mv::shell::live_addon_key_remaps());
   } catch (...) {
   }
 }
@@ -6008,6 +9188,9 @@ void refresh_contributed_commands(app_state* app) noexcept {
   const std::size_t n = app->router.cancel_holds(released);
   for (std::size_t i = 0; i < n; ++i) (void)run_command(app, released[i]);
   app->router.rebuild(mv::shell::live_bindings());
+  // Enhance loaded after the Enhance tab showed: its cards were never asked
+  // for, and the cards said "Opening…" until the photo changed.
+  if (app->enhance_dock_path.empty()) enhance_cards_sync(app);
 }
 
 void set_settings_open(app_state* app, bool on) noexcept {
@@ -6110,6 +9293,9 @@ void walk_back(app_state* app, mv::shell::back_target target) noexcept {
       return;
     case back_target::trim:
       (void)set_trim_mode(app, false);
+      return;
+    case back_target::tool:  // S3: the tool goes down, its strokes kept
+      tool_down(app);
       return;
     case back_target::game:
       app->game_on = false;
@@ -6256,10 +9442,73 @@ bool start_transfer(app_state* app, mv::shell::file_job_kind kind, bool pick) {
 
 // Delete: always the Recycle Bin, always asked first (docs/design/16). A location
 // with no bin is refused on the worker, never deleted permanently.
+struct remote_trash_done {
+  std::size_t asked = 0;
+  std::size_t gone = 0;
+  std::string problem;
+};
+
+// Plan §6: Delete on a server's files sends them to that folder's trash on the server (its
+// service's delete), which only the server's owner empties. Asked first, as the Bin is.
+bool start_remote_trash(app_state* app, const std::vector<std::string>& keys) {
+  for (const auto& k : keys) {
+    if (win_place_kind(k) != mv::shell::place_kind::remote_writable) {
+      ::MessageBeep(MB_ICONWARNING);
+      notice_show(app, remote_write_problem(k));
+      return true;
+    }
+  }
+  const std::wstring text = keys.size() == 1
+      ? L"Move “" + wide_from_utf8(mv::shell::browse_path::leaf(keys[0])) + L"” to the trash on the server?"
+      : L"Move " + std::to_wstring(keys.size()) + L" items to the trash on the server?";
+  if (::MessageBoxW(app->window, (text + L"\n\nOnly the server's owner can empty it, on that computer.").c_str(),
+                    L"Delete", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+    return true;
+  }
+  notice_show(app, "Moving to the trash on the server…");
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(mv::background_generation, [keys, hwnd](const mv::job_context&) -> mv::status {
+    auto done = std::make_unique<remote_trash_done>();
+    done->asked = keys.size();
+    for (const auto& k : keys) {
+      const mv_status st = mv_remote_remove(k.c_str());
+      if (st == MV_OK) {
+        ++done->gone;
+      } else if (done->problem.empty()) {
+        done->problem = st == MV_ERR_BUSY ? std::string("in use on the server right now: try again in a moment")
+                                          : remote_write_problem(k);
+      }
+    }
+    const bool ok = done->gone == done->asked;
+    if (::PostMessageW(hwnd, kMsgRemoteTrashDone, 0, reinterpret_cast<LPARAM>(done.get()))) (void)done.release();
+    return ok ? mv::status::ok : mv::status::io;
+  });
+  return true;
+}
+
+void on_remote_trash_done(app_state* app, std::unique_ptr<remote_trash_done> done) {
+  if (!done) return;
+  if (done->gone < done->asked) ::MessageBeep(MB_ICONWARNING);
+  std::string words = done->gone == 1 ? std::string("Moved 1 item to the trash on the server")
+                                      : "Moved " + std::to_string(done->gone) + " items to the trash on the server";
+  if (done->gone < done->asked) words += done->problem.empty() ? std::string(" · the rest could not go") : " · " + done->problem;
+  notice_show(app, words);
+  // The server's folder on screen lists again, as a reopen does.
+  if (mv::remote::is_key(app->current_dir)) open_utf8_dir(app, app->current_dir, true);
+}
+
 bool start_recycle(app_state* app) {
   if (!app || !app->window) return false;
   const auto stops = selection_targets(app);
   if (stops.empty()) return false;
+  switch (mv::shell::trash_kind_of(stops)) {
+    case mv::shell::trash_kind::mixed:
+      ::MessageBeep(MB_ICONWARNING);
+      notice_show(app, mv::shell::kMixedTrashWords);
+      return true;
+    case mv::shell::trash_kind::remote: return start_remote_trash(app, stops);
+    case mv::shell::trash_kind::local: break;
+  }
   // A paired stop goes with both halves, and the question says so (PR 7).
   auto targets = expand_pair_targets(app, stops);
   const auto wide_name = [](const std::string& path) {
@@ -6577,6 +9826,397 @@ void on_flatten_done(app_state* app, std::unique_ptr<flatten_job_result> r) {
   }
 }
 
+// ---- Issue #614: Print (Ctrl+P; docs/design/16 "Print", shell/print_layout.h) ---------
+//
+// PrintDlgEx on the UI thread (a modal dialog, like Open), with an Options page
+// beside General: fit or fill, and the sheet's layout and file names. StartDoc
+// runs there too, so Microsoft Print to PDF's Save As is owned by the window
+// and cancelling it ends everything with no file. The bake and every GDI page
+// call then run on the pool (rule 1); the DC is used by one thread at a time.
+// Pixels go down as a BITMAPV5 DIB tagged sRGB, or carrying the picture's own
+// ICC profile, with ICM on, so the driver colour-manages what the export holds.
+
+constexpr WORD kPrintIdFill = 101;
+constexpr WORD kPrintIdGrid = 102;
+constexpr WORD kPrintIdCaptions = 103;
+constexpr WORD kAtomButton = 0x0080;
+constexpr WORD kAtomStatic = 0x0082;
+constexpr WORD kAtomCombo = 0x0085;
+
+// The Options page's template, built in memory (no .rc dialog): a DLGTEMPLATE
+// and its items, DWORD-aligned, controls named by their predefined class atoms.
+class print_page_template {
+ public:
+  print_page_template() {
+    dword(DS_SETFONT | DS_CONTROL | WS_CHILD | WS_CAPTION);
+    dword(0);
+    words_.push_back(0);  // cdit, counted by item()
+    words_.push_back(0);
+    words_.push_back(0);
+    words_.push_back(250);
+    words_.push_back(110);
+    words_.push_back(0);  // no menu
+    words_.push_back(0);  // the dialog class
+    text(L"Options");
+    words_.push_back(8);
+    text(L"MS Shell Dlg");
+  }
+  void item(DWORD style, short x, short y, short cx, short cy, WORD id, WORD atom, std::wstring_view label) {
+    if (words_.size() % 2 != 0) words_.push_back(0);
+    dword(style | WS_CHILD | WS_VISIBLE);
+    dword(0);
+    words_.push_back(static_cast<WORD>(x));
+    words_.push_back(static_cast<WORD>(y));
+    words_.push_back(static_cast<WORD>(cx));
+    words_.push_back(static_cast<WORD>(cy));
+    words_.push_back(id);
+    words_.push_back(0xFFFF);
+    words_.push_back(atom);
+    text(label);
+    words_.push_back(0);  // no creation data
+    ++words_[4];
+  }
+  [[nodiscard]] const DLGTEMPLATE* get() const noexcept {
+    return reinterpret_cast<const DLGTEMPLATE*>(words_.data());
+  }
+
+ private:
+  void dword(DWORD v) {
+    words_.push_back(LOWORD(v));
+    words_.push_back(HIWORD(v));
+  }
+  void text(std::wstring_view s) {
+    for (const wchar_t c : s) words_.push_back(static_cast<WORD>(c));
+    words_.push_back(0);
+  }
+  std::vector<WORD> words_;
+};
+
+struct print_page_state {
+  mv::shell::print_options* options = nullptr;
+  bool sheet = false;
+};
+
+INT_PTR CALLBACK print_options_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lparam) {
+  switch (msg) {
+    case WM_INITDIALOG: {
+      const auto* psp = reinterpret_cast<const PROPSHEETPAGEW*>(lparam);
+      auto* st = psp ? reinterpret_cast<print_page_state*>(psp->lParam) : nullptr;
+      ::SetWindowLongPtrW(dlg, DWLP_USER, reinterpret_cast<LONG_PTR>(st));
+      if (!st || !st->options) return TRUE;
+      const mv::shell::print_options& o = *st->options;
+      ::CheckDlgButton(dlg, kPrintIdFill, o.fit == mv::shell::print_fit::fill ? BST_CHECKED : BST_UNCHECKED);
+      ::CheckDlgButton(dlg, kPrintIdCaptions, o.captions ? BST_CHECKED : BST_UNCHECKED);
+      for (int i = -1; i < mv::shell::kContactGridCount; ++i) {
+        const std::wstring label = wide_from_utf8(mv::shell::contact_grid_label(i));
+        ::SendDlgItemMessageW(dlg, kPrintIdGrid, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+      }
+      ::SendDlgItemMessageW(dlg, kPrintIdGrid, CB_SETCURSEL, static_cast<WPARAM>(o.grid + 1), 0);
+      // One page serves both: what does not apply to this print is shown, off.
+      ::EnableWindow(::GetDlgItem(dlg, kPrintIdFill), st->sheet ? FALSE : TRUE);
+      ::EnableWindow(::GetDlgItem(dlg, kPrintIdGrid), st->sheet ? TRUE : FALSE);
+      ::EnableWindow(::GetDlgItem(dlg, kPrintIdCaptions), st->sheet ? TRUE : FALSE);
+      return TRUE;
+    }
+    case WM_COMMAND: {
+      auto* st = reinterpret_cast<print_page_state*>(::GetWindowLongPtrW(dlg, DWLP_USER));
+      if (!st || !st->options) break;
+      // Each change lands at once on the caller's copy; it is kept only if the
+      // dialog's answer is Print.
+      switch (LOWORD(wparam)) {
+        case kPrintIdFill:
+          st->options->fit = ::IsDlgButtonChecked(dlg, kPrintIdFill) == BST_CHECKED ? mv::shell::print_fit::fill
+                                                                                     : mv::shell::print_fit::fit;
+          return TRUE;
+        case kPrintIdCaptions:
+          st->options->captions = ::IsDlgButtonChecked(dlg, kPrintIdCaptions) == BST_CHECKED;
+          return TRUE;
+        case kPrintIdGrid:
+          if (HIWORD(wparam) == CBN_SELCHANGE) {
+            const LRESULT sel = ::SendDlgItemMessageW(dlg, kPrintIdGrid, CB_GETCURSEL, 0, 0);
+            if (sel != CB_ERR) st->options->grid = static_cast<int>(sel) - 1;
+          }
+          return TRUE;
+        default:
+          break;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  return FALSE;
+}
+
+// What the pool needs: the DC (StartDoc already called), the paper in points
+// and how points map to its pixels, and what to bake.
+struct print_job {
+  HDC dc = nullptr;
+  mv::shell::print_page page;
+  double dpi_x = 300.0;
+  double dpi_y = 300.0;
+  double offset_x = 0.0;  // the printable area's origin on the paper, device pixels
+  double offset_y = 0.0;
+  bool sheet = false;
+  mv::shell::print_options options;
+  std::vector<mv::shell::print_source> sources;  // one for a photo; the marks for a sheet
+};
+
+// `pixels` cropped to `source` (0..1), as GDI's 32 bpp BI_RGB order (BGRA),
+// alpha flattened over white: a printer has no alpha.
+std::vector<std::uint8_t> print_bgra(const mv::codec::raster& pixels, const mv::shell::print_rect& source,
+                                     std::uint32_t& w, std::uint32_t& h) {
+  const double pw = pixels.width;
+  const double ph = pixels.height;
+  const auto x0 = static_cast<std::uint32_t>(std::clamp(std::floor(source.x * pw), 0.0, pw - 1));
+  const auto y0 = static_cast<std::uint32_t>(std::clamp(std::floor(source.y * ph), 0.0, ph - 1));
+  const auto x1 = static_cast<std::uint32_t>(std::clamp(std::ceil((source.x + source.w) * pw), x0 + 1.0, pw));
+  const auto y1 = static_cast<std::uint32_t>(std::clamp(std::ceil((source.y + source.h) * ph), y0 + 1.0, ph));
+  w = x1 - x0;
+  h = y1 - y0;
+  std::vector<std::uint8_t> out(static_cast<std::size_t>(w) * h * 4);
+  for (std::uint32_t y = 0; y < h; ++y) {
+    const std::uint8_t* s = pixels.rgba.data() + ((static_cast<std::size_t>(y0 + y) * pixels.width) + x0) * 4;
+    std::uint8_t* d = out.data() + static_cast<std::size_t>(y) * w * 4;
+    for (std::uint32_t x = 0; x < w; ++x, s += 4, d += 4) {
+      const unsigned a = s[3];
+      const unsigned white = 255 - a;
+      d[0] = static_cast<std::uint8_t>((s[2] * a + 127) / 255 + white);
+      d[1] = static_cast<std::uint8_t>((s[1] * a + 127) / 255 + white);
+      d[2] = static_cast<std::uint8_t>((s[0] * a + 127) / 255 + white);
+      d[3] = 255;
+    }
+  }
+  return out;
+}
+
+// Points on the paper to the DC's pixels (its origin is the printable area's).
+RECT print_device_rect(const print_job& j, const mv::shell::print_rect& r) {
+  auto px = [](double pt, double dpi, double off) { return static_cast<LONG>(std::lround(pt / 72.0 * dpi - off)); };
+  return RECT{px(r.x, j.dpi_x, j.offset_x), px(r.y, j.dpi_y, j.offset_y), px(r.x + r.w, j.dpi_x, j.offset_x),
+              px(r.y + r.h, j.dpi_y, j.offset_y)};
+}
+
+bool print_draw(const print_job& j, const mv::codec::raster& pixels, const mv::shell::print_placement& at) {
+  if (pixels.width == 0 || pixels.height == 0 ||
+      pixels.rgba.size() < static_cast<std::size_t>(pixels.width) * pixels.height * 4) {
+    return false;
+  }
+  std::uint32_t w = 0;
+  std::uint32_t h = 0;
+  const std::vector<std::uint8_t> bits = print_bgra(pixels, at.source, w, h);
+  // The header, then the profile it names (bV5ProfileData is an offset from
+  // the header's start).
+  std::vector<std::uint8_t> info(sizeof(BITMAPV5HEADER) + pixels.icc.size());
+  auto* hdr = reinterpret_cast<BITMAPV5HEADER*>(info.data());
+  hdr->bV5Size = sizeof(BITMAPV5HEADER);
+  hdr->bV5Width = static_cast<LONG>(w);
+  hdr->bV5Height = -static_cast<LONG>(h);  // top-down
+  hdr->bV5Planes = 1;
+  hdr->bV5BitCount = 32;
+  hdr->bV5Compression = BI_RGB;
+  hdr->bV5Intent = LCS_GM_IMAGES;
+  if (pixels.icc.empty()) {
+    hdr->bV5CSType = LCS_sRGB;  // the bake, or an untagged source: sRGB (D6)
+  } else {
+    hdr->bV5CSType = PROFILE_EMBEDDED;
+    hdr->bV5ProfileData = sizeof(BITMAPV5HEADER);
+    hdr->bV5ProfileSize = static_cast<DWORD>(pixels.icc.size());
+    std::memcpy(info.data() + sizeof(BITMAPV5HEADER), pixels.icc.data(), pixels.icc.size());
+  }
+  const RECT d = print_device_rect(j, at.dest);
+  ::SetStretchBltMode(j.dc, HALFTONE);
+  ::SetBrushOrgEx(j.dc, 0, 0, nullptr);
+  // StretchDIBits answers the scan lines copied, 0 on failure (GDI_ERROR is an
+  // unsigned long that some drivers return as -1; neither is a positive count).
+  return ::StretchDIBits(j.dc, d.left, d.top, d.right - d.left, d.bottom - d.top, 0, 0, static_cast<int>(w),
+                         static_cast<int>(h), bits.data(), reinterpret_cast<const BITMAPINFO*>(info.data()),
+                         DIB_RGB_COLORS, SRCCOPY) > 0;
+}
+
+void print_caption_line(const print_job& j, const mv::shell::print_rect& r, std::string_view path) {
+  const std::wstring name = wide_from_utf8(mv::shell::print_caption(path));
+  const int height = -static_cast<int>(std::lround(mv::shell::kCaptionPoints / 72.0 * j.dpi_y));
+  HFONT font = ::CreateFontW(height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+  const HGDIOBJ old = font ? ::SelectObject(j.dc, font) : nullptr;
+  ::SetBkMode(j.dc, TRANSPARENT);
+  ::SetTextColor(j.dc, RGB(0x40, 0x40, 0x40));
+  RECT rc = print_device_rect(j, r);
+  ::DrawTextW(j.dc, name.c_str(), static_cast<int>(name.size()), &rc,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+  if (old) ::SelectObject(j.dc, old);
+  if (font) ::DeleteObject(font);
+}
+
+// Pool thread: bake, draw every page, end (or abort) the document, free the DC.
+bool run_print_job(const print_job& j, const mv::job_context* ctx) {
+  using namespace mv::shell;
+  bool ok = false;
+  const print_rect area = print_area(j.page);
+  ::SetICMMode(j.dc, ICM_ON);  // a driver without ICM keeps drawing; the DIB stays tagged
+  if (!j.sheet && !j.sources.empty()) {
+    const print_source& s = j.sources.front();
+    const print_pixels box = pixels_for(area);
+    const bool cover = j.options.fit == print_fit::fill;
+    mv::result<mv::codec::raster> pic = render_print_picture(s.path, s.g, s.c, {box.w, box.h}, cover, ctx);
+    if (pic && ::StartPage(j.dc) > 0) {
+      ok = print_draw(j, *pic, place_picture(area, pic->width, pic->height, j.options.fit));
+      ok = ::EndPage(j.dc) > 0 && ok;
+    }
+  } else if (j.sheet) {
+    // Bake for the grid the marks ask for; files that do not render are left
+    // out, and the sheet is laid out for what did.
+    const print_grid want = contact_grid(j.sources.size(), j.options.grid);
+    const print_pixels cell = pixels_for(contact_frame(area, want, j.options.captions));
+    mv::result<std::vector<print_picture>> pics = render_contact_pictures(j.sources, {cell.w, cell.h}, ctx);
+    if (pics && !pics->empty()) {
+      const print_grid grid = contact_grid(pics->size(), j.options.grid);
+      const std::uint32_t pages = contact_pages(pics->size(), grid);
+      ok = true;
+      for (std::uint32_t page = 0; ok && page < pages; ++page) {
+        if ((ctx && ctx->cancelled()) || ::StartPage(j.dc) <= 0) {
+          ok = false;
+          break;
+        }
+        const std::size_t first = std::size_t{page} * grid.per_page();
+        for (std::size_t i = first; i < pics->size() && i < first + grid.per_page(); ++i) {
+          const contact_cell c = contact_cell_at(area, grid, i, j.options.captions);
+          const print_picture& p = (*pics)[i];
+          ok = print_draw(j, p.pixels, place_picture(c.frame, p.pixels.width, p.pixels.height, print_fit::fit)) &&
+               ok;
+          if (j.options.captions) print_caption_line(j, c.caption, p.path);
+        }
+        ok = ::EndPage(j.dc) > 0 && ok;
+      }
+    }
+  }
+  // Nothing printed, or a page failed: the spooler drops the job, and a PDF
+  // printer writes no file.
+  if (ok) {
+    ok = ::EndDoc(j.dc) > 0;
+  } else {
+    ::AbortDoc(j.dc);
+  }
+  ::DeleteDC(j.dc);
+  return ok;
+}
+
+// Ctrl+P / the Open flyout's Print…. True when the key was taken (the dialog
+// showed, or a print is still being prepared); false beeps (nothing to print).
+bool start_print(app_state* app) {
+  using namespace mv::shell;
+  if (!app || !app->window) return false;
+  if (app->print_busy) {
+    notice_show(app, "Still preparing the last print");
+    return true;
+  }
+  print_job job;
+  const std::vector<std::string> targets = selection_targets(app);
+  job.sheet = print_as_sheet(targets.size());
+  if (job.sheet) {
+    // The file on screen prints with its session edits; the other marks as
+    // they are on disk (their stacks are keyed by size and mtime, which the
+    // UI thread does not stat).
+    for (const std::string& path : targets) {
+      print_source s{path, {}, {}};
+      if (path == app->edit_path) {
+        s.g = app->edits.export_geometry();
+        s.c = app->edits.colour();
+      }
+      job.sources.push_back(std::move(s));
+    }
+  } else {
+    // The still on screen, as Ctrl+Alt+C bakes it. A clip, audio, a document
+    // or a playing animation has no still here.
+    if (app->edit_path.empty() || video_mode(app) || app->lab.animation() != animation_state::none) return false;
+    job.sources.push_back(print_source{app->edit_path, app->edits.export_geometry(), app->edits.colour()});
+  }
+
+  print_options chosen = app->print_options;
+  print_page_state state{&chosen, job.sheet};
+  print_page_template tpl;
+  tpl.item(BS_AUTOCHECKBOX | WS_TABSTOP, 7, 7, 236, 10, kPrintIdFill, kAtomButton,
+           L"&Fill the page (one photo: crops it to the paper's shape)");
+  tpl.item(SS_LEFT, 7, 28, 236, 8, 0xFFFF, kAtomStatic, L"Marked files print as a contact sheet.");
+  tpl.item(SS_LEFT, 7, 44, 60, 8, 0xFFFF, kAtomStatic, L"&Layout:");
+  tpl.item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 70, 42, 90, 80, kPrintIdGrid, kAtomCombo, L"");
+  tpl.item(BS_AUTOCHECKBOX | WS_TABSTOP, 7, 62, 236, 10, kPrintIdCaptions, kAtomButton, L"Print file &names");
+  PROPSHEETPAGEW psp{};
+  psp.dwSize = sizeof(psp);
+  psp.dwFlags = PSP_DLGINDIRECT;
+  psp.hInstance = ::GetModuleHandleW(nullptr);
+  psp.pResource = tpl.get();
+  psp.pfnDlgProc = print_options_proc;
+  psp.lParam = reinterpret_cast<LPARAM>(&state);
+  HPROPSHEETPAGE page = ::CreatePropertySheetPageW(&psp);
+
+  PRINTDLGEXW pd{};
+  pd.lStructSize = sizeof(pd);
+  pd.hwndOwner = app->window;
+  pd.Flags = PD_RETURNDC | PD_NOPAGENUMS | PD_NOSELECTION | PD_NOCURRENTPAGE | PD_USEDEVMODECOPIESANDCOLLATE;
+  pd.nCopies = 1;
+  pd.nStartPage = START_PAGE_GENERAL;
+  pd.nPropertyPages = page ? 1 : 0;
+  pd.lphPropertyPages = page ? &page : nullptr;
+  const HRESULT hr = ::PrintDlgExW(&pd);
+  if (pd.hDevMode) ::GlobalFree(pd.hDevMode);
+  if (pd.hDevNames) ::GlobalFree(pd.hDevNames);
+  if (FAILED(hr) || pd.dwResultAction != PD_RESULT_PRINT || !pd.hDC) {
+    if (pd.hDC) ::DeleteDC(pd.hDC);
+    if (FAILED(hr)) ::MessageBeep(MB_ICONWARNING);
+    return true;  // cancelled: nothing baked, nothing spooled, no file
+  }
+  app->print_options = chosen;
+  job.options = chosen;
+  job.dc = pd.hDC;
+
+  // The paper, in points, from the device (PHYSICAL* include the margins the
+  // device cannot mark; HORZRES / VERTRES are the area it can).
+  job.dpi_x = std::max(1, ::GetDeviceCaps(job.dc, LOGPIXELSX));
+  job.dpi_y = std::max(1, ::GetDeviceCaps(job.dc, LOGPIXELSY));
+  job.offset_x = ::GetDeviceCaps(job.dc, PHYSICALOFFSETX);
+  job.offset_y = ::GetDeviceCaps(job.dc, PHYSICALOFFSETY);
+  job.page.width = ::GetDeviceCaps(job.dc, PHYSICALWIDTH) * 72.0 / job.dpi_x;
+  job.page.height = ::GetDeviceCaps(job.dc, PHYSICALHEIGHT) * 72.0 / job.dpi_y;
+  job.page.printable = {job.offset_x * 72.0 / job.dpi_x, job.offset_y * 72.0 / job.dpi_y,
+                        ::GetDeviceCaps(job.dc, HORZRES) * 72.0 / job.dpi_x,
+                        ::GetDeviceCaps(job.dc, VERTRES) * 72.0 / job.dpi_y};
+
+  // The spooler's document name: the file's name, or "Contact sheet".
+  const std::wstring doc_name =
+      job.sheet ? std::wstring(L"Contact sheet") : wide_from_utf8(print_caption(job.sources.front().path));
+  DOCINFOW di{};
+  di.cbSize = sizeof(di);
+  di.lpszDocName = doc_name.c_str();
+  if (::StartDocW(job.dc, &di) <= 0) {
+    // Print to PDF's Save As was cancelled (or the printer refused): no file.
+    ::DeleteDC(job.dc);
+    return true;
+  }
+
+  app->print_busy = true;
+  notice_show(app, "Preparing to print\xE2\x80\xA6");
+  const HWND hwnd = app->window;
+  app->jobs.submit_at(mv::background_generation, [job = std::move(job), hwnd](const mv::job_context& ctx) -> mv::status {
+    const bool ok = run_print_job(job, &ctx);
+    ::PostMessageW(hwnd, kMsgPrintDone, ok ? 1 : 0, 0);
+    return ok ? mv::status::ok : mv::status::io;
+  });
+  return true;
+}
+
+void on_print_done(app_state* app, bool ok) {
+  if (!app) return;
+  app->print_busy = false;
+  if (ok) {
+    notice_show(app, "Sent to the printer");
+  } else {
+    ::MessageBeep(MB_ICONWARNING);
+    notice_show(app, "Could not print");
+  }
+}
+
 // Text in images (Live Text; docs/design/16): shell/text_in_image.h's port on
 // Windows. Windows.Media.Ocr is WinRT, so the chrome runs it
 // (IslandHost.RecognizeText), synchronously, on the worker that calls this.
@@ -6624,7 +10264,7 @@ class chrome_text_recognizer final : public mv::shell::text_recognizer {
 mv::shell::text_select::source text_source(app_state* app) noexcept {
   mv::shell::text_select::source src;
   if (edit_subject_of(app) != mv::shell::edit_subject::still || app->gallery_visible || app->ws.open ||
-      app->edits.crop_active() || app->show_original || app->edit_key == 0) {
+      app->edits.crop_active() || app->show_original || app->compare_on || app->edit_key == 0) {
     return src;
   }
   // The path's key with the select's generation: a rewritten file is read again.
@@ -6727,10 +10367,10 @@ void on_text_read(app_state* app, std::unique_ptr<text_read_result> r) {
 }
 
 // Issue #444 (docs/design/16 "Share"): the one share command. Ctrl+Shift+S,
-// the gallery's share icon, the bar's share button and the right-click Share
-// entries all land here. The UI thread only picks the stops (the range, else
-// the marks, else the current file; or the right-clicked file when it is not
-// one of them). The pair halves come from a walk of the whole listing, so that
+// the bar's share button and the right-click Share entries all land here. The
+// UI thread only picks the stops (the range, else the folder tile under the
+// cursor, else the marks, else the current file; or the right-clicked file when
+// it is not one of them). The pair halves come from a walk of the whole listing, so that
 // runs on the pool; kMsgShareReady then hands the files to the chrome, which
 // shows the menu (Driftwire, Windows Share) or runs the entry picked. Nothing
 // is read from disk and nothing is sent until the person picks a target.
@@ -6738,6 +10378,7 @@ struct share_gathered {
   std::uint64_t seq = 0;
   mv::shell::share_request request;
   std::vector<std::string> files;  // stops with their pair halves: Driftwire's
+  bool folder = false;             // files is one folder, which Driftwire walks
 };
 
 // Pool thread: each stop followed by its pair's other half. mv_folder_entries
@@ -6771,8 +10412,22 @@ std::vector<std::string> share_gather(mv_session_t session, std::vector<std::str
   return mv::shell::share_with_pairs(std::move(stops), pairs);
 }
 
+void on_share_ready(app_state* app, std::unique_ptr<share_gathered> r);
+
 bool share_request_run(app_state* app, mv::shell::share_request request) {
   if (!app || !app->window || !app->session) return false;
+  // The outlined folder tile: that folder, whole. Nothing to gather (a folder
+  // has no pair half), so the menu comes up now; Driftwire walks it on its own
+  // reader thread once picked.
+  if (mv::shell::share_takes_folder(app->gallery_visible, app->folder_cursor,
+                                    static_cast<int>(subfolder_count(app)), gallery_range_live(app),
+                                    request.clicked)) {
+    std::string folder = subfolder_path_at(app, static_cast<std::uint32_t>(app->folder_cursor));
+    if (folder.empty()) return false;
+    on_share_ready(app, std::make_unique<share_gathered>(
+                            share_gathered{++app->share_seq, request, {std::move(folder)}, true}));
+    return true;
+  }
   std::string clicked;
   if (request.clicked >= 0) clicked = item_path_at(app, static_cast<std::uint32_t>(request.clicked));
   std::vector<std::string> stops = mv::shell::share_stops(selection_targets(app), clicked);
@@ -6798,9 +10453,12 @@ void on_share_ready(app_state* app, std::unique_ptr<share_gathered> r) {
   w.key("files").begin_array();
   for (const std::string& f : r->files) w.string(f);
   w.end_array();
-  // The system sheet's: media only, no sidecars (issue #444).
+  // The system sheet's: media only, no sidecars (issue #444); none for a
+  // folder, which it cannot take.
   w.key("media").begin_array();
-  for (const std::string& f : mv::shell::share_system_files(r->files)) w.string(f);
+  if (!r->folder) {
+    for (const std::string& f : mv::shell::share_system_files(r->files)) w.string(f);
+  }
   w.end_array();
   w.end_object();
   (void)app->chrome.share_menu(app->window, static_cast<std::int32_t>(r->request.target),
@@ -6815,18 +10473,60 @@ std::wstring jump_list_arguments(const std::string& utf8_dir) {
   return L"\"" + dir + L"\"";
 }
 
-// The jump list's "Recent folders" (the Dock menu's twin). Worker thread:
-// CommitList writes the list into the user's profile. Returns the folders the
-// user removed from the list since the last commit: Windows refuses a
-// category that adds one back, so the caller drops them from the recents.
+// The jump list (the Dock menu's twin): issue #617's "Pinned folders", then
+// "Recent folders", and the Tasks: New window, Open folder… and, while the
+// Import add-on is installed, Import…. Worker thread: CommitList writes the
+// list into the user's profile, never on the UI thread. Returns the folders
+// the user removed from the list since the last commit: Windows refuses a
+// category that adds one back, so the caller drops them from the recents and
+// the pins.
 //
 // Every request takes a number on the UI thread; the pool may run two out of
 // order, so one that a newer request has overtaken commits nothing (the newer
 // one carries the newer list).
 std::atomic<std::uint64_t> g_jump_list_seq{0};
 
-std::vector<std::string> build_jump_list(const std::vector<std::string>& folders, const std::wstring& exe,
-                                         std::uint64_t seq) {
+// A jump list entry: `exe` run with `args`, labelled `title` (its PKEY_Title),
+// with `tooltip` and an icon. Null when the shell link could not be made.
+IShellLinkW* make_jump_link(const std::wstring& exe, const std::wstring& args, const std::wstring& title,
+                            const std::wstring& tooltip, const wchar_t* icon_path, int icon_index) {
+  IShellLinkW* link = nullptr;
+  if (FAILED(::CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) {
+    return nullptr;
+  }
+  (void)link->SetPath(exe.c_str());
+  (void)link->SetArguments(args.c_str());
+  if (!tooltip.empty()) (void)link->SetDescription(tooltip.c_str());
+  if (icon_path && *icon_path) (void)link->SetIconLocation(icon_path, icon_index);
+  // The entry's label is its PKEY_Title (FMTID_SummaryInformation, pid 2),
+  // spelled out here so neither propkey.h's data symbols nor
+  // propvarutil.h's shlwapi-backed helpers join the link.
+  static constexpr PROPERTYKEY kTitle = {
+      {0xF29F85E0, 0x4FF9, 0x1068, {0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9}}, 2};
+  IPropertyStore* props = nullptr;
+  PROPVARIANT value{};
+  bool titled = false;
+  const std::size_t bytes = (title.size() + 1) * sizeof(wchar_t);
+  if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&props)))) {
+    value.pwszVal = static_cast<LPWSTR>(::CoTaskMemAlloc(bytes));
+    if (value.pwszVal) {
+      value.vt = VT_LPWSTR;
+      std::memcpy(value.pwszVal, title.c_str(), bytes);
+      titled = SUCCEEDED(props->SetValue(kTitle, value)) && SUCCEEDED(props->Commit());
+      (void)::PropVariantClear(&value);
+    }
+  }
+  if (props) props->Release();
+  if (!titled) {
+    link->Release();
+    return nullptr;
+  }
+  return link;
+}
+
+// `folders` is app->recent_folders: its first `pinned` are the pins.
+std::vector<std::string> build_jump_list(const std::vector<std::string>& folders, std::size_t pinned,
+                                         const std::wstring& exe, bool import_task, std::uint64_t seq) {
   static std::mutex one_at_a_time;
   const std::lock_guard lock(one_at_a_time);
   if (seq != g_jump_list_seq.load(std::memory_order_acquire)) return {};
@@ -6834,15 +10534,11 @@ std::vector<std::string> build_jump_list(const std::vector<std::string>& folders
   const HRESULT com = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   ICustomDestinationList* list = nullptr;
   IObjectArray* removed = nullptr;
-  IObjectCollection* items = nullptr;
-  IObjectArray* array = nullptr;
   UINT min_slots = 0;
   if (SUCCEEDED(::CoCreateInstance(CLSID_DestinationList, nullptr, CLSCTX_INPROC_SERVER,
                                    IID_PPV_ARGS(&list))) &&
       SUCCEEDED(list->SetAppID(kAppUserModelId)) &&
-      SUCCEEDED(list->BeginList(&min_slots, IID_PPV_ARGS(&removed))) &&
-      SUCCEEDED(::CoCreateInstance(CLSID_EnumerableObjectCollection, nullptr, CLSCTX_INPROC_SERVER,
-                                   IID_PPV_ARGS(&items)))) {
+      SUCCEEDED(list->BeginList(&min_slots, IID_PPV_ARGS(&removed)))) {
     std::vector<std::wstring> removed_args;
     UINT removed_count = 0;
     if (removed && SUCCEEDED(removed->GetCount(&removed_count))) {
@@ -6859,52 +10555,62 @@ std::vector<std::string> build_jump_list(const std::vector<std::string>& folders
     SHSTOCKICONINFO folder_icon{};
     folder_icon.cbSize = sizeof(folder_icon);
     const bool have_icon = SUCCEEDED(::SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICONLOCATION, &folder_icon));
+    const wchar_t* folder_icon_path = have_icon ? folder_icon.szPath : nullptr;
     const std::vector<std::string> labels = mv::shell::recent_folder_labels(folders);
-    UINT added = 0;
-    for (std::size_t i = 0; !exe.empty() && i < folders.size(); ++i) {
-      const std::wstring args = jump_list_arguments(folders[i]);
-      if (std::find(removed_args.begin(), removed_args.end(), args) != removed_args.end()) {
-        pruned.push_back(folders[i]);
-        continue;
+    // One category: the folders in [from, to) that the user has not removed.
+    const auto append_category = [&](const wchar_t* name, std::size_t from, std::size_t to) {
+      IObjectCollection* items = nullptr;
+      if (FAILED(::CoCreateInstance(CLSID_EnumerableObjectCollection, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&items)))) {
+        return;
       }
-      IShellLinkW* link = nullptr;
-      if (FAILED(::CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) {
-        continue;
-      }
-      (void)link->SetPath(exe.c_str());
-      (void)link->SetArguments(args.c_str());
-      (void)link->SetDescription(wide_from_utf8(folders[i]).c_str());  // the tooltip
-      if (have_icon) (void)link->SetIconLocation(folder_icon.szPath, folder_icon.iIcon);
-      // The entry's label is its PKEY_Title (FMTID_SummaryInformation, pid 2),
-      // spelled out here so neither propkey.h's data symbols nor
-      // propvarutil.h's shlwapi-backed helpers join the link.
-      static constexpr PROPERTYKEY kTitle = {
-          {0xF29F85E0, 0x4FF9, 0x1068, {0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9}}, 2};
-      const std::wstring label = wide_from_utf8(labels[i]);
-      IPropertyStore* props = nullptr;
-      PROPVARIANT title{};
-      bool titled = false;
-      const std::size_t bytes = (label.size() + 1) * sizeof(wchar_t);
-      if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&props)))) {
-        title.pwszVal = static_cast<LPWSTR>(::CoTaskMemAlloc(bytes));
-        if (title.pwszVal) {
-          title.vt = VT_LPWSTR;
-          std::memcpy(title.pwszVal, label.c_str(), bytes);
-          titled = SUCCEEDED(props->SetValue(kTitle, title)) && SUCCEEDED(props->Commit());
-          (void)::PropVariantClear(&title);
+      UINT added = 0;
+      for (std::size_t i = from; !exe.empty() && i < to && i < folders.size(); ++i) {
+        const std::wstring args = jump_list_arguments(folders[i]);
+        if (std::find(removed_args.begin(), removed_args.end(), args) != removed_args.end()) {
+          pruned.push_back(folders[i]);
+          continue;
         }
+        IShellLinkW* link = make_jump_link(exe, args, wide_from_utf8(labels[i]), wide_from_utf8(folders[i]),
+                                           folder_icon_path, have_icon ? folder_icon.iIcon : 0);
+        if (!link) continue;
+        if (SUCCEEDED(items->AddObject(link))) ++added;
+        link->Release();
       }
-      if (props) props->Release();
-      if (titled && SUCCEEDED(items->AddObject(link))) ++added;
-      link->Release();
-    }
-    if (added > 0 && SUCCEEDED(items->QueryInterface(IID_PPV_ARGS(&array)))) {
-      (void)list->AppendCategory(L"Recent folders", array);
+      IObjectArray* array = nullptr;
+      if (added > 0 && SUCCEEDED(items->QueryInterface(IID_PPV_ARGS(&array)))) {
+        (void)list->AppendCategory(name, array);
+        array->Release();
+      }
+      items->Release();
+    };
+    pinned = std::min(pinned, folders.size());
+    append_category(L"Pinned folders", 0, pinned);
+    append_category(L"Recent folders", pinned, folders.size());
+    // The Tasks (issue #617), the Dock menu's New Window and more. Each starts
+    // the root stub: New window its own process on the empty window, the
+    // others handed to the running viewer by the single-instance pipe.
+    IObjectCollection* tasks = nullptr;
+    if (!exe.empty() && SUCCEEDED(::CoCreateInstance(CLSID_EnumerableObjectCollection, nullptr,
+                                                     CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&tasks)))) {
+      const auto add_task = [&](const wchar_t* args, const wchar_t* title, const wchar_t* icon, int index) {
+        if (IShellLinkW* link = make_jump_link(exe, args, title, title, icon, index)) {
+          (void)tasks->AddObject(link);
+          link->Release();
+        }
+      };
+      add_task(L"--new-instance", L"New window", exe.c_str(), 0);
+      add_task(L"--task open-folder", L"Open folder\u2026", folder_icon_path, have_icon ? folder_icon.iIcon : 0);
+      if (import_task) add_task(L"--task import", L"Import\u2026", exe.c_str(), 0);
+      IObjectArray* array = nullptr;
+      if (SUCCEEDED(tasks->QueryInterface(IID_PPV_ARGS(&array)))) {
+        if (FAILED(list->AddUserTasks(array))) MV_LOG_WARN("jump list: AddUserTasks failed");
+        array->Release();
+      }
+      tasks->Release();
     }
     if (FAILED(list->CommitList())) MV_LOG_WARN("jump list: CommitList failed");
   }
-  if (array) array->Release();
-  if (items) items->Release();
   if (removed) removed->Release();
   if (list) list->Release();
   if (SUCCEEDED(com)) ::CoUninitialize();
@@ -6943,13 +10649,37 @@ void open_new_window() {
   ::CloseHandle(pi.hProcess);
 }
 
+// Issue #617: which Tasks the jump list last committed ("plain", or "import"
+// with Import…), in settings.ini [recent] jump_tasks. The list is committed
+// only when it changes, so a start never pays for a CommitList; this is how a
+// start knows the Tasks are already there.
+constexpr char kJumpTasksKey[] = "jump_tasks";
+
+const char* jump_tasks_wanted() noexcept {
+  return mv::shell::addon_commands_available(mv::shell::addon_family::import) ? "import" : "plain";
+}
+
+// Soaks and scripted runs (record_recent false) never touch the jump list:
+// it is the user's, as [recent] is (the PR 15 rule).
 void publish_jump_list(app_state* app) {
-  if (!app || !app->window) return;
+  if (!app || !app->window || !app->record_recent) return;
   const HWND hwnd = app->window;
+  const char* tasks = jump_tasks_wanted();
+  mv::shell::app_settings().set("recent", kJumpTasksKey, tasks);
   const std::uint64_t seq = g_jump_list_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+  // A paired server's pin stays out: a jump list item starts this exe with a
+  // disk path, and a `remote:` key is not one.
+  std::vector<std::string> folders;
+  std::size_t pinned = 0;
+  for (std::size_t i = 0; i < app->recent_folders.size(); ++i) {
+    if (mv::remote::is_key(app->recent_folders[i])) continue;
+    if (i < app->pinned_folders.size()) ++pinned;
+    folders.push_back(app->recent_folders[i]);
+  }
   app->jobs.submit_at(mv::background_generation,
-                      [folders = app->recent_folders, exe = jump_list_exe(), hwnd, seq](const mv::job_context&) -> mv::status {
-                        std::vector<std::string> pruned = build_jump_list(folders, exe, seq);
+                      [folders = std::move(folders), pinned, exe = jump_list_exe(),
+                       import_task = std::string_view(tasks) == "import", hwnd, seq](const mv::job_context&) -> mv::status {
+                        std::vector<std::string> pruned = build_jump_list(folders, pinned, exe, import_task, seq);
                         if (pruned.empty()) return mv::status::ok;
                         auto* r = new (std::nothrow) std::vector<std::string>(std::move(pruned));
                         if (r && !::PostMessageW(hwnd, kMsgJumpListPruned, 0, reinterpret_cast<LPARAM>(r))) delete r;
@@ -6957,16 +10687,99 @@ void publish_jump_list(app_state* app) {
                       });
 }
 
+// The Tasks the jump list should carry differ from the last commit's (a first
+// start of this build, or Import installed or removed): commit once more.
+void sync_jump_list_tasks(app_state* app) {
+  if (!app || !app->record_recent) return;
+  if (mv::shell::app_settings().get("recent", kJumpTasksKey) == jump_tasks_wanted()) return;
+  publish_jump_list(app);
+}
+
+// app->recent_folders from the pins and the MRU list, then every view of it:
+// the jump list (on the pool), Open > Recent folders and the card.
+void recent_folders_changed(app_state* app) {
+  app->recent_folders = mv::shell::pinned_then_recent(app->pinned_folders, app->recent_mru);
+  publish_jump_list(app);
+  push_recent_folders(app);
+  refresh_welcome_recents(app);
+}
+
 // A folder opened from Explorer, the jump list, Open, a drop or argv counts;
 // walking siblings or the tree does not (open_path's `navigation`).
 void note_recent_folder(app_state* app, const std::string& utf8_dir) {
   if (!app || !app->record_recent || utf8_dir.empty()) return;
-  std::vector<std::string> next = mv::shell::push_recent_folder(app->recent_folders, utf8_dir);
-  if (next == app->recent_folders) return;
-  app->recent_folders = std::move(next);
-  mv::shell::save_recent_folders(app->recent_folders);
-  publish_jump_list(app);
-  push_recent_folders(app);
+  std::vector<std::string> next = mv::shell::push_recent_folder(app->recent_mru, utf8_dir);
+  if (next == app->recent_mru) return;
+  app->recent_mru = std::move(next);
+  mv::shell::save_recent_folders(app->recent_mru);
+  // A pinned folder moves in the MRU list only: what is shown may not change.
+  if (mv::shell::pinned_then_recent(app->pinned_folders, app->recent_mru) == app->recent_folders) return;
+  recent_folders_changed(app);
+}
+
+// Issue #617: Pin / Unpin on a card row's context menu. A pin stays first on
+// the card, the jump list and Open > Recent folders; unpinning leaves the
+// folder where the MRU order has it. Not in a soak or a scripted run.
+void set_folder_pinned(app_state* app, const std::string& dir, bool pin) {
+  if (!app || !app->record_recent || dir.empty()) return;
+  std::vector<std::string> next = pin ? mv::shell::pin_folder(app->pinned_folders, dir)
+                                      : mv::shell::remove_folder(app->pinned_folders, dir);
+  if (next == app->pinned_folders) {
+    if (pin) ::MessageBeep(MB_ICONWARNING);  // kMaxPinnedFolders pinned already
+    return;
+  }
+  app->pinned_folders = std::move(next);
+  mv::shell::save_pinned_folders(app->pinned_folders);
+  recent_folders_changed(app);
+}
+
+// docs/plans/desktop-client.md: a server the tree just paired is pinned with the
+// folders (the card, Open > Recent folders), once per pairing; a pin whose server
+// was forgotten goes, once the servers have loaded. Then the card again, for
+// the names. Not in a soak or a scripted run (record_recent), as any pin.
+void remote_pins_changed(app_state* app) {
+  if (!app) return;
+  bool loaded = false;
+  std::vector<std::pair<std::string, std::string>> servers;
+  std::string paired;
+  std::uint64_t seq = 0;
+  try {
+    servers = remote_servers(&loaded);
+    std::uint32_t need = 0;
+    (void)mv_remote_pair_state_json(nullptr, 0, &need);
+    std::string text(need, '\0');
+    if (need > 0 && mv_remote_pair_state_json(text.data(), need, &need) == MV_OK) {
+      text.resize(std::strlen(text.c_str()));
+      if (const auto doc = mv::json::parse(text)) {
+        if (doc->boolean("ok").value_or(false)) {
+          if (const std::string* k = doc->str("key")) paired = *k;
+          seq = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->integer("seq").value_or(0)));
+        }
+      }
+    }
+  } catch (...) {
+    return;
+  }
+  std::vector<std::string> next = app->pinned_folders;
+  if (seq > app->remote_pair_seq) {
+    app->remote_pair_seq = seq;
+    // A full list is no pin: the server is in the folder tree all the same.
+    if (!paired.empty() && !mv::shell::is_pinned_folder(next, paired)) next = mv::shell::pin_folder(std::move(next), paired);
+  }
+  if (loaded) {
+    std::erase_if(next, [&](const std::string& d) {
+      const std::string key = mv::remote::server_key_of_pin(d);
+      if (key.empty()) return false;
+      return std::none_of(servers.begin(), servers.end(), [&](const auto& s) { return s.first == key; });
+    });
+  }
+  if (next != app->pinned_folders && app->record_recent) {
+    app->pinned_folders = std::move(next);
+    mv::shell::save_pinned_folders(app->pinned_folders);
+    recent_folders_changed(app);
+    return;
+  }
+  push_recent_folders(app);  // the names, in Open > Recent folders
   refresh_welcome_recents(app);
 }
 
@@ -6974,7 +10787,14 @@ void note_recent_folder(app_state* app, const std::string& utf8_dir) {
 // Mac's File > Open Recent), "label\tpath\n" per folder.
 void push_recent_folders(app_state* app) {
   if (!app || !app->chrome.attached()) return;
-  const std::vector<std::string> labels = mv::shell::recent_folder_labels(app->recent_folders);
+  std::vector<std::string> labels = mv::shell::recent_folder_labels(app->recent_folders);
+  if (std::any_of(app->recent_folders.begin(), app->recent_folders.end(),
+                  [](const std::string& d) { return mv::remote::is_key(d); })) {
+    const auto servers = remote_servers();
+    for (std::size_t i = 0; i < app->recent_folders.size() && i < labels.size(); ++i) {
+      if (std::string name = remote_pin_name(servers, app->recent_folders[i]); !name.empty()) labels[i] = std::move(name);
+    }
+  }
   std::string lines;
   for (std::size_t i = 0; i < app->recent_folders.size() && i < labels.size(); ++i) {
     lines += labels[i];
@@ -6985,14 +10805,17 @@ void push_recent_folders(app_state* app) {
   app->chrome.set_recent_folders(lines);
 }
 
-// Drops `dir` from every recent list: settings, jump list, chrome, card.
+// Drops `dir` from every recent list: settings, jump list, chrome, card. A
+// pinned folder that is gone, or whose x was clicked, is unpinned too.
 void forget_recent_folder(app_state* app, const std::string& dir) {
   const std::string gone = dir;  // `dir` may be an element of the list
-  std::erase(app->recent_folders, gone);
-  mv::shell::save_recent_folders(app->recent_folders);
-  publish_jump_list(app);
-  push_recent_folders(app);
-  refresh_welcome_recents(app);
+  app->recent_mru = mv::shell::remove_folder(std::move(app->recent_mru), gone);
+  mv::shell::save_recent_folders(app->recent_mru);
+  if (mv::shell::is_pinned_folder(app->pinned_folders, gone)) {
+    app->pinned_folders = mv::shell::remove_folder(std::move(app->pinned_folders), gone);
+    mv::shell::save_pinned_folders(app->pinned_folders);
+  }
+  recent_folders_changed(app);
 }
 
 // A card row is a recent folder's index, one down when OneDrive leads; -1 for OneDrive.
@@ -7028,12 +10851,79 @@ void open_welcome_row(app_state* app, int row) {
   open_recent_folder(app, welcome_row_folder(app, row));
 }
 
+// What a server's top listed (kMsgRemoteTop's LPARAM, owned by the handler).
+struct remote_top_result {
+  std::uint64_t seq = 0;
+  std::string top;
+  bool ok = false;
+  std::vector<std::string> folders;  // the named folders' keys
+};
+
+// A server's pin: its named folders from the server, on a worker (mv_list_subdirectories
+// answers a `remote:` key over the network), then kMsgRemoteTop on this thread.
+void open_remote_top(app_state* app, const std::string& top) {
+  const std::uint64_t seq = ++app->remote_top_seq;
+  const HWND hwnd = app->window;
+  try {
+    app->jobs.submit_at(mv::background_generation, [hwnd, seq, top](const mv::job_context&) -> mv::status {
+      auto r = std::make_unique<remote_top_result>();
+      r->seq = seq;
+      r->top = top;
+      std::uint32_t need = 0;
+      std::string text(4096, '\0');
+      mv_status st = mv_list_subdirectories(top.c_str(), text.data(), static_cast<uint32_t>(text.size()), &need);
+      if (st != MV_OK && need > text.size()) {
+        text.assign(need, '\0');
+        st = mv_list_subdirectories(top.c_str(), text.data(), need, &need);
+      }
+      if (st == MV_OK) {
+        r->ok = true;
+        text.resize(std::strlen(text.c_str()));
+        std::size_t at = 0;
+        while (at < text.size()) {
+          const std::size_t end = std::min(text.find('\n', at), text.size());
+          const std::size_t tab = text.find('\t', at);
+          if (tab != std::string::npos && tab < end) r->folders.push_back(text.substr(tab + 1, end - tab - 1));
+          at = end + 1;
+        }
+      }
+      if (::PostMessageW(hwnd, kMsgRemoteTop, 0, reinterpret_cast<LPARAM>(r.get()))) (void)r.release();
+      return mv::status::ok;
+    });
+  } catch (...) {
+  }
+}
+
+// kMsgRemoteTop: one named folder opens; several, or none, or no answer, open
+// the top: its named folders as gallery tiles, or why there are none.
+void on_remote_top(app_state* app, std::unique_ptr<remote_top_result> r) {
+  if (!app || !r || r->seq != app->remote_top_seq) return;  // another pin opened since
+  const std::string& dir = r->ok && r->folders.size() == 1 ? r->folders[0] : r->top;
+  app->mode = open_mode::folder;
+  app->gallery_visible = false;
+  sync_video_hold(app, false);
+  open_folder(app, wide_from_utf8(dir), {});
+  focus_canvas(app);
+}
+
 // Recent folder `index` (most recent first): a card row, or Open > Recent
 // folders, the jump list's route.
 void open_recent_folder(app_state* app, int index) {
   const int row = index;
   if (!app || row < 0 || static_cast<std::size_t>(row) >= app->recent_folders.size()) return;
   const std::string dir = app->recent_folders[static_cast<std::size_t>(row)];
+  if (mv::remote::is_key(dir)) {
+    // docs/plans/desktop-client.md: a paired server's pin. Its folders over the
+    // network, never a disk path, and never forgotten for being away. Its named
+    // folders are listed on a worker (kMsgRemoteTop): one opens straight away.
+    const std::string top = mv::remote::server_key_of_pin(dir);
+    if (top.empty() || !app->window) {
+      ::MessageBeep(MB_ICONWARNING);
+      return;
+    }
+    open_remote_top(app, top);
+    return;
+  }
   const auto is_dir = mv::io::is_directory(dir);
   if (!is_dir || !is_dir.value()) {
     // The card was ejected or the folder deleted: it is no longer a place to go.
@@ -7058,16 +10948,54 @@ void remove_welcome_row(app_state* app, int card_row) {
   publish(app);
 }
 
+// Issue #617: a folder row's context menu, at `at` (client pixels): Open, Pin
+// to top or Unpin, Remove from list. The OneDrive row has none. A native popup
+// as the tray icon's; it returns the pick, so nothing here waits on I/O.
+void show_welcome_row_menu(app_state* app, int card_row, POINT at) {
+  if (!app || !app->window) return;
+  const int row = welcome_row_folder(app, card_row);
+  if (row < 0 || static_cast<std::size_t>(row) >= app->recent_folders.size()) return;
+  const std::string dir = app->recent_folders[static_cast<std::size_t>(row)];
+  const bool pinned = mv::shell::is_pinned_folder(app->pinned_folders, dir);
+  const bool full = app->pinned_folders.size() >= mv::shell::kMaxPinnedFolders;
+  HMENU menu = ::CreatePopupMenu();
+  if (!menu) return;
+  constexpr UINT kOpen = 1, kPin = 2, kRemove = 3;
+  (void)::AppendMenuW(menu, MF_STRING, kOpen, L"Open");
+  (void)::AppendMenuW(menu, MF_STRING | (!pinned && full ? MF_GRAYED : 0u), kPin,
+                      pinned ? L"Unpin" : L"Pin to top");
+  (void)::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  (void)::AppendMenuW(menu, MF_STRING, kRemove, L"Remove from list");
+  (void)::ClientToScreen(app->window, &at);
+  const UINT picked = static_cast<UINT>(::TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                                           at.x, at.y, app->window, nullptr));
+  ::DestroyMenu(menu);
+  if (picked == kOpen) {
+    open_recent_folder(app, row);
+  } else if (picked == kPin) {
+    set_folder_pinned(app, dir, !pinned);
+  } else if (picked == kRemove) {
+    forget_recent_folder(app, dir);
+  }
+  if (picked == kPin || picked == kRemove) {
+    update_welcome_hover(app);
+    ++app->input.activity_seq;
+    publish(app);
+  }
+}
+
 void on_jump_list_pruned(app_state* app, std::unique_ptr<std::vector<std::string>> pruned) {
   if (!app || !pruned) return;
-  const std::size_t before = app->recent_folders.size();
-  std::erase_if(app->recent_folders, [&](const std::string& f) {
-    return std::find(pruned->begin(), pruned->end(), f) != pruned->end();
-  });
-  if (app->recent_folders.size() != before) {
-    mv::shell::save_recent_folders(app->recent_folders);
-    push_recent_folders(app);
-  }
+  // Removed from the jump list is removed: from the recents and from the pins.
+  const auto drop = [&](std::vector<std::string>& list) {
+    const std::size_t before = list.size();
+    for (const std::string& f : *pruned) list = mv::shell::remove_folder(std::move(list), f);
+    return list.size() != before;
+  };
+  if (drop(app->recent_mru)) mv::shell::save_recent_folders(app->recent_mru);
+  if (drop(app->pinned_folders)) mv::shell::save_pinned_folders(app->pinned_folders);
+  app->recent_folders = mv::shell::pinned_then_recent(app->pinned_folders, app->recent_mru);
+  push_recent_folders(app);
   refresh_welcome_recents(app);
 }
 
@@ -7276,6 +11204,9 @@ bool run_canvas_command(app_state* app, mv::shell::command_id command) noexcept 
     }
     case toggle_filmstrip: toggle_filmstrip_setting(app); return true;
     case toggle_page_sidebar: toggle_page_sidebar_setting(app); return true;
+    case pane_wider: pane_step(app, 1); return true;
+    case pane_narrower: pane_step(app, -1); return true;
+    case auto_enhance: run_auto_enhance(app); return true;
     case fit:
       app->zoom_intent_tick = 0;
       return bump_input(app, app->input.fit_seq);
@@ -7399,6 +11330,14 @@ bool run_canvas_command(app_state* app, mv::shell::command_id command) noexcept 
       return navigate_sibling(app, -1);
     case folder_next:
       return navigate_sibling(app, 1);
+    case folder_back:
+      return navigate_history(app, -1);
+    case folder_forward:
+      return navigate_history(app, 1);
+    case new_folder:
+      return new_folder_here(app);
+    case paste_files:
+      return paste_files_here(app);
     default:
       // command_coverage.inc sent this id here. A missing case is a
       // no-op, the same as the old switch's default.
@@ -7493,6 +11432,9 @@ bool run_marks_command(app_state* app, mv::shell::command_id command) noexcept {
       return copy_paths_to_clipboard(app);
     case copy_flattened:
       return start_flatten(app);
+    // Issue #614 (docs/design/16 "Print"): the photo on screen, or the marks as a sheet.
+    case print:
+      return start_print(app);
     case share:
       return share_request_run(app, {});  // the key's request: the menu, on the selection
     // Marks (docs/design/16): a set separate from the selection, keyed by path.
@@ -7586,7 +11528,16 @@ bool run_edit_command_area(app_state* app, mv::shell::command_id command) noexce
     case crop_move_down: case crop_narrower: case crop_wider: case crop_shorter:
     case crop_taller: case straighten_ccw: case straighten_cw: case export_image:
     case undo_edit: case reset_edits:
-    case crop_aspect_cycle: case crop_aspect_swap:  // PR 29: A / X in crop
+    case crop_aspect_cycle:  // PR 29: A in crop
+      return run_edit_command(app, command);
+    // X: Crop's turn, and Extend's with a ratio held (its tool-mode row);
+    // in any other tool X is still Reject, as it was before that row.
+    case crop_aspect_swap:
+      if (!app->edits.crop_active() && app->extend.on) {
+        extend_aspect(app, 0, true);
+        return true;
+      }
+      if (!app->edits.crop_active()) return reject_current_item(app);
       return run_edit_command(app, command);
     // PR 29: Y held shows the original pixels; the stack is untouched.
     case show_original:
@@ -7594,6 +11545,12 @@ bool run_edit_command_area(app_state* app, mv::shell::command_id command) noexce
       if (edit_subject_of(app) != mv::shell::edit_subject::still || !app->edits.has_item()) return false;
       set_show_original(app, command == show_original);
       return true;
+    // docs/plans/edit-refresh.md S3: the canvas tools (shell/canvas_tool.h).
+    case tool_smaller: case tool_bigger: case tool_undo: case tool_redo: case tool_clear:
+    case tool_apply: case tool_pan: case tool_pan_release: case tool_brush: case tool_red_eye:
+    case tool_extend: case tool_faces:
+      if (video_mode(app) || app->lab.animation() != mv::shell::animation_state::none) return false;
+      return run_tool_command(app, command);
     case crop_aspect_set: case crop_straighten_set: case kind_filter_set:
       return false;  // island-only: they carry a value (chrome_on_command)
     case kind_filter_next:
@@ -7605,6 +11562,22 @@ bool run_edit_command_area(app_state* app, mv::shell::command_id command) noexce
       return true;
     case adjust_exposure: case adjust_contrast: case adjust_saturation:
     case adjust_temperature: case adjust_tint: case adjust_reset:
+    case adjust_highlights: case adjust_shadows: case adjust_whites: case adjust_blacks:
+    case adjust_vibrance: case adjust_mono: case adjust_mono_filter: case adjust_mono_tone:
+    case adjust_vignette: case adjust_vignette_radius: case adjust_vignette_softness:
+    case adjust_auto: case adjust_reset_section: case adjust_pick: case adjust_open_eyes:
+    case adjust_levels_black:
+    case adjust_levels_mid:
+    case adjust_levels_white:
+    case adjust_levels_red_black:
+    case adjust_levels_red_mid:
+    case adjust_levels_red_white:
+    case adjust_levels_green_black:
+    case adjust_levels_green_mid:
+    case adjust_levels_green_white:
+    case adjust_levels_blue_black:
+    case adjust_levels_blue_mid:
+    case adjust_levels_blue_white:
       return false;  // island-only: they carry a value (chrome_on_command)
     default:
       // command_coverage.inc sent this id here. A missing case is a
@@ -7627,6 +11600,13 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
     case addon_cmd_4: case addon_cmd_5: case addon_cmd_6: case addon_cmd_7: {
       const mv::shell::addon_command_row* row = mv::shell::addon_command(command);
       if (!row) return false;
+      // One-click (owner 2026-11-05): Enhance's palette rows on the photo on
+      // screen open the Edit pane's Enhance tab, never the sheet (a clip or an
+      // audio file keeps the sheet: there is no Edit pane for it).
+      if (row->addon == "enhance" && (row->id == "open" || row->id == "restyle" || row->id == "faces") &&
+          enhance_open_tab_for(app, expand_pair_targets(app, selection_targets(app)))) {
+        return true;
+      }
       mv::json::writer w;
       if (row->payload == "marks") {
         w.begin_array();
@@ -7684,7 +11664,8 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
     case search_open:
     case search_similar:
     case search_next_match:
-    case search_prev_match: {
+    case search_prev_match:
+    case search_this_person: {
       if (!mv::shell::addon_command_available(command)) {
         // Ctrl+F without the pack (docs/design/16 "File search", 2026-09-28): the
         // island opens Local search's panel once a starting pack attaches,
@@ -7698,10 +11679,12 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
         }
         return answer == gallery_search_answer::took;
       }
-      const std::int32_t kind = command == search_open        ? 0
-                                : command == search_similar   ? 1
-                                : command == search_next_match ? 2
-                                                               : 3;
+      // SearchCommand's kinds (Addons.cs); 4 is the pill's "Index anyway".
+      const std::int32_t kind = command == search_open          ? 0
+                                : command == search_similar     ? 1
+                                : command == search_next_match  ? 2
+                                : command == search_prev_match  ? 3
+                                                                : 5;
       const bool video = video_mode(app);
       std::uint32_t state = MV_PLAY_STOPPED;
       if (video) (void)mv_video_state(app->session, &state);
@@ -7760,6 +11743,8 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
       if (under_mode == mv::shell::mode::trim || under_mode == mv::shell::mode::skim) {
         modes |= mv::shell::kVideo;
       }
+      // docs/plans/edit-refresh.md S3: a canvas tool layers over browse (the Mac's twin).
+      if (under_mode == mv::shell::mode::tool) modes |= mv::shell::kBrowse;
       app->popup_open = true;
       if (app->fullscreen) layout_chrome(app);  // the flyouts hang off the bar
       app->chrome.show_popup(kind, modes);
@@ -7837,8 +11822,41 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
   }
 }
 
+// Issue #617: the jump list's Open folder… and Import… (New window is its own
+// process, --new-instance). Open folder… is Ctrl+O; Import… is the Import
+// command, which exists only once the add-on has loaded: until then the task
+// waits, and chrome_cmd_addon_state runs it. Never in a soak or scripted run.
+void run_pending_task(app_state* app) {
+  if (!app || app->pending_task.empty() || !app->window) return;
+  if (!app->record_recent) {
+    app->pending_task.clear();
+    return;
+  }
+  if (app->pending_task == L"import") {
+    if (!mv::shell::addon_commands_available(mv::shell::addon_family::import)) return;
+    app->pending_task.clear();
+    if (!run_session_command(app, mv::shell::command_id::open_import)) ::MessageBeep(MB_ICONWARNING);
+    return;
+  }
+  const bool open_folder_task = app->pending_task == L"open-folder";
+  app->pending_task.clear();
+  if (open_folder_task) open_folder_dialog(app, app->window);
+}
+
 bool run_command(app_state* app, mv::shell::command_id command) noexcept {
   using enum mv::shell::command_id;
+  // docs/plans/edit-refresh.md S3: what tool mode refuses on a key it refuses
+  // from the island's menus and buttons too (Rotate, Flip, Crop, the Bin; and
+  // walking away while strokes are pending), so strokes are never wiped.
+  if (tool_armed(app) && mv::shell::blocked_in_tool(command, tool_pending(app))) {
+    tool_blocked(app);
+    return true;
+  }
+  // S4a: strokes kept with the tool put down refuse a turn or a flip too.
+  if (!app->brush.empty() && mv::shell::blocked_by_strokes(command)) {
+    notice_show(app, "Remove or clear the strokes first");
+    return true;
+  }
   // Return (the bar's "Open in <app>") on a PDF or DOCX: its own app opens it.
   if (command == edit_workspace && !app->ws.open && !app->editor.open &&
       mv::io::is_document_name(app->edit_path)) {
@@ -7963,6 +11981,16 @@ bool handle_app_key(app_state* app, const MSG& msg) noexcept {
     }
     if (msg.message == WM_KEYUP) return true;
   }
+  // docs/plans/edit-refresh.md S3: Alt held makes the brush erase; its ring
+  // dashes at once, before the next move (the Mac's flagsChanged:). The key
+  // goes on as before (SC_KEYMENU is swallowed while a tool is armed).
+  if (msg.wParam == VK_MENU && brush_active(app)) {
+    const bool held = is_down;
+    if (app->tool.erase_held != held) {
+      app->tool.erase_held = held;
+      brush_publish(app);
+    }
+  }
   const auto event = translate_key(msg, is_up);
   if (event.k == mv::shell::key::none) return false;
   // The router yields every Settings key to XAML, but XAML only sees keys
@@ -7977,6 +12005,11 @@ bool handle_app_key(app_state* app, const MSG& msg) noexcept {
   if (handle_folder_find(app, event, is_down)) return true;
   const auto routed = app->router.on_key(event, view_state_of(app));
   if (!routed.handled) return false;
+  // S3: tool mode refused the key (blocked_in_tool): say why, once.
+  if (routed.blocked) {
+    tool_blocked(app);
+    return true;
+  }
   // Issue #38: a transport key also wakes the controls. The key still runs
   // exactly its own command; waking is never a second action.
   if (is_down && mv::shell::is_transport_command(routed.command)) transport_activity(app);
@@ -8003,6 +12036,7 @@ constexpr UINT_PTR kEditSelfTestTimerId = 0x7A01;
 constexpr UINT kEditSelfTestStepMs = 1500;
 std::wstring g_edit_selftest_dir;
 int g_edit_selftest_step = 0;
+int g_edit_selftest_edits_before_auto = 0;  // S2: the ✦ Auto line
 
 void edit_selftest_capture(HWND window, const std::wstring& path) noexcept {
   RECT rc{};
@@ -8064,13 +12098,14 @@ void edit_selftest_snap(app_state* app, const char* name) noexcept {
     char line[512];
     std::snprintf(line, sizeof(line),
                   "%s open=%d tab=%d subject=%d crop=%d aspect=%d portrait=%d crop_px=%dx%d edits=%d "
-                  "original=%d edit_pane=%d adjust=%d meta=%d jobs=%d trim=%d right_px=%u\n",
+                  "original=%d edit_pane=%d adjust=%d meta=%d jobs=%d trim=%d right_px=%u pane_dip=%d\n",
                   name, app->ws.open ? 1 : 0, static_cast<int>(app->ws.tab), static_cast<int>(subject),
                   app->edits.crop_active() ? 1 : 0, static_cast<int>(app->edits.aspect()),
                   app->edits.aspect_portrait() ? 1 : 0, crop_w, crop_h, static_cast<int>(app->edits.edit_count()),
                   app->show_original ? 1 : 0, app->chrome.edit_pane_visible() ? 1 : 0,
                   app->chrome.adjust_pane_visible() ? 1 : 0, app->chrome.meta_pane_visible() ? 1 : 0,
-                  app->chrome.jobs_pane_visible() ? 1 : 0, app->trim.armed() ? 1 : 0, app->input.chrome_right_px);
+                  app->chrome.jobs_pane_visible() ? 1 : 0, app->trim.armed() ? 1 : 0, app->input.chrome_right_px,
+                  static_cast<int>(app->settings.right_pane_dip));
     std::string text = line;
     if (app->editor.open || app->editor.timeline.loaded()) {
       std::snprintf(line, sizeof(line),
@@ -8215,9 +12250,47 @@ void edit_selftest_tick(app_state* app) {
       case 1: edit_selftest_snap(app, "s0-viewer"); (void)run_command(app, edit_workspace); break;
       case 2: edit_selftest_snap(app, "s1-workspace"); edit_set_aspect(app, 4); break;  // 3:2
       case 3: edit_selftest_snap(app, "s2-crop-3x2"); (void)run_command(app, crop_commit); break;
-      case 4: edit_selftest_snap(app, "s3-applied"); edit_select_tab(app, 1); break;
-      case 5: edit_selftest_snap(app, "s4-colour"); edit_select_tab(app, 2); break;
+      case 4:
+        edit_selftest_snap(app, "s3-applied");
+        edit_select_tab(app, 1);
+        // docs/plans/edit-refresh.md S1: the column's edge dragged to 600 DIP
+        // through the drag's own code (s4-colour shows pane_dip=600); never saved.
+        pane_drag_to_for_test(app, 600.0f);
+        break;
+      case 5:
+        edit_selftest_snap(app, "s4-colour");
+        // docs/plans/edit-refresh.md S2: ✦ Auto (one op), pressed on the Adjust
+        // tab where the working image is (a still with no colour drops it when
+        // the pane goes, and its Auto with it).
+        g_edit_selftest_edits_before_auto = static_cast<int>(app->edits.edit_count());
+        run_auto_enhance(app);
+        break;
       case 6: {
+        const int after = static_cast<int>(app->edits.edit_count());
+        const bool on = app->adjust.auto_enhance_on(app->edits.edit_count(), app->edits.colour());
+        run_auto_enhance(app);  // a second press takes it back
+        char line[256];
+        std::snprintf(line, sizeof(line), "    auto_enhance: edits_before=%d after=%d on=%d after_second_press=%d\n",
+                      g_edit_selftest_edits_before_auto, after, on ? 1 : 0,
+                      static_cast<int>(app->edits.edit_count()));
+        // §7 S2: a typed "a bit warmer" moves the temperature one step.
+        const float warm_before = app->edits.colour().get(mv::edit::adjust_param::temperature);
+        run_adjust_prompt(app, "a bit warmer");
+        const float warm_after = app->edits.colour().get(mv::edit::adjust_param::temperature);
+        char warm[160];
+        std::snprintf(warm, sizeof(warm), "    prompt_temperature: before=%g after=%g rose=%d\n",
+                      static_cast<double>(warm_before), static_cast<double>(warm_after),
+                      warm_after > warm_before ? 1 : 0);
+        if (FILE* f = _wfopen((g_edit_selftest_dir + L"\\state.txt").c_str(), L"ab")) {
+          std::fputs(line, f);
+          std::fputs(warm, f);
+          std::fclose(f);
+        }
+        edit_select_tab(app, static_cast<int>(mv::shell::edit_tab::enhance));
+        break;
+      }
+      case 7: edit_selftest_snap(app, "s4d-enhance"); edit_select_tab(app, 2); break;
+      case 8: {
         edit_selftest_snap(app, "s5-info");
         // Any tag, and the date, from the Info tab (what its Enter sends).
         const std::string path = current_item_path(app);
@@ -8228,24 +12301,24 @@ void edit_selftest_tick(app_state* app) {
         schedule_meta_write(app, kCommentDebounceMs);
         break;
       }
-      case 7:
+      case 9:
         edit_selftest_snap(app, "s5b-info-edited");
         edit_select_tab(app, 0);
         run_edit_action(app, static_cast<int>(mv::shell::chrome_edit_action::original_on));
         break;
-      case 8:
+      case 10:
         edit_selftest_snap(app, "s6-original");
         run_edit_action(app, static_cast<int>(mv::shell::chrome_edit_action::original_off));
         run_edit_action(app, static_cast<int>(mv::shell::chrome_edit_action::save_copy));
         break;
-      case 9:
+      case 11:
         edit_selftest_snap(app, "s7-save-copy");
         // The dialog's Save with its defaults (what chrome_cmd_export runs).
         app->chrome.show_popup(mv::shell::chrome_popup::close, 0);
         app->popup_open = false;
         start_export(app, mv::shell::unpack_export(app->export_choice));
         break;
-      case 10:
+      case 12:
         walk_back(app, mv::shell::back_target::pane);
         revert_current_metadata(app);
         break;
@@ -8258,9 +12331,53 @@ void edit_selftest_tick(app_state* app) {
   }
 }
 
-// The right column's width: the metadata, adjust, Jobs and (PR 29) Edit panes.
-int right_pane_px(int client_width, std::uint32_t dpi) noexcept {
-  return std::min(client_width / 2, ::MulDiv(340, static_cast<int>(dpi), 96));
+// The right column (docs/plans/edit-refresh.md §2.1, shell/pane_width.h): one
+// width for the metadata, adjust, Jobs and (PR 29) Edit panes, the user's,
+// dragged by its edge. S2: the docked workspace has the 44 DIP icon rail at
+// the window's edge beside it; the floating panes (the workspace closed) none.
+constexpr mv::shell::pane_width_limits kPaneLimits{.rail = 0.0f};
+constexpr mv::shell::pane_width_limits kRailLimits{};
+
+mv::shell::pane_width_limits pane_limits(const app_state& app) noexcept {
+  return app.ws.open ? kRailLimits : kPaneLimits;
+}
+
+// The inspector's width in DIP; 0 with the workspace open means the window is
+// too narrow for one beside the canvas (the rail alone shows).
+float pane_shown_dip(const app_state& app, int client_width, std::uint32_t dpi) noexcept {
+  const float client = static_cast<float>(client_width) * 96.0f / static_cast<float>(std::max(dpi, 1u));
+  const mv::shell::pane_width_limits l = pane_limits(app);
+  return mv::shell::shown_inspector(mv::shell::preferred_width(app.settings.right_pane_dip, l), client,
+                                    app.inspector_min_dip, l);
+}
+
+// The inspector is folded to the rail: by the rail's active icon, or because
+// the window is too narrow for any.
+bool inspector_folded(const app_state& app, int client_width, std::uint32_t dpi) noexcept {
+  return app.ws.open && (app.ws.collapsed || pane_shown_dip(app, client_width, dpi) <= 0.0f);
+}
+
+// The filmstrip spans the canvas, not the window: with the Edit workspace
+// docked it stops at the right column (owner 2026-11-05), whose panes then run
+// to the window's foot (layout_panels).
+int filmstrip_width_px(const app_state& app, int client_width, std::uint32_t dpi) noexcept {
+  const int column = app.ws.open ? right_pane_px(app, client_width, dpi) : 0;
+  return std::max(client_width - column, 1);
+}
+
+// The right column's width in pixels: the inspector and the rail beside it
+// (the rail alone when folded); a floating pane's own width otherwise.
+int right_pane_px(const app_state& app, int client_width, std::uint32_t dpi) noexcept {
+  const float shown = pane_shown_dip(app, client_width, dpi);
+  const float dip = app.ws.open ? mv::shell::docked_right(shown, true, inspector_folded(app, client_width, dpi),
+                                                          kRailLimits)
+                                : shown;
+  return ::MulDiv(static_cast<int>(std::lround(dip)), static_cast<int>(dpi), 96);
+}
+
+// The rail's width in pixels (0 while the workspace is closed).
+int rail_px(const app_state& app, std::uint32_t dpi) noexcept {
+  return app.ws.open ? ::MulDiv(static_cast<int>(kRailLimits.rail), static_cast<int>(dpi), 96) : 0;
 }
 
 // PR 9. The panes float over the canvas: the metadata pane on the right, the tree
@@ -8288,34 +12405,53 @@ void layout_panels(app_state* app) noexcept {
   // Settings; the wish survives and the pane returns with them.
   const bool chrome_hidden = app->fullscreen && !app->fullscreen_reveal;
   const bool covered = app->gallery_visible || app->settings_open || chrome_hidden;
-  const int side = right_pane_px(width, dpi);
+  // docs/plans/edit-refresh.md S2: with the workspace open the rail takes the
+  // window's right edge and the inspector sits left of it; folded, the rail
+  // alone. `side` is the inspector's width.
+  const int rail = rail_px(*app, dpi);
+  const bool folded = inspector_folded(*app, width, dpi);
+  const int side = std::max(right_pane_px(*app, width, dpi) - rail, 1);
+  const int pane_x = width - rail - side;
   const int tree_w = std::min(width / 2, ::MulDiv(280, static_cast<int>(dpi), 96));
-  const bool want_meta = app->meta_pane_visible && !covered;
+  const bool want_meta = app->meta_pane_visible && !covered && !folded;
   const bool want_tree = app->tree_visible && !covered;
   // PR 13 / 14: the Jobs pane takes the right edge over adjust and metadata
   // (one at a time; their wishes survive and they return when it closes).
-  const bool want_jobs = app->jobs_pane_visible && !covered;
+  const bool want_jobs = app->jobs_pane_visible && !covered && !folded;
   // PR 11: the adjust pane takes the metadata pane's edge (one at a time).
-  const bool want_adjust = app->adjust.visible() && !covered && !want_jobs;
-  // PR 29: the Edit workspace. Crop and Trim are its own island's pane, so it
-  // spans the column; on Colour / Info / Jobs it is the strip alone and that
-  // pane starts under it.
-  const bool want_edit = app->ws.open && !covered;
-  int pane_top = top;
-  int pane_span = span;
-  if (want_edit) {
-    const int strip_h = std::min(::MulDiv(kEditStripDip, static_cast<int>(dpi), 96), span);
-    const bool own_pane = app->ws.tab == mv::shell::edit_tab::crop || app->ws.tab == mv::shell::edit_tab::trim;
-    app->chrome.show_edit_pane(true, width - side, top, side, own_pane ? span : strip_h);
-    pane_top = top + strip_h;
-    pane_span = std::max(span - strip_h, 1);
-  } else {
-    app->chrome.show_edit_pane(false, width - side, top, side, span);
+  const bool want_adjust = app->adjust.visible() && !covered && !want_jobs && !folded;
+  // PR 29: the Edit workspace. Crop, Trim and (S2) Enhance are its own
+  // island's pane, so it spans the column; on Adjust / Info / Jobs it is the
+  // header alone and that pane starts under it.
+  const bool want_rail = app->ws.open && !covered;
+  const bool want_edit = want_rail && !folded;
+  if (folded != app->folded_sent) {
+    // A window narrowed past the inspector (or widened back): the rail's
+    // icons say so.
+    app->folded_sent = folded;
+    push_edit_view(app);
   }
-  app->chrome.show_meta_pane(want_meta && !want_adjust && !want_jobs, width - side, pane_top, side, pane_span,
+  // Docked, the column runs to the window's foot and the filmstrip stops at
+  // the canvas's edge (owner 2026-11-05; layout_filmstrip): the Edit column
+  // pushes the strip over as it does the photo.
+  const int column = want_rail ? std::max(height - bar, 1) : span;
+  app->chrome.show_edit_rail(want_rail, width - std::max(rail, 1), top, std::max(rail, 1), column);
+  int pane_top = top;
+  int pane_span = want_rail ? column : span;
+  if (want_edit) {
+    const int strip_h = std::min(::MulDiv(app->edit_strip_dip, static_cast<int>(dpi), 96), column);
+    const bool own_pane = app->ws.tab == mv::shell::edit_tab::crop || app->ws.tab == mv::shell::edit_tab::trim ||
+                          app->ws.tab == mv::shell::edit_tab::enhance;
+    app->chrome.show_edit_pane(true, pane_x, top, side, own_pane ? column : strip_h);
+    pane_top = top + strip_h;
+    pane_span = std::max(column - strip_h, 1);
+  } else {
+    app->chrome.show_edit_pane(false, pane_x, top, side, span);
+  }
+  app->chrome.show_meta_pane(want_meta && !want_adjust && !want_jobs, pane_x, pane_top, side, pane_span,
                              app->focus_meta_next);
-  app->chrome.show_adjust_pane(want_adjust, width - side, pane_top, side, pane_span, app->focus_adjust_next);
-  app->chrome.show_jobs_pane(want_jobs, width - side, pane_top, side, pane_span, app->focus_jobs_next);
+  app->chrome.show_adjust_pane(want_adjust, pane_x, pane_top, side, pane_span, app->focus_adjust_next);
+  app->chrome.show_jobs_pane(want_jobs, pane_x, pane_top, side, pane_span, app->focus_jobs_next);
   if (want_jobs) app->focus_jobs_next = false;
   // Issue #429: the page sidebar on the left edge; the tree, when open, sits
   // beside it rather than over it.
@@ -8331,8 +12467,19 @@ void layout_panels(app_state* app) noexcept {
   if (want_meta && !want_adjust && !want_jobs) app->focus_meta_next = false;
   if (want_adjust) app->focus_adjust_next = false;
   if (want_tree) app->focus_tree_next = false;
-  if (want_meta && !want_adjust && !want_jobs) push_meta_pane(app);
-  if (want_adjust) push_adjust_pane(app);
+  // docs/plans/edit-refresh.md §2.4: while the column's edge is dragged only
+  // the islands move; their content is pushed once, on release (the Mac's
+  // Info pane asks its add-ons once too). Nothing shows or hides mid-drag.
+  if (!app->pane_edge_drag) {
+    if (want_meta && !want_adjust && !want_jobs) push_meta_pane(app);
+    if (want_adjust) push_adjust_pane(app);
+  }
+  // docs/plans/edit-refresh.md S3: the canvas tool's bar, centred on the canvas
+  // left of the column, in the band update_client_metrics reserved.
+  const int canvas_right =
+      width - (app->chrome.edit_pane_visible() || app->chrome.edit_rail_visible() ? right_pane_px(*app, width, dpi) : 0);
+  layout_tool_bar(app, width, height, bottom, sidebar_w, canvas_right, dpi);
+  if (app->chrome.filmstrip_attached()) app->chrome.resize_filmstrip(filmstrip_width_px(*app, width, dpi), height, dpi);
   layout_editor(app);  // PR 30: the card beside whatever pane is up
   layout_ai_badge(app);  // #345: clear of the panes, the strip and the transport
 }
@@ -8350,7 +12497,7 @@ void layout_chrome(app_state* app) noexcept {
   if (app->settings_open) app->chrome.resize(width, height, dpi);
   else if (app->fullscreen && !app->popup_open) app->chrome.park_bar(height);
   else app->chrome.resize(width, bar, dpi);
-  if (app->chrome.filmstrip_attached()) app->chrome.resize_filmstrip(width, height, dpi);
+  if (app->chrome.filmstrip_attached()) app->chrome.resize_filmstrip(filmstrip_width_px(*app, width, dpi), height, dpi);
   const int strip = app->chrome.filmstrip_visible() ? mv::shell::chrome_filmstrip_height_px(dpi) : 0;
   if (app->chrome.transport_attached()) app->chrome.resize_transport(width, height, strip, dpi);
   if (app->chrome.gallery_attached()) app->chrome.resize_gallery(width, height, dpi);
@@ -8450,6 +12597,9 @@ void update_client_metrics(app_state* app, HWND hwnd) noexcept {
   // it never refits the canvas.
   int bottom = 0;
   if (app->chrome.filmstrip_visible()) bottom += mv::shell::chrome_filmstrip_height_px(dpi);
+  // docs/plans/edit-refresh.md S3: the context bar's band below the photo while
+  // a tool is armed (the transport's slot; nothing over the picture).
+  if (app->tool_band) bottom += ::MulDiv(static_cast<int>(mv::shell::kToolBarBand), static_cast<int>(dpi), 96);
   app->input.chrome_bottom_px = static_cast<std::uint32_t>(bottom);
   // Issue #429: the page sidebar reserves the left edge the same way.
   app->input.chrome_left_px =
@@ -8457,10 +12607,26 @@ void update_client_metrics(app_state* app, HWND hwnd) noexcept {
           ? static_cast<std::uint32_t>(std::min(static_cast<int>(app->input.width) / 3, page_sidebar_px(dpi)))
           : 0;
   // PR 29: the docked Edit workspace; the canvas frames the picture left of it.
+  // S2: the rail docks too, alone when the inspector is folded.
   app->input.chrome_right_px =
-      app->chrome.edit_pane_visible()
-          ? static_cast<std::uint32_t>(right_pane_px(static_cast<int>(app->input.width), dpi))
+      app->chrome.edit_pane_visible() || app->chrome.edit_rail_visible()
+          ? static_cast<std::uint32_t>(right_pane_px(*app, static_cast<int>(app->input.width), dpi))
           : 0;
+}
+
+// The chrome moved the canvas rect: update the metrics and bump refit_seq, or
+// resize_seq if the size or scale did change under it after all (the Mac's
+// -syncChrome guard), so a swapchain never misses a real resize.
+void bump_chrome_refit(app_state* app) noexcept {
+  const std::uint32_t w = app->input.width;
+  const std::uint32_t h = app->input.height;
+  const float scale = app->input.dpi_scale;
+  update_client_metrics(app, app->window);
+  if (app->input.width != w || app->input.height != h || app->input.dpi_scale != scale) {
+    ++app->input.resize_seq;
+  } else {
+    ++app->input.refit_seq;
+  }
 }
 
 // Single place that decides which islands are on screen, so the strip, the
@@ -8477,6 +12643,9 @@ void apply_view_state(app_state* app) noexcept {
   const bool have_media = folder_count(app) > 1;
   if (app->mode == open_mode::none) app->gallery_visible = false;
   sync_video_hold(app);
+  // docs/plans/edit-refresh.md S3: the context bar's band (update_client_metrics)
+  // and the bar itself (layout_panels) follow the armed tool.
+  app->tool_band = tool_bar_wanted(app);
 
   // Fullscreen hides chrome (docs/design/16) unless ↓ or the hot-edge revealed it.
   const bool chrome_hidden = app->fullscreen && !app->fullscreen_reveal;
@@ -8489,7 +12658,7 @@ void apply_view_state(app_state* app) noexcept {
        : app->mode == open_mode::folder ? app->settings.filmstrip_for_folder
                                         : false);
   if (want_filmstrip != app->chrome.filmstrip_visible()) {
-    app->chrome.show_filmstrip(want_filmstrip, width, height, dpi);
+    app->chrome.show_filmstrip(want_filmstrip, filmstrip_width_px(*app, width, dpi), height, dpi);
     // The strip here is the shown state, not the wish (the Mac's
     // -filmstripVisible is the wish): a clip or document that opened before
     // its folder had a strip was not due then, so ask again now.
@@ -8514,11 +12683,300 @@ void apply_view_state(app_state* app) noexcept {
     app->chrome.resize_transport(width, height, strip, dpi);
   }
   layout_panels(app);
-  update_client_metrics(app, app->window);
+  // docs/design/12 2026-11-04: the islands moved, the window did not. A refit
+  // only (refit_seq): the swapchain is never resized for chrome. WM_SIZE and
+  // WM_DPICHANGED keep resize_seq.
+  bump_chrome_refit(app);
   apply_transport_autohide(app);
-  ++app->input.resize_seq;
   ++app->input.activity_seq;
   publish(app);
+}
+
+// ---- The right column's edge (docs/plans/edit-refresh.md §2.4) ----------------------
+// The islands are child HWNDs, so the grab strip is this window's own client
+// area: 6 DIP left of the column, over the canvas, while a right pane shows
+// and nothing covers it. A drag re-lays the islands at most once per refresh
+// interval and refits the picture exactly under the edge (chrome_live_resize);
+// the release snaps, saves view_settings and lets the picture spring.
+
+bool right_pane_shown(const app_state* app) noexcept {
+  return app->chrome.meta_pane_visible() || app->chrome.adjust_pane_visible() ||
+         app->chrome.jobs_pane_visible() || app->chrome.edit_pane_visible();
+}
+
+bool pane_edge_hit(app_state* app, int x, int y) noexcept {
+  if (!app || !app->window || !app->chrome.panels_attached()) return false;
+  const bool chrome_hidden = app->fullscreen && !app->fullscreen_reveal;
+  if (app->gallery_visible || app->settings_open || app->editor.open || chrome_hidden) return false;
+  if (!right_pane_shown(app)) return false;
+  RECT rc{};
+  ::GetClientRect(app->window, &rc);
+  const auto dpi = ::GetDpiForWindow(app->window);
+  const int width = rc.right - rc.left;
+  const int height = rc.bottom - rc.top;
+  const int edge = width - right_pane_px(*app, width, dpi);
+  const int grab = ::MulDiv(static_cast<int>(mv::shell::kPaneEdgeGrab), static_cast<int>(dpi), 96);
+  const int top = chrome_bar_px(app, dpi);
+  const int bottom = height - (app->chrome.filmstrip_visible() ? mv::shell::chrome_filmstrip_height_px(dpi) : 0);
+  return x >= edge - grab && x < edge && y >= top && y < bottom;
+}
+
+// docs/plans/edit-refresh.md S2: the edge's feedback (the Mac's MvPaneEdgeView):
+// the pane on top turns its left border to the accent while the pointer is on
+// the edge (1) or drags it (2). Sent only on a change.
+void set_pane_edge_state(app_state* app, int state) noexcept {
+  if (!app || app->pane_edge_state == state) return;
+  app->pane_edge_state = state;
+  app->chrome.notify(mv::shell::chrome_cmd_pane_edge_state, static_cast<float>(state));
+}
+
+double pane_refresh_seconds() noexcept {
+  DWM_TIMING_INFO info{};
+  info.cbSize = sizeof info;
+  if (SUCCEEDED(::DwmGetCompositionTimingInfo(nullptr, &info)) && info.rateRefresh.uiNumerator != 0 &&
+      info.rateRefresh.uiDenominator != 0) {
+    return static_cast<double>(info.rateRefresh.uiDenominator) / static_cast<double>(info.rateRefresh.uiNumerator);
+  }
+  return 1.0 / 60.0;
+}
+
+// The islands follow the column and the canvas refits into what is left.
+void pane_relayout(app_state* app) noexcept {
+  layout_panels(app);
+  bump_chrome_refit(app);
+  ++app->input.activity_seq;
+  publish(app);
+}
+
+// The pointer at `x`: the column's leading edge goes to x - grab offset. True
+// when the width on screen changed (and the islands moved). A pointer that
+// lands where the column already is leaves the preference alone (a click on
+// the edge in a narrow window keeps a wider wish).
+bool pane_edge_apply(app_state* app, int x) noexcept {
+  RECT rc{};
+  ::GetClientRect(app->window, &rc);
+  const auto dpi = ::GetDpiForWindow(app->window);
+  const int width = rc.right - rc.left;
+  const float scale = 96.0f / static_cast<float>(std::max(dpi, 1u));
+  const float client = static_cast<float>(width) * scale;
+  const float leading = static_cast<float>(x - app->pane_grab_dx) * scale;
+  const mv::shell::pane_width_limits l = pane_limits(*app);
+  const float shown = mv::shell::shown_inspector(client - l.rail - leading, client, app->inspector_min_dip, l);
+  const auto dip = static_cast<std::int32_t>(std::lround(shown));
+  app->pane_last_layout = std::chrono::steady_clock::now();
+  if (dip <= 0 || dip == static_cast<std::int32_t>(std::lround(pane_shown_dip(*app, width, dpi)))) return false;
+  app->settings.right_pane_dip = dip;
+  pane_relayout(app);
+  return true;
+}
+
+void pane_edge_flush(app_state* app) noexcept {
+  if (app->window) ::KillTimer(app->window, kPaneEdgeTimerId);
+  if (!app->pane_move_pending) return;
+  app->pane_move_pending = false;
+  (void)pane_edge_apply(app, app->pane_pending_x);
+}
+
+void pane_edge_move(app_state* app, int x) noexcept {
+  app->pane_pending_x = x;
+  app->pane_move_pending = true;
+  const double since =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - app->pane_last_layout).count();
+  const double interval = app->pane_refresh_s;
+  if (since >= interval) {
+    pane_edge_flush(app);
+  } else {
+    const auto wait_ms = static_cast<UINT>(std::ceil((interval - since) * 1000.0));
+    ::SetTimer(app->window, kPaneEdgeTimerId, std::max<UINT>(wait_ms, USER_TIMER_MINIMUM), nullptr);
+  }
+}
+
+// A new preference (a step, a reset, a release): rounded to 4, saved, laid out,
+// and the docked picture springs to it (chrome_live_resize is 0).
+void pane_set_preference(app_state* app, float want) noexcept {
+  app->settings.right_pane_dip = mv::shell::stored_width(std::clamp(want, kPaneLimits.min, kPaneLimits.max));
+  // A harness (the drag soak, the edit self-test) never saves what it drags to.
+  if (!g_pane_drag.enabled && g_edit_selftest_dir.empty()) mv::shell::save_view_settings(app->settings);
+  pane_relayout(app);
+}
+
+void pane_step(app_state* app, int direction) noexcept {
+  if (!app || !app->window) return;
+  RECT rc{};
+  ::GetClientRect(app->window, &rc);
+  const float shown = pane_shown_dip(*app, rc.right - rc.left, ::GetDpiForWindow(app->window));
+  pane_set_preference(app, mv::shell::step_inspector(shown, direction, kPaneLimits));
+}
+
+void pane_edge_end(app_state* app) noexcept {
+  if (!app->pane_edge_drag) return;
+  pane_edge_flush(app);
+  app->pane_edge_drag = false;
+  set_pane_edge_state(app, 0);  // the next move over it lights it again
+  app->input.chrome_live_resize = 0;
+  // The preference, not the raw value: 0 (never set) is 360, not the minimum.
+  pane_set_preference(app, mv::shell::snap_inspector(mv::shell::preferred_width(app->settings.right_pane_dip,
+                                                                                kPaneLimits)));
+  if (::GetCapture() == app->window) ::ReleaseCapture();
+}
+
+bool pane_edge_press(app_state* app, int x, int y) noexcept {
+  if (!pane_edge_hit(app, x, y)) return false;
+  ::SetFocus(app->window);
+  // A double-click resets (no CS_DBLCLKS: two presses on the edge within the
+  // system's time and distance).
+  const auto t = static_cast<DWORD>(::GetMessageTime());
+  if (app->pane_click_time != 0 && t - app->pane_click_time <= ::GetDoubleClickTime() &&
+      std::abs(x - app->pane_click_x) <= ::GetSystemMetrics(SM_CXDOUBLECLK)) {
+    app->pane_click_time = 0;
+    pane_set_preference(app, kPaneLimits.def);
+    return true;
+  }
+  app->pane_click_time = t;
+  app->pane_click_x = x;
+  RECT rc{};
+  ::GetClientRect(app->window, &rc);
+  const int width = rc.right - rc.left;
+  app->pane_grab_dx = x - (width - right_pane_px(*app, width, ::GetDpiForWindow(app->window)));
+  app->pane_edge_drag = true;
+  app->pane_move_pending = false;
+  app->pane_last_layout = {};
+  app->pane_refresh_s = pane_refresh_seconds();
+  ::SetCapture(app->window);
+  set_pane_edge_state(app, 2);
+  app->input.chrome_live_resize = 1;
+  publish(app);
+  return true;
+}
+
+// A scripted drag of the edge to `width` DIP and its release (the edit
+// self-test): the same press, move and release a pointer makes.
+void pane_drag_to_for_test(app_state* app, float width) noexcept {
+  if (!app || !app->window) return;
+  RECT rc{};
+  ::GetClientRect(app->window, &rc);
+  const int dpi = static_cast<int>(::GetDpiForWindow(app->window));
+  app->pane_edge_drag = true;
+  app->pane_grab_dx = 0;
+  app->pane_move_pending = false;
+  app->input.chrome_live_resize = 1;
+  (void)pane_edge_apply(app, (rc.right - rc.left) -
+                                 ::MulDiv(static_cast<int>(std::lround(width + pane_limits(*app).rail)), dpi, 96));
+  pane_edge_end(app);
+}
+
+// ---- --pane-drag-soak (docs/plans/edit-refresh.md §7 S1) -------------------------
+// The Mac lab's twin (main_mac.mm mac_pane_drag_run): open the still, open the
+// Edit workspace (the docked column), drag the edge 280 <-> 720 and back every
+// 4 s for 20 s through pane_edge_apply, while the lab pans the still at 100 %
+// for 10 s and then refits it live. Reports the render thread's present
+// intervals during the drag, the UI thread's layout_panels -> island layout
+// time per step (p95 over 12 ms means the drag should show a guide line and
+// move the islands on release, §2.4 "Measured fallback"), and the presents in
+// 2 s after a 1.5 s settle. The p99 against a base --pan-soak is the reader's.
+void pane_drag_finish(app_state* app, const char* error) noexcept {
+  auto& d = g_pane_drag;
+  if (d.step == pane_drag_phase::finish) return;
+  d.step = pane_drag_phase::finish;
+  if (app->window) ::KillTimer(app->window, kPaneDragSoakTimerId);
+  const auto frames = mv::shell::summarise(app->lab.drag_log().intervals(), app->lab.drag_log().refresh_ms());
+  const float layout_p50 = mv::shell::percentile(d.layout_ms, 0.50);
+  const float layout_p95 = mv::shell::percentile(d.layout_ms, 0.95);
+  const float layout_max = d.layout_ms.empty() ? 0.0f : *std::max_element(d.layout_ms.begin(), d.layout_ms.end());
+  const bool pass = !error && frames.frames > 0 && frames.over_2x == 0 && d.presents_after_settle == 0;
+  FILE* f = nullptr;
+  if (!d.json_path.empty() && ::_wfopen_s(&f, d.json_path.c_str(), L"wb") == 0 && f != nullptr) {
+    std::fputs("{\n  \"schema\": 1,\n  \"host\": \"windows\",\n  \"error\": ", f);
+    if (error) browse_json_string(f, error);
+    else std::fputs("null", f);
+    std::fprintf(f,
+                 ",\n  \"sweep_s\": %.1f,\n  \"leg_s\": %.1f,\n  \"min_width\": %.0f,\n  \"max_width\": %.0f,\n"
+                 "  \"frames\": %u,\n  \"refresh_ms\": %.3f,\n  \"p50_ms\": %.3f,\n  \"p99_ms\": %.3f,\n"
+                 "  \"max_ms\": %.3f,\n  \"over_2x\": %u,\n  \"layout_steps\": %zu,\n"
+                 "  \"layout_p50_ms\": %.3f,\n  \"layout_p95_ms\": %.3f,\n  \"layout_max_ms\": %.3f,\n"
+                 "  \"guide_line_fallback\": %s,\n  \"presents_after_settle\": %llu,\n  \"pass\": %s\n}\n",
+                 kPaneDragSweepSeconds, kPaneDragLegSeconds, static_cast<double>(kPaneLimits.min),
+                 static_cast<double>(kPaneLimits.max), frames.frames, static_cast<double>(frames.refresh_ms),
+                 static_cast<double>(frames.p50_ms), static_cast<double>(frames.p99_ms),
+                 static_cast<double>(frames.max_ms), frames.over_2x, d.layout_ms.size(),
+                 static_cast<double>(layout_p50), static_cast<double>(layout_p95), static_cast<double>(layout_max),
+                 layout_p95 > 12.0f ? "true" : "false", static_cast<unsigned long long>(d.presents_after_settle),
+                 pass ? "true" : "false");
+    std::fclose(f);
+  }
+  if (app->window) ::PostMessageW(app->window, WM_CLOSE, 0, 0);
+}
+
+void pane_drag_tick(app_state* app) noexcept {
+  auto& d = g_pane_drag;
+  if (!d.enabled || !app || !app->window) return;
+  const auto now = std::chrono::steady_clock::now();
+  const auto since = [&](std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double>(now - t).count();
+  };
+  if (!d.started) {
+    d.started = true;
+    d.t0 = d.phase_t = now;
+  }
+  switch (d.step) {
+    case pane_drag_phase::wait_media:
+      if (app->lab.showing_still()) {
+        if (!app->ws.open) (void)run_command(app, mv::shell::command_id::edit_workspace);
+        if (!app->ws.open) return pane_drag_finish(app, "the Edit workspace did not open");
+        d.step = pane_drag_phase::dwell;
+        d.phase_t = now;
+      } else if (since(d.t0) * 1000.0 > static_cast<double>(kBrowseOpenTimeoutMs)) {
+        pane_drag_finish(app, "no photo appeared");
+      }
+      return;
+    case pane_drag_phase::dwell:
+      if (since(d.phase_t) < kPaneDragDwellSeconds) return;
+      app->pane_edge_drag = true;
+      app->pane_grab_dx = 0;
+      app->pane_move_pending = false;
+      app->input.chrome_live_resize = 1;
+      publish(app);
+      d.step = pane_drag_phase::drag;
+      d.phase_t = now;
+      return;
+    case pane_drag_phase::drag: {
+      const double t = since(d.phase_t);
+      if (t >= kPaneDragSweepSeconds) {
+        pane_edge_end(app);
+        d.step = pane_drag_phase::settle;
+        d.phase_t = now;
+        return;
+      }
+      // A triangle: min -> max in one leg, back in the next.
+      const double phase = std::fmod(t, 2.0 * kPaneDragLegSeconds) / kPaneDragLegSeconds;
+      const double tri = phase <= 1.0 ? phase : 2.0 - phase;
+      const double want = kPaneLimits.min + (kPaneLimits.max - kPaneLimits.min) * tri;
+      RECT rc{};
+      ::GetClientRect(app->window, &rc);
+      const auto dpi = static_cast<int>(::GetDpiForWindow(app->window));
+      const int x =
+          (rc.right - rc.left) - ::MulDiv(static_cast<int>(std::lround(want + pane_limits(*app).rail)), dpi, 96);
+      const auto t_layout = std::chrono::steady_clock::now();
+      if (pane_edge_apply(app, x)) {
+        d.layout_ms.push_back(static_cast<float>(
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_layout).count()));
+      }
+      return;
+    }
+    case pane_drag_phase::settle:
+      if (since(d.phase_t) < kPaneDragSettleSeconds) return;
+      d.presents_before = app->lab.drag_log().presents();
+      d.step = pane_drag_phase::measure;
+      d.phase_t = now;
+      return;
+    case pane_drag_phase::measure:
+      if (since(d.phase_t) < kPaneDragMeasureSeconds) return;
+      d.presents_after_settle = app->lab.drag_log().presents() - d.presents_before;
+      pane_drag_finish(app, nullptr);
+      return;
+    case pane_drag_phase::finish:
+      return;
+  }
 }
 
 // Issue #38. The rule is shell/transport_autohide.h, shared with the Mac host;
@@ -8613,8 +13071,17 @@ bool client_animations_off() noexcept {
 // folder and its watch close), hides, and the add-on's threads are all that
 // run; the canvas presents nothing (window_visible is false).
 
+struct kept_menu_row {
+  std::string kind, id, label;
+  bool value = false;
+};
+
 struct kept_alive_entry {
   std::string addon, screen, title, label;
+  std::vector<kept_menu_row> menu;  // the add-on's own rows (keep_menu), drawn before Open / Quit
+  // The app's own entry (docs/plans/self-hosted.md "Tray": the host's rows
+  // while `driftwire host` runs): its Open row opens Settings at Phone access.
+  bool shell = false;
 };
 
 std::string slot_notices() {
@@ -8634,7 +13101,7 @@ std::vector<kept_alive_entry> kept_alive() {
   std::vector<kept_alive_entry> out;
   const std::string json = slot_notices();
   if (json.empty()) return out;
-  const auto doc = mv::json::parse(json, 4);
+  const auto doc = mv::json::parse(json, 8);  // keep -> entry -> menu -> row
   if (!doc || doc->k != mv::json::kind::object) return out;
   const mv::json::value* keep = doc->find("keep");
   if (!keep || keep->k != mv::json::kind::array) return out;
@@ -8644,9 +13111,33 @@ std::vector<kept_alive_entry> kept_alive() {
     if (!addon || !screen) continue;
     const std::string* title = k.str("title");
     const std::string* label = k.str("label");
-    out.push_back({*addon, *screen, title ? *title : *screen, label ? *label : std::string()});
+    kept_alive_entry e{*addon, *screen, title ? *title : *screen, label ? *label : std::string(), {}, false};
+    if (const mv::json::value* sh = k.find("shell"); sh && sh->k == mv::json::kind::boolean) e.shell = sh->b;
+    if (const mv::json::value* menu = k.find("menu"); menu && menu->k == mv::json::kind::array) {
+      for (const mv::json::value& r : menu->a) {
+        const std::string* kind = r.str("kind");
+        if (!kind) continue;
+        const std::string* id = r.str("id");
+        const std::string* text = r.str("label");
+        const mv::json::value* v = r.find("value");
+        e.menu.push_back({*kind, id ? *id : std::string(), text ? *text : std::string(),
+                          v && v->k == mv::json::kind::boolean && v->b});
+      }
+    }
+    out.push_back(std::move(e));
   }
   return out;
+}
+
+// #452 + "Tray": the app's login item is wanted (an add-on keeps the process,
+// or the host starts at login): notices_json's "login". Unreadable: the keep list decides.
+bool login_item_wanted(const std::vector<kept_alive_entry>& keep) {
+  const std::string json = slot_notices();
+  const auto doc = json.empty() ? std::nullopt : mv::json::parse(json, 8);
+  if (!doc || doc->k != mv::json::kind::object) return !keep.empty();
+  const mv::json::value* login = doc->find("login");
+  if (!login || login->k != mv::json::kind::boolean) return !keep.empty();
+  return login->b;
 }
 
 // #532: an add-on says it has work under way (busy_post: a Driftwire transfer).
@@ -8654,7 +13145,7 @@ std::vector<kept_alive_entry> kept_alive() {
 bool addons_busy() {
   const std::string json = slot_notices();
   if (json.empty()) return true;
-  const auto doc = mv::json::parse(json, 4);
+  const auto doc = mv::json::parse(json, 8);  // as kept_alive: a kept menu nests deeper
   if (!doc || doc->k != mv::json::kind::object) return true;
   const mv::json::value* busy = doc->find("busy");
   return busy && busy->k == mv::json::kind::array && !busy->a.empty();
@@ -8664,26 +13155,46 @@ void sync_tray(app_state* app, const std::vector<kept_alive_entry>& keep) {
   NOTIFYICONDATAW nid{};
   nid.cbSize = sizeof nid;
   nid.hWnd = app->window;
-  nid.uID = 1;
-  if (keep.empty()) {
-    if (app->tray_shown) (void)::Shell_NotifyIconW(NIM_DELETE, &nid);
-    app->tray_shown = false;
-    return;
+  for (auto it = app->tray_icons.begin(); it != app->tray_icons.end();) {
+    const bool wanted = std::any_of(keep.begin(), keep.end(), [&](const kept_alive_entry& k) { return k.addon == it->first; });
+    if (wanted) {
+      ++it;
+      continue;
+    }
+    nid.uID = it->second;
+    (void)::Shell_NotifyIconW(NIM_DELETE, &nid);
+    it = app->tray_icons.erase(it);
   }
-  nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-  nid.uCallbackMessage = kMsgTray;
-  (void)::LoadIconWithScaleDown(::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(MV_IDI_APP),
-                                ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON), &nid.hIcon);
-  const std::wstring tip = wide_from_utf8(keep.front().label.empty() ? std::string("MediaViewer") : keep.front().label);
-  (void)::wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
-  if (!app->tray_shown) {
-    app->tray_shown = ::Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
-    nid.uVersion = NOTIFYICON_VERSION_4;
-    if (app->tray_shown) (void)::Shell_NotifyIconW(NIM_SETVERSION, &nid);
-  } else {
-    (void)::Shell_NotifyIconW(NIM_MODIFY, &nid);
+  for (const kept_alive_entry& k : keep) {
+    NOTIFYICONDATAW one{};
+    one.cbSize = sizeof one;
+    one.hWnd = app->window;
+    one.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    one.uCallbackMessage = kMsgTray;
+    (void)::LoadIconWithScaleDown(::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(MV_IDI_APP),
+                                  ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON), &one.hIcon);
+    const std::wstring tip = wide_from_utf8(k.label.empty() ? std::string("MediaViewer") : k.label);
+    (void)::wcsncpy_s(one.szTip, tip.c_str(), _TRUNCATE);
+    if (auto it = app->tray_icons.find(k.addon); it != app->tray_icons.end()) {
+      one.uID = it->second;
+      (void)::Shell_NotifyIconW(NIM_MODIFY, &one);
+    } else {
+      one.uID = app->next_tray_id++;
+      if (::Shell_NotifyIconW(NIM_ADD, &one) != FALSE) {
+        app->tray_icons[k.addon] = one.uID;
+        one.uVersion = NOTIFYICON_VERSION_4;
+        (void)::Shell_NotifyIconW(NIM_SETVERSION, &one);
+      }
+    }
+    if (one.hIcon) ::DestroyIcon(one.hIcon);  // the shell keeps its own copy
   }
-  if (nid.hIcon) ::DestroyIcon(nid.hIcon);  // the shell keeps its own copy
+}
+
+// A menu label as the person's text: '&' is a mnemonic to Win32, so doubled.
+std::wstring menu_text(const std::string& utf8) {
+  std::wstring w = wide_from_utf8(utf8);
+  for (std::size_t at = w.find(L'&'); at != std::wstring::npos; at = w.find(L'&', at + 2)) w.insert(at, 1, L'&');
+  return w;
 }
 
 // #532: hidden, a staged update and nothing under way: apply it now and start
@@ -8784,19 +13295,80 @@ void sync_login_item(app_state* app, bool kept) {
   });
 }
 
-// The icon's menu: the add-on's line, Open <screen> for each, Open MediaViewer, Quit.
-void show_tray_menu(app_state* app, POINT at) {
-  const std::vector<kept_alive_entry> keep = kept_alive();
+// A kept menu's "files" row: files chosen in the system dialog, as UTF-8
+// paths. Empty when the person cancels.
+std::vector<std::string> pick_files(HWND hwnd) {
+  std::vector<std::string> out;
+  IFileOpenDialog* dlg = nullptr;
+  if (FAILED(::CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+    return out;
+  }
+  FILEOPENDIALOGOPTIONS opt{};
+  dlg->GetOptions(&opt);
+  dlg->SetOptions(opt | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+  IShellItemArray* items = nullptr;
+  if (dlg->Show(hwnd) == S_OK && SUCCEEDED(dlg->GetResults(&items)) && items) {
+    DWORD count = 0;
+    (void)items->GetCount(&count);
+    for (DWORD i = 0; i < count; ++i) {
+      IShellItem* item = nullptr;
+      if (FAILED(items->GetItemAt(i, &item)) || !item) continue;
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+        out.push_back(utf8_from_wide(path));
+        ::CoTaskMemFree(path);
+      }
+      item->Release();
+    }
+    items->Release();
+  }
+  dlg->Release();
+  return out;
+}
+
+// The icon's menu: the add-on's line, its own rows (keep_menu,
+// docs/plans/driftwire-menu-and-tunnel.md), Open <screen> for each, Open
+// MediaViewer, Quit. The Mac twin is AddonNotices.swift.
+void show_tray_menu(app_state* app, POINT at, UINT icon) {
+  // The icon's own entry only: each kept entry has its own icon.
+  std::vector<kept_alive_entry> keep = kept_alive();
+  std::string which;
+  for (const auto& [addon, id] : app->tray_icons) {
+    if (id == icon) which = addon;
+  }
+  std::erase_if(keep, [&](const kept_alive_entry& k) { return k.addon != which; });
+  if (keep.empty()) return;
   HMENU menu = ::CreatePopupMenu();
   if (!menu) return;
-  constexpr UINT kOpenViewer = 1, kQuit = 2, kOpenScreen = 0x100;
+  constexpr UINT kOpenViewer = 1, kQuit = 2, kOpenScreen = 0x100, kRow = 0x200;
   if (!keep.empty() && !keep.front().label.empty()) {
-    (void)::AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide_from_utf8(keep.front().label).c_str());
+    (void)::AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, menu_text(keep.front().label).c_str());
+    (void)::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  }
+  // Each row's command id is kRow + its place in this list.
+  struct row_ref {
+    const kept_alive_entry* keep;
+    const kept_menu_row* row;
+  };
+  std::vector<row_ref> rows;
+  for (std::size_t i = 0; i < keep.size() && i < 16; ++i) {
+    if (keep[i].menu.empty()) continue;
+    for (const kept_menu_row& r : keep[i].menu) {
+      if (r.kind == "separator") {
+        (void)::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+      } else if (r.kind == "text") {
+        (void)::AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, menu_text(r.label).c_str());
+      } else if (rows.size() < 64) {
+        const UINT flags = MF_STRING | (r.kind == "toggle" && r.value ? MF_CHECKED : MF_UNCHECKED);
+        (void)::AppendMenuW(menu, flags, kRow + static_cast<UINT>(rows.size()), menu_text(r.label).c_str());
+        rows.push_back({&keep[i], &r});
+      }
+    }
     (void)::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   }
   for (std::size_t i = 0; i < keep.size() && i < 16; ++i) {
     (void)::AppendMenuW(menu, MF_STRING, kOpenScreen + static_cast<UINT>(i),
-                        wide_from_utf8("Open " + keep[i].title).c_str());
+                        menu_text("Open " + keep[i].title).c_str());
   }
   (void)::AppendMenuW(menu, MF_STRING, kOpenViewer, L"Open MediaViewer");
   (void)::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -8811,9 +13383,36 @@ void show_tray_menu(app_state* app, POINT at) {
     leave_background(app);
   } else if (picked == kQuit) {
     quit_from_background(app);
+  } else if (picked >= kRow && picked - kRow < rows.size()) {
+    const row_ref& r = rows[picked - kRow];
+    if (r.row->kind == "toggle") {
+      (void)mv_slots_menu_action(r.keep->addon.c_str(), r.row->id.c_str(), r.row->value ? "false" : "true");
+    } else if (r.row->kind == "files") {
+      const std::vector<std::string> paths = pick_files(app->window);
+      if (!paths.empty()) {
+        mv::json::writer w;
+        w.begin_array();
+        for (const std::string& path : paths) w.string(path);
+        w.end_array();
+        (void)mv_slots_menu_action(r.keep->addon.c_str(), r.row->id.c_str(), w.take().c_str());
+      }
+    } else {
+      (void)mv_slots_menu_action(r.keep->addon.c_str(), r.row->id.c_str(), nullptr);
+    }
   } else if (picked >= kOpenScreen && picked - kOpenScreen < keep.size()) {
     const kept_alive_entry& k = keep[picked - kOpenScreen];
-    (void)app->chrome.open_addon_screen(k.addon, k.screen);
+    if (k.shell) {
+      // "Tray": the viewer comes back with Settings open at Phone access.
+      leave_background(app);
+      set_settings_open(app, true);
+      app->chrome.show_popup(mv::shell::chrome_popup::settings, mv::shell::kSettingsRevealPhone);
+    } else if (app->chrome.open_addon_screen(k.addon, k.screen) ==
+               mv::shell::chrome_host::addon_screen_opened::settings_page) {
+      // A settings-place screen (docs/plans/vpn-addon.md): the viewer comes
+      // back with Settings open at the add-on's page.
+      leave_background(app);
+      set_settings_open(app, true);
+    }
   }
 }
 
@@ -8885,6 +13484,23 @@ std::optional<LRESULT> window_on_pointer(HWND hwnd, UINT msg, WPARAM wparam, LPA
                                           app_state* app) {
   switch (msg) {
     case WM_MOUSEMOVE: {
+      // docs/plans/edit-refresh.md §2.4: the column's edge is being dragged.
+      // Nothing else (brush, text, drag-out) sees these moves.
+      if (app->pane_edge_drag) {
+        if (!g_pane_drag.enabled) pane_edge_move(app, GET_X_LPARAM(lparam));  // the soak drives its own
+        return 0;
+      }
+      // docs/design/20 "Compare": dragging the split's divider; nothing else
+      // (pan, brush, text, drag-out) sees these moves.
+      if (app->compare_dragging) {
+        app->input.mouse_x = static_cast<float>(GET_X_LPARAM(lparam));
+        app->input.mouse_y = static_cast<float>(GET_Y_LPARAM(lparam));
+        compare_drag(app, GET_X_LPARAM(lparam));
+        return 0;
+      }
+      compare_hover(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+      // S2: the edge lights under the pointer (the mouse-leave below puts it out).
+      set_pane_edge_state(app, pane_edge_hit(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)) ? 1 : 0);
       // Fullscreen hot-edge: the bottom few pixels reveal the strips.
       if (app->fullscreen) {
         RECT rc{};
@@ -8899,6 +13515,18 @@ std::optional<LRESULT> window_on_pointer(HWND hwnd, UINT msg, WPARAM wparam, LPA
       app->input.mouse_x = static_cast<float>(GET_X_LPARAM(lparam));
       app->input.mouse_y = static_cast<float>(GET_Y_LPARAM(lparam));
       app->input.mouse_in_client = true;
+      // Slice 7 / docs/plans/edit-refresh.md S3: the armed tool's ring follows the
+      // pointer (it is the cursor over the canvas); a drag paints; the red-eye
+      // ring snaps to an eye (the twin of the Mac's -mouseMoved:).
+      if (moved && tool_armed(app)) brush_move(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+      // docs/design/20 Behaviour 4: a held crop handle drags the draft (nothing
+      // else sees the move); the one under the pointer picks the cursor.
+      if (app->crop_grab != 0) {
+        if (moved) crop_drag_to(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+        publish(app);
+        return 0;
+      }
+      if (moved) crop_hover_at(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
       // A recent folder under the pointer: highlighted, with the hand cursor
       // (WM_SETCURSOR). The move above already redraws.
       if (app->input.recents.count != 0) update_welcome_hover(app);
@@ -8945,10 +13573,32 @@ std::optional<LRESULT> window_on_pointer(HWND hwnd, UINT msg, WPARAM wparam, LPA
       return 0;
     }
 
+    case WM_CAPTURECHANGED:
+      // Something else took the mouse mid-drag (a menu, another window): the
+      // drag ends where it was.
+      if (app->pane_edge_drag && reinterpret_cast<HWND>(lparam) != hwnd) pane_edge_end(app);
+      if (app->extend_grab != 0 && reinterpret_cast<HWND>(lparam) != hwnd) extend_release(app);  // S6
+      if (app->crop_grab != 0 && reinterpret_cast<HWND>(lparam) != hwnd) crop_release(app);
+      if (app->compare_dragging && reinterpret_cast<HWND>(lparam) != hwnd) {
+        compare_release(app, static_cast<int>(app->input.mouse_x), static_cast<int>(app->input.mouse_y));
+      }
+      break;
+
     case WM_MOUSELEAVE: {
       ++app->input.activity_seq;
       app->tracking_mouse = false;
+      if (!app->pane_edge_drag) set_pane_edge_state(app, 0);
+      if (!app->compare_dragging) {
+        app->compare_cursor = false;
+        app->input.before_hot = false;
+      }
       app->input.mouse_in_client = false;
+      if (app->crop_grab == 0) app->crop_hover = 0;
+      // S3: the ring goes with the pointer.
+      if (app->brush_cursor[0] > -1.0f && !app->brush_stroke) {
+        app->brush_cursor[0] = -1.0f;
+        brush_publish(app);
+      }
       app->text_beam = false;
       app->input.recents.hover = -1;
       app->input.recents.hover_remove = false;
@@ -8958,6 +13608,65 @@ std::optional<LRESULT> window_on_pointer(HWND hwnd, UINT msg, WPARAM wparam, LPA
     }
 
     case WM_SETCURSOR:
+      // docs/plans/edit-refresh.md §2.4: the right column's edge.
+      if (reinterpret_cast<HWND>(wparam) == hwnd && LOWORD(lparam) == HTCLIENT) {
+        POINT at{};
+        if (app->pane_edge_drag ||
+            (::GetCursorPos(&at) && ::ScreenToClient(hwnd, &at) && pane_edge_hit(app, at.x, at.y))) {
+          ::SetCursor(::LoadCursorW(nullptr, IDC_SIZEWE));
+          return TRUE;
+        }
+      }
+      // docs/design/20 "Compare": over (or holding) the split's divider.
+      if (reinterpret_cast<HWND>(wparam) == hwnd && LOWORD(lparam) == HTCLIENT && app->compare_cursor) {
+        ::SetCursor(::LoadCursorW(nullptr, IDC_SIZEWE));
+        return TRUE;
+      }
+      // docs/design/20 Behaviour 4: a crop handle under the pointer (or held)
+      // says which way it drags.
+      if (reinterpret_cast<HWND>(wparam) == hwnd && LOWORD(lparam) == HTCLIENT && crop_handles(app) &&
+          (app->crop_grab != 0 || app->crop_hover != 0)) {
+        LPCWSTR c = IDC_ARROW;
+        switch (mv::shell::extend_cursor_of(app->crop_grab != 0 ? app->crop_grab : app->crop_hover)) {
+          case mv::shell::extend_cursor::left_right: c = IDC_SIZEWE; break;
+          case mv::shell::extend_cursor::up_down: c = IDC_SIZENS; break;
+          case mv::shell::extend_cursor::nw_se: c = IDC_SIZENWSE; break;
+          case mv::shell::extend_cursor::ne_sw: c = IDC_SIZENESW; break;
+          case mv::shell::extend_cursor::move: c = IDC_SIZEALL; break;
+          case mv::shell::extend_cursor::cross: break;
+        }
+        ::SetCursor(::LoadCursorW(nullptr, c));
+        return TRUE;
+      }
+      // docs/plans/edit-refresh.md S3: an armed tool over the canvas. The brush and
+      // red-eye ring is the cursor (drawn in the present, sized in screen
+      // pixels); the white-balance picker is a cross; Space held, the open hand.
+      if (reinterpret_cast<HWND>(wparam) == hwnd && LOWORD(lparam) == HTCLIENT && tool_armed(app) &&
+          pointer_over_canvas(app)) {
+        if (app->tool.pan_held) {
+          ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+        } else if (active_tool(app) == mv::shell::canvas_tool::faces) {
+          // S8: a hand over a face's box (a click chooses it), the arrow elsewhere.
+          ::SetCursor(::LoadCursorW(nullptr, app->faces.hover >= 0 ? IDC_HAND : IDC_ARROW));
+        } else if (active_tool(app) == mv::shell::canvas_tool::extend) {
+          // S6: the edge under the pointer (or held) says which way it drags.
+          LPCWSTR c = IDC_CROSS;
+          switch (mv::shell::extend_cursor_of(app->extend_grab != 0 ? app->extend_grab : app->extend_hover)) {
+            case mv::shell::extend_cursor::left_right: c = IDC_SIZEWE; break;
+            case mv::shell::extend_cursor::up_down: c = IDC_SIZENS; break;
+            case mv::shell::extend_cursor::nw_se: c = IDC_SIZENWSE; break;
+            case mv::shell::extend_cursor::ne_sw: c = IDC_SIZENESW; break;
+            case mv::shell::extend_cursor::move: c = IDC_SIZEALL; break;
+            case mv::shell::extend_cursor::cross: break;
+          }
+          ::SetCursor(::LoadCursorW(nullptr, c));
+        } else if (mv::shell::sized(active_tool(app))) {
+          ::SetCursor(nullptr);
+        } else {
+          ::SetCursor(::LoadCursorW(nullptr, IDC_CROSS));
+        }
+        return TRUE;
+      }
       // Issue #38: fullscreen, playing, idle, over the video. Anything else is
       // the class cursor, so the windowed pointer is never touched.
       if (reinterpret_cast<HWND>(wparam) == hwnd && LOWORD(lparam) == HTCLIENT &&
@@ -8983,6 +13692,87 @@ std::optional<LRESULT> window_on_pointer(HWND hwnd, UINT msg, WPARAM wparam, LPA
     case WM_RBUTTONDOWN: case WM_RBUTTONUP:
     case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
       const bool down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
+      // docs/plans/edit-refresh.md §2.4: the right column's edge, before the
+      // pickers and the brush: a press there drags the column, never the photo.
+      if (msg == WM_LBUTTONDOWN && pane_edge_press(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))) return 0;
+      if (msg == WM_LBUTTONUP && app->pane_edge_drag) {
+        app->pane_pending_x = GET_X_LPARAM(lparam);
+        app->pane_move_pending = true;
+        pane_edge_end(app);
+        return 0;
+      }
+      // docs/design/20 "Compare": a press on the split's divider drags it;
+      // nothing pans (mouse_down is never published for it).
+      if (msg == WM_LBUTTONDOWN && compare_press(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))) {
+        ::SetFocus(hwnd);
+        ::SetCapture(hwnd);
+        return 0;
+      }
+      if (msg == WM_LBUTTONUP && app->compare_dragging) {
+        compare_release(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+        ::ReleaseCapture();
+        return 0;
+      }
+      // docs/design/20 Behaviour 4: in crop mode a press on the draft's edge or
+      // corner resizes it and one inside moves it (never a pan or a file drag);
+      // anywhere else the press is the canvas's as before.
+      if (msg == WM_LBUTTONDOWN && crop_handles(app)) {
+        app->input.mouse_x = static_cast<float>(GET_X_LPARAM(lparam));
+        app->input.mouse_y = static_cast<float>(GET_Y_LPARAM(lparam));
+        app->input.mouse_in_client = true;
+        if (crop_press(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))) {
+          ::SetFocus(hwnd);
+          app->island_focus = mv::shell::focus_kind::command_bar;
+          ::SetCapture(hwnd);
+          return 0;
+        }
+      }
+      if (msg == WM_LBUTTONUP && app->crop_grab != 0) {
+        // Released before the capture goes, so WM_CAPTURECHANGED finds nothing held.
+        crop_release(app);
+        ::ReleaseCapture();
+        crop_hover_at(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+        return 0;
+      }
+      // docs/plans/edit-refresh.md S3: an armed canvas tool takes the press on
+      // the photo (the brush strokes while the button is down; red-eye and the
+      // white-balance picker click); nothing pans. Space held pans instead, as
+      // a middle or right drag always does.
+      if (msg == WM_LBUTTONDOWN && tool_armed(app)) {
+        app->input.mouse_x = static_cast<float>(GET_X_LPARAM(lparam));
+        app->input.mouse_y = static_cast<float>(GET_Y_LPARAM(lparam));
+        app->input.mouse_in_client = true;
+      }
+      if (msg == WM_LBUTTONDOWN && tool_armed(app) && !app->tool.pan_held &&
+          pointer_over_canvas(app)) {
+        ::SetFocus(hwnd);
+        if (brush_active(app)) {
+          app->brush_stroke = brush_press(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+          if (app->brush_stroke) ::SetCapture(hwnd);
+        } else if (active_tool(app) == mv::shell::canvas_tool::extend) {
+          // S6: a press on an edge (or inside) of Extend's frame drags it.
+          if (extend_press(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))) ::SetCapture(hwnd);
+        } else {
+          adjust_pick_at(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+        }
+        return 0;
+      }
+      if (msg == WM_LBUTTONUP && app->extend_grab != 0) {
+        // Released before the capture goes, so WM_CAPTURECHANGED finds nothing held.
+        extend_release(app);
+        ::ReleaseCapture();
+        return 0;
+      }
+      if (msg == WM_LBUTTONUP && app->brush_stroke) {
+        app->brush_stroke = false;
+        app->brush.end();
+        ::ReleaseCapture();
+        brush_publish(app);  // S4a: the stroke goes to the tint texture's next build
+        push_adjust_pane(app);
+        push_edit_view(app);  // S2: "Brushed" on the Enhance tab's Remove card
+        push_tool_bar(app);   // S3: the bar's stroke count, Undo / Remove enabled
+        return 0;
+      }
       const int index = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)   ? 0
                         : (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? 1
                                                                          : 2;
@@ -8999,10 +13789,13 @@ std::optional<LRESULT> window_on_pointer(HWND hwnd, UINT msg, WPARAM wparam, LPA
         // Text in images: a press on a word selects (published with the
         // press, so the render thread never pans for it) and is never a
         // file drag.
+        // S3: with a tool armed a press is a pan (Space held), never a word
+        // selection or a file drag.
         if (msg == WM_LBUTTONDOWN) {
-          app->input.text_press = text_press(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+          app->input.text_press =
+              !tool_armed(app) && text_press(app, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
         }
-        if (msg == WM_LBUTTONDOWN && app->lab.view_fitted() && !app->input.text_press) {
+        if (msg == WM_LBUTTONDOWN && app->lab.view_fitted() && !app->input.text_press && !tool_armed(app)) {
           app->file_drag_armed = true;
           app->file_drag_x = GET_X_LPARAM(lparam);
           app->file_drag_y = GET_Y_LPARAM(lparam);
@@ -9031,6 +13824,18 @@ std::optional<LRESULT> window_on_pointer(HWND hwnd, UINT msg, WPARAM wparam, LPA
       // the add-ons' context-menu entries, as its gallery tile does. The
       // chrome decides whether there is anything to show (a XAML flyout; it
       // returns at once).
+      // Issue #617: a right-click on a welcome card folder row is its menu
+      // (Open, Pin / Unpin, Remove). The card lists rows only while nothing is
+      // open, so it never competes with the add-ons' menu.
+      if (msg == WM_RBUTTONUP && welcome_lists_recents(app)) {
+        app->input.mouse_x = static_cast<float>(GET_X_LPARAM(lparam));
+        app->input.mouse_y = static_cast<float>(GET_Y_LPARAM(lparam));
+        const int row = welcome_row_at_pointer(app);
+        if (row >= 0) {
+          show_welcome_row_menu(app, row, POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+          return 0;
+        }
+      }
       if (msg == WM_RBUTTONUP && !app->gallery_visible && !app->editor.open) {
         (void)app->chrome.show_canvas_menu(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
       }
@@ -9075,7 +13880,22 @@ std::optional<LRESULT> window_on_pointer(HWND hwnd, UINT msg, WPARAM wparam, LPA
       return 0;
     }
 
+    case WM_SYSCOMMAND:
+      // docs/plans/edit-refresh.md S3: Alt is the brush's erase modifier while a
+      // tool is armed; its release must not open the window menu.
+      if ((wparam & 0xFFF0) == SC_KEYMENU && tool_armed(app)) return 0;
+      break;
+
     case WM_MOUSEWHEEL: {
+      // docs/plans/edit-refresh.md S3: Alt + wheel sizes the armed tool's ring
+      // (×1.2 a notch), with the size label.
+      if ((::GetKeyState(VK_MENU) & 0x8000) != 0 && tool_armed(app) && mv::shell::sized(active_tool(app))) {
+        const float units = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / static_cast<float>(WHEEL_DELTA);
+        const float px = mv::shell::tool_px(app->tool) * std::pow(mv::shell::kToolStep, units);
+        if (mv::shell::set_tool_px(app->tool, px, mv::shell::steady_ms())) push_tool_bar(app);
+        brush_publish(app);
+        return 0;
+      }
       // A vertical scroll is travel the sideways swipe weighs against, so a
       // zoom with some drift never turns the item. Ctrl+wheel (a touchpad
       // pinch, which zooms below like any wheel) is not a scroll.
@@ -9133,7 +13953,25 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 
     case WM_COPYDATA: {
       const auto* cds = reinterpret_cast<COPYDATASTRUCT*>(lparam);
-      if (!cds || cds->dwData != 0x4D560001ul || !cds->lpData || cds->cbData < 2) return 0;
+      if (!cds || !cds->lpData || cds->cbData < 2) return 0;
+      // docs/design/16 "Drag and drop into folders": 0x4D560003 asks what a drop
+      // would do (verb | refusal << 8, no I/O: the island asks on every drag
+      // over), 0x4D560002 does it. Payload: flags, folder, paths, by line.
+      if (cds->dwData == 0x4D560002ul || cds->dwData == 0x4D560003ul) {
+        std::wstring_view payload(static_cast<const wchar_t*>(cds->lpData),
+                                  static_cast<std::size_t>(cds->cbData) / sizeof(wchar_t));
+        if (!payload.empty() && payload.back() == L'\0') payload.remove_suffix(1);
+        int drop_flags = 0;
+        std::string drop_target;
+        std::vector<std::string> drop_paths;
+        if (!parse_drop_payload(payload, drop_flags, drop_target, drop_paths)) return 0;
+        if (cds->dwData == 0x4D560003ul) {
+          const auto d = drop_decision_for(drop_paths, drop_target, drop_flags);
+          return static_cast<LRESULT>(static_cast<int>(d.verb) | (static_cast<int>(d.refusal) << 8));
+        }
+        return drop_files(app, std::move(drop_paths), drop_target, drop_flags) ? 1 : 0;
+      }
+      if (cds->dwData != 0x4D560001ul) return 0;
       const auto* w = static_cast<const wchar_t*>(cds->lpData);
       const std::size_t n = static_cast<std::size_t>(cds->cbData) / sizeof(wchar_t);
       // An island forwarding our own drag back to us: nothing to open.
@@ -9180,6 +14018,31 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
       on_flatten_done(app, std::unique_ptr<flatten_job_result>(reinterpret_cast<flatten_job_result*>(lparam)));
       return 0;
 
+    case kMsgPrintDone:
+      on_print_done(app, wparam != 0);
+      return 0;
+
+    case kMsgCloudFetch:
+      on_cloud_fetch(app, wparam != 0);
+      return 0;
+
+    case kMsgToolJob:
+      on_tool_job(app, std::unique_ptr<tool_job_result>(reinterpret_cast<tool_job_result*>(lparam)));
+      return 0;
+
+    case kMsgTransferDone:
+      on_transfer_done(app, std::unique_ptr<transfer_done>(reinterpret_cast<transfer_done*>(lparam)));
+      return 0;
+
+    case kMsgRemoteTrashDone:
+      on_remote_trash_done(app, std::unique_ptr<remote_trash_done>(reinterpret_cast<remote_trash_done*>(lparam)));
+      return 0;
+
+    case kMsgNewFolderDone:
+      on_new_folder_done(app, std::unique_ptr<std::pair<std::string, std::string>>(
+                                  reinterpret_cast<std::pair<std::string, std::string>*>(lparam)));
+      return 0;
+
     case kMsgTextRead:
       on_text_read(app, std::unique_ptr<text_read_result>(reinterpret_cast<text_read_result*>(lparam)));
       return 0;
@@ -9188,8 +14051,25 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
       on_share_ready(app, std::unique_ptr<share_gathered>(reinterpret_cast<share_gathered*>(lparam)));
       return 0;
 
+    case kMsgEditorAutoLight:  // the Video Editor's Auto light
+      on_editor_auto_light(app, std::unique_ptr<editor_auto_light_result>(
+                                    reinterpret_cast<editor_auto_light_result*>(lparam)));
+      return 0;
+
     case kMsgEditorLoaded:  // PR 30: the Video Editor's probe and strip
       on_editor_loaded(app, std::unique_ptr<editor_load_result>(reinterpret_cast<editor_load_result*>(lparam)));
+      return 0;
+
+    case kMsgRunTask:
+      run_pending_task(app);
+      return 0;
+
+    case kMsgRemoteNames:
+      remote_pins_changed(app);
+      return 0;
+
+    case kMsgRemoteTop:
+      on_remote_top(app, std::unique_ptr<remote_top_result>(reinterpret_cast<remote_top_result*>(lparam)));
       return 0;
 
     case kMsgOpenForwarded: {
@@ -9197,9 +14077,20 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
       // the window comes forward. An empty hand-off only brings it forward.
       std::unique_ptr<std::wstring> paths(reinterpret_cast<std::wstring*>(lparam));
       leave_background(app);  // #452: a start while hidden brings the window back
+      // Issue #617: a jump-list task leads on its own line.
+      std::wstring task;
+      if (paths && !paths->empty() && paths->front() == mv::shell::kForwardedTaskMark) {
+        const std::size_t end = paths->find(L'\n');
+        task = paths->substr(1, end == std::wstring::npos ? std::wstring::npos : end - 1);
+        paths->erase(0, end == std::wstring::npos ? paths->size() : end + 1);
+      }
       if (paths && !paths->empty()) open_dropped_wide_list(app, *paths);
       if (::IsIconic(hwnd)) ::ShowWindow(hwnd, SW_RESTORE);
       ::SetForegroundWindow(hwnd);
+      if (!task.empty()) {
+        app->pending_task = std::move(task);
+        run_pending_task(app);
+      }
       return 0;
     }
 
@@ -9253,6 +14144,11 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
                                  reinterpret_cast<sibling_job_result*>(lparam)));
       return 0;
 
+    case kMsgCompareSource:
+      on_compare_source(app, std::unique_ptr<compare_source_result>(
+                                 reinterpret_cast<compare_source_result*>(lparam)));
+      return 0;
+
     case kMsgMetaWriteDone:
       on_meta_write_done(app, std::unique_ptr<meta_write_result>(
                                   reinterpret_cast<meta_write_result*>(lparam)));
@@ -9269,7 +14165,8 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
           leave_background(app);
           return 0;
         case WM_CONTEXTMENU:
-          show_tray_menu(app, POINT{GET_X_LPARAM(wparam), GET_Y_LPARAM(wparam)});
+          // The icon's uID in HIWORD(lparam): its own entry's menu.
+          show_tray_menu(app, POINT{GET_X_LPARAM(wparam), GET_Y_LPARAM(wparam)}, HIWORD(lparam));
           return 0;
         default:
           return 0;
@@ -9284,18 +14181,26 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
       // kBackgroundStartTimerId decides.
       const std::vector<kept_alive_entry> keep = kept_alive();
       sync_tray(app, keep);
-      sync_login_item(app, !keep.empty());
+      sync_login_item(app, login_item_wanted(keep));
       if (!keep.empty()) {
         app->background_start = false;
+        app->keep_was_shell_only = std::all_of(keep.begin(), keep.end(), [](const kept_alive_entry& k) { return k.shell; });
       } else if (app->in_background && !app->background_start) {
-        leave_background(app);
+        // "Tray": the host's entry was all that kept it (the host quit, past
+        // its grace): nothing of the person's is open, so quit as the Mac does.
+        if (app->keep_was_shell_only) {
+          quit_from_background(app);
+        } else {
+          leave_background(app);
+        }
       }
       return 0;
     }
 
     case WM_CLOSE: {
-      // #452: an add-on keeps the process: hide, do not close.
-      if (!app->closing && !app->quit_for_real && !kept_alive().empty()) {
+      // #452: an add-on keeps the process: hide, do not close (never a harness run).
+      if (mv::shell::close_goes_to_background({app->closing, app->quit_for_real, app->harness_run,
+                                               !kept_alive().empty()})) {
         enter_background(app);
         return 0;
       }
@@ -9380,6 +14285,10 @@ std::optional<LRESULT> window_on_timer(HWND hwnd, UINT msg, WPARAM wparam, LPARA
         start_histogram(app);
         return 0;
       }
+      if (wparam == kDetailTimerId) {
+        start_detail(app);
+        return 0;
+      }
       if (wparam == kMetaTimerId) {
         request_metadata_now(app);
         return 0;
@@ -9426,7 +14335,9 @@ std::optional<LRESULT> window_on_timer(HWND hwnd, UINT msg, WPARAM wparam, LPARA
         ::KillTimer(hwnd, kBackgroundStartTimerId);
         if (app->background_start && app->in_background && kept_alive().empty()) {
           MV_LOG_INFO("background start: nothing keeps the process; quitting");
-          app->remove_login_item_at_exit = true;
+          // The host starts at login but is not running: the entry stays ("Tray").
+          const std::vector<kept_alive_entry> none;
+          app->remove_login_item_at_exit = !login_item_wanted(none);
           quit_from_background(app);
         }
         return 0;
@@ -9437,6 +14348,15 @@ std::optional<LRESULT> window_on_timer(HWND hwnd, UINT msg, WPARAM wparam, LPARA
       }
       if (wparam == kBrowseTimerId) {
         browse_tick(app);
+        return 0;
+      }
+      if (wparam == kPaneEdgeTimerId) {
+        if (app->pane_edge_drag) pane_edge_flush(app);
+        else ::KillTimer(hwnd, kPaneEdgeTimerId);
+        return 0;
+      }
+      if (wparam == kPaneDragSoakTimerId) {
+        pane_drag_tick(app);
         return 0;
       }
       if (wparam == kWorkspaceFollowTimerId) {
@@ -9494,7 +14414,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
   }
   if (app->taskbar_restart_msg != 0 && msg == app->taskbar_restart_msg) {
     // #452: Explorer restarted; its notification area lost the icon.
-    app->tray_shown = false;
+    app->tray_icons.clear();
     sync_tray(app, kept_alive());
     return 0;
   }
@@ -9565,6 +14485,9 @@ bool parse_options(lab_options& options, std::vector<std::wstring>& open_paths, 
       options.scripted_pan = true;
     } else if (arg == L"--browse-soak") {
       g_browse.enabled = true;
+    } else if (arg == L"--pane-drag-soak") {
+      g_pane_drag.enabled = true;
+      options.pane_drag_soak = true;
     } else if (arg == L"--open") {
       std::wstring value;
       next(value);
@@ -9586,6 +14509,13 @@ bool parse_options(lab_options& options, std::vector<std::wstring>& open_paths, 
       if (ok) g_relaunch_after = std::wcstoul(value.c_str(), nullptr, 10);
     } else if (arg == L"--new-instance") {
       g_new_instance = true;
+    } else if (arg == L"--task") {
+      // Issue #617: a jump-list task, handed to the running viewer like a path.
+      next(g_start_task);
+      if (ok && g_start_task != L"open-folder" && g_start_task != L"import") {
+        error = L"--task must be open-folder or import";
+        ok = false;
+      }
     } else if (arg == L"--boot-report") {
       next(g_boot_report);
       if (ok) g_new_instance = true;
@@ -9619,6 +14549,18 @@ bool parse_options(lab_options& options, std::vector<std::wstring>& open_paths, 
       ok = false;
     } else {
       g_browse.json_path = options.json_report_path;
+    }
+  }
+  if (ok && g_pane_drag.enabled) {
+    if (options.soak_seconds > 0.0 || g_browse.enabled) {
+      error = L"--pane-drag-soak cannot be combined with --soak or --browse-soak";
+      ok = false;
+    } else if (options.json_report_path.empty()) {
+      error = L"--pane-drag-soak needs --json PATH";
+      ok = false;
+    } else {
+      g_pane_drag.json_path = options.json_report_path;
+      options.json_report_path.clear();
     }
   }
   // Interactive: drop-target empty view. Soak: the PR 1 sweep unless --static.
@@ -9695,7 +14637,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show_command) {
   // must not reach [recent].
   const bool edit_selftest = ::GetEnvironmentVariableW(L"MV_EDIT_SELFTEST", nullptr, 0) > 0;
   const bool harness_run = options.soak_seconds != 0.0 || options.av_soak_seconds != 0 || g_browse.enabled ||
-                           options.scripted_pan || edit_selftest;
+                           g_pane_drag.enabled || options.scripted_pan || edit_selftest;
+  // Explorer starts the viewer inside the folder of the photo that was opened, and Windows
+  // keeps a process's working folder open for as long as it runs: with the viewer waiting in
+  // the notification area, that folder could not be deleted or renamed ("in use") long after
+  // its window closed. So the paths asked for are made whole here, and the process moves to
+  // the system folder, which nobody deletes. A harness run keeps its folder: its report
+  // paths are relative to it.
+  if (!harness_run && options.json_report_path.empty() && options.av_csv.empty()) {
+    for (auto& path : requested_paths) {
+      std::vector<wchar_t> whole(32768);
+      const DWORD n = ::GetFullPathNameW(path.c_str(), static_cast<DWORD>(whole.size()), whole.data(), nullptr);
+      if (n != 0 && n < whole.size()) path.assign(whole.data(), n);
+    }
+    wchar_t system_dir[MAX_PATH];
+    const UINT n = ::GetSystemDirectoryW(system_dir, MAX_PATH);
+    if (n != 0 && n < MAX_PATH) (void)::SetCurrentDirectoryW(system_dir);
+  }
   // An add-on update's restart waits for the old process to be gone first, so
   // it claims the name like any start instead of handing its paths to the
   // window that is closing (the restore flags do not opt it out).
@@ -9712,10 +14670,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show_command) {
     // is; this one neither forwards nor shows anything.
     if (!instance_claim.claim()) return 0;
   } else if (single_instance) {
-    if (mv::shell::forward_to_running_instance(requested_paths)) return 0;
+    if (mv::shell::forward_to_running_instance(requested_paths, g_start_task)) return 0;
     if (!instance_claim.claim()) {
       // Another start claimed the name between our look and our claim.
-      if (mv::shell::forward_to_running_instance(requested_paths)) return 0;
+      if (mv::shell::forward_to_running_instance(requested_paths, g_start_task)) return 0;
       MV_LOG_WARN("single instance: another process owns the pipe; this one runs alone");
     }
   }
@@ -9757,10 +14715,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show_command) {
   app.input.reduce_motion = client_animations_off();
   app.input.compare = g_start_compare;
   app.destinations = mv::shell::load_destinations();
-  app.recent_folders = mv::shell::load_recent_folders();
+  app.recent_mru = mv::shell::load_recent_folders();
+  app.pinned_folders = mv::shell::load_pinned_folders();  // issue #617
+  app.recent_folders = mv::shell::pinned_then_recent(app.pinned_folders, app.recent_mru);
   app.home_utf8 = profile_folder_utf8();
   app.onedrive_utf8 = onedrive_folder_utf8();
   app.record_recent = !harness_run && g_boot_report.empty();
+  app.harness_run = harness_run || !g_boot_report.empty();
   // Straight into the snapshot: the render thread is not up yet. A launch
   // with a path to open never shows the rows, not even for its first frame.
   if (requested_paths.empty() && welcome_lists_recents(&app)) {
@@ -9771,6 +14732,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show_command) {
   app.taskbar_restart_msg = ::RegisterWindowMessageW(L"TaskbarCreated");  // #452
   app.quit_for_update_msg = ::RegisterWindowMessageW(L"MediaViewer.QuitForUpdate");  // #532
   mv::shell::apply_key_remaps(mv::shell::load_key_remaps());
+  mv::shell::apply_addon_key_remaps(mv::shell::load_addon_key_remaps());
   app.router.rebuild(mv::shell::live_bindings());
   mv::boot::mark(mv::boot::stage::settings_loaded);
   if (!app.files.start()) MV_LOG_WARN("files: I/O worker did not start; F7 / F8 / Delete disabled");
@@ -9846,7 +14808,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show_command) {
   // unless --static). Interactive empty view is the drop target, not the sweep.
   if (options.soak_seconds == 0.0) options.overlay_visible = false;
 
-  if (g_browse.enabled) options.present_when_inactive = true;
+  if (g_browse.enabled || g_pane_drag.enabled) options.present_when_inactive = true;
   if (auto started = app.lab.start(hwnd, options); !started) {
     ::MessageBoxA(nullptr, "render thread failed to start", "MediaViewer", MB_ICONERROR | MB_OK);
     mv_session_release(app.session);
@@ -9894,6 +14856,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show_command) {
   if (!requested_paths.empty()) open_paths(&app, requested_paths);
   start_scripts(&app);  // docs/design/25 PR 57: after the chrome, on a worker
   if (g_browse.enabled) ::SetTimer(hwnd, kBrowseTimerId, kBrowseTickMs, nullptr);
+  if (g_pane_drag.enabled) ::SetTimer(hwnd, kPaneDragSoakTimerId, kPaneDragSoakTickMs, nullptr);
   // PR 29: MV_EDIT_SELFTEST=<folder> walks the Edit workspace (docs/design/20 verify).
   if (wchar_t dir[MAX_PATH]{}; ::GetEnvironmentVariableW(L"MV_EDIT_SELFTEST", dir, MAX_PATH) > 0) {
     g_edit_selftest_dir = dir;
@@ -9910,6 +14873,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show_command) {
   }
   if (!app.chrome_enabled || app.chrome_on_screen) mv::boot::mark(mv::boot::stage::interactive);
   app.boot_with_paths = !requested_paths.empty();
+  // Issue #617: a first start from a jump-list task runs it from the loop,
+  // after the window's first frames. And the jump list carries its Tasks from
+  // the first start of a build that has them: committed once, on the pool
+  // (never a CommitList per start; the add-on's state corrects Import… later).
+  if (!g_start_task.empty()) {
+    app.pending_task = g_start_task;
+    ::PostMessageW(hwnd, kMsgRunTask, 0, 0);
+  }
+  if (app.record_recent && mv::shell::app_settings().get("recent", kJumpTasksKey).empty()) {
+    publish_jump_list(&app);
+  }
 
   MSG msg{};
   while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -9942,11 +14916,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show_command) {
   // nothing is unloaded. Before 2026-09-27 the loaded set was torn down by
   // static destruction after main returned, joining a pack's model load or
   // inference batch (seconds), and could free it under a chrome read.
+  // "Tray": the server menu goes first; it never waits on a `host` verb in flight.
+  (void)mv_host_tray_stop();
   (void)mv_addon_quit();
   // #452: a sign-in start that nothing kept removes its own entry (one registry
   // delete; the window is gone).
   if (app.remove_login_item_at_exit && g_install.installed()) (void)mv::shell::login_item::set(false, {});
-  // Scripts stop at their next instruction check; their workers are joined here.
+  // Scripts are all told to stop, then their workers are joined here (each
+  // stops at its next instruction check, together).
   (void)mv_script_set_listener(nullptr, nullptr);
   (void)mv_script_stop_all();
   const ULONGLONG addons_quit_at = ::GetTickCount64();

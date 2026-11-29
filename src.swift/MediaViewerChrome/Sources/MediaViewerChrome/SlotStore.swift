@@ -77,7 +77,7 @@ struct SlotItem: Identifiable {
   var id: String { "\(addon)/\(item)" }
   let addon: String
   let item: String
-  let slot: String    // bar | path | context | status
+  let slot: String    // bar | path | context | status | editor
   let label: String
   let symbol: String
   let target: String  // none | file | files | folder
@@ -135,6 +135,11 @@ func slotSymbol(_ name: String) -> String {
   case "share": return "square.and.arrow.up"
   case "warning": return "exclamationmark.triangle"
   case "minus": return "minus"
+  case "phone": return "iphone"
+  case "drive": return "internaldrive"
+  case "lock": return "lock"
+  case "computer": return "desktopcomputer"
+  case "sync": return "arrow.triangle.2.circlepath"
   default: return "puzzlepiece"
   }
 }
@@ -151,6 +156,10 @@ final class SlotStore: ObservableObject {
   /// Each add-on's settings page (place "settings", contribution API 8): drawn
   /// on its page in Settings -> Add-ons, never in a window.
   @Published private(set) var settingsScreens: [String: String] = [:]
+  /// docs/plans/edit-refresh.md S5: each add-on's screen docked in the Edit
+  /// workspace (place "edit", contribution API 13): drawn in the Enhance tab
+  /// under the chosen tool's card, never in a window.
+  @Published private(set) var editScreens: [String: String] = [:]
   /// #512: `opens` is the screen a click opens ("" = plain text).
   @Published private(set) var status: [(id: String, addon: String, label: String, text: String, opens: String)] = []
   /// True while an add-on answers Local search (the path bar's button opens it).
@@ -179,6 +188,10 @@ final class SlotStore: ObservableObject {
   private var badgeDefs: [String: SlotBadge] = [:]
   private var badgeFolder = ""
   private var infoKey = ""
+  /// #601: the last info "open" request acted on.
+  private var openRevision: Int64 = 0
+  /// 0.38: the last list an add-on window asked for (open_list) acted on.
+  private var listRevision: Int64 = 0
 
   private init() {
     mv_chrome_slots_set_callback { bits in
@@ -218,6 +231,8 @@ final class SlotStore: ObservableObject {
     }
     if bits & 16 != 0 { readBadges() }
     if bits & 32 != 0 { readStatus() }
+    // 0.38: an add-on (the Places world map) wants the Local search index.
+    if bits & 128 != 0 { mv_addon2_index_wanted() }
     if bits & 64 != 0 { readNotices() }
   }
 
@@ -239,16 +254,19 @@ final class SlotStore: ObservableObject {
     }
     var windows: [String: String] = [:]
     var settings: [String: String] = [:]
+    var docked: [String: String] = [:]
     for sc in doc["screens"] as? [[String: Any]] ?? [] {
       guard let a = sc["addon"] as? String, let id = sc["id"] as? String else { continue }
       switch sc["place"] as? String {
       case "window": if windows[a] == nil { windows[a] = id }
       case "settings": if settings[a] == nil { settings[a] = id }
+      case "edit": if docked[a] == nil { docked[a] = id }
       default: break
       }
     }
     if windows != windowScreens { windowScreens = windows }
     if settings != settingsScreens { settingsScreens = settings }
+    if docked != editScreens { editScreens = docked }
     badgeDefs = [:]
     for b in doc["badges"] as? [[String: Any]] ?? [] {
       guard let key = b["key"] as? String else { continue }
@@ -279,6 +297,14 @@ final class SlotStore: ObservableObject {
       return SlotSection(addon: a, section: id, title: $0["title"] as? String ?? "", revision: $0["revision"] as? Int ?? 0,
                          tree: tree)
     }
+    // #601: a section asked to show a file of this folder (a Places
+    // folder-map dot): once per revision (the core's only grows), and only
+    // when the listing holds it.
+    if let open = doc["open"] as? [String: Any], let path = open["path"] as? String,
+       let revision = (open["revision"] as? NSNumber)?.int64Value, revision > openRevision {
+      openRevision = revision
+      FolderStore.shared.select(path: path)
+    }
   }
 
   private func readScreens() {
@@ -290,6 +316,26 @@ final class SlotStore: ObservableObject {
                         revision: $0["revision"] as? Int ?? 0, tree: ScreenNode($0["tree"]))
     }
     SlotWindows.shared.sync(screens)
+    readOpenList()
+  }
+
+  /// 0.38: an add-on window (the Places world map) asked the viewer to show
+  /// files as a result list: once per revision (the core's only grows), as
+  /// Local search's results open, and the viewer comes forward.
+  private func readOpenList() {
+    guard let doc = Self.read({ mv_chrome_slots_open_list($0, $1) }) as? [String: Any],
+          let revision = (doc["revision"] as? NSNumber)?.int64Value, revision > listRevision else { return }
+    listRevision = revision
+    guard let paths = doc["paths"] as? [String], !paths.isEmpty else { return }
+    let title = doc["title"] as? String ?? ""
+    let select = min(max(0, (doc["select"] as? NSNumber)?.intValue ?? 0), paths.count - 1)
+    let c = paths.map { strdup($0) }
+    defer { c.forEach { free($0) } }
+    let ptrs: [UnsafePointer<CChar>?] = c.map { UnsafePointer($0) }
+    _ = title.withCString { t in
+      ptrs.withUnsafeBufferPointer { mv_chrome_open_list(t, $0.baseAddress, nil, Int32(paths.count), Int32(select), false) }
+    }
+    SlotWindows.shared.showViewer()
   }
 
   private func readSearch(_ scope: UInt32) -> SlotSearchState {
@@ -410,7 +456,28 @@ final class SlotStore: ObservableObject {
     if !item.opens.isEmpty { SlotWindows.shared.bringForward(ScreenAddress(addon: item.addon, screen: item.opens)) }
   }
 
+  /// What is typed in a screen's text fields and not yet sent, by node: a
+  /// SwiftUI button on macOS does not take focus, so the field the person typed
+  /// in never loses it; a click sends these first (as changes), in order.
+  private var unsent: [ScreenAddress: [(node: String, text: String)]] = [:]
+
+  func noteTyping(_ at: ScreenAddress, node: String, text: String) {
+    var list = unsent[at, default: []].filter { $0.node != node }
+    list.append((node, text))
+    unsent[at] = list
+  }
+
+  func typingSent(_ at: ScreenAddress, node: String) {
+    guard var list = unsent[at] else { return }
+    list.removeAll { $0.node == node }
+    unsent[at] = list.isEmpty ? nil : list
+  }
+
   func send(_ at: ScreenAddress, node: String, kind: UInt32, value: Any?) {
+    if kind == 1, let pending = unsent.removeValue(forKey: at) {
+      for p in pending where p.node != node { send(at, node: p.node, kind: 2, value: p.text) }
+    }
+    if kind == 2 || kind == 3 { typingSent(at, node: node) }
     var text = ""
     if let value {
       if let s = value as? String {
@@ -426,6 +493,20 @@ final class SlotStore: ObservableObject {
     }
     _ = at.addon.withCString { a in
       at.screen.withCString { s in node.withCString { n in text.withCString { mv_chrome_slots_event(a, s, n, kind, $0) } } }
+    }
+  }
+
+  /// A Video Editor button (editor_items): the clip on screen and the edit's
+  /// kept source ranges (empty when nothing is cut). The add-on opens its own
+  /// screen; a sheet lands on the editor window, the main one while it is open.
+  func invokeEditor(_ item: SlotItem, path: String, ranges: [(inNs: Int64, outNs: Int64)]) {
+    let flat = ranges.flatMap { [$0.inNs, $0.outNs] }
+    _ = item.addon.withCString { a in
+      item.item.withCString { i in
+        path.withCString { p in
+          flat.withUnsafeBufferPointer { mv_chrome_slots_editor_item(a, i, p, $0.baseAddress, UInt32(ranges.count)) }
+        }
+      }
     }
   }
 
@@ -455,6 +536,7 @@ final class SlotStore: ObservableObject {
   }
 
   func close(_ at: ScreenAddress) {
+    unsent.removeValue(forKey: at)  // nothing typed outlives the screen
     _ = at.addon.withCString { a in at.screen.withCString { mv_chrome_slots_close_screen(a, $0) } }
   }
 

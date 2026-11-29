@@ -10,6 +10,7 @@
 // half (D9).
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -26,6 +27,7 @@
 #include "addon/slots.h"
 #include "addon/store.h"
 #include "core/result.h"
+#include "io/tree_watch.h"
 #include "io/volume.h"
 
 namespace mv::addon {
@@ -106,6 +108,67 @@ struct host_services {
   // (slot_registry::provider_paths, Places). Tests inject a fake.
   std::function<result<std::vector<std::string>>(const std::string& place, const std::function<bool()>& keep_going)>
       place_matches;
+  // #297: a file's sound at full quality, and a new file beside it with
+  // sound the add-on made (abi/addon_media.h). Empty leaves the table's
+  // sound_* rows NULL.
+  std::function<result<std::unique_ptr<sound_stream>>(const std::string& path, std::uint32_t sample_rate,
+                                                      std::uint32_t channels)>
+      open_sound;
+  std::function<result<std::unique_ptr<sound_sink>>(const std::string& source, std::uint32_t sample_rate,
+                                                    std::uint32_t channels, const std::string& suffix)>
+      open_sound_writer;
+  // #297 slice 5: a clip's frames, and a new clip beside it (abi/addon_media.h).
+  // Empty leaves the table's frames_* / clip_write_* rows NULL.
+  std::function<result<std::unique_ptr<picture_source>>(const std::string& path)> open_frames;
+  std::function<result<std::unique_ptr<picture_sink>>(const std::string& source, const picture_out& out)>
+      open_clip_writer;
+  // #297 slice 3: a photo at full resolution, and a new photo beside it
+  // (abi/addon_media.h). Empty leaves the table's still_* rows NULL.
+  std::function<result<rgb_image>(const std::string& path)> full_still;
+  // Slice 7: the Remove brush's dabs (u, v, r triples) over the photo being
+  // edited at `path`; empty when none.
+  std::function<std::vector<float>(const std::string& path)> still_mask;
+  // docs/plans/edit-refresh.md S10: the AI pack's faces in a picture and, with
+  // `other`, each one's People cosine to the same face changed (the table's
+  // still_faces). Empty leaves the row NULL. Hosts give the published source
+  // (addon/index_locations.h ai_faces_json); tests inject a fake.
+  std::function<result<std::string>(const std::uint8_t* rgb, std::uint32_t width, std::uint32_t height,
+                                    std::uint32_t stride, const std::uint8_t* other)>
+      still_faces;
+  // docs/plans/edit-refresh.md S6: Extend's frame dragged past the edges of
+  // the photo being edited at `path` (left, top, right, bottom fractions of
+  // the edited picture); all 0 when none. Empty leaves still_extend NULL.
+  std::function<std::array<float, 4>(const std::string& path)> still_extend;
+  // The phone's catalogue (docs/plans/mobile.md §5): a smaller JPEG of a JPEG
+  // (media::jpeg_shrink). Empty leaves jpeg_shrink NULL.
+  std::function<result<std::vector<std::uint8_t>>(std::span<const std::uint8_t> jpeg, std::uint32_t max_edge,
+                                                  std::uint32_t quality)>
+      jpeg_shrink;
+  // A person's round cover cut from a JPEG (media::jpeg_face_crop). Empty
+  // leaves jpeg_face_crop NULL.
+  std::function<result<std::vector<std::uint8_t>>(std::span<const std::uint8_t> jpeg, std::array<float, 4> box,
+                                                  std::uint32_t max_edge, std::uint32_t quality)>
+      jpeg_face_crop;
+  // The faces a camera marked in a still's XMP (meta::read_face_regions),
+  // oriented as shown. Empty leaves face_hints NULL.
+  std::function<std::vector<mv_addon_face_hint>(const std::string& path)> face_hints;
+  // A JPEG-512 made now and not stored (media::make_thumbnail_jpeg).
+  std::function<result<std::vector<std::uint8_t>>(const std::string& path, std::int64_t pts_ms)> thumbnail_make;
+  // Settings → Local search: attach the AI pack without opening the towers
+  // (issue #292, 2026-11-14). False (the default): load models as today.
+  bool ai_hold_models = false;
+  // The labels of GPS points. Empty: the add-on that answers `place:`
+  // (slot_registry::provider_labels, Places). Tests inject a fake.
+  std::function<result<std::vector<std::string>>(std::span<const std::pair<double, double>> points)> place_labels;
+  // One add-on asking another. Empty: slot_registry::addon_request. Tests inject a fake.
+  std::function<result<std::string>(const std::string& target, const std::string& method, const std::string& json)>
+      addon_request;
+  std::function<result<std::string>(const std::string& source, const rgb_image& pixels, const std::string& suffix)>
+      write_still;
+  // #606: a clip's GPS route from its telemetry (meta::read_route in both
+  // hosts), thinned to at most the given points. Empty leaves the table's
+  // route_of NULL. An empty vector: a still, or a clip without a fix.
+  std::function<result<std::vector<mv_addon_route_point>>(const std::string& path, std::uint32_t max_points)> route;
   std::string data_dir;         // created by the table
   std::string default_library;  // Pictures\MediaViewer
   // Honour mv_addon_copy_request's fault injection (tests, the verify rig).
@@ -143,6 +206,16 @@ class host_table {
   // Unregisters the add-on's volume callback and stops the watcher; returns
   // only when no callback is running. Idempotent.
   void stop_watch() noexcept;
+  // watch_tree's folder trees (docs/plans/index-watcher.md).
+  struct tree_state {
+    std::mutex control;  // start / stop
+    std::mutex m;        // cb and user
+    io::tree_watcher watcher;
+    void(MV_CALL* cb)(void*, std::uint32_t, const char*, std::uint32_t) = nullptr;
+    void* user = nullptr;
+  };
+  tree_state trees;
+  void stop_trees() noexcept;
 
  private:
   host_services svc_;
@@ -212,6 +285,10 @@ class loaded_addon {
 // store::remove. Nothing to do (not installed, does not verify, no export) is
 // a no-op; a failing forget never blocks the removal.
 void forget_outside_data(const store& s, const std::string& id) noexcept;
+// Every Remove, kept data or not: the same way, its MV_ADDON_REMOVED_SYMBOL
+// (what it set up outside the app: a login entry, a program it installed).
+// Call after it is unloaded and before forget_outside_data and store::remove.
+void tell_removed(const store& s, const std::string& id, bool keep_data) noexcept;
 
 // ---- Quit (not Remove) --------------------------------------------------------
 //

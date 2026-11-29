@@ -63,18 +63,44 @@ $allowed = [ordered]@{
     # rules of io::verified_copy), compiled into its own module as Places
     # compiles io/mapped_file: still nothing of the core is linked, and geo,
     # which add-ons already use, sits on io.
-    'addons' = @('addons', 'geo', 'infer', 'io', 'core')
-    'abi'    = @('abi', 'addon', 'canvas', 'edit', 'player', 'image', 'meta', 'codec', 'gfx', 'io', 'core')
+    # 2026-11-12 (docs/plans/phone-in-the-app.md): Driftwire's protocol, out of
+    # addons/ so the app's phone feature can link it. It sits on io (the file
+    # port the NAS service reads through) and core's header-only pieces; it
+    # never includes addons/, so nothing of an add-on reaches the app this way.
+    'wire'   = @('wire', 'io', 'core')
+    # 2026-11-12: the catalogue a phone reads, generic half (keys, current.json,
+    # delivery, the key's chain); Local search, the app's phone feature and the
+    # phone link it. libsodium and core's header-only pieces only.
+    'catalogue' = @('catalogue', 'wire', 'io', 'core')
+    # 2026-11-12: Phone access in the app (desk, the link, the app's one link):
+    # over the protocol and the catalogue; a peer of addon, below abi and shell.
+    'phone'  = @('phone', 'wire', 'catalogue', 'io', 'core')
+    'addons' = @('addons', 'wire', 'catalogue', 'geo', 'infer', 'io', 'core')
+    'abi'    = @('abi', 'addon', 'phone', 'canvas', 'edit', 'player', 'image', 'meta', 'codec', 'gfx', 'io', 'core')
     # docs/design/23: the Mac app's main() hands `--search-agent` to nle's agent.
-    'shell'  = @('shell', 'abi', 'addon', 'nle', 'canvas', 'edit', 'player', 'image', 'meta', 'codec', 'gfx', 'io', 'core')
-    # PR 15: Explorer's host (the thumbnail handler DLL). A sibling of shell,
-    # never included by it: it reaches the core through image/ and codec/.
-    'shellext' = @('shellext', 'image', 'codec', 'gfx', 'io', 'core')
+    # Issue #610: shellext too, for the Quick Look extension (shell/quicklook_mac.mm,
+    # its own executable, never the app) to share the Explorer handler's portable
+    # half. The app itself includes nothing of shellext.
+    'shell'  = @('shell', 'shellext', 'abi', 'addon', 'phone', 'nle', 'canvas', 'edit', 'player', 'image', 'meta', 'codec', 'gfx', 'io', 'core')
+    # PR 15: Explorer's host (the thumbnail handler DLL). A sibling of shell; it
+    # reaches the core through image/ and codec/, and (#610) through
+    # player/poster.h for a clip's poster. It never includes shell.
+    'shellext' = @('shellext', 'image', 'player', 'codec', 'gfx', 'io', 'core')
     # docs/design/23: the Local search agent and FCPXML export, a host of the AI pack:
     # it loads the pack through addon/ and reads the viewer's thumbnail cache
     # (image/thumb.h's key). Below shell (the Mac app's executable is also the
     # agent, entered from main()); it never includes shell.
     'nle'    = @('nle', 'addon', 'image', 'io', 'core')
+}
+
+# Single headers a module may include although their module is not on its list.
+# 2026-11-15: the server's menu (docs/plans/self-hosted.md "Tray") is the base
+# app's own kept entry, but its model moved into the Phone access add-on with
+# self_host (#686); mediaviewer_core links only those objects of mv_phone
+# (CMakeLists.txt). Until the tray moves back below abi, abi/ may include it and
+# nothing else of addons/.
+$allowedFiles = @{
+    'abi' = @('addons/phone/host_tray.h')
 }
 
 $SourceRoot = (Resolve-Path $SourceRoot).Path
@@ -99,7 +125,8 @@ foreach ($module in $allowed.Keys) {
             $target = $matches[1]
             if (-not $allowed.Contains($target)) { continue }
 
-            if ($allowed[$module] -notcontains $target) {
+            if ($allowed[$module] -notcontains $target -and
+                -not ($allowedFiles.Contains($module) -and $allowedFiles[$module] -contains $included)) {
                 $violations += [pscustomobject]@{
                     File   = $file.FullName.Substring($SourceRoot.Length + 1)
                     Line   = $lineNumber

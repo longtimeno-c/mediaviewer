@@ -69,15 +69,20 @@ Position: bundle decoders, never bundle a software HEVC or AAC encoder.
 | Little CMS (lcms2) | MIT | DLL / static |
 | SQLite | Public domain | DLL / static |
 | Crashpad (+ mini_chromium) | Apache-2.0 (BSD-3) | Client static; `crashpad_handler` a separate program |
-| BLAKE3 | CC0-1.0 (dual CC0 / Apache-2.0, taken under CC0) | DLL / static |
-| libsodium | ISC | DLL / static |
+| BLAKE3 | CC0-1.0 (dual CC0 / Apache-2.0, taken under CC0) | DLL / static; static in the Linux `driftwire` |
+| libsodium | ISC | DLL / static; static in the Linux `driftwire` |
+| Wintun (Windows) | Source GPL-2.0; the signed prebuilt `wintun.dll` under WireGuard LLC's "Prebuilt Binaries License"; `wintun.h` GPL-2.0 OR MIT | **Not shipped yet; allowed by the owner's call (2026-11-19, [12](12-decision-log.md)).** The official signed DLL, unchanged and under its own name, ships beside the VPN's service program, which loads it at run time with the API declared from `wintun.h` under MIT. Its licence permits shipping it beside software that uses only `wintun.h`, but is not GPL-compatible, so the copyright holder grants a GPL-3.0 §7 permission for it (`LICENSE-WINTUN.md`). That permission covers only longtimeno-c's code, so `wintun.dll` is never to be loaded into `MediaViewer.exe`, where Exiv2 (GPL-2.0-or-later, other authors) runs; only the service, which holds no third-party GPL code, loads it. Until the service ships, no release carries `wintun.dll`, so the add-on says the VPN is not available on Windows (a build with the DLL beside it runs it in process when elevated, the stopgap). WireGuard LLC's licence text ships with the DLL |
+| BoringSSL | Apache-2.0 | Static everywhere (the x64-windows overlay triplet makes this one port static); the Driftwire engine and `mv-driftwire-relay` only, never the app or the core: the Tunnel's TLS with a browser's ClientHello (2026-11-12, [spike](../plans/driftwire-tls-spike.md)). It cannot share an install with OpenSSL; nothing pulls OpenSSL. Built by vcpkg with Perl, NASM and Go as build tools; its `bssl` tool is not shipped |
+| FTXUI | MIT | Static (its vcpkg port is static only); the `driftwire` command line's look, its `dom` and `screen` parts. Never in the app or an add-on |
 | Lua 5.4.8 | MIT | **Static, vendored** in `third_party/lua` (both platforms): the add-on script runtime ([25 §9](25-open-addons.md#9-code-how-a-strangers-add-on-runs)). Interpreter only; no JIT exists in Lua, and `io` / `os` / `package` / `debug` are not compiled in. `tools/licence-check.ps1` fails if one of those files, or a `luajit` / `luasocket`-style port, appears |
 | Dear ImGui | MIT | Static; present lab and F3 overlay only |
+| OpenVINO Open Model Zoo open-closed-eye-0001 (weights) | Apache-2.0 | Compiled in (`src/edit/eye_state_weights.inc`, from `tools/eyes/export_eye_state.py`): the Faces tool's *Eyes closed* |
 | Catch2 | BSL-1.0 | Tests only |
 | Velopack, BouncyCastle.Cryptography | MIT | Managed assemblies (Windows updater) |
 | Sparkle | MIT | Framework in `Contents/Frameworks` (macOS updater) |
 | .NET 8, Windows App SDK / WinUI 3 | MIT | Shipped self-contained with the Windows chrome |
 | Microsoft OpenMP (`vcomp140.dll`), LLVM OpenMP | MS redistributable; Apache-2.0 WITH LLVM-exception | Dynamic, beside LibRaw |
+| Microsoft Visual C++ runtime (`vcruntime140*.dll`, `msvcp140.dll`) | MS redistributable | Dynamic, beside `driftwire.exe` in the command line's Windows zip only |
 | Cozette font | MIT | Bundled TTF |
 | Final Cut Pro's `ProExtension.framework` | Apple, proprietary | **Not shipped.** The Mac FCP extension ([NLE search](23-nle-search.md)) `dlopen`s the copy inside the user's installed Final Cut Pro at run time, because FCP's extension point requires its classes. The copyright holder accepts loading it into the GPL extension |
 
@@ -100,6 +105,22 @@ kept in `src/addons/driftwire/wordlist.inc` and [THIRD-PARTY.md](../../THIRD-PAR
 four-word codes. It adds no library: the DHT client, SHA-1, bencoding and the UDP transport are
 the add-on's own code, and Argon2id, Ed25519, ristretto255 (CPace) and ML-KEM-768 are libsodium's.
 
+The `driftwire` command line ([28](28-driftwire.md#from-a-terminal-driftwire)) is a program of its
+own under the same GPL-3.0-or-later, and compiles in the same word list. On Linux it is one binary
+with libsodium, BLAKE3, FTXUI and GCC's C++ runtime linked in: libsodium's ISC notice and FTXUI's
+and the word list's MIT notices go with every copy, so each package carries them in a DEP-5
+`/usr/share/doc/driftwire/copyright` (`packaging/linux/copyright`) beside the GPL text and NOTICE;
+`libstdc++` / `libgcc` are static under the GCC Runtime Library Exception, which asks for nothing.
+The corresponding source of that binary includes the pinned libsodium, BLAKE3 and FTXUI sources
+(the copyright file names each archive); the release page's source offer covers them as it covers
+the app's (below). The macOS archive carries the program (libsodium, BLAKE3 and FTXUI static, the
+system's libc++), its manual page, the GPL text, NOTICE and the same notices as `COPYRIGHT.txt`;
+the Windows zip carries `driftwire.exe`, `libsodium.dll` and `blake3.dll` (x64-windows is a dynamic
+triplet; FTXUI is static), the Visual C++ runtime DLLs it imports (Microsoft's redistributable
+files, beside the program as `vcomp140.dll` is beside LibRaw, since a per-user install cannot run
+`vc_redist`), the GPL text, NOTICE and `COPYRIGHT.txt`. `tools/package/driftwire-windows.ps1`
+fails the zip if the program needs any other DLL that Windows does not have.
+
 CC-BY 4.0 data in a GPL program is fine. The licences cover different works: the data is not a
 derivative of the code, and the attribution is a notice, not an added restriction on the program
 (GPL §7(b) allows "preservation of specified reasonable legal notices or author
@@ -118,6 +139,16 @@ Little CMS and simdutf (MIT), abseil and LLVM libc (Apache-2.0), zlib, and Anti-
 pack's manifest labels the library with their conjunction, `addon-pack.py` allows those
 identifiers, and the upstream notices ship as `LICENSES/pdfium` in the pack. Nothing of PDFium
 is in the base install tree.
+
+## Model weights fetched on request
+
+An add-on's model weights are not in its zip or the install tree: the signed manifest pins them
+under `remote` and the add-on downloads them when the user clicks Download
+([29](29-enhance.md)). `addon-pack.py` accepts a pin under the allowed set above, plus
+**CreativeML OpenRAIL-M** for remote weights only (owner, 2026-11-03), for Enhance's Restyle
+(InstructPix2Pix). OpenRAIL-M is not an open-source licence: it adds use restrictions, which are
+passed on to the user with the model's credit in Settings → Add-ons → Enhance. Nothing under it
+is linked into or shipped with the program.
 
 ## Source offer
 

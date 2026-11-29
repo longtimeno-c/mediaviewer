@@ -6,10 +6,12 @@
 // PR 11 adds the colour uniforms (same_adjust, apply_adjust).
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 #include "edit/adjust.h"
 #include "edit/edit_stack.h"
+#include "shell/brush_mask.h"
 #include "shell/input_state.h"
 
 namespace mv::shell {
@@ -99,10 +101,8 @@ struct source_view {
 [[nodiscard]] inline bool same_adjust(const edit_view& a, const edit_view& b) noexcept {
   if (a.adjust != b.adjust) return false;
   if (!a.adjust) return true;
-  for (int i = 0; i < 4; ++i) {
-    if (a.adjust0[i] != b.adjust0[i] || a.adjust1[i] != b.adjust1[i]) return false;
-  }
-  return true;
+  if (!(a.adjust_u == b.adjust_u)) return false;
+  return !gfx::reads_table(a.adjust_u) || a.adjust_t == b.adjust_t;
 }
 
 // The colour uniforms of `v` onto a blit's parameters (either host's
@@ -111,16 +111,37 @@ template <class BlitParams>
 inline void apply_adjust(const edit_view* v, BlitParams& bp) noexcept {
   bp.adjust = v != nullptr && v->adjust;
   if (!bp.adjust) return;
-  for (int i = 0; i < 4; ++i) {
-    bp.adjust0[i] = v->adjust0[i];
-    bp.adjust1[i] = v->adjust1[i];
-  }
+  bp.adjust_u = v->adjust_u;
+  if (gfx::reads_table(v->adjust_u)) bp.adjust_t = v->adjust_t;
 }
 
 [[nodiscard]] inline bool same_overlay(const edit_view& a, const edit_view& b) noexcept {
   return a.crop_overlay == b.crop_overlay && a.overlay[0] == b.overlay[0] &&
          a.overlay[1] == b.overlay[1] && a.overlay[2] == b.overlay[2] &&
-         a.overlay[3] == b.overlay[3];
+         a.overlay[3] == b.overlay[3] && a.brush_on == b.brush_on && a.brush_rev == b.brush_rev &&
+         a.brush_cursor[0] == b.brush_cursor[0] && a.brush_cursor[1] == b.brush_cursor[1] &&
+         a.brush_cursor[2] == b.brush_cursor[2] && a.brush_mask == b.brush_mask &&
+         a.brush_mask_epoch == b.brush_mask_epoch;
+}
+
+// Slice 7: the Remove brush onto a published view. `rev` is the host's count
+// of brush changes; `cursor` the ring under the pointer (u < 0 for none).
+// S4a: the committed strokes are the lab's tint texture (`mask` says what it
+// holds); only the dabs it lacks travel here, the newest kBrushDabs of them.
+inline void apply_brush(edit_view& v, const remove_brush& b, const brush_mask_sync& mask, bool on,
+                        std::uint32_t rev, const float (&cursor)[3]) noexcept {
+  v.brush_on = on;
+  v.brush_rev = rev;
+  v.brush_cursor[0] = cursor[0];
+  v.brush_cursor[1] = cursor[1];
+  v.brush_cursor[2] = cursor[2];
+  v.brush_mask = mask.mask_on(b) ? 1 : 0;
+  v.brush_mask_epoch = mask.epoch();
+  const auto dabs = b.dabs();
+  std::size_t from = std::min(mask.tail_from(b), dabs.size());
+  if (dabs.size() - from > kBrushDabs) from = dabs.size() - kBrushDabs;
+  v.brush_count = static_cast<std::uint32_t>(dabs.size() - from);
+  std::copy(dabs.begin() + static_cast<std::ptrdiff_t>(from), dabs.end(), v.brush);
 }
 
 // The edit_view the UI publishes for a session's current item.
@@ -149,11 +170,11 @@ template <class Session>
   v.overlay[3] = r.h;
   const edit::colour c = s.colour();
   if (!c.identity()) {
-    const edit::adjust_uniforms u = edit::uniforms_of(c);
     v.adjust = true;
-    for (int i = 0; i < 4; ++i) {
-      v.adjust0[i] = u.a0[i];
-      v.adjust1[i] = u.a1[i];
+    v.adjust_u = edit::uniforms_of(c);
+    if (gfx::reads_table(v.adjust_u)) {
+      v.adjust_t = edit::table_of(c);
+      edit::place_spots(v.adjust_t, c, s.preview_placement());
     }
   }
   return v;

@@ -45,6 +45,18 @@ enum MvMenuCmd : int32_t {
   kMenuRename,
   // Issue #429: View > Page Sidebar (Shift+T).
   kMenuPageSidebar,
+  // Issue #614: File > Print… (Cmd+P).
+  kMenuPrint,
+  // docs/plans/edit-refresh.md S1: View > Wider / Narrower Side Pane.
+  kMenuPaneWider, kMenuPaneNarrower,
+  // S2: Edit > Auto Enhance.
+  kMenuAutoEnhance,
+  // S3: Edit > the canvas tools (tool_brush, tool_red_eye, tool_extend, tool_faces).
+  kMenuToolBrush, kMenuToolRedEye, kMenuToolExtend, kMenuToolFaces,
+  // The bar's Home: back to the welcome card, nothing open (owner 2026-11-18).
+  kMenuHome,
+  // docs/design/16 "Folder navigation" / "Drag and drop into folders".
+  kMenuBack, kMenuForward, kMenuEnclosing, kMenuNewFolder, kMenuPasteFiles,
 };
 typedef enum MvMenuCmd MvMenuCmd;
 
@@ -204,6 +216,21 @@ int32_t mv_chrome_tag_search(const char* query_utf8, char* buf, int32_t size);
 // search re-runs its tag half. [main-thread]
 uint64_t mv_chrome_tag_generation(void);
 
+// #612 (docs/design/04 "Thumbnail cache upkeep"), Settings -> Storage: what
+// MediaViewer keeps on disk, with sizes, as JSON
+//   {"rows":[{"id":"thumbnails","path":"...","bytes":n,"files":n},...],"total":n}
+// (ids in io/storage.h; the Mac adds crash_reports). Walks folders: call it
+// from a background task, never the main thread. Returns the byte length
+// needed, as the tables; a buffer too small is filled cut short. [any-thread]
+int32_t mv_chrome_storage_report(char* buf, int32_t size);
+// Clear: deletes every cached thumbnail and its row (the search cache and
+// metadata snapshots are untouched). A background task. [any-thread]
+bool mv_chrome_thumb_cache_clear(void);
+// The thumbnail cache's cap in bytes, 0 = none (the default). Setting one
+// saves it and sweeps now. [main-thread]
+uint64_t mv_chrome_thumb_cache_cap(void);
+void mv_chrome_set_thumb_cache_cap(uint64_t bytes);
+
 // Bumped when the host rewrites a listed file in place (a lossless rotate, a
 // metadata write) and updates its size / mtime without a relist, so Swift
 // re-reads mv_chrome_item_thumb_key and the cell asks for the new thumbnail.
@@ -247,6 +274,9 @@ void mv_chrome_set_gallery_columns(int32_t columns);
 // file. [main-thread]
 int32_t mv_chrome_update_phase(void);
 bool mv_chrome_update_version(char* out, int32_t cap);
+// #620: the staged update's "What's new" (phase 3 only): up to three lines of
+// plain text, at most 400 bytes, from the signed appcast. False if none.
+bool mv_chrome_update_notes(char* out, int32_t cap);
 void mv_chrome_restart_to_update(void);
 // #532: other running copies of this app, and asking them to quit once idle
 // (each finishes a Driftwire transfer first). Restart waits until none is
@@ -266,6 +296,9 @@ void mv_chrome_restart_for_addons(void);
 int32_t mv_chrome_subfolder_count(void);
 // Copies the folder's full UTF-8 path; false if `index` is out of range.
 bool mv_chrome_subfolder_path(int32_t index, char* out_buf, int32_t out_buf_size);
+// Copies the folder's name as the tile shows it (another computer's folder is
+// a `remote:` key, not a path); false if `index` is out of range.
+bool mv_chrome_subfolder_name(int32_t index, char* out_buf, int32_t out_buf_size);
 // Navigates into the child folder (a fresh listing; the trail keeps its root).
 void mv_chrome_open_subfolder(int32_t index);
 // Asks for the tile's item count, folder count and cover thumbnail. Result via
@@ -280,15 +313,46 @@ typedef void (*mv_chrome_folder_summary_fn)(const char* folder_path_utf8, bool o
                                             int32_t media_count, int32_t subfolder_count,
                                             int32_t flags, const char* cover_thumb_path_utf8);
 void mv_chrome_set_folder_summary_callback(mv_chrome_folder_summary_fn callback);
+// The tile's small photos (one big, two small; io/dir.h kFolderCovers), after
+// the summary above delivered the big one: `slot` 1 or 2, main thread, never
+// for a folder whose summary failed. A folder with one photo gets none.
+typedef void (*mv_chrome_folder_cover_fn)(const char* folder_path_utf8, int32_t slot,
+                                          const char* cover_thumb_path_utf8);
+void mv_chrome_set_folder_cover_callback(mv_chrome_folder_cover_fn callback);
 // Breadcrumb: root … current. `mv_chrome_crumb_path` copies the full path
 // (the last component is the label); false if out of range.
 int32_t mv_chrome_crumb_count(void);
 bool mv_chrome_crumb_path(int32_t index, char* out_buf, int32_t out_buf_size);
 void mv_chrome_open_crumb(int32_t index);
+// What crumb `index` says: a folder's leaf, a remote folder's own name (its key names nothing).
+bool mv_chrome_crumb_name(int32_t index, char* out_buf, int32_t out_buf_size);
 bool mv_chrome_can_go_up(void);
 void mv_chrome_navigate_up(void);
+// docs/design/16 "Folder navigation": Back / Forward (shell/browse_history.h).
+// The generation moves on each Back or Forward, so the gallery knows to put
+// the scroll back where that folder had it.
+bool mv_chrome_can_go_back(void);
+bool mv_chrome_can_go_forward(void);
+void mv_chrome_go_back(void);
+void mv_chrome_go_forward(void);
+uint64_t mv_chrome_history_generation(void);
+// "Drag and drop into folders" (shell/file_drop.h): what dropping `paths` on
+// the folder `target` does -- verb (0 none, 1 copy, 2 move) | refusal << 8 --
+// with flags 1 dragged from this window, 2 Option held, 4 Command held. No
+// I/O: asked on every drag-over. An outside drag passes no paths (they are read
+// on drop). mv_chrome_drop_files does it (a job, its row in the Jobs pane) and
+// says whether it started; the drop generation moves when one lands.
+int32_t mv_chrome_drop_verdict(const char* const* paths, int32_t count, const char* target, int32_t flags);
+bool mv_chrome_drop_files(const char* const* paths, int32_t count, const char* target, int32_t flags);
+uint64_t mv_chrome_drop_generation(void);
+int32_t mv_chrome_drop_refusal_text(int32_t refusal, char* buf, int32_t size);
+// docs/plans/desktop-client.md §6: why this computer may not change files at a remote key
+// ("Home lets this computer view only…"); "" when it may, or for a local path. No I/O.
+int32_t mv_chrome_write_problem(const char* key, char* buf, int32_t size);
 // The gallery's keyboard position while on a folder tile; -1 when on images.
 int32_t mv_chrome_folder_cursor(void);
+// A click on a folder tile: the gallery's keyboard moves onto it (-1: the images).
+void mv_chrome_set_folder_cursor(int32_t index);
 // The in-progress folder-name query (`/`, folder row active). False when idle;
 // an empty string means the query is open and nothing has been typed yet.
 bool mv_chrome_folder_query(char* out_buf, int32_t out_buf_size);
@@ -481,6 +545,30 @@ bool mv_chrome_photos_library_available(void);
 bool mv_chrome_photos_library_open(void);
 void mv_chrome_open_photos_library(void);
 
+// docs/plans/desktop-client.md: another computer's folders, pinned in the folder
+// tree. `servers`: one line per paired server, "name\tkey\tstate" (state:
+// unknown, online, unreachable, access_ended, wrong_service, too_old), no I/O;
+// `generation` bumps when that list or a state changes. A key ("remote:…/") is
+// listed with mv_chrome_list_subdirectories and opened with
+// mv_chrome_open_folder like a path. `open_key` is the remote folder on
+// screen ("" none). `pair` takes a code or its mediaviewer://pair#… link,
+// confirms, then pairs on a worker (the Phone access add-on's hook); `connect`
+// asks for one; `forget` removes a server here. [main-thread]
+int32_t mv_chrome_remote_servers(char* buf, int32_t size);
+uint64_t mv_chrome_remote_generation(void);
+int32_t mv_chrome_remote_open_key(char* buf, int32_t size);
+void mv_chrome_remote_pair(const char* code_utf8);
+void mv_chrome_remote_connect(void);
+void mv_chrome_remote_forget(const char* server_key_utf8);
+// docs/plans/desktop-client.md §6a: a paired server's SMB shares in the Finder. `auto`: whether
+// they mount by themselves when the server answers at home (on by default); `mount` mounts now,
+// showing the OS's sign-in if it has none saved; `unmount` takes every server share away.
+// [main-thread]
+bool mv_chrome_lan_share_auto(void);
+void mv_chrome_set_lan_share_auto(bool on);
+void mv_chrome_lan_share_mount(void);
+void mv_chrome_lan_share_unmount(void);
+
 // docs/design/26 "Backup": every original of the Photos library (iCloud Photos and
 // the Hidden album included; a Live Photo's video and a RAW+JPEG pair's RAW
 // too) copied, verified, into <destination> in the chosen layout (YYYY/YYYY-MM-DD
@@ -490,7 +578,7 @@ void mv_chrome_open_photos_library(void);
 // Settings closing and is cancelled at quit (nothing half-written is left).
 // Settings polls `progress` while it shows. [main-thread]
 typedef struct mv_chrome_photos_backup {
-  uint32_t state;  // 0 idle, 1 listing, 2 copying, 3 done, 4 cancelled, 5 failed
+  uint32_t state;  // 0 idle, 1 listing, 2 copying, 3 done, 4 cancelled, 5 failed, 6 checking the library
   uint64_t total;
   uint64_t done;     // copied and verified this run
   uint64_t skipped;  // already in the backup
@@ -501,14 +589,31 @@ typedef struct mv_chrome_photos_backup {
   int64_t finished_unix;
   char current[256];  // the file being copied ("" between files)
   char error[200];    // why state is 5
+  uint64_t found;        // already in the library by content: not copied (Check library)
+  uint64_t bytes_total;  // state 6: library bytes to hash (bytes: hashed so far)
+  uint64_t held;          // backed up, then deleted from the folder: not copied until someone chooses
+  uint64_t left_deleted;  // someone chose Leave deleted for these bytes
 } mv_chrome_photos_backup;
 // False when a run is going, the library is not available, or the folder is "".
 bool mv_chrome_photos_backup_start(const char* destination_utf8);
 void mv_chrome_photos_backup_cancel(void);
 // The current (or last finished) run of this session; state 0 when none.
 void mv_chrome_photos_backup_progress(mv_chrome_photos_backup* out);
-// The destination last used (persisted); length needed, "" when none.
+// The destination last used (persisted); length needed, "" when none. A folder's path, or
+// a paired server's folder key ("remote:…/", docs/design/26 "Backup to a server"): start
+// takes either. A server's folder must be inside one of its named folders, and this
+// computer must be allowed to change files there (mv_chrome_write_problem says why not).
 int32_t mv_chrome_photos_backup_destination(char* buf, int32_t size);
+// What a server's folder is shown as ("Home › Photos"); "" for a path. No I/O.
+int32_t mv_chrome_photos_backup_destination_name(const char* destination_utf8, char* buf, int32_t size);
+// Where the destination's manifest and last-run.txt are: the folder itself, or for a
+// server's folder a folder on this Mac.
+int32_t mv_chrome_photos_backup_home(const char* destination_utf8, char* buf, int32_t size);
+// A folder inside a server's folder ("Folder on a server…": one for each person sharing it,
+// docs/plans/mobile.md §10b "A folder each"). [any-thread] One request to the server: call it
+// from a background task. Writes the new folder's key; length needed, or -1 when it was not
+// made (a name the server refuses, one already there, or no answer).
+int32_t mv_chrome_make_folder(const char* parent_key, const char* name_utf8, char* buf, int32_t size);
 // The folders new files go into (persisted beside the destination; issue #414):
 // 0 YYYY/YYYY-MM-DD (default), 1 YYYY, 2 YYYY/MM/DD, 3 YYYY-MM-DD, 4 flat.
 // Used by the next start; files already backed up are never moved.
@@ -517,6 +622,29 @@ void mv_chrome_set_photos_backup_layout(int32_t layout);
 // The last run that finished, this session or an earlier one (persisted:
 // finished_unix, done, skipped, failed, state). False when there was none.
 bool mv_chrome_photos_backup_last(mv_chrome_photos_backup* out);
+// Check library (docs/plans/check-library.md). A report-only run against the
+// folder: false when a run is going, the library is not available, or Import's
+// index is not (mv_chrome_photos_library_index). Progress through
+// mv_chrome_photos_backup_progress; when it is done, the report as JSON:
+// {"index","reachable","originals","in_backup","in_library_count","to_copy",
+//  "to_copy_bytes","unconfirmed","library_files","hashed","remembered",
+//  "in_library":[{"name","where":[path]}],"gone":[{"rel","moved_to"}],
+//  "duplicates":[{"size","paths":[path]}]}; length needed, "" when none.
+bool mv_chrome_photos_check_start(const char* destination_utf8);
+int32_t mv_chrome_photos_check_json(char* buf, int32_t size);
+// Where Back Up Now and Check library look: 0 this folder, 1 every library Import knows.
+int32_t mv_chrome_photos_backup_scope(void);
+void mv_chrome_set_photos_backup_scope(int32_t scope);
+// Import is loaded and has the Check library calls.
+bool mv_chrome_photos_library_index(void);
+// Deleted on purpose (owner, 2026-11-14): what someone chose for files the
+// report's "deleted" list holds, [{"asset","kind","copy_again":bool}], written
+// to the destination's manifest off the main thread. False when a run is going
+// or the JSON is not that shape. Writes run one at a time, in order;
+// mv_chrome_photos_decide_state: 0 all written, 1 writing, 2 the last failed.
+// Back Up Now and Check library do not start while one is writing.
+bool mv_chrome_photos_decide_deleted(const char* choices_json);
+int32_t mv_chrome_photos_decide_state(void);
 
 // Sort (docs/design/16). Packed as sort_order.h pack_sort: key in bits 0-2 (0 name,
 // 1 modified, 2 size, 3 type, 4 date taken), descending in bit 3. Changing it
@@ -542,6 +670,10 @@ void mv_chrome_set_update_channel(int32_t channel);
 // on checks now. [main-thread]
 int32_t mv_chrome_update_auto_check(void);
 void mv_chrome_set_update_auto_check(bool on);
+// Settings' "Check now": the app menu's "Check for Updates…", one check now
+// whether or not automatic checks are on; Sparkle shows what it found.
+// [main-thread]
+void mv_chrome_check_for_updates(void);
 
 // ---- PR 10: export sheet (docs/design/10 "SwiftUI crop mode and export sheet") -------
 //
@@ -581,6 +713,9 @@ void mv_chrome_slots_set_callback(mv_chrome_slots_changed_fn fn);
 int32_t mv_chrome_slots_contributions(char* buf, int32_t size);
 int32_t mv_chrome_slots_info(char* buf, int32_t size);
 int32_t mv_chrome_slots_screens(char* buf, int32_t size);
+// 0.38: {"revision","addon","title","paths":[..],"select"} or {"revision":0}: the
+// last list an add-on window asked the viewer to show (the Places world map).
+int32_t mv_chrome_slots_open_list(char* buf, int32_t size);
 int32_t mv_chrome_slots_search_results(uint32_t scope, char* buf, int32_t size);  // 1 files, 2 local
 int32_t mv_chrome_slots_badges(char* buf, int32_t size);
 int32_t mv_chrome_slots_status(char* buf, int32_t size);
@@ -588,6 +723,10 @@ int32_t mv_chrome_slots_status(char* buf, int32_t size);
 // "title","body","action","action_label","revision"}]} (change bit 64), and a notice's button.
 int32_t mv_chrome_slots_notices(char* buf, int32_t size);
 bool mv_chrome_slots_notice_action(const char* addon, const char* notice, const char* action);
+// docs/plans/driftwire-menu-and-tunnel.md: a row of the kept menu ("menu" in a
+// "keep" entry) was picked: a toggle's new value, a files row's paths (a JSON
+// array), NULL for a button.
+bool mv_chrome_slots_menu_action(const char* addon, const char* item, const char* value_json);
 // #452 (src/shell/main_mac.mm): the viewer comes back from the background, the
 // process quits for real (the menu-bar item's Quit), the keep-alive list
 // changed, and an add-on window is coming forward (the Dock icon returns). [main-thread]
@@ -595,6 +734,11 @@ void mv_chrome_background_show_viewer(void);
 void mv_chrome_background_quit(void);
 void mv_chrome_background_changed(void);
 void mv_chrome_background_window_shown(void);
+// A kept entry's Open row when its screen is a settings page: the host's Open
+// Phone access settings (docs/plans/self-hosted.md "Tray", "shell": true) or
+// an add-on's settings-place screen (docs/plans/vpn-addon.md). The viewer
+// comes back, Settings open at `addon`'s page. [main-thread]
+void mv_chrome_open_addon_settings(const char* addon);
 uint64_t mv_chrome_slots_request_info(const char* path, const char* location_text,
                                       const mv_chrome_slot_theme* theme, float width, float scale);
 void mv_chrome_slots_clear_info(void);
@@ -610,6 +754,10 @@ bool mv_chrome_slots_event(const char* addon, const char* screen, const char* no
                            const char* value_json);
 // An item was chosen; paths_json is a JSON array of the files it targets.
 bool mv_chrome_slots_invoke(const char* addon, const char* item, const char* paths_json);
+// A Video Editor button (editor_items): the clip and the edit's kept source
+// ranges, `range_count` (in, out) pairs in ns (none when nothing is cut).
+bool mv_chrome_slots_editor_item(const char* addon, const char* item, const char* path,
+                                 const int64_t* ranges_ns, uint32_t range_count);
 // #410: one of a slot add-on's manifest commands (Settings' Open, the share icon).
 bool mv_chrome_slots_command(const char* addon, const char* command, const char* paths_json);
 // A surface's BGRA pixels (premultiplied). Returns the bytes needed (0: none);
@@ -739,6 +887,12 @@ bool mv_addon2_elsewhere(void);                                            // [m
 // unloaded, since launch -- or in such a window its reader, if it is due.
 // False when nothing is on its way. [main-thread]
 bool mv_addon2_ai_wake(void);
+// Settings → Local search: attach without opening the towers (issue #292,
+// 2026-11-14). A later window loads its reader. False when nothing is on
+// its way. [main-thread]
+bool mv_addon2_ai_manage(void);
+// The in-flight load is that Settings attach (pill: Opening, not Starting).
+bool mv_addon2_ai_opening(void);
 // Installed and verified at launch, not loaded, nothing on its way (issue
 // #292): the first search starts it, so the search icon offers it. [main-thread]
 bool mv_addon2_ai_on_demand(void);
@@ -793,6 +947,9 @@ void* mv_addon2_settings_view(const char* id);                             // [m
 // indexing pill's "index_anyway" (set_setting battery_override: ignore the
 // battery pause until the Mac is next on power; false from an older pack).
 bool mv_addon2_run_command(const char* name);                              // [main-thread]
+// 0.38: an add-on asked for the Local search index and none is attached (slots
+// change bit 128): start the pack without its panel, or tell the add-on there is none.
+void mv_addon2_index_wanted(void);                                        // [main-thread]
 // The command bar's indexing pill: mv.ai.1 status (mediaviewer_ai.h), POD.
 // False while the AI pack is not loaded. [main-thread][no-block]
 typedef struct mv_chrome_ai_status {
@@ -865,16 +1022,32 @@ int32_t mv_chrome_scrub_markers(int64_t* out, int32_t cap, int32_t* current);
 // Field for field shell::adjust_view (src/shell/adjust_pane.h); main_mac.mm
 // static_asserts the size and offsets.
 //   readiness: 0 no still, 1 preparing (sliders disabled), 2 ready, 3 failed
-//   values:    exposure (EV, -5..5), contrast, saturation, temperature, tint (-100..100)
+//   values:    edit::adjust_param order: exposure (EV, -5..5), contrast, saturation,
+//              temperature, tint, highlights, shadows, whites, blacks, vibrance (-100..100),
+//              mono (0..100), mono_filter, mono_tone, vignette, vignette_radius,
+//              vignette_softness (-100..100), then levels black (0..100), mid (-100..100)
+//              and white (-100..0) for the image, red, green and blue, then selective
+//              colour's hue, saturation and luminance (-100..100) for red, orange, yellow,
+//              green, aqua, blue, purple and magenta, then definition, brilliance
+//              (-100..100), sharpen and noise reduction (0..100)
+//   curve_*:   the master, red, green and blue curves' points (0..1), curve_n of each
 //   bins:      64 bins each of R, G, B, luma, 0..1000 (edit::pack_histogram)
 typedef struct mv_adjust_view {
   int32_t readiness;
   int32_t from_raw;
-  float values[5];
+  float values[56];
   float clip_high;
   float clip_low;
   int32_t histogram_valid;
-  int32_t reserved;
+  int32_t auto_section;  // the section whose Auto is running, -1 none
+  int32_t curve_n[4];
+  float curve_x[4][8];
+  float curve_y[4][8];
+  int32_t picking;     // slice 3: 0 none, 1 white-balance picker, 2 red-eye tool, 3 Remove brush
+  int32_t spot_count;  // red-eye fixes in the edit
+  int32_t brush_strokes;  // slice 7: the Remove brush's strokes
+  int32_t brush_full;     // ... and 1 when it holds as many dabs as it can
+  char prompt_note[128];  // slice 5b: what the last typed request did, UTF-8
   uint16_t bins[4 * 64];
 } mv_adjust_view;
 
@@ -884,9 +1057,37 @@ bool mv_chrome_adjust_visible(void);
 // the view only when it moves, so a drag is never fought.
 uint64_t mv_chrome_adjust_generation(void);
 bool mv_chrome_adjust_view(mv_adjust_view* out);
-// `param` is edit::adjust_param (0 exposure .. 4 tint). Ignored until ready.
+// `param` is edit::adjust_param (0 exposure .. 15 vignette_softness). Ignored until ready.
 void mv_chrome_adjust_set(int32_t param, float value);
 void mv_chrome_adjust_reset(void);
+// `section` is edit::adjust_section (0 light, 1 colour, 2 black & white, 3 vignette).
+// Auto runs on a worker and lands as one undo step; vignette has none. Reset
+// puts that section's sliders back to 0, one undo step.
+void mv_chrome_adjust_auto(int32_t section);
+void mv_chrome_adjust_reset_section(int32_t section);
+// Slice 2: curve `channel` (0 image, 1 red, 2 green, 3 blue) is `n` points
+// (at most 8; x and y 0..1). A drag of a point is one undo step.
+void mv_chrome_adjust_curve(int32_t channel, int32_t n, const float* xs, const float* ys);
+// Slice 3: what the next click on the photo does: 0 nothing, 1 the white-balance
+// picker (one click), 2 the red-eye tool (each click, until 0); `size` is its
+// -100..100 about the default radius. Section 7 (red-eye)'s reset clears the fixes.
+void mv_chrome_adjust_pick(int32_t mode, float size);
+// Slice 5b: a typed request ("a bit brighter and warmer"): the sliders it names
+// move as one undo step, any Auto it asks for runs, and prompt_note says what
+// happened. UTF-8.
+void mv_chrome_adjust_prompt(const char* text);
+// Slice 6: Open closed eyes: a face whose eyes are shut takes the same person's
+// open eyes from a frame of the same moment (People in Local search), written
+// as a new file beside the photo; prompt_note says what happened.
+void mv_chrome_adjust_open_eyes(void);
+// Slice 7: the Remove brush (picking 3, mv_chrome_adjust_pick's `size` its
+// −100..100 about the default): 0 the last stroke off, 1 every stroke off,
+// 2 Remove — Enhance's sheet opens to take out what is brushed.
+void mv_chrome_adjust_brush(int32_t action);
+// The wand menu's faces (owner 2026-11-04): 0 Open closed eyes, 1 Improve faces
+// from your photos. Each looks in the same moment, then the person's other
+// photos in People, and writes a new file; the note says what happened.
+void mv_chrome_edit_faces(int32_t mode);
 void mv_chrome_adjust_close(void);
 // Esc in the pane: keyboard focus back to the canvas (the pane stays open).
 void mv_chrome_adjust_blur(void);
@@ -982,6 +1183,22 @@ typedef struct mv_edit_view {
   int32_t crop_width;     // what Apply would keep, in pixels (0 = not known yet)
   int32_t crop_height;
   int32_t document;       // a PDF or DOCX: nothing to edit; the bar offers "Open in <app>"
+  int32_t enhance;        // edit-adjust slice 5: the Enhance add-on is loaded (the strip offers Enhance…)
+  // The wand menu's state, bits: 1 the Remove brush is on, 2 something is
+  // brushed, 4 the brush is full, 8 Enhance offers Restyle, 16 Open closed eyes
+  // is running; docs/plans/edit-refresh.md S2: 32 Extend, 64 more detail,
+  // 128 the faces can run (the AI pack), 256 ✦ Auto is the last edit (a click
+  // takes it back), 512 ✦ Auto is running (shell/adjust_pane.h kWand*).
+  int32_t wand;
+  // S2: the header's chip, bits: 1 a Photos-library photo, 2 its original is
+  // being fetched from iCloud. And the inspector folded to the rail.
+  int32_t chips;
+  int32_t collapsed;
+  // docs/design/20 "Compare" (shell::compare_kind): 0 nothing to compare (no
+  // edits), 1 the edits (before = the photo with none), 2 an Enhance result
+  // and the photo it was made from, 3 a result whose photo is not beside it,
+  // 4 that photo still being looked for. Compare is enabled on 1 and 2.
+  int32_t compare;
 } mv_edit_view;
 uint64_t mv_chrome_edit_generation(void);
 bool mv_chrome_edit_view(mv_edit_view* out);
@@ -989,6 +1206,15 @@ bool mv_chrome_edit_view(mv_edit_view* out);
 int32_t mv_chrome_edit_name(char* buf, int32_t size);
 // A tab the subject offers; others are ignored.
 void mv_chrome_edit_select_tab(int32_t tab);
+// docs/plans/edit-refresh.md S2: a click on the rail's icon for `tab` (another
+// tab selects it; the active one folds the inspector to the rail; a folded
+// rail unfolds on that tab).
+void mv_chrome_edit_rail(int32_t tab);
+// The rail's and the Enhance tab's tools: 0 Remove (the brush), 1 Red-eye,
+// 2 Faces, 3 Extend (Enhance's sheet).
+void mv_chrome_edit_tool(int32_t tool);
+// ✦ Auto (auto_enhance): one undo step; right after, a second call takes it back.
+void mv_chrome_edit_auto(void);
 // Done / the close button: applies a crop draft, then closes.
 void mv_chrome_edit_close(void);
 // The Crop pane: a preset (+ orientation), the straighten slider (degrees),
@@ -996,10 +1222,115 @@ void mv_chrome_edit_close(void);
 void mv_chrome_edit_set_aspect(int32_t aspect, int32_t portrait);
 void mv_chrome_edit_set_straighten(float degrees);
 void mv_chrome_edit_cancel_crop(void);
-// The strip's Original toggle (the same state Y holds).
+// The header's and the rail's Compare: the before/after split on the canvas
+// (docs/design/20 "Compare"); Y held shows the before alone.
 void mv_chrome_edit_show_original(int32_t on);
+// The wand menu's Enhance rows: the Edit pane's Enhance tab for the photo
+// (one-click: its cards run each tool; never the sheet).
+void mv_chrome_edit_enhance_command(const char* command);
+// docs/plans/edit-refresh.md S5 (owner call B): an Enhance tool run inside the
+// Edit pane. `photo` is "remove", "restyle", "detail" or "extend"; the
+// workspace shows the Enhance tab and Enhance's docked panel (place "edit")
+// opens under that tool's card; `run` != 0 also starts it (Remove hands the
+// brushed dabs over first). Without a docked panel, Enhance's sheet opens on it.
+void mv_chrome_edit_enhance_tool(const char* photo, int32_t run);
+// The docked panel's result row: Show (`keep` 0: leave Edit and show the new
+// file or Photos-library photo) or Keep editing (`keep` 1: show it with Edit
+// still open on the Enhance tab). `path` is the panel's result.thumb path.
+void mv_chrome_edit_enhance_result(const char* path, int32_t keep);
 // Save copy…: applies a crop draft, then opens the export sheet (PR 10).
 void mv_chrome_edit_save_copy(void);
+// Enhance… from the strip: the Edit pane's Enhance tab for the photo
+// (one-click, owner 2026-11-05: no sheet for a photo).
+void mv_chrome_edit_enhance(void);
+// One-click Enhance (docs/design/29 "One click"): the run node of Enhance's
+// cards as the chrome read it: `state` (shell::enhance_run_state: 0 idle,
+// 1 running, 2 done, 3 failed, 4 cancelled, 5 downloading), the run's id, and
+// the new file (or Photos-library key) when done, else "". Native keeps the
+// glow over the photo, the tool bar's band, and opens the result once.
+void mv_chrome_edit_enhance_run(int32_t state, uint64_t run, const char* result);
+
+// ---- docs/plans/edit-refresh.md S3: the canvas tools' context bar ------------------
+//
+// The capsule below the photo while a canvas tool is armed on a still: it takes
+// the transport's slot (a still has no transport) and a band the canvas leaves
+// for it, so nothing covers the picture. Field for field shell::tool_bar
+// (shell/canvas_tool.h; main_mac.mm static_asserts the layout); Windows'
+// chrome_tool_bar_args is the same. Re-read when mv_chrome_edit_generation moves.
+typedef struct mv_tool_bar_view {
+  int32_t visible;
+  int32_t tool;             // shell::canvas_tool: 1 Remove brush, 2 red-eye, 3 white-balance picker, 5 Extend
+  float size_px;            // the ring's diameter in points (4-400)
+  int32_t erase;            // the Erase toggle (Option held is not shown here)
+  int32_t strokes;          // the brush's strokes
+  int32_t spots;            // red-eye fixes on the photo
+  int32_t can_apply;        // Remove (brush) / Find eyes (red-eye) can run
+  int32_t busy;             // Find eyes is reading the photo
+  int32_t progress_permille;
+  int32_t extend_w;         // S6: the extended frame, pixels
+  int32_t extend_h;
+  int32_t full;             // the brush holds all it can
+  int32_t can_redo;
+  int32_t eyes;             // red-eye: eyes the AI pack found (People on); 0 none or not known
+  int32_t can_undo;         // S4a: a stroke or a Clear to undo (Clear is undoable)
+  int32_t extend_growth;    // S6: Extend's readout, the growth in permille (+180 reads "+18 %")
+  int32_t extend_warn;      // S6: a side is past the 25 % warning
+  int32_t extend_preset;    // S6: the chip the frame is (0 Original ... 3 All round), -1 none
+  int32_t extend_aspect;    // Extend's ratio held (shell::crop_aspect: 0 Free, 1 Original, 2 1:1 ... 6 5:4)
+  int32_t extend_portrait;  // ... turned portrait (4:5 is 5:4 turned)
+  int32_t extend_short;     // the frame falls short of the ratio (the 50 % stop or Enhance's caps)
+} mv_tool_bar_view;
+bool mv_chrome_tool_bar(mv_tool_bar_view* out);
+// The bar's buttons (shell::tool_bar_action): 0 Done (the tool goes down, the
+// strokes stay; Extend's Cancel), 1 Undo, 2 Redo, 3 Clear, 4 Remove / apply
+// (Extend's Fill), 5 Find eyes; S8, on the chosen faces: 6 Open eyes,
+// 7 Improve, 8 Do all; S6: 16 + i Extend's preset chip i; Extend's ratio:
+// 32 + i Crop's ratio i (0 Free), 9 Landscape / Portrait.
+void mv_chrome_tool_action(int32_t action);
+// The size slider, in points (the label fades in beside the ring).
+void mv_chrome_tool_set_size(float px);
+// The Paint / Erase toggle.
+void mv_chrome_tool_set_erase(int32_t on);
+
+// ---- docs/plans/edit-refresh.md S8: the Faces tool's panel (FacesPanelView) -------
+//
+// While the Faces tool is armed the canvas draws a box per face and the
+// Enhance tab lists them (shell/faces_tool.h): a thumbnail, the person's name
+// from People and "from 37 photos of Anna", each face's fixes (Open eyes only
+// where the eyes look shut), Do all. Re-read the cards when `revision` moves.
+typedef struct mv_faces_panel_view {
+  int32_t armed;           // the Faces tool is armed on a still
+  int32_t status;          // shell::faces_status: 0 idle, 1 looking, 2 ready, 3 no Local search,
+                           // 4 People off, 5 failed
+  int32_t count;           // faces (at most 16)
+  int32_t chosen;          // bit i: face i is chosen
+  int32_t running;         // a fix is on the pool
+  int32_t running_face;    // the face it runs on, -1 the chosen faces
+  int32_t running_action;  // shell::face_action, -1 Do all
+  uint32_t revision;       // moves with every change the panel shows
+} mv_faces_panel_view;
+bool mv_chrome_faces_panel(mv_faces_panel_view* out);
+typedef struct mv_face_card_view {
+  int64_t person;   // People's cluster, 0 none
+  int32_t photos;   // People's other photos of them
+  int32_t actions;  // bit per shell::face_action the face offers (0 Open eyes, 1 Improve face)
+  int32_t shut;     // the eyes look shut
+  int32_t thumb_w;  // the thumbnail, RGBA8 sRGB
+  int32_t thumb_h;
+  int32_t reserved;
+} mv_face_card_view;
+// Face `index`'s card; its name ("" unnamed) and "from 37 photos of Anna"
+// ("" none) as UTF-8 into `name` / `source` (`*_cap` bytes, NUL-terminated);
+// its thumbnail into `rgba` when `rgba_cap` holds thumb_w * thumb_h * 4. False
+// out of range. [main-thread]
+bool mv_chrome_face_card(int32_t index, mv_face_card_view* out, char* name, int32_t name_cap, char* source,
+                         int32_t source_cap, uint8_t* rgba, int32_t rgba_cap);
+// The panel's controls, packed as shell::pack_faces_op: op × 100000 +
+// (face + 1) × 100 + (action + 1). Ops: 0 run `action` (-1 Do all) on `face`
+// (-1 the chosen faces), 1 toggle `face`, 2 choose all, 3 choose none,
+// 4 People is being turned on (nothing changes until a read), 5 read the faces
+// again, 6 the panel's row under the pointer (`face`, -1 none) lights its box.
+void mv_chrome_faces_op(int32_t packed);
 // A document's "Open in <app>" (docs/design/20): opens the file on the canvas in
 // the app at `app_path_utf8`, or in its default app (never this one) when NULL
 // or "". Asynchronous; never blocks the caller. [main-thread]
@@ -1028,6 +1359,22 @@ typedef struct mv_editor_view {
   int64_t mark_in_ns;     // the marked range on the program; -1 unset
   int64_t mark_out_ns;
   double frame_rate;      // the clip's; 0 unknown (timecode falls back to hundredths)
+  // The look (docs/plans/video-editor-look.md): extra quarter turns, mirror
+  // (1 left-right, 2 upside down), crop (0 original, 1 16:9, 2 9:16, 3 1:1,
+  // 4 4:3, 5 4:5), and whether Export on keyframes can carry it.
+  int32_t look_turns;
+  int32_t look_mirror;
+  int32_t look_crop;
+  int32_t look_copyable;
+  // Light and colour: exposure (EV, ±5), contrast, saturation, temperature,
+  // tint (±100); 0 = unchanged.
+  float look_light[5];
+  // Sound (slice 3): muted, volume 0..2, fades on the program's ends.
+  int32_t look_mute;
+  float look_volume;
+  int32_t look_fade_in_ms;
+  int32_t look_fade_out_ms;
+  float look_speed;  // 0.5, 1 or 2 (slice 4)
 } mv_editor_view;
 uint64_t mv_chrome_editor_generation(void);
 bool mv_chrome_editor_view(mv_editor_view* out);
@@ -1046,9 +1393,22 @@ void mv_chrome_editor_toggle_play(void);
 void mv_chrome_editor_step(int32_t frames);
 // 1 split at the playhead, 2 delete (the marked range, else the selected
 // piece), 3 set in (cut everything before), 4 set out (cut everything after),
-// 5 undo, 6 redo, 14 mark in, 15 mark out, 16 clear the marks. A change that
+// 5 undo, 6 redo, 14 mark in, 15 mark out, 16 clear the marks; the look
+// (docs/plans/video-editor-look.md): 17 turn left, 18 turn right, 19 mirror
+// left-right, 20 upside down, 21-26 crop original / 16:9 / 9:16 / 1:1 / 4:3 /
+// 4:5, 27 save the frame at the playhead, 28 Auto light (auto tone on the frame
+// at the playhead), 29 reset light and colour, 30 mute / unmute, 31-33 the
+// speed 0.5x / 1x / 2x. A change that
 // changes nothing beeps.
 void mv_chrome_editor_edit(int32_t what);
+// The look's light and colour (slice 2): slider `param` (0 exposure,
+// 1 contrast, 2 saturation, 3 temperature, 4 tint) to `value`; phase 0 starts
+// a drag (one undo step), 1 moves it, 2 ends it. Auto and Reset are
+// mv_chrome_editor_edit 28 and 29.
+void mv_chrome_editor_set_light(int32_t param, float value, int32_t phase);
+// The look's sound (slice 3): `param` 0 volume (0..2), 1 fade in, 2 fade out
+// (seconds, 0..5); phase as set_light. Mute is mv_chrome_editor_edit 30.
+void mv_chrome_editor_set_sound(int32_t param, float value, int32_t phase);
 void mv_chrome_editor_select(int32_t index);
 // Queues keep_ranges on the Jobs pane: 0 keyframe cuts (instant), 1 exact.
 void mv_chrome_editor_export(int32_t exact);

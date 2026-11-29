@@ -15,6 +15,8 @@
 # the update archive are `macpack.py release` (README "Ship a Mac build").
 # docs/design/13 "macOS first install", docs/design/15 PR 20.
 
+include("${CMAKE_CURRENT_LIST_DIR}/download.cmake")  # mv_download, whoever includes this file
+
 set(MV_MAC_BUNDLE_ID "io.github.longtimeno-c.mediaviewer" CACHE STRING
   "CFBundleIdentifier of MediaViewer.app; the Quick Look extension appends .thumbnails")
 set(MV_MAC_BUILD_NUMBER "${PROJECT_VERSION}" CACHE STRING
@@ -41,12 +43,9 @@ if(MV_SPARKLE_PUBLIC_ED_KEY)
   set(MV_SPARKLE_DIR "${CMAKE_BINARY_DIR}/_deps/sparkle-${MV_SPARKLE_VERSION}")
   set(MV_SPARKLE_ARCHIVE "${CMAKE_BINARY_DIR}/_deps/Sparkle-${MV_SPARKLE_VERSION}.tar.xz")
   if(NOT EXISTS "${MV_SPARKLE_DIR}/Sparkle.framework")
-    file(DOWNLOAD
+    mv_download(
       "https://github.com/sparkle-project/Sparkle/releases/download/${MV_SPARKLE_VERSION}/Sparkle-${MV_SPARKLE_VERSION}.tar.xz"
-      "${MV_SPARKLE_ARCHIVE}"
-      EXPECTED_HASH SHA256=${MV_SPARKLE_SHA256}
-      TLS_VERIFY ON
-      SHOW_PROGRESS)
+      "${MV_SPARKLE_ARCHIVE}" "${MV_SPARKLE_SHA256}")
     file(ARCHIVE_EXTRACT INPUT "${MV_SPARKLE_ARCHIVE}" DESTINATION "${MV_SPARKLE_DIR}")
   endif()
   # Info.plist keys, spliced into packaging/macos/Info.plist.in. docs/design/13:
@@ -100,17 +99,27 @@ endif()
 # --- docs/design/23: the Final Cut Pro search agent and workflow extension ----------
 # In the bundle, dormant until turned on in Settings > Local search.
 include("${CMAKE_CURRENT_LIST_DIR}/darwin-fcp.cmake")
+# The Tunnel's slice 5: Driftwire VPN's system extension (off by default).
+include("${CMAKE_CURRENT_LIST_DIR}/darwin-tunnel.cmake")
 
 # --- MediaViewerThumbnails: the Quick Look thumbnail extension -----------------
 # An app extension's entry point is NSExtensionMain; the principal class is
 # MVThumbnailProvider (packaging/macos/QuickLook-Info.plist.in).
-add_executable(MediaViewerThumbnails src/shell/quicklook_mac.mm)
+# Issue #610: the clip containers macOS cannot thumbnail take the Explorer
+# handler's portable poster path (shellext/thumb_poster: player/poster.cpp,
+# software decode, the shared deadline); macpack.py bundles the FFmpeg dylibs
+# it pulls in, as for the app.
+add_executable(MediaViewerThumbnails
+  src/shell/quicklook_mac.mm
+  src/shellext/thumb_request.cpp
+  src/shellext/thumb_poster.cpp)
 set_source_files_properties(src/shell/quicklook_mac.mm
   PROPERTIES COMPILE_FLAGS "-fobjc-arc -fapplication-extension")
 target_include_directories(MediaViewerThumbnails PRIVATE src)
 target_link_options(MediaViewerThumbnails PRIVATE "-e" "_NSExtensionMain" "-fapplication-extension")
 target_link_libraries(MediaViewerThumbnails PRIVATE
   mv_image
+  mv_player
   "-framework Foundation"
   "-framework AppKit"
   "-framework CoreGraphics"
@@ -162,8 +171,9 @@ list(APPEND MV_ASSEMBLE_ARGS
   --mdimporter-plist "${CMAKE_BINARY_DIR}/packaging/MediaViewerSpotlight-Info.plist")
 # docs/design/23: the FCP agent and extension (arm64 builds; cmake/darwin-fcp.cmake).
 list(APPEND MV_ASSEMBLE_ARGS ${MV_FCP_ASSEMBLE_ARGS})
+list(APPEND MV_ASSEMBLE_ARGS ${MV_TUNNEL_ASSEMBLE_ARGS})
 add_custom_target(mediaviewer_app
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/mac/macpack.py" ${MV_ASSEMBLE_ARGS}
-  DEPENDS MediaViewer MediaViewerThumbnails MediaViewerClipJob MediaViewerSpotlight ${MV_FCP_ASSEMBLE_DEPENDS}
+  DEPENDS MediaViewer MediaViewerThumbnails MediaViewerClipJob MediaViewerSpotlight ${MV_FCP_ASSEMBLE_DEPENDS} ${MV_TUNNEL_ASSEMBLE_DEPENDS}
   COMMENT "Assemble MediaViewer.app (PR 20)"
   VERBATIM)

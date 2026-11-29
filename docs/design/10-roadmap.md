@@ -10,8 +10,7 @@ with a WinUI half and a SwiftUI half ([Platforms](15-platforms.md)).
 
 Every verify line is additive: each PR's acceptance also re-runs the present-loop gate of
 [PR 1](#pr-1--present-lab) on Windows (DXGI, `frametime`) and [Mac PR 1](#mac-pr-1--metal-present-lab)
-on the Mac (Metal / display link). Which verify runs have actually been carried out, and on what
-hardware, is recorded in [DEVELOPMENT, "Where this actually is"](../DEVELOPMENT.md#where-this-actually-is).
+on the Mac (Metal / display link).
 
 **Old numbers.** Commits, branches and decision-log entries keep the numbers they were written
 with: old PRs 16–20 are the Mac halves of PRs 1–8 (table below); old PRs 8–14 are PRs 9–15 and
@@ -76,7 +75,7 @@ correctly; a flyout opens over the canvas without clipping.
 Folder listing + sort (name, mtime, size, type; date taken arrives in PR 9), directory watcher
 behind portable `io/dir.h` (`io/dir_win.cpp`: `ReadDirectoryChangesW`), SQLite + on-disk
 JPEG-512 thumbnail cache keyed by `(path, mtime, size, spec)` with spec `jpg512.1`,
-visible-first generation, directional prefetch of ±2 decoded textures into a five-slot GPU LRU
+visible-first generation, directional prefetch of ±2 decoded textures into a GPU LRU (five slots then; now a 512 MB byte budget of 3–12 entries)
 with generation-counter cancellation.
 
 The filmstrip is a second XAML island (an `ItemsRepeater`), a bottom strip on the same HWND;
@@ -111,7 +110,7 @@ correct speed.
 
 ### PR 5c — Transport
 Dual-mode seek, frame step, speed 0.25x–4x (chained `atempo`, `player/transport.cpp`), volume,
-track selection, resume position, A-B loop, SMTC + media keys, scrub-preview thumbnails.
+track selection, resume position, A-B loop, SMTC + media keys. (Scrub-preview thumbnails are not built, [05](05-video-pipeline.md).)
 Bindings ([Commands](16-commands.md)): Space play/pause on a clip, `J` `K` `L`, `,` `.`.
 
 **Verify:** scrubbing feels instant; frame step lands on exact frames in both directions; media
@@ -252,6 +251,29 @@ drag to Applications → open a real camera dump, with no Gatekeeper block and n
 Sparkle takes N → N+1 silently and refuses an appcast signed with any other key; dragging the
 app to the Trash removes the Quick Look extension.
 
+## Linux halves of PRs 1–8
+
+Linux is a third host of the same core (D9 amended 2026-10-23): its own present path, pacing gate,
+hardware decode, audio clock, I/O, chrome and packages, built as the Mac host was
+([plan](../plans/linux.md), [Platforms](15-platforms.md)). The slices are the plan's §9; what has
+landed is below.
+
+### Linux PR 1 — OpenGL present lab
+A raw Wayland xdg toplevel (no toolkit), EGL desktop GL 3.3 core on an ARGB8888 sRGB surface,
+`eglSwapInterval(0)` and the wait for the previous commit's frame callback before recording,
+`wp_presentation` feedback for the statistics, idle → stop presenting, the F3 overlay (ImGui OpenGL
+3), `frametime` on Linux, a headless-Weston smoke in CI (`linux-lab-smoke`) and a gated job for a
+self-hosted Linux GPU runner (`frametime-linux`). Kept as the Linux debug harness
+([03](03-rendering.md#the-linux-present-path)).
+
+**Verify:** presents at exactly display refresh, 0 dropped frames over 60 s, ~0 % CPU idle, on a
+real Wayland session (Mutter or KWin) with Mesa on Intel or AMD, measured from `wp_presentation`
+feedback (VSYNC and HW_CLOCK). Under headless Weston it runs, reports, and labels its source weaker.
+
+**State (2026-10-23):** built, unit-tested and smoke-tested under headless Weston only (the CI
+smoke script, run locally, with the GL and pixman renderers; the `linux-lab-smoke` CI job runs the same smoke). The verify line's gate is owed on real
+hardware; no Linux GPU runner exists yet.
+
 ## Milestone D — Viewer and editing updates (PR 9–12, both platforms)
 
 ### PR 9 — Metadata (read)
@@ -391,6 +413,31 @@ instance via Launch Services. `MediaViewerSpotlight.mdimporter` in `Contents/Lib
 indexes MKV / WebM / AVI / TS, the containers macOS does not index itself
 (`shell/spotlight_importer_mac.mm`, `shell/spotlight_fields.cpp`).
 
+**Pinned folders and Tasks (#617, draft).** Pins are a second list beside the MRU list
+(`shell/os_integration.h`): at most five (`kMaxPinnedFolders`), oldest pin first, one entry per
+folder under the MRU list's folder rule. Every host shows `pinned_then_recent`: the pins, then the
+recents that are not pinned, ten in all. Neither list changes the other: opening a pinned folder
+still moves it to the front of the MRU list, so unpinning puts it where plain MRU order has it
+(or off the list, if ten newer folders were opened since it was last opened). A gone folder, the
+card's ×, and a removal from the jump list drop the pin too. Pin / Unpin is on a welcome-card
+folder row's context menu (with Open and Remove from list) on both hosts; pinned rows draw a pin
+(`welcome_recents::pinned`, `welcome_screen.h`). Windows keeps them in `[recent] pinned0`…`pinned4`;
+the Mac in `mv.pinnedFolders`. Soak, scripted and `--boot-report` runs record nothing.
+Windows: the jump list has a **Pinned folders** category above **Recent folders**, and Tasks
+(`AddUserTasks`): **New window** (`--new-instance`), **Open folder…** and, while Import is
+installed, **Import…** (`--task open-folder|import`). A task start hands the task to the running
+viewer over the single-instance pipe as a first line marked `\x01`; a first start runs it from the
+message loop once the window is up, and `import` waits for the add-on to load. The list is still
+committed on the pool, and only when it changes; `[recent] jump_tasks` records which Tasks the last
+commit carried, so a start never pays for a `CommitList` and the add-on's load or removal adds or
+drops Import…. Mac: the Dock menu lists the pins under **Pinned Folders**, then **Recent
+Folders**; File ▸ Open Recent lists the pins (with a pin glyph), a separator, then the recents.
+
+**Verify (#617, both):** the jump list shows New window / Open folder…, and New window opens a
+second empty window; a pinned folder survives 10 newer opens on the welcome card, the jump list
+and the Dock menu; unpinning restores MRU order; soak and scripted runs record nothing;
+`CommitList` stays off the UI thread.
+
 **Verify (Windows):** double-clicking a HEIC in Explorer opens the app, and Explorer shows its
 thumbnail and the MediaViewer file-type icon; a deliberately corrupted HEIC in a browsed folder
 leaves Explorer running; uninstall removes every association. The running window and taskbar
@@ -464,8 +511,11 @@ both present-loop gates held while indexing.
 ### PR 26 — Folder tiles, breadcrumb, up
 The gallery shows the open folder's child folders as tiles. A folder of only folders uses big
 tiles and opens the gallery on its own; a folder that also holds photos keeps one short row of
-folders above them. A cover is the folder's own first photo, or one borrowed from a descendant
-(bounded to depth 3 / 48 directories); the tile says when the photo came from further down,
+folders above them. A cover is up to three photos, one big and two small (2026-11-14): spread
+across the folder's own listing (first, a third in, two thirds in), or for a folder of folders the
+first photo of each of its first child folders that has one (bounded to depth 3 / 48 directories,
+shared). The big photo is published first and the small ones follow; two photos halve the tile, one
+fills it; the mixed folder's small chips keep one. The tile says when the photo came from further down,
 when the level is only more folders, and when the look stopped early. Click or `Enter` opens a
 tile. The path stays on screen while a photo is open; a long middle collapses until asked for.
 `Ctrl/Cmd+Up` goes up and selects the folder left; `Ctrl/Cmd+Left/Right` opens the previous or
@@ -583,8 +633,7 @@ with the add-on installed stays within noise of the app without it. A crash repo
 that has just transferred contains no path, filename or pixel from those files. Shift-click from A
 to B selects A through B and leaves the gallery open; copy copies the range; dragging a gallery
 cell out delivers the files, one cell of a range delivers the range; the share icon opens
-Driftwire with the gallery selection; both present-loop gates hold. Where each part stands:
-[DEVELOPMENT.md](../DEVELOPMENT.md#driftwire-issues-410-413-2026-10-15).
+Driftwire with the gallery selection; both present-loop gates hold.
 
 ## Not built
 
@@ -593,8 +642,8 @@ Driftwire with the gallery selection; both present-loop gates hold. Where each p
   spike exist.
 - **PRs 27–28** — Voice query add-on ([19](19-voice.md)).
 - **PR 50** — Transfer, the general copier, and the SMB link check (no `mv_transfer_*` ABI).
-- **PRs 57–60** — the rest of the open add-ons ([25](25-open-addons.md)): a sandboxed script
-  runtime (Lua), screens as data, slots and search providers, files. The owner's calls for them were made 2026-10-03
+- **PRs 58–60** — the rest of the open add-ons ([25](25-open-addons.md)): search providers and
+  files (the script runtime, PR 57, screens and slots are built). The owner's calls for them were made 2026-10-03
   ([25 §17](25-open-addons.md#17-decisions-owner-2026-10-03)). PR 56's first half is built
   (2026-10-04): Import's commands, keys, Settings line and card hint come from its manifest
   (`contributes`, eight `addon_cmd_*` slots, ABI 0.18), with an older Import kept working

@@ -145,7 +145,7 @@ TEST_CASE("the 2026-10-19 additions: a transfer's path, a button that copies", "
   // A picture, not a control; the button still reports its click.
   CHECK(t.check_event("p1", ev_click, "") == error::not_interactive);
   CHECK(t.check_event("copy", ev_click, "") == error::none);
-  for (const char* via : {"bluetooth", "wifi", "internet", "dht", "relay", "server"}) {
+  for (const char* via : {"bluetooth", "wifi", "internet", "dht", "relay", "server", "tunnel"}) {
     tree x;
     CHECK(x.set(std::string(R"x({"type":"link","id":"l","label":"L","state":"paused","via":")x") + via + "\"}") ==
           error::none);
@@ -333,6 +333,32 @@ TEST_CASE("events are checked against the tree before an add-on hears them", "[a
   REQUIRE(t.check_event("b", ev_click, "") == error::not_interactive);
 }
 
+TEST_CASE("a surface that fills reports its size (contribution API 12)", "[addon][screens]") {
+  using namespace mv::addon::screen;
+  tree t;
+  // A surface needs a height unless it fills its parent.
+  REQUIRE(t.set(R"({"type":"surface","id":"s","surface":"px","label":"Map"})") == error::bad_prop);
+  REQUIRE(t.set(R"({"type":"surface","id":"s","surface":"px","label":"Map","fill":"yes"})") == error::bad_prop);
+  REQUIRE(t.set(R"({"type":"surface","id":"s","surface":"px","label":"Map","fill":true})") == error::none);
+  // The laid-out size, interactive or not: exactly width, height and scale.
+  REQUIRE(t.check_event("s", ev_resize, R"({"width":1100,"height":680,"scale":2})") == error::none);
+  REQUIRE(t.check_event("s", ev_resize, R"({"width":0,"height":680,"scale":2})") == error::bad_value);
+  REQUIRE(t.check_event("s", ev_resize, R"({"width":1100,"height":30000,"scale":2})") == error::bad_value);
+  REQUIRE(t.check_event("s", ev_resize, R"({"width":1100,"height":680,"scale":9})") == error::bad_value);
+  REQUIRE(t.check_event("s", ev_resize, R"({"width":1100,"height":680})") == error::bad_value);
+  REQUIRE(t.check_event("s", ev_resize, R"({"width":1100,"height":680,"scale":2,"x":1})") == error::bad_value);
+  REQUIRE(t.check_event("s", ev_resize, "") == error::bad_value);
+  // Not interactive: no zoom.
+  REQUIRE(t.check_event("s", ev_zoom, R"({"scale":1.2,"x":0.5,"y":0.5})") == error::not_interactive);
+  REQUIRE(t.apply(R"([{"op":"set","id":"s","props":{"interactive":true}}])") == error::none);
+  REQUIRE(t.check_event("s", ev_zoom, R"({"scale":1.2,"x":0.5,"y":0.5})") == error::none);
+  REQUIRE(t.check_event("s", ev_resize, R"({"width":800,"height":600,"scale":1})") == error::none);
+  // A surface of a fixed height never reports one.
+  REQUIRE(t.set(R"({"type":"surface","id":"s","surface":"px","label":"Map","height":160,"interactive":true})") ==
+          error::none);
+  REQUIRE(t.check_event("s", ev_resize, R"({"width":1100,"height":680,"scale":2})") == error::bad_value);
+}
+
 TEST_CASE("an interactive surface takes zoom, pan and double-click", "[addon][screens]") {
   using namespace mv::addon::screen;
   tree t;
@@ -347,6 +373,10 @@ TEST_CASE("an interactive surface takes zoom, pan and double-click", "[addon][sc
   REQUIRE(t.check_event("s", ev_pan, R"({"dx":-0.1,"dy":0.05})") == error::none);
   REQUIRE(t.check_event("s", ev_pan, R"({"dx":"left","dy":0})") == error::bad_value);
   REQUIRE(t.check_event("s", ev_double, R"({"x":0.3,"y":0.7})") == error::none);
+  // #601: a single click, as a double-click is reported.
+  REQUIRE(t.check_event("s", ev_tap, R"({"x":0.3,"y":0.7})") == error::none);
+  REQUIRE(t.check_event("s", ev_tap, R"({"x":1.3,"y":0.7})") == error::bad_value);
+  REQUIRE(t.check_event("s", ev_tap, R"({"x":0.3,"y":0.7,"z":1})") == error::bad_value);
   REQUIRE(t.check_event("s", ev_click, "") == error::bad_value);
   REQUIRE(t.set(R"({"type":"surface","id":"s","surface":"px","label":"L","height":40,"interactive":"yes"})") ==
           error::bad_prop);
@@ -409,4 +439,52 @@ TEST_CASE("selecting every tile of a large grid is checked in one pass", "[addon
   // took seconds there.
   if constexpr (kTimed) CHECK(ms < 200);
   REQUIRE(t.check_event("g", ev_select, R"(["/fixtures/tiles/nope.JPG"])") == error::bad_value);
+}
+
+TEST_CASE("contribution API 10: a surface's glow and a glowing progress bar", "[addon][screens]") {
+  using namespace mv::addon::screen;
+  const char* json = R"({"type":"stack","id":"sheet","children":[
+   {"type":"surface","id":"preview","surface":"preview","label":"Preview","height":220,"glow":"moving"},
+   {"type":"progress","id":"progress","label":"Enhancing","value":0.4,"look":"glow"}]})";
+  tree t;
+  REQUIRE(t.set(json) == error::none);
+  tree again;
+  REQUIRE(again.set(t.json()) == error::none);
+  CHECK(again.json() == t.json());
+  // The add-on holds it still when the run ends: a diff, not a new tree.
+  CHECK(t.apply(R"([{"op":"set","id":"preview","props":{"glow":"still"}}])") == error::none);
+  CHECK(t.json().find("\"glow\":\"still\"") != std::string::npos);
+  // Glow is display only: it sends nothing.
+  CHECK(t.check_event("progress", ev_click, "") == error::not_interactive);
+  for (const char* bad : {
+           R"({"type":"surface","id":"s","surface":"s","label":"S","height":100,"glow":"spinning"})",
+           R"({"type":"surface","id":"s","surface":"s","label":"S","height":100,"glow":true})",
+           R"({"type":"progress","id":"p","label":"P","value":0.5,"glow":"moving"})",
+           R"({"type":"text","id":"x","text":"x","glow":"moving"})"}) {
+    INFO(bad);
+    tree b;
+    CHECK(b.set(bad) == error::bad_prop);
+  }
+}
+
+TEST_CASE("a choice's option can be shown disabled and is never chosen", "[addon][screens]") {
+  using namespace mv::addon::screen;
+  tree t;
+  REQUIRE(t.set(R"({"type":"choice","id":"q","label":"Quality","value":"standard","options":[)"
+                R"({"id":"standard","text":"Standard"},{"id":"high","text":"High","disabled":false},)"
+                R"j({"id":"best","text":"Best (needs Maxxed level)","disabled":true}]})j") == error::none);
+  CHECK(t.check_event("q", ev_change, R"("high")") == error::none);
+  CHECK(t.check_event("q", ev_change, R"("best")") == error::bad_value);
+  CHECK(*t.find("q")->props.str("value") == "high");  // the refused change left it
+  const char* bad[] = {
+      R"({"type":"choice","id":"q","label":"Q","options":[{"id":"a","text":"A","disabled":"yes"}]})",
+      R"({"type":"choice","id":"q","label":"Q","options":[{"id":"a","text":"A","needs":"x"}]})",
+      R"({"type":"choice","id":"q","label":"Q","options":[{"id":"a"}]})",
+      R"({"type":"choice","id":"q","label":"Q","options":[{"id":"a","text":"A"},{"id":"a","text":"B"}]})",
+  };
+  for (const char* b : bad) {
+    INFO(b);
+    tree x;
+    CHECK(x.set(b) != error::none);
+  }
 }

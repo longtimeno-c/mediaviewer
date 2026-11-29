@@ -48,7 +48,24 @@ inline constexpr int kOpenManifestSchema = 2;
 //      asks for 7; an older host refused it as malformed.
 //   8  2026-10-21: a screen in place "settings", drawn on the add-on's page in
 //      Settings -> Add-ons (Driftwire's settings). Schema 1 only, as screens.
-inline constexpr std::uint32_t kContributionApi = 8;
+//   9  2026-10-28: `reveal` on a screen stack (Driftwire's transfer card): the
+//      host scrolls it into view and marks it. A tree that uses it asks for 9.
+//  10  2026-10-28: a surface's `glow` and a progress bar's "glow" look
+//      (Enhance's sheet). No new point: a tree that uses them asks for 10.
+//  11  2026-11-02: `editor_items`, buttons in the Video Editor's bar that hand
+//      the add-on the clip and the edit's kept ranges (Enhance).
+//  12  2026-11-04: a `surface` with "fill" (it takes its parent's room and the
+//      chrome reports the size, MV_SLOT_EVENT_RESIZE): the Places world map.
+//      No new point: a tree that uses it asks for 12.
+//  13  2026-11-04: a screen in place "edit", docked in the Edit workspace's
+//      Enhance tab (Enhance's tools, docs/plans/edit-refresh.md S5). No new point.
+//  14  2026-11-05: a progress bar's `detail` ("48 of 161 MB") and `timed` (the
+//      host says the time left), the one progress line (docs/design/20). No new point.
+//  15  2026-11-14: a text field's `secure` (dots; the core never keeps its value
+//      in a tree): the Phone access add-on's passphrase. No new point.
+//  16  2026-11-18: a text's `symbol` (a glyph before it) and the glyphs phone,
+//      drive, lock, computer and sync: Phone access's section headings. No new point.
+inline constexpr std::uint32_t kContributionApi = 16;
 // The API that introduced code (`scripts`, `permissions`, commands).
 inline constexpr std::uint32_t kScriptApi = 3;
 inline constexpr std::uint32_t kContributionApiOldest = 1;
@@ -62,7 +79,7 @@ struct contribution_point {
   std::string_view key;  // the key under `contributes`
   std::uint32_t api;     // the contribution API that introduces it
 };
-inline constexpr std::array<contribution_point, 12> kContributionPoints{{
+inline constexpr std::array<contribution_point, 13> kContributionPoints{{
     {"themes", 1},
     {"settings", 2},
     {"keymaps", 2},
@@ -75,6 +92,7 @@ inline constexpr std::array<contribution_point, 12> kContributionPoints{{
     {"context_menu", 5},
     {"status_items", 5},
     {"tile_badges", 5},
+    {"editor_items", 11},
 }};
 
 // The API that introduces `key` under `contributes`, or 0 if §7 names no

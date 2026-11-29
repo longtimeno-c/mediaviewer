@@ -54,12 +54,25 @@ void add_property(metadata& out, origin space, const Datum& d, const Exiv2::Exif
   property p;
   p.space = space;
   p.raw_tag = d.key();
-  p.name = d.tagName();
-  const std::string label = d.tagLabel();
+  // A property whose namespace Exiv2 has not registered throws from its name and
+  // label (an iPhone's face regions: apple-fi:AngleInfoYaw inside mwg-rs:Regions).
+  // That row gets its key's last part, not the end of the whole read.
+  const std::size_t cut = p.raw_tag.find_last_of("./:");
+  const std::string tail = cut == std::string::npos ? p.raw_tag : p.raw_tag.substr(cut + 1);
+  std::string label;
+  try {
+    p.name = d.tagName();
+    label = d.tagLabel();
+  } catch (...) {
+    if (p.name.empty()) p.name = tail;
+  }
   p.label = label.empty() ? p.name : label;
   p.group = std::string(space == origin::exif ? "Exif." : space == origin::iptc ? "Iptc." : "Xmp.") +
             d.groupName();
-  p.raw = sanitise(cap(trim(d.toString())));
+  try {
+    p.raw = sanitise(cap(trim(d.toString())));
+  } catch (...) {
+  }
   std::string shown;
   try {
     // #402: Exiv2's vocabulary for this tag has five terms and prints any
@@ -505,6 +518,26 @@ void read_still(std::span<const std::uint8_t> bytes, bool decoder_orients, metad
     }
   } catch (...) {
     // A damaged tag table: keep whatever was read before it.
+  }
+}
+
+std::vector<face_region> still_face_regions(std::span<const std::uint8_t> bytes) noexcept {
+  try {
+    auto image = open(bytes);
+    if (!image) return {};
+    // The rows by key alone: tagLabel() throws for a namespace Exiv2 has not
+    // registered (Apple's face info), and no label is needed here.
+    std::vector<std::pair<std::string, std::string>> rows;
+    for (const auto& d : image->xmpData()) {
+      std::string key = d.key();
+      if (key.find("RegionList[") == std::string::npos) continue;
+      rows.emplace_back(std::move(key), d.toString());
+    }
+    if (rows.empty()) return {};
+    const std::int64_t o = int_of(image->exifData(), "Exif.Image.Orientation", 1);
+    return face_regions_of(rows, (o >= 1 && o <= 8) ? static_cast<std::uint8_t>(o) : 1);
+  } catch (...) {
+    return {};
   }
 }
 

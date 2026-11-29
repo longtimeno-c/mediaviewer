@@ -120,6 +120,7 @@ public static partial class IslandHost
             System.Diagnostics.Debug.WriteLine(ex.Message);
         }
         var loaded = new List<string>();
+        var damaged = new List<string>();
         for (int i = 0; i < found.Count; ++i)
         {
             SlotAddonRow row = found[i];
@@ -135,6 +136,9 @@ public static partial class IslandHost
                 System.Diagnostics.Debug.WriteLine(ex.Message);
                 // Only the load hashed it: a copy that failed is "did not pass verification".
                 if (ex.Status != MvStatus.UnsupportedFormat) found[i] = row with { State = "invalid" };
+                // Corrupt is the files (one missing or changed); a library that
+                // would not load or start is not something a download fixes.
+                if (ex.Status == MvStatus.Corrupt) damaged.Add(row.Id);
             }
         }
         DispatcherQueueControllerTryEnqueue(() =>
@@ -147,9 +151,50 @@ public static partial class IslandHost
             EnsureSlotListener();
             StartAddonUpdateCheck();  // #525: once both reads have landed
             RefreshSlotSettings();
+            if (!guest) RepairDamagedSlotAddons(damaged);
             MaybeStartScreenSelfTest();
         });
     }
+
+    // Where each add-on's automatic repair stands (UI thread; AddonRepair).
+    private static readonly Dictionary<string, RepairState> SlotRepairs = new(StringComparer.Ordinal);
+
+    private static RepairState SlotRepairOf(string id) => SlotRepairs.TryGetValue(id, out RepairState s) ? s : RepairState.None;
+
+    /// <summary>
+    /// UI. A copy whose files no longer verify (security software took one) is
+    /// installed again without being asked, once per process; its data stays.
+    /// </summary>
+    private static void RepairDamagedSlotAddons(List<string> damaged)
+    {
+        foreach (string id in damaged)
+        {
+            SlotAddonRow? row = SlotAddonRows.FirstOrDefault(r => r.Id == id);
+            if (row is null) continue;
+            AddonSlot channel = SlotChannelFor(row);
+            if (!AddonRepair.ShouldStart(true, SlotRepairOf(id), HasFlag(SettingFlag.UpdateAutoCheck),
+                                         !_addonsElsewhere && _folderSession is not null, channel.Busy)) continue;
+            SlotRepairs[id] = RepairState.Tried;
+            UpdaterLog($"addon {id}: installed copy damaged, installing it again");
+            if (id == PlacesChannel.Id) StartPlacesInstall(repair: true);
+            else StartSlotAddonInstall(row, repair: true);
+        }
+    }
+
+    /// <summary>
+    /// Worker, as a repair's install ends and before the add-ons are read again
+    /// (the queue keeps the order): a copy damaged again after this is being
+    /// taken by something, and is not downloaded a second time.
+    /// </summary>
+    private static void NoteRepairOutcome(string id, InstallOutcome outcome)
+    {
+        RepairState next = outcome.NotPublished || outcome.Refused is not null ? RepairState.Tried : AddonRepair.After(outcome.Failure);
+        DispatcherQueueControllerTryEnqueue(() => SlotRepairs[id] = next);
+    }
+
+    /// <summary>UI. A repair's line once it ended: nothing while the copy is still not usable.</summary>
+    private static string RepairedMessage(string id, string name, InstallOutcome outcome) =>
+        outcome.Ok && SlotAddonRows.Any(r => r.Id == id && r.State == "ok") ? InstallWords.Repaired(name) : "";
 
     // Removing takes every item it added away at once, with no restart. Off the
     // UI thread: unloading detaches it, which waits for a call it is in.
@@ -186,7 +231,12 @@ public static partial class IslandHost
     {
         if (bits.HasFlag(SlotChange.Contributions)) ReadSlotContributions();
         if (bits.HasFlag(SlotChange.Info)) ReadSlotInfo();
-        if (bits.HasFlag(SlotChange.Screens)) ReadSlotScreens();
+        if (bits.HasFlag(SlotChange.Screens))
+        {
+            ReadSlotScreens();
+            ReadSlotOpenList();
+        }
+        if (bits.HasFlag(SlotChange.IndexWanted)) StartAiForIndex();
         if (bits.HasFlag(SlotChange.Search)) ReadSlotSearch();
         if (bits.HasFlag(SlotChange.Badges)) ReadSlotBadges();
         if (bits.HasFlag(SlotChange.Status)) ReadSlotStatus();
@@ -245,6 +295,7 @@ public static partial class IslandHost
         }
         RebuildSlotBar();
         RebuildSlotPathItems();
+        RebuildEditorAddons();
         // Gallery tiles carry badge / context wrappers only while something fills
         // them: when that changes, the realised tiles are made again.
         bool badges = SlotBadgeDefs.Count > 0;
@@ -313,12 +364,93 @@ public static partial class IslandHost
         string json = SlotNative.InfoJson();
         // No early return on equal text: new surface pixels arrive with the same tree.
         _slotInfoJson = json;
+        OpenSlotRequest(json);
         FillSlotSections();
+    }
+
+    // #601: a section asked to show a file of this folder (a Places folder-map
+    // dot): opened once per revision (the core's only grows), and only when
+    // the listing holds it, as a click on its strip tile would.
+    private static long _slotOpenRevision;
+
+    private static void OpenSlotRequest(string json)
+    {
+        if (json.Length == 0) return;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("open", out JsonElement open) || open.ValueKind != JsonValueKind.Object) return;
+            long revision = (long)JNum(open, "revision", 0);
+            string path = JStr(open, "path");
+            if (revision <= _slotOpenRevision || path.Length == 0) return;
+            _slotOpenRevision = revision;
+            string want = path.Replace('/', '\\');
+            for (int i = 0; i < Items.Count; ++i)
+            {
+                if (string.Equals(Items[i].Path.Replace('/', '\\'), want, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (i != _selectedIndex) Send(Command.SelectItem, i);
+                    return;
+                }
+            }
+        }
+        catch (JsonException ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
+    }
+
+    // ABI 0.38: an add-on (the Places world map) asked for the Local search
+    // index and none is attached: the pack starts as the search icon would
+    // start it, without opening the panel; a later window starts its reader.
+    // With no pack to start, the add-on is told so and stops waiting.
+    private static void StartAiForIndex()
+    {
+        if (SearchChrome is not null || AiStarting()) return;
+        if (_addonsElsewhere)
+        {
+            if (_readerStarted || _folderSession is null || !AiSlot.Usable) { SlotNative.IndexUnavailable(); return; }
+            EnsureReaderStarted();
+            return;
+        }
+        if (!StartAiOnDemand(open: false)) SlotNative.IndexUnavailable();
+    }
+
+    // ABI 0.38 (docs/plans/places-world-map.md): an add-on's window asked the
+    // viewer to show a list (the world map's click on a dot). Opened once per
+    // revision (the core's only grows) as a Local search result list is,
+    // titled with the place, its item `select` on the canvas, and the viewer
+    // brought forward (HostOpenList activates it). The JSON is small; no I/O.
+    private static long _slotOpenListRevision;
+
+    private static void ReadSlotOpenList()
+    {
+        string json = SlotNative.OpenListJson();
+        if (json.Length == 0) return;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement r = doc.RootElement;
+            if (r.ValueKind != JsonValueKind.Object) return;
+            long revision = (long)JNum(r, "revision", 0);
+            if (revision <= _slotOpenListRevision) return;
+            _slotOpenListRevision = revision;
+            var paths = JArr(r, "paths")
+                .Where(e => e.ValueKind == JsonValueKind.String)
+                .Select(e => e.GetString() ?? "")
+                .Where(p => p.Length > 0)
+                .ToList();
+            if (paths.Count == 0) return;
+            HostOpenList(JStr(r, "title"), paths, null, (int)JNum(r, "select", 0), false);
+        }
+        catch (JsonException ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
     }
 
     // The pane's bottom area (BuildMetaPane): the add-ons' sections after all the
     // built-in metadata, each under its heading; empty when none answered.
     private static StackPanel? _metaSlots;
+    // The panel _metaSlots sits in now (WithSlotSections). Kept, not read back
+    // through Parent: that is null until the tab's tree is live, so a second
+    // build before then re-added the panel and threw ("No installed components
+    // were detected"), which left the Windows Info tab on "Nothing selected".
+    private static Panel? _metaSlotsHost;
 
     // What the panel shows: the info generation (a new file), then each section's
     // address and tree revision, in order. Two children per section (rule, section).
@@ -650,8 +782,19 @@ public static partial class IslandHost
             ProtectedCursor = Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.Hand);
     }
 
-    private static void InvokeSlotItem(SlotItem item, FolderItemVm? tile = null) =>
+    private static void InvokeSlotItem(SlotItem item, FolderItemVm? tile = null)
+    {
+        // One-click Enhance (owner 2026-11-05): Enhance's context entry on the
+        // file on screen goes through native, which opens the Edit pane's Enhance
+        // tab for a photo (its cards run each tool) and Enhance's sheet for a clip
+        // or an audio file.
+        if (item.Addon == "enhance" && item.Id == "enhance" && tile is null)
+        {
+            Send(Command.EditAction, EditActions.Enhance);
+            return;
+        }
         SlotNative.Invoke(item.Addon, item.Id, JsonList(SlotTargetPaths(item, tile)));
+    }
 
     // The add-ons' command-bar buttons and status text, after the chrome's own.
     private static UIElement BuildSlotBarItems()
@@ -667,8 +810,22 @@ public static partial class IslandHost
         _slotBarPanel.Children.Clear();
         foreach (SlotItem item in _slotItems.Where(i => i.Slot == "bar"))
         {
-            Button b = PathIconButton(SlotGlyph(item.Symbol), () => InvokeSlotItem(item));
-            if (b.Content is FontIcon icon) icon.FontFamily = SymbolFont;
+            // The icon and its name, as the bar's own Open / View / Edit read: an
+            // icon alone was not found (Enhance, 2026-10-29). The Mac twin is
+            // SlotBarItems.
+            Button b = TextButton(item.Label, () => InvokeSlotItem(item));
+            if (b.Content is UIElement name)
+            {
+                b.Content = null;
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(5) };
+                row.Children.Add(new FontIcon
+                {
+                    Glyph = SlotGlyph(item.Symbol), FontFamily = SymbolFont, FontSize = 12, Foreground = Brush(Title),
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                row.Children.Add(name);
+                b.Content = row;
+            }
             AutomationProperties.SetName(b, item.Label);
             ToolTipService.SetToolTip(b, item.Label);
             _slotBarPanel.Children.Add(b);
@@ -740,8 +897,22 @@ public static partial class IslandHost
         if (_listOpen && _slotLocalRows.Count > 0)
         {
             string why = _slotLocalRows.Select(r => r.Why).Distinct().Count() == 1 ? _slotLocalRows[0].Why : "";
-            Button more = EditButton(why.Length > 0 ? $"+ {_slotLocalRows.Count} in {why}" : $"+ {_slotLocalRows.Count} more from add-ons",
-                AddSlotRowsToList, tip: "Add what other Local search providers matched to these results");
+            string words = why.Length > 0 ? $"{_slotLocalRows.Count} in {why}" : $"{_slotLocalRows.Count} more from add-ons";
+            Button more = EditButton(words, AddSlotRowsToList, tip: "Add what other Local search providers matched to these results");
+            // The icon set's plus, not a "+" typed into the words (the Mac's Label).
+            if (more.Content is TextBlock label)
+            {
+                more.Content = null;
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(5) };
+                row.Children.Add(new FontIcon
+                {
+                    Glyph = "\uE710", FontFamily = SymbolFont, FontSize = 12, Foreground = Brush(Title),
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                label.VerticalAlignment = VerticalAlignment.Center;
+                row.Children.Add(label);
+                more.Content = row;
+            }
             AutomationProperties.SetName(more, $"Add {_slotLocalRows.Count} more results from add-ons");
             _slotPathPanel.Children.Add(more);
         }
@@ -866,6 +1037,9 @@ public static partial class IslandHost
     {
         if (row.Id == PlacesChannel.Id) return PlacesChannel;
         if (row.Id == DriftwireId) return DriftwireSlot;
+        if (row.Id == EnhanceId) return EnhanceSlot;
+        if (row.Id == PhoneAccessId) return PhoneAccessSlot;
+        if (row.Id == VpnId) return VpnSlot;
         if (!SlotChannels.TryGetValue(row.Id, out AddonSlot? slot))
         {
             slot = new AddonSlot(row.Id, row.Name, null, null);
@@ -901,7 +1075,8 @@ public static partial class IslandHost
     {
         "ok" => loaded ? $"Installed, version {row.Version}." : $"Installed, version {row.Version}; starting…",
         "needs_update" => $"Version {row.Version} needs a newer MediaViewer.",
-        _ => "The installed copy did not pass verification and is not loaded.",
+        _ => AddonRepair.StateText(SlotRepairOf(row.Id), SlotChannelFor(row).Busy)
+             ?? "The installed copy did not pass verification and is not loaded.",
     };
 
     private static void RefreshSlotSettings()
@@ -928,6 +1103,35 @@ public static partial class IslandHost
             {
                 (Border card, StackPanel body) = AddonCard("Driftwire");
                 BuildDriftwireOffer(body, null, titled: false);
+                _slotSettingsPanel.Children.Add(card);
+            }
+        }
+        // #297: Enhance, offered with one click while it is not installed.
+        if (!EnhanceInstalled)
+        {
+            if (EnhanceSlot.Offer.Kind == OfferKind.Unknown) probe.Add(EnhanceSlot);
+            if (only == EnhanceId)
+            {
+                (Border card, StackPanel body) = AddonCard("Enhance");
+                BuildEnhanceOffer(body);
+                _slotSettingsPanel.Children.Add(card);
+            }
+        }
+        // Phone access, offered on its page while it is not installed (probed as Settings shows).
+        if (!PhoneAccessInstalled && only == PhoneAccessId)
+        {
+            (Border card, StackPanel body) = AddonCard("Phone access");
+            BuildPhoneAccessOffer(body);
+            _slotSettingsPanel.Children.Add(card);
+        }
+        // The VPN, offered with one click while it is not installed.
+        if (!VpnInstalled)
+        {
+            if (VpnSlot.Offer.Kind == OfferKind.Unknown) probe.Add(VpnSlot);
+            if (only == VpnId)
+            {
+                (Border card, StackPanel body) = AddonCard("VPN");
+                BuildVpnOffer(body);
                 _slotSettingsPanel.Children.Add(card);
             }
         }
@@ -982,6 +1186,7 @@ public static partial class IslandHost
             }
             if (buttons.Children.Count > 0) body.Children.Add(buttons);
             if (row.Id == DriftwireId && _driftwireMessage.Length > 0) body.Children.Add(Note(_driftwireMessage));
+            if (row.Id == EnhanceId && _enhanceMessage.Length > 0) body.Children.Add(Note(_enhanceMessage));
             if (SlotUpdateMessages.TryGetValue(row.Id, out string? updated) && updated.Length > 0) body.Children.Add(Note(updated));
             if (!_addonsElsewhere && _slotConfirming != row.Id)
             {
@@ -1116,7 +1321,9 @@ public static partial class IslandHost
     // Places does. #510: a loaded copy is reloaded on the new version at once,
     // with no restart, or once the transfer it reports has ended
     // (ReloadUpdatedSlotAddon; docs/design/18 "Updates").
-    private static void StartSlotAddonInstall(SlotAddonRow row, bool reinstall = false)
+    // `repair`: started by RepairDamagedSlotAddons, installed over the damaged
+    // copy (never removed first: offline leaves what was there).
+    private static void StartSlotAddonInstall(SlotAddonRow row, bool reinstall = false, bool repair = false)
     {
         AddonSlot channel = SlotChannelFor(row);
         if (channel.Busy || !_slotAddonsRead || _addonsElsewhere || _folderSession is not { } session) return;
@@ -1133,10 +1340,12 @@ public static partial class IslandHost
             bool reload = outcome.Ok && wasLoaded && update is not null;
             string message = !outcome.Ok || reload ? ""  // a failure is its own row; a reload says its own
                 : update is null ? InstallWords.Reinstalled(name) : InstallWords.Updated(name, update);
+            if (repair) NoteRepairOutcome(id, outcome);
             if (outcome.Ok && !reload) StartSlotAddons(session);
             DispatcherQueueControllerTryEnqueue(() =>
             {
                 EndInstall(channel, outcome);
+                if (repair) message = RepairedMessage(id, name, outcome);
                 SlotUpdateMessages[id] = reload && update is not null ? ReloadUpdatedSlotAddon(id, name, update) : message;
                 if (reload && update is not null)
                 {
@@ -1150,7 +1359,7 @@ public static partial class IslandHost
         });
     }
 
-    private static void StartPlacesInstall(bool reinstall = false)
+    private static void StartPlacesInstall(bool reinstall = false, bool repair = false)
     {
         if (PlacesChannel.Busy || !_slotAddonsRead || _addonsElsewhere || _folderSession is null) return;
         bool wasLoaded = SlotAddonsLoaded.Contains(PlacesChannel.Id);
@@ -1175,11 +1384,13 @@ public static partial class IslandHost
             string message = !outcome.Ok || reload ? ""  // a failure is its own row; a reload says its own
                 : update is not null ? InstallWords.Updated("Places", update)
                 : installed ? InstallWords.Reinstalled("Places") : InstallWords.Installed("Places");
+            if (repair) NoteRepairOutcome(PlacesChannel.Id, outcome);
             if (outcome.Ok && !reload) StartSlotAddons(session);
             string? installedVersion = update;
             DispatcherQueueControllerTryEnqueue(() =>
             {
                 EndInstall(PlacesChannel, outcome);
+                if (repair) message = RepairedMessage(PlacesChannel.Id, "Places", outcome);
                 _placesMessage = reload && installedVersion is not null
                     ? ReloadUpdatedSlotAddon(PlacesChannel.Id, "Places", installedVersion)
                     : message;
@@ -1201,24 +1412,27 @@ public static partial class IslandHost
 
     private static StackPanel SlotRemoveButtons(SlotAddonRow row)
     {
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(6) };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(8) };
         if (_slotConfirming == row.Id)
         {
             // #510 / #507: say exactly what each choice deletes (the Mac's words).
-            var confirm = new StackPanel { Spacing = Space(6) };
+            var confirm = new StackPanel { Spacing = Space(8) };
             TextBlock q = Note($"Remove {row.Name}? \"Remove everything\" also deletes its data folder and its settings. \"Remove, keep its data\" leaves both for a reinstall.");
             q.Foreground = Brush(Title);
             confirm.Children.Add(q);
             confirm.Children.Add(buttons);
-            buttons.Children.Add(EditButton("Remove, keep its data", () => { _slotConfirming = null; RemoveSlotAddon(row.Id, true); }));
-            buttons.Children.Add(EditButton("Remove everything", () => { _slotConfirming = null; RemoveSlotAddon(row.Id, false); }));
-            buttons.Children.Add(EditButton("Cancel", () => { _slotConfirming = null; RefreshSlotSettings(); }));
+            // Filled, as Open and Update beside them: a control shows its
+            // surface at rest (docs/design/20 "Craft rules"), and the Mac's
+            // Settings buttons are filled too.
+            buttons.Children.Add(SettingsButton("Remove, keep its data", () => { _slotConfirming = null; RemoveSlotAddon(row.Id, true); }));
+            buttons.Children.Add(SettingsButton("Remove everything", () => { _slotConfirming = null; RemoveSlotAddon(row.Id, false); }));
+            buttons.Children.Add(SettingsButton("Cancel", () => { _slotConfirming = null; RefreshSlotSettings(); }));
             FocusableButtons(buttons);
             return confirm;
         }
         else
         {
-            Button remove = EditButton("Remove…", () => { _slotConfirming = row.Id; RefreshSlotSettings(); });
+            Button remove = SettingsButton("Remove…", () => { _slotConfirming = row.Id; RefreshSlotSettings(); });
             AutomationProperties.SetName(remove, $"Remove {row.Name}");
             buttons.Children.Add(remove);
         }

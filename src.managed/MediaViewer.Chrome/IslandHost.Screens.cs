@@ -5,6 +5,7 @@ using System.Text.Json;
 using MediaViewer.Interop;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
+using MediaViewer.Shared;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -69,6 +70,11 @@ public static partial class IslandHost
         "share" => "",
         "warning" => "",
         "minus" => "",
+        "phone" => "",
+        "drive" => "",
+        "lock" => "",
+        "computer" => "",
+        "sync" => "",
         _ => "",
     };
 
@@ -119,6 +125,8 @@ public static partial class IslandHost
         string id = JStr(n, "id");
         switch (JStr(n, "type"))
         {
+            case "stack" when JArr(n, "children").Any(IsFillSurface):
+                return BuildFillStack(n, at);
             case "stack" when JStr(n, "axis") == "horizontal" &&
                               JArr(n, "children").Any(c => JStr(c, "type") == "text_field"):
             {
@@ -138,7 +146,7 @@ public static partial class IslandHost
                     Grid.SetColumn(child, col++);
                     row.Children.Add(child);
                 }
-                return JStr(n, "look") == "card" ? ScreenCard(row) : row;
+                return ScreenRevealed(JStr(n, "look") == "card" ? ScreenCard(row) : row, n, at);
             }
             case "stack":
             {
@@ -174,8 +182,9 @@ public static partial class IslandHost
                     }
                     panel.Children.Add(child);
                 }
-                // "look": "card" (#442): a rounded surface, as Settings' cards.
-                return JStr(n, "look") == "card" ? ScreenCard(panel) : panel;
+                // "look": "card" (#442): a rounded surface, as Settings' cards; "reveal"
+                // (API 9): brought into view and marked when its token moves.
+                return ScreenRevealed(JStr(n, "look") == "card" ? ScreenCard(panel) : panel, n, at);
             }
             case "grid":
             {
@@ -265,6 +274,19 @@ public static partial class IslandHost
                     t.CharacterSpacing = 60;
                 }
                 if (JFlag(n, "copyable")) t.IsTextSelectionEnabled = true;
+                // "symbol" (contribution API 16): a glyph before the text, in its colour.
+                string glyph = JStr(n, "symbol");
+                if (glyph.Length > 0)
+                {
+                    var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(8) };
+                    line.Children.Add(new FontIcon
+                    {
+                        Glyph = SlotGlyph(glyph), FontFamily = SymbolFont, FontSize = size,
+                        Foreground = t.Foreground, VerticalAlignment = VerticalAlignment.Center,
+                    });
+                    line.Children.Add(t);
+                    return line;
+                }
                 return t;
             }
             case "image":
@@ -298,6 +320,9 @@ public static partial class IslandHost
                 Button? self = null;
                 Button b = ScreenButton(label, () =>
                 {
+                    // S5: a host that draws the screen in its own page answers
+                    // some buttons itself (Enhance's docked Show / Keep editing).
+                    if (TakeScreenButton(at, id)) return;
                     if (copy.Length > 0 && self != null) CopyToClipboard(self, copy, label);
                     SendScreenEvent(at, id, SlotNative.EventClick, "");
                 }, JStr(n, "style"));
@@ -330,31 +355,61 @@ public static partial class IslandHost
                 var box = new ComboBox { Header = SText(JStr(n, "label"), Title, UiFontSize - 2), MinWidth = 160 };
                 string value = JStr(n, "value");
                 var ids = new List<string>();
+                var off = new HashSet<int>();
                 foreach (JsonElement o in JArr(n, "options"))
                 {
+                    // "disabled" (2026-11-04): shown, never chosen (Enhance's
+                    // quality above the performance level says what it needs).
+                    bool disabled = JFlag(o, "disabled");
+                    if (disabled) off.Add(ids.Count);
                     ids.Add(JStr(o, "id"));
-                    box.Items.Add(new ComboBoxItem { Content = JStr(o, "text") });
+                    box.Items.Add(new ComboBoxItem { Content = JStr(o, "text"), IsEnabled = !disabled });
                 }
                 box.SelectedIndex = ids.IndexOf(value);
+                int chosen = box.SelectedIndex;
                 box.SelectionChanged += (_, _) =>
                 {
-                    if (box.SelectedIndex >= 0 && box.SelectedIndex < ids.Count)
-                        SendScreenEvent(at, id, SlotNative.EventChange, JsonString(ids[box.SelectedIndex]));
+                    int i = box.SelectedIndex;
+                    if (i < 0 || i >= ids.Count || i == chosen) return;
+                    // A disabled option reached by the keyboard: back to the one chosen.
+                    if (off.Contains(i))
+                    {
+                        box.SelectedIndex = chosen;
+                        return;
+                    }
+                    chosen = i;
+                    SendScreenEvent(at, id, SlotNative.EventChange, JsonString(ids[i]));
                 };
                 return box;
             }
             case "slider":
             {
                 double lo = JNum(n, "min", 0), hi = JNum(n, "max", 1);
+                double? step = JNum(n, "step", 0) > 0 ? JNum(n, "step", 0) : null;
+                // docs/design/20 "Craft rules": the label left, the value right
+                // (a percentage of the range, or a count), never "1.50".
+                var head = new Grid { ColumnSpacing = Space(8) };
+                head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                TextBlock name = Text(JStr(n, "label"), Title, TypeSize(13), maxLines: 1);
+                name.TextTrimming = TextTrimming.CharacterEllipsis;
+                head.Children.Add(name);
+                TextBlock shown = Text("", Body, TypeSize(13), maxLines: 1);
+                Grid.SetColumn(shown, 1);
+                head.Children.Add(shown);
                 var s = new Slider
                 {
-                    Header = JStr(n, "label"),
+                    Header = head,
                     Minimum = lo,
                     Maximum = hi,
-                    StepFrequency = JNum(n, "step", 0) > 0 ? JNum(n, "step", 0) : (hi - lo) / 100,
+                    StepFrequency = step ?? (hi - lo) / 100,
                     Value = JNum(n, "value", lo),
                     MinWidth = 160,
                 };
+                AutomationProperties.SetName(s, JStr(n, "label"));
+                void Say() => shown.Text = ProgressWords.SliderValue(s.Value, lo, hi, step);
+                Say();
+                s.ValueChanged += (_, _) => Say();
                 // Reported when let go (pointer or key), not on every step of a drag.
                 void Report() => SendScreenEvent(at, id, SlotNative.EventChange, ScreenNumberJson(s.Value));
                 s.PointerCaptureLost += (_, _) => Report();
@@ -374,13 +429,21 @@ public static partial class IslandHost
             {
                 // #508: as wide as its row allows (the Mac's TextField), never
                 // narrower than a short path.
+                // "secure" (contribution API 15, Phone access): dots, and never a
+                // value from the tree. What is typed is carried across a rebuild
+                // here, by node id (the add-on renames the field once it has used
+                // or dropped it), and goes with the screen.
+                bool secure = JFlag(n, "secure");
+                string secretKey = $"{at.Addon}/{at.Screen}/{id}";
                 var field = new FakeInput(JStr(n, "placeholder").Length > 0 ? JStr(n, "placeholder") : JStr(n, "label"),
                                           look: InScreenWindow ? ScreenInputLook(_screenFace!) : null)
                 {
-                    Text = JStr(n, "value"),
+                    Secret = secure,
+                    Text = secure ? ScreenSecrets.GetValueOrDefault(secretKey, "") : JStr(n, "value"),
                     MinWidth = 180,
                 };
-                string last = field.Text;
+                if (secure) field.Changed += () => ScreenSecrets[secretKey] = field.Text;
+                string last = secure ? "" : field.Text;
                 field.Submitted += () =>
                 {
                     last = field.Text;
@@ -414,24 +477,22 @@ public static partial class IslandHost
                 return BuildLink(n);
             case "progress":
             {
+                // docs/design/20 "Craft rules": a bar ("bar" or API 10's "glow")
+                // is the one progress line, its label the verb. API 13: `detail`
+                // in place of the percentage, and `timed` for the time left,
+                // estimated here by node id so it survives the rebuilds.
                 double v = JNum(n, "value", -1);
-                var track = new Grid { Height = 6, MinWidth = 120, Background = Brush(Hairline), CornerRadius = new CornerRadius(3) };  // a pill: half its height
-                var fill = new Border
-                {
-                    Background = Brush(TrimAccent),
-                    CornerRadius = new CornerRadius(3),  // the bar's pill ends: half its height
-                    HorizontalAlignment = HorizontalAlignment.Left,
-                };
-                track.Children.Add(fill);
-                // Indeterminate: a still third (no animation that would tick).
-                track.SizeChanged += (_, _) => fill.Width = track.ActualWidth * (v < 0 ? 0.33 : Math.Clamp(v, 0, 1));
-                AutomationProperties.SetHelpText(track, v < 0 ? "In progress" : $"{Math.Round(v * 100)} percent");
-                return track;
+                var line = new ProgressLine();
+                line.Root.MinWidth = 160;
+                string detail = JStr(n, "detail");
+                line.Show(JStr(n, "label"), v < 0 ? null : v, detail.Length > 0 ? detail : null,
+                          $"{at.Addon}/{at.Screen}/{id}", JFlag(n, "timed"));
+                return line.Root;
             }
             case "separator":
                 return new Border { Height = 1, Background = Brush(Hairline), Margin = Pad(0, 4, 0, 4) };
             case "surface":
-                return BuildSurface(n, at);
+                return WithGlow(BuildSurface(n, at), JStr(n, "glow"));
             default:
                 return new Border();
         }
@@ -452,7 +513,16 @@ public static partial class IslandHost
             return;  // the clipboard is busy (another app holds it): the click still counts
         }
         object? before = b.Content;
-        b.Content = SText("✓ Copied", Title, UiFontSize - 2);
+        // The icon set's check, not a text glyph (the Mac's Label "checkmark"),
+        // in the button's own ink; the new label fades in on the button itself.
+        var done = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(6) };
+        done.Children.Add(new FontIcon { Glyph = "", FontFamily = SymbolFont, FontSize = 12, Foreground = b.Foreground,
+                                         VerticalAlignment = VerticalAlignment.Center });
+        TextBlock words = SText("Copied", Title, UiFontSize - 2);
+        words.Foreground = b.Foreground;
+        done.Children.Add(words);
+        b.Content = done;
+        FadeInScreenContent(done);
         AutomationProperties.SetName(b, "Copied");
         DispatcherQueueTimer? t = b.DispatcherQueue?.CreateTimer();
         if (t == null) return;
@@ -461,9 +531,42 @@ public static partial class IslandHost
         t.Tick += (_, _) =>
         {
             b.Content = before;
+            if (before is UIElement back) FadeInScreenContent(back);
             AutomationProperties.SetName(b, label);
         };
         t.Start();
+    }
+
+    // A label that changed in place fades in (150 ms, ease out), the Mac's
+    // crossfade; with Windows' animations off it simply shows.
+    private static void FadeInScreenContent(UIElement e)
+    {
+        e.Opacity = 1;
+        if (!HostAnimationsEnabled()) return;
+        try
+        {
+            var fade = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+            {
+                From = 0,
+                To = 1,
+                Duration = new Duration(TimeSpan.FromMilliseconds(150)),
+                EasingFunction = new Microsoft.UI.Xaml.Media.Animation.CubicEase
+                {
+                    EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut,
+                },
+            };
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(fade, e);
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(fade, "Opacity");
+            var board = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+            board.Children.Add(fade);
+            board.Begin();
+        }
+        catch (Exception ex)
+        {
+            // Cosmetic: the label is there either way.
+            System.Diagnostics.Debug.WriteLine(ex.Message);
+            e.Opacity = 1;
+        }
     }
 
     /// <summary>
@@ -492,6 +595,7 @@ public static partial class IslandHost
             "wifi" => Windows.UI.Color.FromArgb(255, 48, 176, 199),
             "internet" => Windows.UI.Color.FromArgb(255, 94, 92, 230),
             "dht" => Windows.UI.Color.FromArgb(255, 255, 149, 0),
+            "tunnel" => Windows.UI.Color.FromArgb(255, 52, 199, 89),
             _ => Windows.UI.Color.FromArgb(255, 175, 82, 222),
         };
         string glyph = state == "paused" ? "" : via switch
@@ -501,12 +605,13 @@ public static partial class IslandHost
             "internet" => "",
             "dht" => "",
             "relay" => "",
+            "tunnel" => "\uE72E",  // Lock: Driftwire's Tunnel
             _ => "",
         };
         bool reduce = false;
         try { reduce = !new Windows.UI.ViewManagement.UISettings().AnimationsEnabled; } catch (Exception) { }
         bool failed = state == "failed";
-        double lift = via is "internet" or "dht" or "relay" or "server" ? 22 : 0;
+        double lift = via is "internet" or "dht" or "relay" or "server" or "tunnel" ? 22 : 0;
         const double H = 64;
 
         var root = new StackPanel { Spacing = Space(6), HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -559,7 +664,9 @@ public static partial class IslandHost
         }
 
         FrameworkElement left = Device("", JStr(n, "from") is { Length: > 0 } f ? f : "This computer", "");
-        FrameworkElement right = Device(null, JStr(n, "to"), state == "done" ? "done" : failed ? "failed" : "");
+        // The VPN's Tunnel ends at the web, not a computer: a globe, not initials.
+        FrameworkElement right = Device(via == "tunnel" ? "\uE774" : null, JStr(n, "to"),
+                                        state == "done" ? "done" : failed ? "failed" : "");
         Grid.SetColumn(right, 2);
         strip.Children.Add(left);
         strip.Children.Add(right);
@@ -724,7 +831,8 @@ public static partial class IslandHost
 
         var captionRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(6), HorizontalAlignment = HorizontalAlignment.Center };
         captionRow.Children.Add(SText(JStr(n, "caption"), Body, UiFontSize - 2));
-        if (value >= 0) captionRow.Children.Add(SText($"{Math.Round(value * 100)}%", Title, UiFontSize - 2));
+        TextBlock? percent = value >= 0 ? SText($"{Math.Round(value * 100)}%", Title, UiFontSize - 2) : null;
+        if (percent != null) captionRow.Children.Add(percent);
         root.Children.Add(captionRow);
 
         AutomationProperties.SetName(root, JStr(n, "label"));
@@ -736,18 +844,41 @@ public static partial class IslandHost
             "failed" => "Stopped",
             _ => "Connecting",
         });
+        // The progress moved and nothing else (ScreenTreePatch): the bar and
+        // the percentage follow it here, the dots carry on.
+        LinkProgress.AddOrUpdate(root, new LinkSetter(v =>
+        {
+            value = v;
+            if (percent != null) percent.Text = $"{Math.Round(v * 100)}%";
+            AutomationProperties.SetHelpText(root, $"{Math.Round(v * 100)} percent");
+            Layout();
+        }));
         return root;
     }
 
+    private sealed class LinkSetter(Action<double> set)
+    {
+        public Action<double> Set { get; } = set;
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<FrameworkElement, LinkSetter> LinkProgress = new();
+
     // ---- #442 additions: card, ring, tiles, code entry ------------------------------
 
+    // A Windows contrast theme paints the surface in the window colour: there the
+    // card's outline is what carries it (as Surface2, IslandHost.Theme.cs).
+    private static bool HighContrastOn => _accessibilitySettings?.HighContrast == true;
+
+    // "look": "card": the fill alone marks it (docs/design/20 "Craft rules": no
+    // redundant tonal border); a contrast theme keeps the outline. The Mac twin
+    // is CardLook.
     private static Border ScreenCard(UIElement content) => new()
     {
         Child = content,
         Padding = Pad(14),
         Background = Brush(ChromeColour.Surface),
         BorderBrush = Brush(Hairline),
-        BorderThickness = new Thickness(1),
+        BorderThickness = new Thickness(HighContrastOn ? 1 : 0),
         CornerRadius = Corner(10),
         HorizontalAlignment = HorizontalAlignment.Stretch,
     };
@@ -998,15 +1129,19 @@ public static partial class IslandHost
             shown.Text = $"{label}: {ScreenNumberJson(value)}";
             SendScreenEvent(at, id, SlotNative.EventChange, ScreenNumberJson(value));
         }
-        Button minus = ScreenButton("−", () => Step(-step));
-        Button plus = ScreenButton("+", () => Step(step));
-        foreach (Button b in new[] { minus, plus })
+        Button minus = ScreenButton("", () => Step(-step));
+        Button plus = ScreenButton("", () => Step(step));
+        // The icon set's Remove and Add (the Mac's Stepper), not text glyphs; each
+        // named and tipped, as every icon-only control is.
+        foreach ((Button b, string glyph, string name) in new[]
+                 { (minus, "", $"Decrease {label}"), (plus, "", $"Increase {label}") })
         {
+            b.Content = new FontIcon { Glyph = glyph, FontFamily = SymbolFont, FontSize = 12, Foreground = b.Foreground };
             b.AllowFocusOnInteraction = true;
             b.IsTabStop = true;
+            AutomationProperties.SetName(b, name);
+            ToolTipService.SetToolTip(b, name);
         }
-        AutomationProperties.SetName(minus, $"Decrease {label}");
-        AutomationProperties.SetName(plus, $"Increase {label}");
         row.Children.Add(shown);
         row.Children.Add(minus);
         row.Children.Add(plus);
@@ -1034,7 +1169,8 @@ public static partial class IslandHost
             for (int c = 0; c < columns.Length; ++c)
             {
                 header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                TextBlock h = SText(JStr(columns[c], "title"), Body, UiFontSize - 4, bold: true);
+                // The body colour carries the header (the Mac's): no second weight step.
+                TextBlock h = SText(JStr(columns[c], "title"), Body, UiFontSize - 4);
                 Grid.SetColumn(h, c);
                 header.Children.Add(h);
             }
@@ -1062,7 +1198,8 @@ public static partial class IslandHost
             }
             else
             {
-                var col = new StackPanel { Spacing = Space(1) };
+                // A title over its detail reads as one item: the Mac's 2 pt gap.
+                var col = new StackPanel { Spacing = Space(2) };
                 col.Children.Add(SText(JStr(r, "text"), Title, UiFontSize - 2));
                 string detail = JStr(r, "detail");
                 if (detail.Length > 0) col.Children.Add(SText(detail, Body, UiFontSize - 4));
@@ -1365,7 +1502,7 @@ public static partial class IslandHost
     // or the mouse): a mouse wheel, or a precision touchpad pinch (which arrives
     // as Ctrl + wheel), zooms about the pointer; a touchpad two-finger scroll
     // without Ctrl is left to the pane's ScrollViewer. A drag pans, a double-click
-    // is reported. While a gesture runs the current pixels are scaled / moved at
+    // and a click (#601) are reported. While a gesture runs the current pixels are scaled / moved at
     // once (a RenderTransform, no present), and each gesture is reported to the
     // add-on's worker once it settles; the add-on's next pixels rebuild the node.
     private static UIElement BuildSurface(JsonElement n, ScreenAt at)
@@ -1373,15 +1510,26 @@ public static partial class IslandHost
         double height = JNum(n, "height", 120);
         double width = JNum(n, "width", 0);
         string id = JStr(n, "id");
+        // API 12: a "fill" surface takes all the room its parent gives (its
+        // width / height are ignored) and reports its laid-out size.
+        bool fill = JFlag(n, "fill");
         var frame = new Grid
         {
-            Height = height,
             CornerRadius = Corner(6),
             BorderBrush = Brush(Hairline),
             BorderThickness = new Thickness(1),
             Background = Brush(ChromeColour.Surface),
         };
-        if (width > 0) frame.Width = width;
+        if (fill)
+        {
+            frame.HorizontalAlignment = HorizontalAlignment.Stretch;
+            frame.VerticalAlignment = VerticalAlignment.Stretch;
+        }
+        else
+        {
+            frame.Height = height;
+            if (width > 0) frame.Width = width;
+        }
         var content = new Grid();
         var transform = new CompositeTransform();
         content.RenderTransform = transform;
@@ -1390,8 +1538,12 @@ public static partial class IslandHost
             frame.Clip = new RectangleGeometry { Rect = new Windows.Foundation.Rect(0, 0, frame.ActualWidth, frame.ActualHeight) };
 
         string surfaceId = JStr(n, "surface");
-        var image = new Image { Stretch = Stretch.UniformToFill };
+        // A fill surface's pixels were drawn for its reported size: stretched to
+        // the frame while a resize settles (the pin and names are placed in the
+        // same 0..1 frame), never a blank, until the add-on's redraw arrives.
+        var image = new Image { Stretch = fill ? Stretch.Fill : Stretch.UniformToFill };
         content.Children.Add(image);
+        if (fill) WatchFillSize(frame, at, id);
         // Registered so new pixels swap into this Image (RefreshSurfaces) without
         // rebuilding the node: a pinch or drag in progress keeps its transform.
         var liveEntry = new LiveSurface(image) { Revision = SetSurfacePixels(image, at, surfaceId) };
@@ -1418,7 +1570,9 @@ public static partial class IslandHost
             Visibility = pinAt is null ? Visibility.Collapsed : Visibility.Visible,
         };
         content.Children.Add(glyph);
-        JsonElement[] markRows = JArr(n, "marks").ToArray();
+        // Read now: the tree's JsonDocument is disposed once the section is built, and
+        // SizeChanged runs later (reading a JsonElement then throws, a fail-fast in XAML).
+        var markRows = JArr(n, "marks").Select(m => (Text: JStr(m, "text"), X: JNum(m, "x", 0), Y: JNum(m, "y", 0))).ToArray();
         frame.SizeChanged += (_, _) =>
         {
             double w = frame.ActualWidth, h = frame.ActualHeight;
@@ -1426,11 +1580,10 @@ public static partial class IslandHost
             marks.Children.Clear();
             var taken = new List<Windows.Foundation.Rect>();
             if (pinAt is { } pp) taken.Add(new Windows.Foundation.Rect(w * pp.X - 12, h * pp.Y - 24, 24, 26));
-            foreach (JsonElement m in markRows)
+            foreach (var (text, mx, my) in markRows)
             {
-                string text = JStr(m, "text");
                 if (text.Length == 0) continue;
-                var r = new Windows.Foundation.Rect(JNum(m, "x", 0) * w + 6, JNum(m, "y", 0) * h - 8, text.Length * 6.6 + 4, 16);
+                var r = new Windows.Foundation.Rect(mx * w + 6, my * h - 8, text.Length * 6.6 + 4, 16);
                 if (r.Right > w + 1 || r.Top < -1 || r.Bottom > h + 1) continue;
                 if (taken.Any(t => RectsOverlap(t, r))) continue;
                 taken.Add(r);
@@ -1536,6 +1689,20 @@ public static partial class IslandHost
                 y = Math.Clamp(pos.Y / h, 0, 1),
             }));
         };
+        // #601: a click (no drag: Tapped is not raised past the drag threshold)
+        // is reported too, so a Places folder-map dot opens its file. The
+        // first click of a double-click is one as well; the add-on acts only
+        // on a click over a dot, and the file it opens asks the section again.
+        frame.Tapped += (_, e) =>
+        {
+            var pos = e.GetPosition(frame);
+            double w = Math.Max(1, frame.ActualWidth), h = Math.Max(1, frame.ActualHeight);
+            SendScreenEvent(at, id, 14, JsonSerializer.Serialize(new
+            {
+                x = Math.Clamp(pos.X / w, 0, 1),
+                y = Math.Clamp(pos.Y / h, 0, 1),
+            }));
+        };
         // The add-on's new pixels already show what was reported: keep only the part of
         // the gesture not reported yet (a pinch still settling, a drag still held).
         liveEntry.AfterSwap = () =>
@@ -1605,14 +1772,203 @@ public static partial class IslandHost
     private static void ForgetSurfaces(ScreenAt at)
     {
         foreach (var key in LiveSurfaces.Keys.Where(k => k.At == at).ToList()) LiveSurfaces.Remove(key);
+        foreach (var key in FillReported.Keys.Where(k => k.At == at).ToList()) FillReported.Remove(key);
     }
 
     private static bool RectsOverlap(Windows.Foundation.Rect a, Windows.Foundation.Rect b) =>
         a.X < b.X + b.Width && b.X < a.X + a.Width && a.Y < b.Y + b.Height && b.Y < a.Y + a.Height;
 
+    // ---- a surface that fills (contribution API 12) ----------------------------------
+
+    private static bool IsFillSurface(JsonElement n) => JStr(n, "type") == "surface" && JFlag(n, "fill");
+
+    // A tree with a fill surface anywhere: its window is one big picture (the
+    // Places world map), resizable, maximisable and full screen (F11).
+    private static bool TreeHasFill(JsonElement n) =>
+        n.ValueKind == JsonValueKind.Object && (IsFillSurface(n) || JArr(n, "children").Any(TreeHasFill));
+
+    // A stack holding a fill surface: a Grid whose fill row (or column) takes the
+    // room the other children leave, as the Mac's VStack gives a frame with
+    // maxHeight .infinity. A StackPanel measures its children at an infinite
+    // height, so a fill surface in one would have nothing to fill.
+    private static UIElement BuildFillStack(JsonElement n, ScreenAt at)
+    {
+        bool horizontal = JStr(n, "axis") == "horizontal";
+        double spacing = JNum(n, "spacing", 8);
+        var grid = new Grid();
+        if (horizontal) grid.ColumnSpacing = spacing;
+        else grid.RowSpacing = spacing;
+        int k = 0;
+        foreach (JsonElement c in JArr(n, "children"))
+        {
+            bool fills = IsFillSurface(c);
+            GridLength length = fills ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
+            var child = (FrameworkElement)BuildScreenNode(c, at);
+            if (horizontal)
+            {
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = length });
+                Grid.SetColumn(child, k++);
+                if (!fills) child.VerticalAlignment = VerticalAlignment.Center;
+            }
+            else
+            {
+                grid.RowDefinitions.Add(new RowDefinition { Height = length });
+                Grid.SetRow(child, k++);
+                if (!fills)
+                {
+                    child.HorizontalAlignment = JStr(n, "align") switch
+                    {
+                        "center" => HorizontalAlignment.Center,
+                        "end" => HorizontalAlignment.Right,
+                        "fill" => HorizontalAlignment.Stretch,
+                        _ => child.HorizontalAlignment,
+                    };
+                    if (child is TextBlock tb && JStr(n, "align") == "center") tb.TextAlignment = TextAlignment.Center;
+                }
+            }
+            if (fills)
+            {
+                child.HorizontalAlignment = HorizontalAlignment.Stretch;
+                child.VerticalAlignment = VerticalAlignment.Stretch;
+            }
+            grid.Children.Add(child);
+        }
+        return ScreenRevealed(JStr(n, "look") == "card" ? ScreenCard(grid) : grid, n, at);
+    }
+
+    // The size each fill surface last reported, by (screen, node): a rebuilt tree
+    // (every diff rebuilds a window) lays out at the same size and says nothing,
+    // so a redraw never asks for another redraw.
+    private static readonly Dictionary<(ScreenAt At, string Node), (int W, int H, double Scale)> FillReported = new();
+
+    // MV_SLOT_EVENT_RESIZE (15): the surface's laid-out size in DIPs and the
+    // display's rasterization scale, at first layout and again once a resize has
+    // settled (SizeChanged quiet for 150 ms, or the window moved to a display of
+    // another scale): never per frame of a drag.
+    private static void WatchFillSize(FrameworkElement frame, ScreenAt at, string node)
+    {
+        if (node.Length == 0) return;
+        var key = (at, node);
+        void Report()
+        {
+            if (!frame.IsLoaded || frame.XamlRoot is not { } root) return;
+            double w = frame.ActualWidth, h = frame.ActualHeight;
+            if (w < 1 || h < 1) return;
+            var size = ((int)Math.Round(Math.Clamp(w, 1, 20000)), (int)Math.Round(Math.Clamp(h, 1, 20000)),
+                        Math.Clamp(root.RasterizationScale, 0.5, 8));
+            if (FillReported.TryGetValue(key, out var was) && was == size) return;
+            string value = JsonSerializer.Serialize(new { width = size.Item1, height = size.Item2, scale = size.Item3 });
+            if (SlotNative.Event(at.Addon, at.Screen, node, 15, value)) FillReported[key] = size;
+        }
+        DispatcherQueueTimer? quiet = _dispatcher?.DispatcherQueue.CreateTimer();
+        if (quiet is not null)
+        {
+            quiet.Interval = TimeSpan.FromMilliseconds(150);
+            quiet.IsRepeating = false;
+            quiet.Tick += (_, _) => Report();
+        }
+        void Later()
+        {
+            if (quiet is null)
+            {
+                Report();
+                return;
+            }
+            quiet.Stop();
+            quiet.Start();
+        }
+        frame.SizeChanged += (_, _) =>
+        {
+            if (!FillReported.ContainsKey(key)) Report();  // the first layout: at once
+            else Later();
+        };
+        // A display of another scale changes no DIP size: XamlRoot.Changed says so.
+        void OnRootChanged(XamlRoot sender, XamlRootChangedEventArgs e) => Later();
+        XamlRoot? watched = null;
+        frame.Loaded += (_, _) =>
+        {
+            if (watched is not null || frame.XamlRoot is not { } root) return;
+            watched = root;
+            root.Changed += OnRootChanged;
+        };
+        frame.Unloaded += (_, _) =>
+        {
+            quiet?.Stop();
+            if (watched is null) return;
+            watched.Changed -= OnRootChanged;
+            watched = null;
+        };
+    }
+
+    // F11 (and Esc to leave): a fill window goes full screen and back to the
+    // overlapped presenter it had, with its floor, buttons and size.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Window, Microsoft.UI.Windowing.OverlappedPresenter> ScreenOverlapped = new();
+
+    private static bool ScreenFullScreen(ScreenAt at, bool? want)
+    {
+        if (!ScreenWindows.TryGetValue(at, out var open)) return false;
+        try
+        {
+            Microsoft.UI.Windowing.AppWindow aw = open.Window.AppWindow;
+            bool full = aw.Presenter.Kind == Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen;
+            bool next = want ?? !full;
+            if (next == full) return false;
+            if (next)
+            {
+                if (aw.Presenter is Microsoft.UI.Windowing.OverlappedPresenter op) ScreenOverlapped.AddOrUpdate(open.Window, op);
+                aw.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen);
+            }
+            else if (ScreenOverlapped.TryGetValue(open.Window, out var op))
+            {
+                aw.SetPresenter(op);
+            }
+            else
+            {
+                aw.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.Overlapped);
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException)
+        {
+            System.Diagnostics.Debug.WriteLine(ex.Message);
+            return false;
+        }
+    }
+
     // ---- windows, docked panes, sheets ---------------------------------------------
 
-    private static readonly Dictionary<ScreenAt, (Window Window, long Revision)> ScreenWindows = new();
+    // Shown: the screen as last built or patched, for ScreenTreePatch.
+    private static readonly Dictionary<ScreenAt, (Window Window, long Revision, JsonElement Shown)> ScreenWindows = new();
+
+    // Every change found by its id in the last build, and of the kind it was
+    // built as; else nothing is touched and the screen is built again.
+    private static bool PatchScreen(object? content, JsonElement shown, JsonElement next)
+    {
+        if (content is not UIElement root || !ScreenIdsOf.TryGetValue(root, out var ids)) return false;
+        List<MediaViewer.Shared.ScreenTreePatch.Change>? changes = MediaViewer.Shared.ScreenTreePatch.Changes(shown, next);
+        if (changes is null) return false;
+        var apply = new List<Action>(changes.Count);
+        foreach (var c in changes)
+        {
+            if (!ids.TryGetValue(c.Id, out FrameworkElement? e)) return false;
+            if (c.Kind == "text" && e is TextBlock tb)
+            {
+                string words = c.Text;
+                apply.Add(() => tb.Text = words);
+            }
+            else if (c.Kind == "link" && LinkProgress.TryGetValue(e, out LinkSetter? link))
+            {
+                double v = c.Value;
+                apply.Add(() => link.Set(v));
+            }
+            else
+            {
+                return false;
+            }
+        }
+        foreach (Action a in apply) a();
+        return true;
+    }
     private static readonly HashSet<ScreenAt> ClosingFromCore = new();
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1634,20 +1990,29 @@ public static partial class IslandHost
     {
         var wanted = new HashSet<ScreenAt>();
         SyncSettingsScreen(list);  // a settings page is drawn in Settings, never a window
+        NoteEnhanceLevel(list);    // the Enhance tab's level chip reads Enhance's settings page
+        SyncEnhanceDock(list);     // S5: a docked Edit screen, in the Enhance tab
         foreach (JsonElement s in list.EnumerateArray())
         {
             string place = JStr(s, "place");
-            if (place == "settings") continue;
+            if (place == "settings" || place == "edit") continue;
             var at = new ScreenAt(JStr(s, "addon"), JStr(s, "id"));
             wanted.Add(at);
             long revision = (long)JNum(s, "revision", 0);
             if (!ScreenWindows.TryGetValue(at, out var open))
             {
                 Window w = OpenScreenWindow(s, at, place);
-                ScreenWindows[at] = (w, revision);
+                ScreenWindows[at] = (w, revision, s.Clone());
                 FrameworkElement content = BuildScreenRoot(s, at, place);
                 w.Content = content;
                 if (place == "window") FitScreenWindow(w, content, (int)JNum(s, "height", 0));
+            }
+            else if (open.Revision != revision && PatchScreen(open.Window.Content, open.Shown, s))
+            {
+                // Only words and a link's progress moved (a transfer, ten times a
+                // second): changed where they are, no rebuild to flicker.
+                ScreenWindows[at] = (open.Window, revision, s.Clone());
+                RefreshSurfaces(at);
             }
             else if (open.Revision != revision && !ScreenPressed.Contains(at))
             {
@@ -1656,7 +2021,7 @@ public static partial class IslandHost
                 FrameworkElement content = BuildScreenRoot(s, at, place);
                 if (kept is { } k) RestoreScreenPlace(content, k);
                 open.Window.Content = content;
-                ScreenWindows[at] = (open.Window, revision);
+                ScreenWindows[at] = (open.Window, revision, s.Clone());
             }
             else
             {
@@ -1669,6 +2034,7 @@ public static partial class IslandHost
         {
             ScreenPressed.Remove(gone);
             ForgetSurfaces(gone);
+            ForgetReveals(gone);
             ClosingFromCore.Add(gone);
             try { ScreenWindows[gone].Window.Close(); }
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
@@ -1688,6 +2054,7 @@ public static partial class IslandHost
             try { ScreenWindows[at].Window.Close(); }
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
             ForgetSurfaces(at);
+            ForgetReveals(at);
         }
         ScreenWindows.Clear();
         ScreenPressed.Clear();
@@ -1699,8 +2066,10 @@ public static partial class IslandHost
     {
         // #508: the window's face and the ids of what is built, for this build only.
         var ids = new Dictionary<string, FrameworkElement>(StringComparer.Ordinal);
+        var reveals = new HashSet<string>(StringComparer.Ordinal);
         _screenFace = ScreenWindowFace();
         _screenIds = ids;
+        _revealBuilt = reveals;
         try
         {
             return BuildScreenRootInner(s, at, place, ids);
@@ -1709,6 +2078,8 @@ public static partial class IslandHost
         {
             _screenFace = null;
             _screenIds = null;
+            _revealBuilt = null;
+            PruneReveals(at, reveals);
         }
     }
 
@@ -1759,12 +2130,23 @@ public static partial class IslandHost
         root.AddHandler(UIElement.PointerReleasedEvent, released, true);
         root.AddHandler(UIElement.PointerCanceledEvent, released, true);
         root.AddHandler(UIElement.PointerCaptureLostEvent, released, true);
-        // Esc closes a pane or a sheet, as the Done button does.
+        // Esc closes a pane or a sheet, as the Done button does. A fill window
+        // (API 12, the world map) goes full screen with F11; Esc leaves it.
+        bool fullScreenable = place == "window" && s.TryGetProperty("tree", out JsonElement t) && TreeHasFill(t);
         root.KeyDown += (_, e) =>
         {
             if (e.Key == Windows.System.VirtualKey.Escape && place != "window")
             {
                 SlotNative.CloseScreen(at.Addon, at.Screen);
+                e.Handled = true;
+            }
+            else if (fullScreenable && e.Key == Windows.System.VirtualKey.F11)
+            {
+                ScreenFullScreen(at, null);
+                e.Handled = true;
+            }
+            else if (fullScreenable && e.Key == Windows.System.VirtualKey.Escape && ScreenFullScreen(at, false))
+            {
                 e.Handled = true;
             }
         };
@@ -1822,12 +2204,24 @@ public static partial class IslandHost
     private static Window OpenScreenWindow(JsonElement s, ScreenAt at, string place)
     {
         string title = JStr(s, "title");
+        // API 12: a window of one fill surface (the Places world map) is a window
+        // of its own: resizable, maximisable, full screen with F11, not owned by
+        // the viewer, so the viewer can come in front of it (a list it opened)
+        // while it stays open behind.
+        bool fillWindow = place == "window" && s.TryGetProperty("tree", out JsonElement tree) && TreeHasFill(tree);
         var w = new Window { Title = title.Length > 0 ? title : "MediaViewer" };
         MediaViewer.Shared.AppIcon.Apply(w);
         IntPtr hwnd = WinRT.Interop.WindowNative.GetWindowHandle(w);
         int width = (int)JNum(s, "width", 0), height = (int)JNum(s, "height", 0);
         SlotRect main = default;
         bool haveMain = _themeWindow != IntPtr.Zero && SlotGetWindowRect(_themeWindow, out main);
+        // A sheet opened while the Video Editor is up (its Enhance…) is centred
+        // over the editor, where it was asked for; still owned by the viewer.
+        if (place == "sheet" && _editorThemeWindow != IntPtr.Zero && SlotGetWindowRect(_editorThemeWindow, out SlotRect ed))
+        {
+            main = ed;
+            haveMain = true;
+        }
         uint dpi = _themeWindow != IntPtr.Zero ? SlotGetDpiForWindow(_themeWindow) : 0;
         double scale = dpi > 0 ? dpi / 96.0 : 1.0;
         int Px(double dip) => (int)Math.Round(dip * scale);
@@ -1877,7 +2271,12 @@ public static partial class IslandHost
             {
                 op.PreferredMinimumWidth = minW;
                 op.PreferredMinimumHeight = minH;
-                op.IsMinimizable = place == "pane";  // an owned window minimises with the viewer
+                op.IsMinimizable = place == "pane" || fillWindow;  // an owned window minimises with the viewer
+                if (fillWindow)
+                {
+                    op.IsResizable = true;
+                    op.IsMaximizable = true;
+                }
             }
             // #508: the title bar in the window's own light or dark, not a light
             // bar over a dark page.
@@ -1885,7 +2284,7 @@ public static partial class IslandHost
             Windows.UI.Color bg = Brush(Canvas).Color;
             int dark = 0.2126 * bg.R + 0.7152 * bg.G + 0.0722 * bg.B < 128 ? 1 : 0;
             _ = SlotDwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
-            if (place != "pane" && _themeWindow != IntPtr.Zero) SlotSetWindowLongPtr(hwnd, SlotGwlpHwndParent, _themeWindow);
+            if (place != "pane" && !fillWindow && _themeWindow != IntPtr.Zero) SlotSetWindowLongPtr(hwnd, SlotGwlpHwndParent, _themeWindow);
             SlotSetProp(hwnd, "MediaViewer.AddonWindow", 1);
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or COMException)
@@ -1898,6 +2297,7 @@ public static partial class IslandHost
             if (ClosingFromCore.Contains(at)) return;
             ScreenWindows.Remove(at);
             ForgetSurfaces(at);
+            ForgetReveals(at);
             SlotNative.CloseScreen(at.Addon, at.Screen);
         };
         w.Activate();

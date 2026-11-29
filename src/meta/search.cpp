@@ -178,12 +178,14 @@ search_facts search_facts_of(const metadata& m) {
   f.ai_generated = m.s.ai_generated;
   f.date_taken_key = m.s.date_taken_key;
   f.where = m.s.where;
+  f.has_route = !m.route.empty();
   f.rating = std::clamp(m.s.rating, -1, 5);
   f.label = trim(m.s.label);
   f.iso = iso_number(m.s.iso);
   f.aperture_x100 = aperture_x100(m.s.aperture);
   f.focal_mm = focal_mm(m.s.focal_length);
   f.shutter_us = shutter_us(m.s.exposure, &f.shutter_den);
+  if (m.is_clip && m.s.duration_seconds > 0) f.duration_ms = std::llround(m.s.duration_seconds * 1000.0);
 
   builder b{f, {}};
   b.add(m.s.camera);

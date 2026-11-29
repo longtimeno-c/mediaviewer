@@ -20,6 +20,7 @@
 
 #include "addons/ai/fetch.h"
 #include "addons/ai/platform.h"
+#include "addons/ai/provider_verdict.h"
 #include "addons/ai/tiers.h"
 #include "infer/audio_models.h"
 #include "infer/text_models.h"
@@ -72,7 +73,7 @@ struct pack_state {
   std::condition_variable compile_cv;
   std::set<std::string> compiling;                                  // spec keys
   std::map<std::string, std::weak_ptr<infer::embedder>> upgrading;  // spec key | compute
-  std::mutex verdict_m;  // provider.txt (read_verdict / write_verdict)
+  std::optional<provider_verdicts> verdicts;  // <data>/provider.txt (provider_verdict.h)
 
   void ensure() {
     std::call_once(once, [this] {
@@ -311,79 +312,10 @@ void write_selftest(const std::string& path, const selftest_ref& r) {
   std::filesystem::rename(fs_path(tmp), fs_path(path), ec);
 }
 
-// How an accelerated provider did with a tower on this machine (2026-10-05),
-// in <data>/provider.txt, one line per "<runtime>|<provider>|<spec>":
-// "ok" or the fault's name, the open's seconds, and the provider's message
-// (session::last_error, paths replaced). Auto reads it so a large tower that
-// failed here is not run on CPU at a twelfth of the small one's speed, nor
-// compiled again (minutes, gigabytes) every start. A new runtime is a new
-// key and tries again. Holds nothing of the user's.
-struct provider_verdict {
-  std::string outcome;  // "ok" or infer::fault_name
-  double open_s = -1;
-  std::string detail;
-};
-
+// How an accelerated provider did with a tower on this machine: provider.txt
+// (provider_verdict.h), keyed by this runtime, provider and tower.
 std::string verdict_key(const infer::runtime& rt, infer::backend on, const std::string& spec_key) {
-  return rt.version() + "|" + infer::backend_name(on) + "|" + spec_key;
-}
-
-std::map<std::string, provider_verdict> read_verdicts(const std::string& path) {
-  std::map<std::string, provider_verdict> out;
-  std::ifstream in(fs_path(path), std::ios::binary);
-  std::string line;
-  if (!in || !std::getline(in, line) || line != "mv-ai-provider 1") return out;
-  while (std::getline(in, line)) {
-    const std::size_t a = line.find('\t');
-    const std::size_t b = a == std::string::npos ? a : line.find('\t', a + 1);
-    const std::size_t c = b == std::string::npos ? b : line.find('\t', b + 1);
-    if (c == std::string::npos) continue;
-    provider_verdict v;
-    v.outcome = line.substr(a + 1, b - a - 1);
-    v.open_s = std::atof(line.substr(b + 1, c - b - 1).c_str());
-    v.detail = line.substr(c + 1);
-    out[line.substr(0, a)] = std::move(v);
-  }
-  return out;
-}
-
-void write_verdict(pack_state& p, const std::string& key, provider_verdict v) {
-  for (char& ch : v.detail) {
-    if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
-  }
-  if (v.detail.size() > 400) v.detail.resize(400);
-  const std::string path = join(p.data_dir, "provider.txt");
-  std::lock_guard lock(p.verdict_m);
-  auto all = read_verdicts(path);
-  all[key] = std::move(v);
-  const std::string tmp = path + ".tmp";
-  {
-    std::ofstream out(fs_path(tmp), std::ios::binary | std::ios::trunc);
-    if (!out) return;
-    out << "mv-ai-provider 1\n";
-    for (const auto& [k, e] : all) out << k << '\t' << e.outcome << '\t' << e.open_s << '\t' << e.detail << '\n';
-    if (!out) return;
-  }
-  std::error_code ec;
-  std::filesystem::rename(fs_path(tmp), fs_path(path), ec);
-}
-
-void forget_verdict(pack_state& p, const std::string& key) {
-  const std::string path = join(p.data_dir, "provider.txt");
-  std::lock_guard lock(p.verdict_m);
-  auto all = read_verdicts(path);
-  if (all.erase(key) == 0) return;
-  std::ofstream out(fs_path(path), std::ios::binary | std::ios::trunc);
-  out << "mv-ai-provider 1\n";
-  for (const auto& [k, e] : all) out << k << '\t' << e.outcome << '\t' << e.open_s << '\t' << e.detail << '\n';
-}
-
-std::optional<provider_verdict> read_verdict(pack_state& p, const std::string& key) {
-  std::lock_guard lock(p.verdict_m);
-  auto all = read_verdicts(join(p.data_dir, "provider.txt"));
-  auto it = all.find(key);
-  if (it == all.end()) return std::nullopt;
-  return it->second;
+  return ai::verdict_key(rt.version(), infer::backend_name(on), spec_key);
 }
 
 // Median milliseconds of three runs of a four-image batch.
@@ -554,9 +486,8 @@ class upgrading_clip final : public infer::embedder {
         if (why == infer::provider_fault::failed) detail = infer::session::last_error();
       }
       if (!opened && why == infer::provider_fault::none) why = infer::provider_fault::failed;
-      write_verdict(*p, verdict_key(*p->rt, fast.on, key),
-                    provider_verdict{why == infer::provider_fault::none ? "ok" : infer::fault_name(why), open_s,
-                                     why == infer::provider_fault::none ? std::string() : detail});
+      p->verdicts->record(verdict_key(*p->rt, fast.on, key),
+                          verdict_of(why == infer::provider_fault::none, infer::fault_name(why), open_s, detail));
       std::lock_guard lock(m_);
       if (opened && why == infer::provider_fault::none) {
         current_ = std::shared_ptr<infer::embedder>(std::move(*opened));
@@ -668,6 +599,10 @@ class ort_faces final : public face_analyzer {
       f.h = std::clamp(b.h / static_cast<float>(img.height), 0.0f, 1.0f - f.y);
       f.score = b.score;
       f.emb = std::move(*e);
+      for (std::size_t k = 0; k < 10; ++k) {
+        f.landmarks[k] = std::clamp(b.landmarks[k] / static_cast<float>(k % 2 == 0 ? img.width : img.height),
+                                    0.0f, 1.0f);
+      }
       out.push_back(std::move(f));
     }
     return out;
@@ -699,8 +634,14 @@ engine_deps pack_deps(const host& h, const std::string& self_dir, const std::str
   p->h = &h;
   p->core_dir = self_dir;
   p->data_dir = data_dir;
+  p->verdicts.emplace(join(data_dir, "provider.txt"));
   engine_deps d;
-  d.prepare = [p] { p->ensure(); };
+  d.prepare = [p] {
+    p->ensure();
+    // A reader asks for qualities() next (load_reader), with nothing having
+    // read the tier yet. The control thread's, as profile() must be.
+    (void)p->profile();
+  };
   d.qualities = [p] {
     if (!p->ready) return std::vector<std::uint32_t>{};
     return p->qualities();
@@ -834,6 +775,9 @@ engine_deps pack_deps(const host& h, const std::string& self_dir, const std::str
     s.dedupe = spec.dedupe;
     s.query_margin = spec.query_margin;
     s.result_margin = spec.result_margin;
+    s.stand_out = spec.stand_out;
+    s.result_z = spec.result_z;
+    s.rank_per_sd = spec.rank_per_sd;
     s.generic_prompts = spec.generic_prompts;
     return s;
   };
@@ -920,14 +864,12 @@ engine_deps pack_deps(const host& h, const std::string& self_dir, const std::str
     const infer::backend on = accelerated(*p->rt);
     const auto tower = p->tower(quality, false);
     if (on == infer::backend::cpu || !tower) return std::nullopt;
-    auto v = read_verdict(*p, verdict_key(*p->rt, on, tower->spec_key()));
-    if (!v || v->outcome == "ok") return std::nullopt;
-    return v->detail;
+    return p->verdicts->failure(verdict_key(*p->rt, on, tower->spec_key()));
   };
   d.forget_accelerated_failure = [p](std::uint32_t quality) {
     if (!p->ready || !p->rt) return;
     if (const auto tower = p->tower(quality, false)) {
-      forget_verdict(*p, verdict_key(*p->rt, accelerated(*p->rt), tower->spec_key()));
+      p->verdicts->forget(verdict_key(*p->rt, accelerated(*p->rt), tower->spec_key()));
     }
   };
   // A reader (engine_options::read_only, docs/design/23): text towers only, on CPU.
@@ -935,6 +877,20 @@ engine_deps pack_deps(const host& h, const std::string& self_dir, const std::str
     p->ensure();
     const auto tower = p->tower(quality);
     return tower ? tower->spec_key() : std::string();
+  };
+  // What a phone copies to answer from this tower (docs/plans/mobile.md §5).
+  d.text_tower_files = [p](const std::string& spec) -> std::vector<std::string> {
+    p->ensure();
+    for (const std::uint32_t q : p->qualities()) {
+      const auto tower = p->tower(q);
+      if (!tower || tower->spec_key() != spec) continue;
+      std::vector<std::string> files;
+      for (const std::string* f : {&tower->model_json, &tower->text_file, &tower->vocab_file, &tower->merges_file}) {
+        if (!f->empty()) files.push_back(*f);  // not every tokenizer has merges
+      }
+      return files;
+    }
+    return {};
   };
   d.open_clip_text = [p](std::uint32_t quality) -> result<loaded_clip> {
     p->ensure();
@@ -958,7 +914,8 @@ engine_deps pack_deps(const host& h, const std::string& self_dir, const std::str
     const std::string sounds = p->profile().sounds;
     if (sounds.empty()) return err(status::unsupported_format);  // a tier without sound search
     MV_TRY(infer::clap_spec spec, infer::read_clap_spec(join(dir, sounds), join(p->fetched("ai-audio"), sounds)));
-    if (!files_present({spec.audio_file, spec.text_file, spec.vocab_file})) return err(status::not_found);
+    // The text half only: a phone has no audio tower (docs/plans/mobile.md §9, "Sound search").
+    if (!files_present({spec.text_file, spec.vocab_file, spec.merges_file})) return err(status::not_found);
     infer::session_options cpu;
     cpu.on = infer::backend::cpu;
     cpu.threads = 2;
@@ -973,6 +930,9 @@ engine_deps pack_deps(const host& h, const std::string& self_dir, const std::str
     s.dedupe = spec.dedupe;
     s.query_margin = spec.query_margin;
     s.result_margin = spec.result_margin;
+    s.stand_out = spec.stand_out;
+    s.result_z = spec.result_z;
+    s.rank_per_sd = spec.rank_per_sd;
     s.generic_prompts = spec.generic_prompts;
     return s;
   };

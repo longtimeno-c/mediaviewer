@@ -68,12 +68,14 @@ add_library(mv_gfx STATIC
   src/gfx/colour_desc.cpp
   src/gfx/colour_desc.h
   src/gfx/metal_pacer.cpp
+  src/gfx/presentation_pacer.cpp
   src/gfx/device_mac.mm
   src/gfx/metal_layer.mm
   src/gfx/blit_metal.mm
   src/gfx/video_blit_metal.mm
   src/gfx/video_blit_metal.h
   src/gfx/metal_pacer.h
+  src/gfx/presentation_pacer.h
   src/gfx/frame_histogram.h
   src/gfx/present_policy.h
   src/gfx/pace_json.h
@@ -223,10 +225,16 @@ target_link_libraries(mv_codec PRIVATE mv_raw_openmp)
 add_library(mv_io STATIC
   src/io/dir_mac.cpp
   src/io/dir_tree.cpp
+  # docs/plans/index-watcher.md: Local search's roots, through watch_tree.
+  src/io/tree_watch.h
+  src/io/tree_watch_mac.cpp
   src/io/file_mac.cpp
   src/io/replace_mac.cpp
   src/io/replace.h
   src/io/paths_mac.cpp
+  # #612: Settings -> Storage, what MediaViewer keeps on disk.
+  src/io/storage.cpp
+  src/io/storage.h
   src/io/dir.h
   src/io/media_extensions.h
   src/io/file.h
@@ -359,6 +367,8 @@ add_library(mv_meta_parse STATIC
   src/meta/xmp_raw.cpp
   src/meta/generators.cpp
   src/meta/probe.cpp
+  src/meta/gpmf.cpp
+  src/meta/telemetry.h
   src/meta/probe.h
   src/meta/parse.h
   src/meta/parse_util.h
@@ -423,8 +433,20 @@ add_library(mv::meta ALIAS mv_meta)
 # ---------------------------------------------------------------------------
 add_library(mv_edit STATIC
   src/edit/adjust.cpp
+  src/edit/clip_look.cpp
+  src/edit/clip_look.h
+  src/edit/clip_auto_light.cpp
+  src/edit/clip_auto_light.h
   src/edit/adjust.h
+  src/edit/auto_adjust.cpp
+  src/edit/adjust_size.h
+  src/edit/auto_tone.cpp
+  src/edit/auto_tone.h
   src/edit/bake.cpp
+  src/edit/detail.cpp
+  src/edit/eyes.cpp
+  src/edit/eye_state.cpp
+  src/edit/prompt.cpp
   src/edit/bake.h
   src/edit/histogram.cpp
   src/edit/histogram.h
@@ -458,6 +480,12 @@ add_library(mv_clip STATIC
   src/edit/clip_encode.cpp
   src/edit/clip_pixels.h
   src/edit/clip_sample.cpp
+  src/edit/clip_sound_write.cpp
+  src/edit/clip_audio_enc.cpp
+  src/edit/clip_convert.cpp
+  src/edit/clip_convert.h
+  src/edit/clip_picture_io.cpp
+  src/edit/clip_look_run.cpp
   src/edit/clip_sample.h
   src/edit/clip_run.cpp
   src/edit/clip_jobs.cpp
@@ -498,13 +526,18 @@ include("${CMAKE_CURRENT_LIST_DIR}/places.cmake")
 # The Driftwire add-on (docs/design/28): libmv_driftwire.dylib in
 # build/addons/driftwire, packed and signed separately; never in the app bundle.
 include("${CMAKE_CURRENT_LIST_DIR}/driftwire.cmake")
+# The Phone access add-on (docs/plans/phone-access-addon.md): libmv_phone_access.dylib
+# in build/addons/phone-access, packed and signed separately; never in the app bundle.
+include("${CMAKE_CURRENT_LIST_DIR}/phone.cmake")
+# Another desktop opens the host's drives (docs/plans/desktop-client.md): part of the app.
+include("${CMAKE_CURRENT_LIST_DIR}/remote.cmake")
 
 # Milestone H: host table v2's pixels (src/abi/addon_media.h) over the still
 # pipeline, the clip sampler and the JPEG-512 cache. In the app; knows no
 # add-on. The AI pack itself is cmake/ai.cmake.
 add_library(mv_addon_media STATIC src/abi/addon_media.cpp src/abi/addon_media.h src/addon/media.h)
-target_include_directories(mv_addon_media PUBLIC src)
-target_link_libraries(mv_addon_media PUBLIC mv_core mv_io PRIVATE mv_image mv_clip)
+target_include_directories(mv_addon_media PUBLIC src src/abi/include)
+target_link_libraries(mv_addon_media PUBLIC mv_core mv_io PRIVATE mv_image mv_clip mv_edit mv_meta)
 
 # Milestone H: the AI pack (libmv_ai.dylib, arm64, packed and signed
 # separately; never in the app bundle). cmake/ai.cmake.
@@ -512,6 +545,16 @@ target_link_libraries(mv_addon_media PUBLIC mv_core mv_io PRIVATE mv_image mv_cl
 # all (the Intel leg of the universal release links x64 dependencies only).
 if(MV_MAC_VCPKG_ARCH STREQUAL "arm64")
   include("${CMAKE_CURRENT_LIST_DIR}/ai.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/mobile.cmake")
+  # The desktop half of the phone's parity test (tools/ios/run-parity.sh).
+  add_executable(mv_mobile_parity_desktop "${CMAKE_SOURCE_DIR}/tools/ios/mobile_parity_desktop.mm")
+  target_link_libraries(mv_mobile_parity_desktop PRIVATE mv_ai_engine mv_infer mv_addon mv_addon_media mv_meta mv_io mv_places_engine mv_geo_open mv_geo ${MV_SODIUM_TARGET}
+    unofficial::sqlite3::sqlite3 "-framework Foundation" "-framework CoreGraphics" "-framework ImageIO"
+    "-framework UniformTypeIdentifiers" "-framework AVFoundation" "-framework CoreMedia")
+  target_include_directories(mv_mobile_parity_desktop SYSTEM PRIVATE "${MV_ORT_INCLUDE}")
+  set_target_properties(mv_mobile_parity_desktop PROPERTIES OSX_ARCHITECTURES "arm64")
+  # Enhance (#297): its own add-on over the AI pack's model downloader.
+  include("${CMAKE_CURRENT_LIST_DIR}/enhance.cmake")
 endif()
 
 # playprobe -- headless pipeline check (tools/playprobe): decoder actually used,
@@ -543,6 +586,12 @@ add_library(mv_shell STATIC
   src/shell/browse_index.cpp
   src/shell/browse_index.h
   src/shell/browse_path.h
+  # docs/design/16 "Folder navigation" / "Drag and drop into folders": Back /
+  # Forward, what a drop becomes, and the copy / move worker (shared with Windows).
+  src/shell/browse_history.h
+  src/shell/file_drop.h
+  src/shell/file_transfer.cpp
+  src/shell/file_transfer.h
   # The one key router and command table, shared with Windows (docs/design/16): the
   # Mac host translates NSEvents to `key` at the edge, exactly as main.cpp
   # translates virtual keys. Pure C++, no platform header.
@@ -566,9 +615,17 @@ add_library(mv_shell STATIC
   # docs/design/26: the Photos library backup engine (portable; PhotoKit is the host's).
   src/shell/photos_backup.cpp
   src/shell/photos_backup.h
+  # Check library: the backup's index is the Import add-on's, through mv.import.1.
+  src/shell/photos_backup_library.cpp
+  src/shell/photos_backup_library.h
+  src/shell/photos_backup_server.cpp
+  src/shell/photos_backup_server.h
   # PR 10: per-item edit stacks, crop mode, the lossless-write / export jobs.
   src/shell/edit_session.cpp
   src/shell/edit_session.h
+  # Issue #614: ⌘P's paper layout (fit / fill, the contact sheet).
+  src/shell/print_layout.cpp
+  src/shell/print_layout.h
   # Text in images (Vision is the host's, shell/text_recognition_mac.mm).
   src/shell/text_in_image.cpp
   src/shell/text_in_image.h
@@ -576,12 +633,22 @@ add_library(mv_shell STATIC
   src/shell/text_select.h
   src/shell/edit_workspace.cpp
   src/shell/edit_workspace.h
+  src/shell/compare_source.h
   src/shell/video_timeline.cpp
   src/shell/video_timeline.h
   src/shell/edit_view.h
   # PR 11: the adjust pane's state (readiness, tokens, histogram), shared.
   src/shell/adjust_pane.cpp
   src/shell/adjust_pane.h
+  # Slice 7: the Remove brush's strokes and mask, shared.
+  src/shell/remove_brush.cpp
+  src/shell/remove_brush.h
+  # docs/plans/edit-refresh.md S4a: the brush's committed strokes as a tint texture.
+  src/shell/brush_mask.cpp
+  src/shell/brush_mask.h
+  # docs/plans/edit-refresh.md S8: the Faces tool's cards and boxes.
+  src/shell/faces_tool.cpp
+  src/shell/faces_tool.h
   # PR 13 / 14: trim mode and the clip tools (shared with Windows), and the
   # clip job queue + keyframe index behind the Windows ABI, reused as is.
   src/shell/trim_state.cpp
@@ -680,12 +747,18 @@ set(MV_MAC_HOST_SOURCES
   src/shell/addons_mac.h
   # docs/design/25 PRs 58-59: screens and slots, the registry behind the bridge.
   src/shell/slots_mac.mm
+  # docs/plans/self-hosted.md "Tray": the host's rows in the menu-bar item.
+  src/abi/host_tray_glue.cpp
+  src/abi/host_tray_glue.h
   # docs/design/23: Final Cut Pro on / off (the agent and extension in the bundle).
   src/shell/fcp_mac.mm
   src/shell/present_busy.h
   # Text in images: the Vision half of shell/text_in_image.h's port.
   src/shell/text_recognition_mac.mm
   src/shell/text_recognition_mac.h
+  # docs/plans/desktop-client.md §6a: a paired server's SMB shares in the Finder (NetFS).
+  src/shell/lan_share_mac.mm
+  src/shell/lan_share_mac.h
 )
 set_source_files_properties(
   src/shell/main_mac.mm
@@ -696,6 +769,7 @@ set_source_files_properties(
   src/shell/fcp_mac.mm
   src/shell/install_from_dmg_mac.mm
   src/shell/text_recognition_mac.mm
+  src/shell/lan_share_mac.mm
   PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 
 function(mv_mac_host target)
@@ -706,6 +780,10 @@ function(mv_mac_host target)
     mv_image
     mv_canvas
     mv_shell
+    # Only the server menu's objects (host_tray, self_host): the rest of
+    # Phone access is the add-on's.
+    mv_phone
+    mv_remote
     mv_io
     mv_player
     imgui::imgui
@@ -717,6 +795,7 @@ function(mv_mac_host target)
     "-framework QuartzCore"
     "-framework CoreServices"
     "-framework DiskArbitration"
+    "-framework NetFS"  # §6a: the server's shares in the Finder (shell/lan_share_mac.mm)
     "-framework UniformTypeIdentifiers"
     "-framework MediaPlayer"  # PR 15: Now Playing / MPRemoteCommandCenter
     # docs/design/26: the Photos library as a folder and its backup (shell/photos_items_mac.mm).
@@ -862,13 +941,20 @@ if(MV_BUILD_TESTS)
     tests/test_document_scroll.cpp
     tests/test_present_policy.cpp
     tests/test_metal_pacer.cpp
+    tests/test_presentation_pacer.cpp
     tests/test_frametime_report.cpp
     tests/test_dino_game.cpp
     tests/test_browse_index.cpp
     tests/test_browse_path.cpp
+    tests/test_browse_history.cpp
+    tests/test_abi_text.cpp
+    tests/test_file_drop.cpp
+    tests/test_file_transfer.cpp
     tests/test_dir_tree.cpp
     # Issue #167: the folder listing reads size + mtime in bulk; links stat'ed.
     tests/test_dir_mac.cpp
+    # docs/plans/index-watcher.md: Local search's tree watch.
+    tests/test_tree_watch.cpp
     tests/test_key_router.cpp
     # Issue #239: every command id is handled or explicitly excluded, per host.
     tests/test_command_coverage.cpp
@@ -884,6 +970,12 @@ if(MV_BUILD_TESTS)
     # docs/design/26: virtual items in a result list (the Photos library as a folder).
     tests/test_folder_virtual_mac.cpp
     src/shell/folder_model_mac.cpp
+    # docs/plans/desktop-client.md: another desktop opens the host's drives (loopback).
+    tests/test_desktop_client.cpp
+    # §6a: a paired server's LAN share in the Finder: when and what to mount.
+    tests/test_lan_share.cpp
+    # self-host-users-smb.md §12: each paired computer's own share account.
+    tests/test_device_shares.cpp
     # The D5 still set (PR 17, folded-in PR 7): in-code fixtures, plus the
     # optional corpora which SKIP when absent (docs/design/09: no RAW in git).
     tests/test_probe.cpp
@@ -920,6 +1012,8 @@ if(MV_BUILD_TESTS)
     tests/test_meta_provenance.cpp
     tests/test_meta_bench.cpp
     tests/test_meta_location.cpp
+    # #606: GoPro GPMF and DJI subtitle telemetry, a clip's route.
+    tests/test_meta_telemetry.cpp
     tests/test_meta_store.cpp
     # #345: the canvas's AI badge (setting, evidence text, the store's probe).
     tests/test_ai_badge.cpp
@@ -932,19 +1026,39 @@ if(MV_BUILD_TESTS)
     tests/test_meta_writer_queue.cpp
     # PR 10: edit stack, lossless JPEG, export, the edit session.
     tests/test_edit.cpp
+    # #288: Adjust Size (maths, stack resolution, JFIF / pHYs / EXIF).
+    tests/test_adjust_size.cpp
+    tests/test_adjust_size_export.cpp
     tests/test_edit_session.cpp
+    tests/test_crop_drag.cpp
+    tests/test_enhance_run.cpp
+    # Issue #614: ⌘P's paper layout.
+    tests/test_print_layout.cpp
     tests/test_edit_workspace.cpp
+    tests/test_compare_source.cpp
+    tests/test_pane_width.cpp
     tests/test_video_timeline.cpp
     tests/test_export_carried.cpp
     tests/test_text_in_image.cpp
     tests/test_text_select.cpp
     # PR 11: colour adjusts, the FP16 working space, bake, histogram, pane state.
     tests/test_adjust.cpp
+    tests/test_canvas_tool.cpp
+    tests/test_remove_brush.cpp
+    tests/test_faces_tool.cpp
+    # #289: auto tone from the histogram (edit/auto_tone.h).
+    tests/test_auto_tone.cpp
+    tests/test_prompt.cpp
+    tests/test_eyes.cpp
+    tests/test_eye_state.cpp
     # PR 11 (macOS crash reporting): the scrub, now with POSIX paths.
     tests/test_minidump_scrub.cpp
     src/shell/minidump_scrub.cpp
     # PR 13 / 14: the clip core on synthetic clips, the clip session, trim mode.
     tests/test_clip.cpp
+    # #297: Enhance's sound in and out (edit/sound_writer.h).
+    tests/test_sound_writer.cpp
+    tests/test_picture_io.cpp
     tests/test_poster.cpp
     tests/test_clip_helper.cpp
     tests/test_clip_session.cpp
@@ -953,9 +1067,14 @@ if(MV_BUILD_TESTS)
     tests/test_os_integration.cpp
     tests/test_thumb_pixels.cpp
     tests/test_thumb_store.cpp
+    # #612: Settings -> Storage.
+    tests/test_storage.cpp
     # PR 15: the Explorer handler's portable half (the COM DLL is Windows-only).
     tests/test_thumb_request.cpp
     src/shellext/thumb_request.cpp
+    # Issue #610: clip posters for Finder and Explorer through a seekable reader.
+    tests/test_thumb_poster.cpp
+    src/shellext/thumb_poster.cpp
     # PR 15: the Spotlight importer's field mapping.
     tests/test_spotlight_fields.cpp
     src/shell/spotlight_fields.cpp
@@ -973,6 +1092,8 @@ if(MV_BUILD_TESTS)
     tests/test_places.cpp
   )
   target_link_libraries(mv_tests PRIVATE
+    mv_remote
+    mv_wire
     mv_core
     mv_io
     mv_gfx
@@ -1037,10 +1158,14 @@ if(MV_BUILD_TESTS)
     tests/test_ai_resume.cpp
     tests/test_import_naming.cpp
     tests/test_import_engine.cpp
+    # Check library (docs/plans/check-library.md).
+    tests/test_check_library.cpp
+    src/shell/photos_backup.cpp
+    src/shell/photos_backup_library.cpp
     tests/test_json.cpp
   )
   target_link_libraries(mv_import_tests PRIVATE mv_io mv_addon mv_import_engine
-    unofficial-sodium::sodium Catch2::Catch2WithMain)
+    unofficial-sodium::sodium ${MV_SQLITE_TARGET} Catch2::Catch2WithMain)
   target_include_directories(mv_import_tests PRIVATE src tests)
   target_compile_definitions(mv_import_tests PRIVATE
     MV_IMPORT_MODULE_PATH="$<TARGET_FILE:mv_import>"
@@ -1052,6 +1177,10 @@ if(MV_BUILD_TESTS)
   add_dependencies(mv_import_tests mv_import mv_slots_test_addon)
   mv_places_addon_tests(mv_import_tests)
   mv_driftwire_tests(mv_import_tests)
+  if(TARGET mv_enhance)
+    mv_enhance_tests(mv_import_tests)
+    mv_enhance_addon_tests(mv_import_tests)
+  endif()
   catch_discover_tests(mv_import_tests TEST_PREFIX "import_" PROPERTIES ENVIRONMENT "TZ=UTC"
     SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT ${MV_TEST_TIMEOUT})
 
@@ -1083,8 +1212,23 @@ if(MV_BUILD_TESTS)
   # cases skip unless MV_AI_PACK_DIR (MV_AI_AUDIO_DIR, MV_AI_SPEECH_CLIP,
   # MV_AI_EVAL_DIR) point at staged files. arm64 only, like the pack.
   if(TARGET mv_ai)
+    include("${CMAKE_CURRENT_LIST_DIR}/mobile-link.cmake")
+    add_executable(mv_mobile_link_tests tests/test_mobile_link.cpp tests/test_mobile_backup.cpp src/addons/driftwire/bt_none.cpp)
+    target_link_libraries(mv_mobile_link_tests PRIVATE mv_mobile_link mv_driftwire_engine mv_ai_engine mv_io mv_infer
+                          Catch2::Catch2WithMain ${MV_SODIUM_TARGET} ${MV_SQLITE_TARGET})
+    target_include_directories(mv_mobile_link_tests PRIVATE src tests)
+    set_target_properties(mv_mobile_link_tests PROPERTIES OSX_ARCHITECTURES "arm64")
+    catch_discover_tests(mv_mobile_link_tests TEST_PREFIX "mobile_link_" DISCOVERY_MODE PRE_TEST)
+
+    # A real catalogue for proving the phone end to end (docs/plans/mobile.md M3/M4); not shipped.
+    add_executable(mv_publish_test_library tools/ios/publish_test_library.cpp src/addons/driftwire/bt_none.cpp)
+    target_link_libraries(mv_publish_test_library PRIVATE mv_ai_engine mv_driftwire_engine mv_infer mv_io ${MV_SODIUM_TARGET} ${MV_SQLITE_TARGET})
+    target_include_directories(mv_publish_test_library PRIVATE src)
+    set_target_properties(mv_publish_test_library PROPERTIES OSX_ARCHITECTURES "arm64")
+
     add_executable(mv_ai_tests
       tests/test_ai_engine.cpp
+      tests/test_phone_chain.cpp
       tests/test_ai_face_refine.cpp
       tests/test_ai_infer.cpp
       tests/test_ai_audio.cpp
@@ -1092,18 +1236,21 @@ if(MV_BUILD_TESTS)
       tests/test_ai_documents.cpp
       tests/test_ai_docs.cpp
       tests/test_ai_tiers.cpp
+      tests/test_ai_provider_verdict.cpp  # #155: provider.txt, no runtime
       tests/test_ai_contract.cpp
       tests/test_ai_fetch.cpp
       # #403: the OS text reader over a labelled set (hidden: [.ocr-fixture]).
       tests/test_ai_ocr.cpp
       tests/test_nle.cpp
+      tests/test_mobile_search.cpp  # docs/plans/mobile.md M5
     )
-    target_link_libraries(mv_ai_tests PRIVATE mv_ai_engine mv_infer mv_nle mv_addon mv_addon_media mv_io
-      Catch2::Catch2WithMain)
+    target_link_libraries(mv_ai_tests PRIVATE mv_phone mv_ai_engine mv_infer mv_nle mv_addon mv_addon_media mv_io
+      mv_mobile_search mv_mobile_test_fixture Catch2::Catch2WithMain)
     target_include_directories(mv_ai_tests PRIVATE src tests)
     target_compile_definitions(mv_ai_tests PRIVATE MV_AI_TEST_DECODE MV_AI_PDFIUM_LIB="${MV_PDFIUM_LIB}"
       MV_AI_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data/ai")
     set_target_properties(mv_ai_tests PROPERTIES OSX_ARCHITECTURES "arm64")
+    mv_enhance_media_tests(mv_ai_tests)  # #297 slice 4
     catch_discover_tests(mv_ai_tests TEST_PREFIX "ai_"
       PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
   endif()

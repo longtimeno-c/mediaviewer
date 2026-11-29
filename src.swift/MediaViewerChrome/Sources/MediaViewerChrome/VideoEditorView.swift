@@ -55,6 +55,20 @@ final class VideoEditorStore: ObservableObject {
   @Published private(set) var markIn: Int64 = -1
   @Published private(set) var markOut: Int64 = -1
   @Published private(set) var fps: Double = 0
+  // The look (docs/plans/video-editor-look.md): turn, mirror, crop.
+  @Published private(set) var lookTurns = 0
+  @Published private(set) var lookMirror = 0
+  @Published private(set) var lookCrop = 0
+  @Published private(set) var lookCopyable = true
+  /// Light and colour: exposure (EV), contrast, saturation, temperature, tint.
+  @Published private(set) var light: [Float] = [0, 0, 0, 0, 0]
+  /// Sound: mute, volume (0..2), fades in seconds.
+  @Published private(set) var muted = false
+  @Published private(set) var volume: Float = 1
+  @Published private(set) var fadeIn: Float = 0
+  @Published private(set) var fadeOut: Float = 0
+  /// The edit's speed: 0.5, 1 or 2.
+  @Published private(set) var speed: Float = 1
   @Published private(set) var thumbs: [EditorThumb] = []
   @Published private(set) var peaks: [Float] = []
 
@@ -126,6 +140,17 @@ final class VideoEditorStore: ObservableObject {
     if markIn != v.mark_in_ns { markIn = v.mark_in_ns }
     if markOut != v.mark_out_ns { markOut = v.mark_out_ns }
     if fps != v.frame_rate { fps = v.frame_rate }
+    if lookTurns != Int(v.look_turns) { lookTurns = Int(v.look_turns) }
+    if lookMirror != Int(v.look_mirror) { lookMirror = Int(v.look_mirror) }
+    if lookCrop != Int(v.look_crop) { lookCrop = Int(v.look_crop) }
+    if lookCopyable != (v.look_copyable != 0) { lookCopyable = v.look_copyable != 0 }
+    let l = withUnsafeBytes(of: v.look_light) { Array($0.bindMemory(to: Float.self)) }
+    if light != l { light = l }
+    if muted != (v.look_mute != 0) { muted = v.look_mute != 0 }
+    if volume != v.look_volume { volume = v.look_volume }
+    if fadeIn != Float(v.look_fade_in_ms) / 1000 { fadeIn = Float(v.look_fade_in_ms) / 1000 }
+    if fadeOut != Float(v.look_fade_out_ms) / 1000 { fadeOut = Float(v.look_fade_out_ms) / 1000 }
+    if speed != v.look_speed { speed = v.look_speed }
     var buf = [CChar](repeating: 0, count: 1024)
     _ = mv_chrome_editor_name(&buf, Int32(buf.count))
     let newName = String(cString: buf)
@@ -192,7 +217,46 @@ final class VideoEditorStore: ObservableObject {
   func setMarkIn() { mv_chrome_editor_edit(14) }
   func setMarkOut() { mv_chrome_editor_edit(15) }
   func clearMarks() { mv_chrome_editor_edit(16) }
+  func turnLeft() { mv_chrome_editor_edit(17) }
+  func turnRight() { mv_chrome_editor_edit(18) }
+  func mirrorLeftRight() { mv_chrome_editor_edit(19) }
+  func mirrorUpsideDown() { mv_chrome_editor_edit(20) }
+  /// 0 original, 1 16:9, 2 9:16, 3 1:1, 4 4:3, 5 4:5.
+  func crop(_ ratio: Int) { mv_chrome_editor_edit(Int32(21 + ratio)) }
+  func saveFrame() { mv_chrome_editor_edit(27) }
+  func autoLight() { mv_chrome_editor_edit(28) }
+  func toggleMute() { mv_chrome_editor_edit(30) }
+  /// 0.5, 1 or 2.
+  func setSpeed(_ s: Float) { mv_chrome_editor_edit(s < 0.75 ? 31 : s < 1.5 ? 32 : 33) }
+  static func speedName(_ s: Float) -> String { s < 0.75 ? "0.5×" : s < 1.5 ? "1×" : "2×" }
+  /// param 0 volume (0..2), 1 fade in, 2 fade out (seconds); phase as setLight.
+  func setSound(_ param: Int, _ value: Float, phase: Int32) {
+    switch param {
+    case 0: volume = value
+    case 1: fadeIn = value
+    default: fadeOut = value
+    }
+    mv_chrome_editor_set_sound(Int32(param), value, phase)
+  }
+  func resetLight() { mv_chrome_editor_edit(29) }
+  /// phase 0 starts a drag (one undo step), 1 moves it, 2 ends it.
+  func setLight(_ param: Int, _ value: Float, phase: Int32) {
+    if param < light.count { light[param] = value }
+    mv_chrome_editor_set_light(Int32(param), value, phase)
+  }
+  /// The five sliders: PR 11's names, ranges and steps (edit/adjust.cpp range_of).
+  static let lightSpecs: [(name: String, min: Float, max: Float, step: Float)] = [
+    ("Exposure", -5, 5, 0.1), ("Contrast", -100, 100, 5), ("Saturation", -100, 100, 5),
+    ("Temperature", -100, 100, 5), ("Tint", -100, 100, 5),
+  ]
+  static let cropNames = ["Original", "16:9", "9:16", "1:1", "4:3", "4:5"]
   func export(exact: Bool) { mv_chrome_editor_export(exact ? 1 : 0) }
+  /// An add-on's button in the bar (editor_items: Enhance…), on the edit: the
+  /// clip on screen with the kept pieces, or the whole clip when nothing is cut.
+  func runAddon(_ item: SlotItem) {
+    guard let path = SlotTargets.path(at: FolderStore.shared.currentIndex) else { return }
+    SlotStore.shared.invokeEditor(item, path: path, ranges: edited ? pieces : [])
+  }
   func close() { mv_chrome_editor_close() }
   func shuttle(_ key: Int32, _ phase: Int32) { mv_chrome_editor_shuttle(key, phase) }
   func trimBegin(_ index: Int, inEdge: Bool) -> Bool { mv_chrome_editor_trim_begin(Int32(index), inEdge ? 0 : 1) }
@@ -229,34 +293,38 @@ func editorRulerLabel(_ ns: Int64) -> String {
 struct VideoEditorView: View {
   @ObservedObject private var store = VideoEditorStore.shared
   @FocusState private var focused: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     VStack(spacing: 0) {
+      // The one hairline: where the preview meets the timeline. The bar and
+      // the tracks share a surface, so spacing (not a rule) parts them.
       Rectangle().fill(MVTheme.hairline).frame(height: 1)
+      // The bar pulls back by its buttons' inset, so the first icon's ink
+      // lines up with the tracks and the key line (12 from the edge).
       toolbar
-        .padding(.horizontal, MVTheme.space(10))
+        .padding(.horizontal, MVTheme.space(12) - MVTheme.space(8))
         .padding(.vertical, MVTheme.space(6))
-      Rectangle().fill(MVTheme.hairline).frame(height: 1)
-      if store.ready {
-        TimelineArea()
-          .padding(.horizontal, MVTheme.space(12))
-          .padding(.vertical, MVTheme.space(10))
-      } else {
-        VStack {
-          Spacer()
-          ProgressView("Reading the clip…").font(MVTheme.font(14))
-          Spacer()
+      // Reading the clip (its strip and envelope) can take seconds: a quiet
+      // skeleton at the timeline's own geometry, not a spinner, so nothing
+      // moves when the tracks cross-fade in.
+      ZStack(alignment: .topLeading) {
+        if store.ready {
+          TimelineArea().transition(fade)
+        } else {
+          TimelineSkeleton().transition(fade)
         }
-        .frame(maxWidth: .infinity)
       }
+      .padding(.horizontal, MVTheme.space(12))
+      .padding(.vertical, MVTheme.space(10))
       HStack {
-        Text("Space play · ← → frame · J K L shuttle · I O mark · X clear · [ ] trim · ⌘B split · ⌫ delete · ⌘Z undo · ⌘E export")
+        Text("Space play · ← → frame · J K L shuttle · I O mark · X clear · [ ] trim · ⌘B split · ⌫ delete · ⌘Z undo · ⇧⌘S save frame · ⌘E export")
           .font(MVTheme.font(12))
           .foregroundStyle(MVTheme.body)
         Spacer()
       }
       .padding(.horizontal, MVTheme.space(12))
-      .padding(.bottom, MVTheme.space(8))
+      .padding(.bottom, MVTheme.space(10))
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(ThemeField())
@@ -283,7 +351,7 @@ struct VideoEditorView: View {
       store.shuttle(key, phase)
       return .handled
     }
-    .onKeyPress(characters: .init(charactersIn: "iobezxIOBEZX[]")) { press in
+    .onKeyPress(characters: .init(charactersIn: "iobezxsIOBEZXS[]")) { press in
       let cmd = press.modifiers.contains(.command)
       switch press.characters.lowercased() {
       case "i" where !cmd: store.setMarkIn()
@@ -294,18 +362,23 @@ struct VideoEditorView: View {
       case "b" where cmd: store.split()
       case "e" where cmd: store.export(exact: press.modifiers.contains(.shift))
       case "z" where cmd: press.modifiers.contains(.shift) ? store.redo() : store.undo()
+      case "s" where cmd && press.modifiers.contains(.shift): store.saveFrame()
       default: return .ignored
       }
       return .handled
     }
   }
 
+  private var fade: AnyTransition {
+    reduceMotion ? .identity : .opacity.animation(.easeOut(duration: 0.15))
+  }
+
   private var toolbar: some View {
     HStack(spacing: MVTheme.space(2)) {
-      Button { store.step(-1) } label: { Image(systemName: "backward.frame") }
+      Button { store.step(-1) } label: { Image(systemName: "backward.frame.fill") }
         .help("Previous frame (←)").accessibilityLabel("Previous frame")
       EditorPlayButton()
-      Button { store.step(1) } label: { Image(systemName: "forward.frame") }
+      Button { store.step(1) } label: { Image(systemName: "forward.frame.fill") }
         .help("Next frame (→)").accessibilityLabel("Next frame")
       EditorTimecode()
         .padding(.horizontal, MVTheme.space(10))
@@ -323,10 +396,63 @@ struct VideoEditorView: View {
       divider
       Button("Undo") { store.undo() }.disabled(!store.canUndo).help("Undo (⌘Z)")
       Button("Redo") { store.redo() }.disabled(!store.canRedo).help("Redo (⇧⌘Z)")
+      divider
+      Button { store.turnLeft() } label: { Image(systemName: "rotate.left.fill") }
+        .help("Turn left").accessibilityLabel("Turn left")
+      Button { store.turnRight() } label: { Image(systemName: "rotate.right.fill") }
+        .help("Turn right").accessibilityLabel("Turn right")
+      Menu {
+        Button("Mirror left to right") { store.mirrorLeftRight() }
+        Button("Mirror upside down") { store.mirrorUpsideDown() }
+        Divider()
+        ForEach(0..<VideoEditorStore.cropNames.count, id: \.self) { i in
+          Button {
+            store.crop(i)
+          } label: {
+            if store.lookCrop == i {
+              Label(VideoEditorStore.cropNames[i], systemImage: "checkmark")
+            } else {
+              Text(VideoEditorStore.cropNames[i])
+            }
+          }
+        }
+      } label: {
+        Image(systemName: "crop")
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .help("Mirror and crop the whole clip")
+      .accessibilityLabel("Mirror and crop")
+      EditorLightButton(store: store)
+      EditorSoundButton(store: store)
+      Menu {
+        ForEach([Float(0.5), 1, 2], id: \.self) { s in
+          Button {
+            store.setSpeed(s)
+          } label: {
+            if store.speed == s {
+              Label(VideoEditorStore.speedName(s), systemImage: "checkmark")
+            } else {
+              Text(VideoEditorStore.speedName(s))
+            }
+          }
+        }
+      } label: {
+        Text(VideoEditorStore.speedName(store.speed))
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .help("Speed of the whole clip: playback and Export exact")
+      .accessibilityLabel("Speed")
+      Button { store.saveFrame() } label: { Image(systemName: "camera.fill") }
+        .help("Save this frame as a photo (⇧⌘S)").accessibilityLabel("Save frame")
       Spacer(minLength: MVTheme.space(8))
+      EditorAddonItems(store: store)
       Button("Export") { store.export(exact: false) }
-        .disabled(!store.edited)
-        .help("Write the edit as a new file, cut on keyframes: instant, no quality loss (⌘E)")
+        .disabled(!store.edited || !store.lookCopyable)
+        .help(store.lookCopyable
+          ? "Write the edit as a new file, cut on keyframes: instant, no quality loss (⌘E)"
+          : "Crop, mirror, colour, sound and speed need Export exact")
       Button("Export exact") { store.export(exact: true) }
         .disabled(!store.edited)
         .help("Frame-accurate: re-encoded on the hardware encoder, slower (⇧⌘E)")
@@ -338,6 +464,27 @@ struct VideoEditorView: View {
 
   private var divider: some View {
     Rectangle().fill(MVTheme.hairline).frame(width: 1, height: 18).padding(.horizontal, MVTheme.space(6))
+  }
+}
+
+/// Add-ons' buttons in the bar (editor_items, contribution API 11): Enhance….
+/// Each runs on the edit, never the clip itself; none shows without one.
+struct EditorAddonItems: View {
+  @ObservedObject var store: VideoEditorStore
+  @ObservedObject private var slots = SlotStore.shared
+
+  var body: some View {
+    let items = slots.items(in: "editor")
+    if !items.isEmpty {
+      ForEach(items) { item in
+        Button(item.label) { store.runAddon(item) }
+          .disabled(!store.ready)
+          // "The original is not changed" is the result notice's to say, once.
+          .help(store.edited ? "\(item.label.replacingOccurrences(of: "…", with: "")) the edit as a new clip"
+                             : "\(item.label.replacingOccurrences(of: "…", with: "")) the whole clip as a new clip")
+      }
+      Rectangle().fill(MVTheme.hairline).frame(width: 1, height: 18).padding(.horizontal, MVTheme.space(6))
+    }
   }
 }
 
@@ -374,6 +521,7 @@ private struct EditorTimecode: View {
 /// edit changes; the playhead is its own layer that follows the clock.
 private struct TimelineArea: View {
   @ObservedObject private var store = VideoEditorStore.shared
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var drag: Drag?
   @State private var overEdge = false
 
@@ -401,16 +549,45 @@ private struct TimelineArea: View {
         Canvas { ctx, size in
           drawRuler(ctx, width: size.width, length: length)
           var start: Int64 = 0
-          for (i, p) in store.pieces.enumerated() {
+          var quiet: CGRect?  // where "No audio" is said, once
+          for p in store.pieces {
             let len = p.outNs - p.inNs
             let rect = CGRect(x: x(start), y: Self.rulerH + Self.gap, width: max(1, x(start + len) - x(start)) - 2,
                               height: Self.videoH)
-            drawPiece(ctx, index: i, piece: p, rect: rect)
+            drawPiece(ctx, piece: p, rect: rect)
             let arect = CGRect(x: rect.minX, y: rect.maxY + Self.gap, width: rect.width, height: Self.audioH)
             drawWave(ctx, piece: p, rect: arect)
+            if quiet == nil, arect.width >= 88 { quiet = arect }
             start += len
           }
-          drawMarks(ctx, x: x, height: size.height)
+          if let quiet, store.peaks.isEmpty || store.sourceNs <= 0 {
+            ctx.draw(Text("No audio").font(MVTheme.font(11)).foregroundColor(MVTheme.body),
+                     at: CGPoint(x: quiet.minX + MVTheme.space(12), y: quiet.midY), anchor: .leading)
+          }
+        }
+        // Lift, don't ring: with a piece chosen (Delete's target), the others
+        // step back under a wash of the field, fading as the choice moves.
+        let spans = pieceSpans(x)
+        ForEach(spans, id: \.index) { span in
+          let x0 = span.x
+          let w = span.width
+          let back = spans.count > 1 && store.selected >= 0 && span.index != store.selected
+          VStack(spacing: Self.gap) {
+            RoundedRectangle(cornerRadius: MVTheme.radius(5)).frame(height: Self.videoH)
+            RoundedRectangle(cornerRadius: MVTheme.radius(4)).frame(height: Self.audioH)
+          }
+          .foregroundStyle(MVTheme.canvas.opacity(0.45))
+          .opacity(back ? 1 : 0)
+          .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: store.selected)
+          .frame(width: w)
+          .offset(x: x0, y: Self.rulerH + Self.gap)
+          .allowsHitTesting(false)
+        }
+        // Marks fade in and out (the transition carries its own animation, so
+        // an edit that clears them does not also slide the rest).
+        if let range = store.markedRange {
+          EditorMarks(range: range, markIn: store.markIn, markOut: store.markOut, width: width, length: length)
+            .transition(reduceMotion ? .identity : .opacity.animation(.easeOut(duration: 0.15)))
         }
         EditorPlayhead(width: width, length: length)
       }
@@ -459,6 +636,18 @@ private struct TimelineArea: View {
       }
     }
     .frame(height: Self.height)
+  }
+
+  private struct PieceSpan { let index: Int; let x: CGFloat; let width: CGFloat }
+
+  /// Where each piece sits across the track, as the canvas draws it.
+  private func pieceSpans(_ x: (Int64) -> CGFloat) -> [PieceSpan] {
+    var start: Int64 = 0
+    return store.pieces.enumerated().map { i, p in
+      let len = p.outNs - p.inNs
+      defer { start += len }
+      return PieceSpan(index: i, x: x(start), width: max(1, x(start + len) - x(start)) - 2)
+    }
   }
 
   private var accessibilityValue: String {
@@ -515,33 +704,18 @@ private struct TimelineArea: View {
       tick.addLine(to: CGPoint(x: xx, y: Self.rulerH))
       ctx.stroke(tick, with: .color(MVTheme.hairline), lineWidth: 1)
       ctx.draw(Text(editorRulerLabel(Int64(t * 1e9)))
-                 .font(MVTheme.font(10)).foregroundColor(MVTheme.body),
-               at: CGPoint(x: xx + 2, y: 1), anchor: .topLeading)
+                 .font(MVTheme.font(11)).monospacedDigit().foregroundColor(MVTheme.body),
+               at: CGPoint(x: xx + 3, y: 0), anchor: .topLeading)
       t += step
     }
   }
 
-  private func drawMarks(_ ctx: GraphicsContext, x: (Int64) -> CGFloat, height: CGFloat) {
-    guard let (a, b) = store.markedRange else { return }
-    let top = Self.rulerH + Self.gap
-    let band = CGRect(x: x(a), y: top, width: max(1, x(b) - x(a)), height: height - top)
-    ctx.fill(Path(band), with: .color(MVTheme.accent.opacity(0.18)))
-    // Brackets at the ends that are set: shape, not only colour, says "marked".
-    for (t, isIn) in [(store.markIn, true), (store.markOut, false)] where t >= 0 {
-      let xx = x(t)
-      let arm: CGFloat = isIn ? 6 : -6
-      var bracket = Path()
-      bracket.move(to: CGPoint(x: xx + arm, y: top))
-      bracket.addLine(to: CGPoint(x: xx, y: top))
-      bracket.addLine(to: CGPoint(x: xx, y: height - 2))
-      bracket.addLine(to: CGPoint(x: xx + arm, y: height - 2))
-      ctx.stroke(bracket, with: .color(MVTheme.accent), lineWidth: 2)
-    }
-  }
-
-  private func drawPiece(_ ctx: GraphicsContext, index: Int, piece: (inNs: Int64, outNs: Int64), rect: CGRect) {
+  // One surface per piece: its fill and its frames, no outline (the 2 pt
+  // join already parts it from the next). The chosen one is lifted by the
+  // wash over the others, not ringed in the accent.
+  private func drawPiece(_ ctx: GraphicsContext, piece: (inNs: Int64, outNs: Int64), rect: CGRect) {
     let shape = RoundedRectangle(cornerRadius: MVTheme.radius(5)).path(in: rect)
-    ctx.fill(shape, with: .color(Color.primary.opacity(0.08)))
+    ctx.fill(shape, with: .color(MVTheme.surface2))
     var inner = ctx
     inner.clip(to: shape)
     // Thumbnails of this piece, each at its own source time, tiled to fill it.
@@ -559,18 +733,13 @@ private struct TimelineArea: View {
         tx += tile
       }
     }
-    let selected = index == store.selected
-    ctx.stroke(shape, with: .color(selected ? MVTheme.accent : MVTheme.hairline), lineWidth: selected ? 3 : 1)
   }
 
+  // The envelope in the body ink: the accent is kept for what you marked.
   private func drawWave(_ ctx: GraphicsContext, piece: (inNs: Int64, outNs: Int64), rect: CGRect) {
     let shape = RoundedRectangle(cornerRadius: MVTheme.radius(4)).path(in: rect)
-    ctx.fill(shape, with: .color(Color.primary.opacity(0.05)))
-    guard !store.peaks.isEmpty, store.sourceNs > 0 else {
-      ctx.draw(Text("No audio").font(MVTheme.font(11)).foregroundColor(MVTheme.body),
-               at: CGPoint(x: rect.minX + 8, y: rect.midY), anchor: .leading)
-      return
-    }
+    ctx.fill(shape, with: .color(MVTheme.surface2))
+    guard !store.peaks.isEmpty, store.sourceNs > 0 else { return }
     let n = store.peaks.count
     let mid = rect.midY
     var wave = Path()
@@ -583,11 +752,69 @@ private struct TimelineArea: View {
       wave.move(to: CGPoint(x: xx, y: mid - h))
       wave.addLine(to: CGPoint(x: xx, y: mid + h))
     }
-    ctx.stroke(wave, with: .color(MVTheme.accent.opacity(0.75)), lineWidth: 1.2)
+    ctx.stroke(wave, with: .color(MVTheme.body), lineWidth: 1.2)
   }
 }
 
-/// The playhead: the one layer that follows the clock.
+/// The marked range: a band over both tracks and a bracket at each end that is
+/// set (shape, not only colour, says "marked"). Its own layer, so it fades in
+/// and out as a whole; it keeps the range it was given while it fades out.
+private struct EditorMarks: View {
+  let range: (Int64, Int64)
+  let markIn: Int64
+  let markOut: Int64
+  let width: CGFloat
+  let length: Int64
+
+  var body: some View {
+    Canvas { ctx, size in
+      let x = { (t: Int64) -> CGFloat in CGFloat(Double(t) / Double(max(1, length))) * width }
+      let top = TimelineArea.rulerH + TimelineArea.gap
+      let band = CGRect(x: x(range.0), y: top, width: max(1, x(range.1) - x(range.0)), height: size.height - top)
+      ctx.fill(Path(band), with: .color(MVTheme.accent.opacity(0.18)))
+      for (t, isIn) in [(markIn, true), (markOut, false)] where t >= 0 {
+        let xx = x(t)
+        let arm: CGFloat = isIn ? 6 : -6
+        var bracket = Path()
+        bracket.move(to: CGPoint(x: xx + arm, y: top))
+        bracket.addLine(to: CGPoint(x: xx, y: top))
+        bracket.addLine(to: CGPoint(x: xx, y: size.height - 2))
+        bracket.addLine(to: CGPoint(x: xx + arm, y: size.height - 2))
+        ctx.stroke(bracket, with: .color(MVTheme.accent), lineWidth: 2)
+      }
+    }
+    .allowsHitTesting(false)
+  }
+}
+
+/// While the clip is read: the timeline's tracks at their own size, quiet and
+/// still (nothing pulses), with one line saying what is happening.
+private struct TimelineSkeleton: View {
+  var body: some View {
+    VStack(alignment: .leading, spacing: TimelineArea.gap) {
+      Color.clear.frame(height: TimelineArea.rulerH)
+      RoundedRectangle(cornerRadius: MVTheme.radius(5))
+        .fill(MVTheme.surface2)
+        .frame(height: TimelineArea.videoH)
+        .overlay(alignment: .leading) {
+          Text("Reading the clip…")
+            .font(MVTheme.font(12))
+            .foregroundStyle(MVTheme.body)
+            .padding(.leading, MVTheme.space(12))
+        }
+      RoundedRectangle(cornerRadius: MVTheme.radius(4))
+        .fill(MVTheme.surface2)
+        .frame(height: TimelineArea.audioH)
+      Spacer(minLength: 0)
+    }
+    .frame(height: TimelineArea.height)
+    .accessibilityElement(children: .combine)
+  }
+}
+
+/// The playhead: the one layer that follows the clock. The title ink on a
+/// thin halo of the field, so it reads over any frame without borrowing a
+/// status colour.
 private struct EditorPlayhead: View {
   @ObservedObject private var clock = EditorClock.shared
   let width: CGFloat
@@ -599,14 +826,105 @@ private struct EditorPlayhead: View {
       var line = Path()
       line.move(to: CGPoint(x: px, y: 0))
       line.addLine(to: CGPoint(x: px, y: size.height))
-      ctx.stroke(line, with: .color(.red), lineWidth: 2)
+      ctx.stroke(line, with: .color(MVTheme.canvas), lineWidth: 4)
+      ctx.stroke(line, with: .color(MVTheme.title), lineWidth: 2)
       var head = Path()
       head.move(to: CGPoint(x: px - 6, y: 0))
       head.addLine(to: CGPoint(x: px + 6, y: 0))
       head.addLine(to: CGPoint(x: px, y: 8))
       head.closeSubpath()
-      ctx.fill(head, with: .color(.red))
+      ctx.fill(head, with: .color(MVTheme.title))
     }
     .allowsHitTesting(false)
+  }
+}
+
+/// Light and colour for the whole clip (docs/plans/video-editor-look.md
+/// slice 2): PR 11's five sliders, Auto (auto tone on the frame at the
+/// playhead) and Reset, in a popover. The preview follows as a slider moves;
+/// a drag is one undo step.
+struct EditorLightButton: View {
+  @ObservedObject var store: VideoEditorStore
+  @State private var shown = false
+
+  var body: some View {
+    Button { shown.toggle() } label: { Image(systemName: "sun.max.fill") }
+      .help("Light and colour for the whole clip").accessibilityLabel("Light and colour")
+      .popover(isPresented: $shown, arrowEdge: .bottom) {
+        VStack(alignment: .leading, spacing: MVTheme.space(8)) {
+          ForEach(0..<VideoEditorStore.lightSpecs.count, id: \.self) { i in
+            let spec = VideoEditorStore.lightSpecs[i]
+            VStack(alignment: .leading, spacing: MVTheme.space(2)) {
+              HStack {
+                Text(spec.name).font(MVTheme.font(13))
+                Spacer()
+                // Edit's own words for the same sliders (AdjustStore): "+0.5 EV", "+25".
+                Text(i == 0 ? String(format: "%+.1f EV", store.light[i]) : String(format: "%+.0f", store.light[i]))
+                  .font(MVTheme.font(12)).monospacedDigit().foregroundStyle(.secondary)
+              }
+              Slider(value: Binding(get: { store.light[i] },
+                                    set: { store.setLight(i, $0, phase: 1) }),
+                     in: spec.min...spec.max, step: spec.step) { editing in
+                store.setLight(i, store.light[i], phase: editing ? 0 : 2)
+              }
+              .accessibilityLabel(spec.name)
+            }
+          }
+          HStack {
+            Button("Auto") { store.autoLight() }.help("Exposure and contrast from the frame on screen")
+            Spacer()
+            Button("Reset") { store.resetLight() }.disabled(store.light.allSatisfy { $0 == 0 })
+              .help("Every slider back to 0")
+          }
+          .font(MVTheme.font(13))
+        }
+        .padding(MVTheme.space(12))
+        .frame(width: 280)
+      }
+  }
+}
+
+/// The edit's sound (docs/plans/video-editor-look.md slice 3): mute, volume
+/// and fades on the program's start and end. Playback hears them; Export
+/// exact writes them (Export on keyframes carries mute only).
+struct EditorSoundButton: View {
+  @ObservedObject var store: VideoEditorStore
+  @State private var shown = false
+
+  private func row(_ name: String, _ readout: String, _ value: Float, _ range: ClosedRange<Float>,
+                   _ step: Float, _ param: Int) -> some View {
+    VStack(alignment: .leading, spacing: MVTheme.space(2)) {
+      HStack {
+        Text(name).font(MVTheme.font(13))
+        Spacer()
+        Text(readout).font(MVTheme.font(12)).monospacedDigit().foregroundStyle(.secondary)
+      }
+      Slider(value: Binding(get: { value }, set: { store.setSound(param, $0, phase: 1) }),
+             in: range, step: step) { editing in
+        store.setSound(param, value, phase: editing ? 0 : 2)
+      }
+      .accessibilityLabel(name)
+    }
+  }
+
+  var body: some View {
+    Button { shown.toggle() } label: {
+      Image(systemName: store.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+    }
+    .help("Sound for the whole clip").accessibilityLabel("Sound")
+    .popover(isPresented: $shown, arrowEdge: .bottom) {
+      VStack(alignment: .leading, spacing: MVTheme.space(8)) {
+        Toggle("Mute", isOn: Binding(get: { store.muted }, set: { _ in store.toggleMute() }))
+          .font(MVTheme.font(13))
+        row("Volume", String(format: "%.0f %%", store.volume * 100), store.volume, 0...2, 0.05, 0)
+          .disabled(store.muted)
+        row("Fade in", String(format: "%.1f s", store.fadeIn), store.fadeIn, 0...5, 0.1, 1)
+          .disabled(store.muted)
+        row("Fade out", String(format: "%.1f s", store.fadeOut), store.fadeOut, 0...5, 0.1, 2)
+          .disabled(store.muted)
+      }
+      .padding(MVTheme.space(12))
+      .frame(width: 260)
+    }
   }
 }

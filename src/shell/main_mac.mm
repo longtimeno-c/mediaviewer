@@ -53,17 +53,22 @@
 #include "core/job_system.h"
 #include "core/json.h"
 #include "core/trace.h"
+#include "edit/auto_adjust.h"
+#include "edit/detail.h"
+#include "edit/prompt.h"
 #include "edit/histogram.h"
 #include "image/linear.h"
 #include "image/page_thumbs.h"
 #include "io/collision_name.h"
 #include "io/paths.h"
+#include "io/storage.h"
 #include "io/file.h"
 #include "io/replace.h"
 #include "io/dir.h"
 #include "io/file_port.h"
 #include "io/in_flight.h"
 #include "io/verified_copy.h"
+#include "abi/host_tray_glue.h"
 #include "shell/addons_mac.h"
 #include "shell/fcp_mac.h"
 #include "shell/filmstrip_hint.h"
@@ -72,13 +77,23 @@
 #include "nle/mac/agent_mac.h"
 #endif
 #include "shell/adjust_pane.h"
+#include "shell/canvas_tool.h"
+#include "shell/crop_drag.h"
+#include "shell/faces_tool.h"
+#include "shell/brush_mask.h"
+#include "shell/remove_brush.h"
 #include "shell/ai_badge.h"
+#include "abi/addon_media.h"
 #include "abi/clip_session.h"
+#include "addon/index_locations.h"
 #include "shell/trim_state.h"
 #include "shell/transport_autohide.h"
 #include "shell/gesture.h"
 #include "shell/browse_index.h"
 #include "shell/browse_path.h"
+#include "shell/browse_history.h"
+#include "shell/file_drop.h"
+#include "shell/file_transfer.h"
 #include "shell/commands.h"
 #include "shell/command_coverage.h"
 #include "shell/crash_reporter_mac.h"
@@ -88,6 +103,12 @@
 #include "shell/text_recognition_mac.h"
 #include "shell/edit_view.h"
 #include "shell/edit_workspace.h"
+#include "shell/compare_source.h"
+#include "shell/enhance_run.h"
+#include "shell/pane_width.h"
+#include "edit/clip_auto_light.h"
+#include "edit/clip_sample.h"
+#include "shell/clip_look_abi.h"
 #include "shell/video_timeline.h"
 #include "edit/clip_strip.h"
 #include "shell/folder_model_mac.h"
@@ -95,6 +116,7 @@
 #include "meta/tables.h"
 #include "shell/key_router.h"
 #include "shell/keymap.h"
+#include "shell/print_layout.h"
 #include "shell/meta_store.h"
 #include "meta/tag_index.h"
 #include "shell/present_busy.h"
@@ -124,8 +146,15 @@
 #include "shell/media_kind.h"
 #include "shell/write_guard.h"
 #include "shell/photos_items_mac.h"
+#include "remote/lan_share.h"
+#include "remote/library.h"
+#include "image/thumb.h"
+#include "player/poster.h"
 #include "shell/photos_backup.h"
+#include "shell/lan_share_mac.h"
 #include "shell/photos_backup_mac.h"
+#include "shell/photos_backup_library.h"
+#include "shell/photos_backup_server.h"
 
 // Whether two file URLs are on one volume, where a move is a rename. Unknown
 // counts as different, so an unanswerable case takes the verified path.
@@ -146,6 +175,9 @@ static_assert(offsetof(mv_adjust_view, clip_high) == offsetof(mv::shell::adjust_
 static_assert(offsetof(mv_adjust_view, histogram_valid) ==
               offsetof(mv::shell::adjust_view, histogram_valid));
 static_assert(offsetof(mv_adjust_view, bins) == offsetof(mv::shell::adjust_view, bins));
+static_assert(offsetof(mv_adjust_view, curve_x) == offsetof(mv::shell::adjust_view, curve_x));
+static_assert(offsetof(mv_adjust_view, picking) == offsetof(mv::shell::adjust_view, picking));
+static_assert(offsetof(mv_adjust_view, prompt_note) == offsetof(mv::shell::adjust_view, prompt_note));
 
 // Forward declaration: the globals just below need the type, but MvLabApp's
 // @interface is later in this file (it in turn needs MvMetalView, declared
@@ -173,6 +205,7 @@ static bool MvCommandSupported(mv::shell::command_id c) {
     case search_similar:
     case search_next_match:
     case search_prev_match:
+    case search_this_person:
       return mv::shell::addon_commands_available(mv::shell::addon_family::ai);
     default:
       return true;
@@ -195,6 +228,14 @@ static std::atomic<bool> g_tag_refresh_posted{false};
 bool g_new_window = false;
 // `--compare` (issue #208): start with the two-up compare on, as `|` turns it on.
 bool g_start_compare = false;
+// --edit-tab N (with --browse-soak): walk the folder with the Edit workspace open
+// on that tab (5 = Enhance, whose cards measure each photo for their estimate).
+int g_browse_edit_tab = -1;
+// --work-glow: open the Edit workspace on the first still and hold one-click
+// Enhance's working glow on it (to look at it, and to soak the present loop
+// with it up: --soak 60 --gate --work-glow).
+bool g_work_glow = false;
+std::uint64_t g_work_glow_on_ms = 0;
 // #452: started as a login item (SMAppService.mainApp, keyAELaunchedAsLogInItem) or
 // with `--background`: the viewer window is never shown and only the menu-bar
 // item appears, once an add-on keeps the process (docs/design/28 "In the background").
@@ -337,6 +378,38 @@ void browse_json_string(FILE* f, const std::string& s) {
   }
   std::fputc('"', f);
 }
+
+// --pane-drag-soak (docs/plans/edit-refresh.md §7 S1; the Windows lab's twin):
+// open the still, open the Edit workspace (the docked column), then drag the
+// column's edge 280 <-> 720 and back every 4 s (one way in 2 s) for 20 s
+// through the same code the mouse drag runs, while the lab pans the still at
+// 100 % for 10 s and then refits it live (present_lab_mac pane_drag_soak).
+// Reports the render thread's present intervals during the drag (none over 2x
+// the refresh), the main thread's layout time per step, the layer's drawable
+// size assignments during the drag (must be 0), and the presents in 2 s after
+// a 1.5 s settle (must be 0). The p99 against a base --pan-soak run is the
+// reader's. The width is never saved.
+enum class mac_pane_drag_phase { wait_media, dwell, drag, settle, measure, finish };
+struct mac_pane_drag_run {
+  bool enabled = false;
+  std::string json_path;
+  mac_pane_drag_phase step = mac_pane_drag_phase::wait_media;
+  double t0 = 0.0;
+  double phase_t = 0.0;
+  std::vector<float> layout_ms;
+  std::uint32_t drawable_sets_before = 0;
+  std::uint32_t drawable_sets_during = 0;
+  std::uint64_t presents_before = 0;
+  std::uint64_t presents_after_settle = 0;
+  double hidden_s = 0.0;
+  double last_tick = 0.0;
+} g_pane_drag;
+constexpr double kPaneDragSweepSeconds = 20.0;
+constexpr double kPaneDragLegSeconds = 2.0;
+constexpr double kPaneDragDwellSeconds = 2.0;
+constexpr double kPaneDragSettleSeconds = 1.5;
+constexpr double kPaneDragMeasureSeconds = 2.0;
+
 // Registered once by Swift via mv_chrome_set_thumb_ready_callback. A plain
 // C function pointer, not a std::function: this crosses the same boundary
 // mv_chrome_bridge.h's other declarations do, POD only.
@@ -345,6 +418,7 @@ mv_chrome_thumb_ready_fn g_thumb_ready_callback = nullptr;
 // columns). Main-thread only, like every other bridge call.
 int32_t g_gallery_columns = 1;
 mv_chrome_folder_summary_fn g_folder_summary_callback = nullptr;
+mv_chrome_folder_cover_fn g_folder_cover_callback = nullptr;
 }  // namespace
 
 // [any-thread] SwiftUI runs button actions on the main actor, so these run
@@ -401,10 +475,22 @@ constexpr CGFloat kChromeBarHeightPoints = 48.0;  // Windows bar height
 // Filmstrip strip height, in points -- same conversion-to-backing-pixels
 // treatment as kChromeBarHeightPoints, landing in input_snapshot.chrome_bottom_px.
 constexpr CGFloat kFilmstripHeightPoints = 96.0;
-constexpr CGFloat kMetaPaneWidthPoints = 360.0;  // PR 9 panes float over the canvas
-// PR 29 (docs/design/20): the Edit workspace's strip (title, tabs, actions) at the top
-// of the right pane column; the tab's pane hangs under it.
-constexpr CGFloat kEditStripHeightPoints = 124.0;
+// The right column (docs/plans/edit-refresh.md §2.1, shell/pane_width.h): every
+// right pane (Info, Adjust, Jobs, the Edit workspace) shares one width, the
+// user's, dragged by its edge and kept in the defaults (MVRightPaneWidth).
+constexpr CGFloat kInspectorDefaultPoints = 360.0;
+// A chrome view's preferred size over the canvas (the transport's 720, the
+// tool bar's 640): one below NSLayoutPriorityWindowSizeStayPut, so Auto Layout
+// gives it up before it would resize the window to keep it.
+const NSLayoutPriority kChromeWishPriority = NSLayoutPriorityWindowSizeStayPut - 1;
+
+// The floating panes (Info, Adjust, Jobs with the workspace closed) have no
+// rail; the docked workspace has the 44 pt icon rail at the window's edge
+// (docs/plans/edit-refresh.md S2, -paneLimits).
+const mv::shell::pane_width_limits kPaneLimits{.def = static_cast<float>(kInspectorDefaultPoints),
+                                               .rail = 0.0f};
+const mv::shell::pane_width_limits kRailLimits{.def = static_cast<float>(kInspectorDefaultPoints)};
+NSString* const kRightPaneWidthKey = @"MVRightPaneWidth";
 // PR 30 (docs/design/21): the Video Editor window's timeline area under the preview.
 constexpr CGFloat kEditorTimelinePoints = 280.0;
 constexpr int kEditorThumbs = 48;          // thumbnails across the source
@@ -435,6 +521,8 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (BOOL)folderQueryInto:(char*)buf size:(int32_t)size;
 @property(nonatomic, strong) NSView* filmstripHost;
 @property(nonatomic, strong) NSView* galleryHost;
+// The grid starts right of the folder pane while it shows (Finder's sidebar), never under it.
+@property(nonatomic, strong) NSLayoutConstraint* galleryLeading;
 @property(nonatomic, strong) NSView* helpHost;
 @property(nonatomic, strong) NSView* settingsHost;
 // PR 10: the export sheet, built fresh each time it opens so it starts from
@@ -442,6 +530,10 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 @property(nonatomic, strong) NSView* exportHost;
 @property(nonatomic, strong) NSView* transportHost;
 @property(nonatomic, strong) NSLayoutConstraint* transportBottom;
+// docs/plans/edit-refresh.md S3: the canvas tools' context bar, in the
+// transport's slot below the photo (stills have no transport).
+@property(nonatomic, strong) NSView* toolBarHost;
+@property(nonatomic, strong) NSLayoutConstraint* toolBarBottom;
 // #345: the AI-generated badge, bottom-right of the canvas (shell/ai_badge.h).
 @property(nonatomic, strong) NSView* aiBadgeHost;
 @property(nonatomic, strong) NSLayoutConstraint* aiBadgeBottom;
@@ -477,7 +569,28 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 @property(nonatomic, strong) NSLayoutConstraint* metaTop;
 @property(nonatomic, strong) NSLayoutConstraint* adjustTop;
 @property(nonatomic, strong) NSLayoutConstraint* jobsTop;
-@property(nonatomic, strong) NSLayoutConstraint* editPaneTop;
+// docs/plans/edit-refresh.md S2: the header's height is its own (intrinsic):
+// while the workspace is open the panes start under it, not at a constant.
+@property(nonatomic, strong) NSLayoutConstraint* metaTopUnder;
+@property(nonatomic, strong) NSLayoutConstraint* adjustTopUnder;
+@property(nonatomic, strong) NSLayoutConstraint* jobsTopUnder;
+// The workspace's 44 pt icon rail at the window's right edge, and which edge
+// the column's trailing side pins to (the rail's leading edge while open).
+@property(nonatomic, strong) NSView* railHost;
+@property(nonatomic, strong) NSLayoutConstraint* columnTrailingFull;
+@property(nonatomic, strong) NSLayoutConstraint* columnTrailingRail;
+// docs/plans/edit-refresh.md §2.3: the right column every right pane pins its
+// leading edge to, its one width constraint, and the edge that drags it.
+@property(nonatomic, strong) NSLayoutGuide* rightColumn;
+@property(nonatomic, strong) NSLayoutConstraint* rightColumnWidth;
+@property(nonatomic, strong) NSView* paneEdge;
+// The canvas's own rect left of the docked column (and right of the page
+// sidebar): the clip transport centres on it, so it is not off-centre while
+// the workspace is docked.
+@property(nonatomic, strong) NSLayoutGuide* canvasGuide;
+@property(nonatomic, strong) NSLayoutConstraint* canvasLeading;
+@property(nonatomic, strong) NSLayoutConstraint* canvasTrailingFull;
+@property(nonatomic, strong) NSLayoutConstraint* canvasTrailingDocked;
 // PR 30 (docs/design/21): the Video Editor window. The canvas moves into its preview
 // while it is open (one canvas, one present path) and back when it closes.
 @property(nonatomic, strong) NSWindow* editorWindow;
@@ -545,6 +658,13 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
                      entry:(const mv::io::dir_entry&)entry
                     moment:(std::int64_t)moment;
 - (void)fetchPhotosOriginal:(const std::string&)key;
+// S0 (docs/plans/edit-refresh.md §5): an iCloud fetch's progress in the notice
+// (any fetch: the viewer's own, or a writer's through the media hook), and
+// its end. -photosAdded:source: lists a new library photo (a saved edit)
+// beside the one it was made from when that list is on screen.
+- (void)photosFetchProgress:(double)fraction;
+- (void)photosFetchEnded;
+- (void)photosAdded:(const std::string&)key source:(const std::string&)source;
 // docs/design/26 "Backup" (shell/photos_backup.h), from Settings.
 - (BOOL)startPhotosBackupTo:(const std::string&)destination;
 - (void)cancelPhotosBackup;
@@ -553,13 +673,45 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (int32_t)photosBackupLayout;
 - (void)setPhotosBackupLayout:(int32_t)layout;
 - (BOOL)photosBackupLast:(mv_chrome_photos_backup*)out;
+// Check library (docs/plans/check-library.md): a report-only run, its JSON,
+// the scope, and whether Import's index is there.
+- (BOOL)startPhotosCheckTo:(const std::string&)destination;
+- (std::string)photosCheckJson;
+- (int32_t)photosBackupScope;
+- (void)setPhotosBackupScope:(int32_t)scope;
+- (BOOL)photosLibraryIndexAvailable;
+- (void)stopPhotosBackupForImportUnload;
+- (BOOL)decidePhotosDeleted:(const std::string&)json;
 - (BOOL)openListTitled:(const std::string&)title
                entries:(std::vector<mv::shell::folder_model::list_entry>)entries
+                select:(std::size_t)select
+               gallery:(BOOL)gallery;
+// A list with folder tiles ahead of its items (another computer's folder); it may
+// hold folders alone.
+- (BOOL)openListTitled:(const std::string&)title
+               entries:(std::vector<mv::shell::folder_model::list_entry>)entries
+            subfolders:(std::vector<mv::io::subdir_entry>)subfolders
                 select:(std::size_t)select
                gallery:(BOOL)gallery;
 // The real file behind an item: the path itself, or what a Photos key resolved
 // to ("" while unresolved or when only a preview stands in).
 - (std::string)fileForEntry:(const mv::io::dir_entry&)entry;
+// docs/plans/desktop-client.md: another computer's folders (src/remote), pinned
+// in the folder tree. A remote folder opens as a list of `remote:` keys; an item
+// shows its tile, then its original once fetched; the ±2 fetch behind it.
+- (void)startRemoteFolders;
+- (void)openRemoteFolder:(const std::string&)key;
+- (void)openRemoteEntry:(const mv::io::dir_entry&)entry moment:(std::int64_t)moment;
+- (void)remoteListEnding;
+- (void)remotePrefetchAround:(std::uint64_t)seq;
+- (void)connectToServerCode:(const std::string&)code;
+- (void)connectToServerFromMenu:(id)sender;
+- (std::string)remoteOpenKey;
+// docs/plans/desktop-client.md §6a: a paired server's SMB shares in the Finder, at home.
+- (void)lanShareMountServer:(const std::string&)serverId asked:(BOOL)asked;
+- (void)mountServerSharesFromMenu:(id)sender;
+- (void)unmountServerSharesFromMenu:(id)sender;
+- (void)unmountServerShares;
 
 // Fullscreen (F11 / F) and slideshow (F5), docs/design/16's Browse and Slideshow
 // tables. No video on Mac yet (PR 19), so slideshow is a plain interval
@@ -645,6 +797,9 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (BOOL)welcomePointerMoved;
 - (void)openWelcomeRow:(int)row;
 - (void)removeWelcomeRow:(int)row;
+// Issue #617: a folder row's context menu (Open, Pin to Top / Unpin, Remove
+// from List); nil for the iCloud row or no row.
+- (NSMenu*)welcomeRowMenu:(int)row;
 // Settings screen (docs/design/16 Settings): view preferences, persisted in
 // NSUserDefaults, and the remappable key table.
 - (BOOL)settingsVisible;
@@ -676,14 +831,33 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 // tile (-1 = on the images).
 - (NSInteger)subfolderCount;
 - (BOOL)subfolderPathAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
+- (BOOL)subfolderNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (void)openSubfolderAtIndex:(NSInteger)index;
 - (void)requestFolderSummaryAtIndex:(NSInteger)index;
 - (NSInteger)crumbCount;
 - (BOOL)crumbPathAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (void)openCrumbAtIndex:(NSInteger)index;
+- (BOOL)crumbNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (BOOL)canGoUp;
 - (BOOL)navigateUp;
+- (void)folderOpenFailed:(const std::string&)dir historyStep:(int)step;
+// docs/design/16 "Folder navigation": Back / Forward (browse_history.h).
+- (BOOL)canGoBack;
+- (BOOL)canGoForward;
+- (BOOL)navigateHistory:(int)direction;
+- (uint64_t)historyGeneration;
+// "Drag and drop into folders" (file_drop.h, file_transfer.h): what a drop on
+// `target` would do, doing it, and the keyboard's twins.
+- (mv::shell::drop_decision)dropDecision:(const std::vector<std::string>&)paths
+                                    into:(const std::string&)target
+                                   flags:(int32_t)flags;
+- (BOOL)dropPaths:(const std::vector<std::string>&)paths into:(const std::string&)target flags:(int32_t)flags;
+- (uint64_t)dropGeneration;
+- (BOOL)newFolderHere;
+- (BOOL)pasteFilesHere;
+- (mv::shell::transfer_board&)transfers;
 - (NSInteger)folderCursor;
+- (void)setFolderCursorFromChrome:(NSInteger)index;
 - (BOOL)folderCursorStep:(NSInteger)delta;
 // `?` cheat sheet (SwiftUI HelpView), an overlay like the gallery.
 - (BOOL)helpVisible;
@@ -706,6 +880,8 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (uint64_t)galleryRangeGeneration;
 - (NSInteger)galleryRangeCount;
 - (uint64_t)thumbGeneration;
+// #612: the thumbnail cache's sweep, now (Settings set a cap).
+- (void)startThumbSweep;
 - (std::string)thumbKeyAtIndex:(NSInteger)index;
 - (std::string)listingSnapshot;
 - (BOOL)isIndexMarked:(NSInteger)index;
@@ -718,6 +894,9 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 // 3 ready (mv_chrome_bridge.h).
 - (int32_t)updatePhase;
 - (NSString*)updateVersion;
+// #620: the staged update's "What's new" (the appcast item's signed plain-text
+// description, up to three lines); nil when it carries none.
+- (NSString*)updateNotes;
 - (void)restartToUpdate;
 // An add-on update waits on a restart (mv_chrome_restart_for_addons).
 - (void)restartForAddons;
@@ -743,6 +922,7 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 // "Check for Updates Automatically" and Settings share it.
 - (int32_t)updateAutoCheck;
 - (void)setUpdateAutoCheck:(BOOL)on;
+- (void)checkForUpdatesNow;
 // PR 11
 - (BOOL)adjustVisible;
 - (void)setAdjustVisible:(BOOL)visible;
@@ -762,6 +942,50 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (mv::abi::clip_session*)clipJobs;
 - (void)jobsBlur;
 - (void)adjustReset;
+- (void)adjustAuto:(int32_t)section;
+- (void)adjustResetSection:(int32_t)section;
+- (void)adjustCurve:(int32_t)channel curve:(const mv::edit::curve&)k;
+- (void)adjustPick:(int32_t)mode size:(float)size;
+- (void)adjustPrompt:(const std::string&)text;
+- (void)adjustOpenEyes;
+- (void)adjustFaces:(int32_t)mode;
+- (BOOL)adjustPicking;
+- (void)adjustPickAtX:(float)x y:(float)y;
+- (BOOL)brushActive;
+- (BOOL)redEyeRing;
+- (void)adjustBrush:(int32_t)action;
+- (void)brushPublish;
+- (void)brushMaskSync;
+- (void)brushMaskLanded:(mv::shell::brush_mask_tag)tag ok:(BOOL)ok;
+- (BOOL)brushPressX:(float)x y:(float)y;
+- (void)brushDragX:(float)x y:(float)y;
+- (void)brushHoverX:(float)x y:(float)y;
+- (void)brushRelease;
+// docs/plans/edit-refresh.md S6: Extend's frame.
+- (BOOL)extendActive;
+- (BOOL)extendPressX:(float)x y:(float)y;
+// docs/design/20 Behaviour 4: crop mode's handles on the canvas.
+- (BOOL)cropHandles;
+- (BOOL)cropPressX:(float)x y:(float)y;
+- (void)cropDragX:(float)x y:(float)y;
+- (void)cropHoverX:(float)x y:(float)y;
+- (void)cropRelease;
+// docs/plans/edit-refresh.md S3: canvas tools.
+- (BOOL)toolArmed;
+- (BOOL)toolPanHeld;
+- (BOOL)toolBandShown;
+- (void)toolModifiers:(BOOL)option;
+- (void)toolCursor;
+- (void)toolCursorRestore;
+- (void)toolBarAction:(int32_t)action;
+- (void)toolSetSize:(float)px;
+- (void)toolSetErase:(BOOL)on;
+- (BOOL)toolWheel:(CGFloat)dy precise:(BOOL)precise;
+- (mv::shell::tool_bar)toolBar;
+// docs/plans/edit-refresh.md S8: the Faces tool's panel (FacesPanelView.swift).
+- (const mv::shell::faces_tool&)facesTool;
+- (BOOL)facesArmed;
+- (void)facesOp:(int32_t)packed;
 - (void)adjustBlur;
 // PR 12
 - (int32_t)metaRating;
@@ -796,6 +1020,16 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 // Points the Edit workspace docks on the right (0 when closed): the canvas
 // frames the picture left of it (input_snapshot.chrome_right_px).
 - (CGFloat)dockedRightPoints;
+// The right column (docs/plans/edit-refresh.md §2.3): its width re-clamped to the
+// window, and its edge's drag. MvMetalView's -setFrameSize: and MvPaneEdgeView.
+- (void)applyPaneWidth;
+- (CGFloat)paneShownPoints;
+- (void)paneEdgeDown:(NSEvent*)event;
+- (void)paneEdgeDragged:(NSEvent*)event;
+- (void)paneEdgeUp:(NSEvent*)event;
+- (void)paneEdgeReset;
+- (void)paneStep:(int)direction;
+- (void)paneThemeChanged;
 // Issue #429: the page sidebar is on screen (MvMetalView's -syncSize reserves it).
 - (BOOL)pageSidebarShown;
 - (void)requestPageThumbsFrom:(int32_t)first count:(int32_t)count;
@@ -803,11 +1037,37 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (void)editViewInto:(mv_edit_view*)out;
 - (std::string)editName;
 - (void)editSelectTab:(int32_t)tab;
+- (void)editRailPick:(int32_t)tab;
+- (void)editTool:(int32_t)tool;
+- (void)enhanceTool:(const std::string&)photo run:(BOOL)run;
+- (void)enhanceTool:(const std::string&)photo run:(BOOL)run faces:(const std::vector<float>&)faces;
+- (void)enhanceShowResult:(const std::string&)path keep:(BOOL)keep;
+- (void)selectResult:(const std::string&)path;
+- (void)facesResultOpen:(const std::string&)written from:(const std::string&)source boxes:(std::vector<float>)boxes;
+- (void)facesAiSettled;
+- (void)facesReadAgain:(std::uint64_t)item;
+- (void)enhanceDockClose;
+// One-click Enhance (docs/design/29 "One click"): the Enhance tab's cards on
+// the photo on screen, the run the chrome read from them, and Enhance's
+// palette commands landing on the tab for a photo.
+- (void)enhanceCardsSync;
+- (void)enhanceCardsFollow:(const std::string&)path;
+- (void)enhanceRunState:(int32_t)state run:(std::uint64_t)run result:(const std::string&)result;
+- (BOOL)enhanceOpenTabFor:(const std::vector<std::string>&)paths;
+- (void)autoEnhance;
+- (void)autoEnhanceSettle;
 - (void)editClose;
 - (void)editSetAspect:(int32_t)aspect portrait:(BOOL)portrait;
 - (void)editSetStraighten:(float)degrees;
 - (void)editCancelCrop;
 - (void)editShowOriginal:(BOOL)on;
+// docs/design/20 "Compare": the header's and the rail's Compare (the split),
+// and the divider under the pointer (the canvas view's mouse handlers).
+- (void)compareSet:(BOOL)on;
+- (BOOL)compareGrabX:(float)x y:(float)y;
+- (void)compareDragX:(float)x;
+- (void)compareReleaseX:(float)x y:(float)y;
+- (BOOL)compareHoverX:(float)x y:(float)y;
 - (void)editSaveCopy;
 - (BOOL)currentItemIsDocument;
 - (void)openDocumentInApp:(NSURL*)app;
@@ -825,6 +1085,9 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (void)editorEdit:(int32_t)what;
 - (void)editorSelect:(int32_t)index;
 - (void)editorExport:(BOOL)exact;
+- (void)editorSetLight:(int32_t)param value:(float)value phase:(int32_t)phase;
+- (void)editorSetSound:(int32_t)param value:(float)value phase:(int32_t)phase;
+- (void)editorPlayRate:(double)rate;
 - (BOOL)editorTrimBegin:(int32_t)index edge:(int32_t)edge;
 - (int64_t)editorTrimTo:(int64_t)source_ns;
 - (void)editorTrimEnd;
@@ -840,6 +1103,9 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
                gallery:(BOOL)gallery;
 - (void)closeList;
 - (void)returnToWelcome;
+// docs/plans/desktop-client.md: a paired server's pin (`remote:<id>/`) leaves
+// the card, the Dock menu and Open Recent with the server.
+- (void)forgetFolder:(const std::string&)dir;
 - (void)openNewWindow;
 // #452 (docs/design/28 "In the background"): an add-on keeps the process.
 - (void)quitFromMenu:(id)sender;
@@ -908,6 +1174,18 @@ extern "C" void mv_chrome_background_quit(void) {
 }
 extern "C" void mv_chrome_background_changed(void) {
   if (MvLabApp* app = (MvLabApp*)NSApp.delegate; [app isKindOfClass:[MvLabApp class]]) [app backgroundChanged];
+}
+// docs/plans/self-hosted.md "Tray": the host's Open Phone access settings row,
+// and an add-on's kept settings page (docs/plans/vpn-addon.md). The viewer's
+// window comes back with Settings open at the add-on's page.
+extern "C" void mv_chrome_open_addon_settings(const char* addon) {
+  MvLabApp* app = (MvLabApp*)NSApp.delegate;
+  if (!addon || ![app isKindOfClass:[MvLabApp class]]) return;
+  [app leaveBackground];
+  [app.window makeKeyAndOrderFront:nil];
+  [NSApp activateIgnoringOtherApps:YES];
+  [app setSettingsVisible:YES];
+  [MVChromeHost revealAddonSettings:@(addon)];
 }
 // An add-on window is coming forward (a notification, the menu-bar item): the
 // app is a regular one again (Dock icon, menu bar) while it is on screen.
@@ -1199,6 +1477,10 @@ extern "C" bool mv_chrome_subfolder_path(int32_t index, char* out_buf, int32_t o
   if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
   return [g_chrome_app subfolderPathAtIndex:index into:out_buf size:out_buf_size] == YES;
 }
+extern "C" bool mv_chrome_subfolder_name(int32_t index, char* out_buf, int32_t out_buf_size) {
+  if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
+  return [g_chrome_app subfolderNameAtIndex:index into:out_buf size:out_buf_size] == YES;
+}
 extern "C" void mv_chrome_open_subfolder(int32_t index) {
   if (g_chrome_app) [g_chrome_app openSubfolderAtIndex:index];
 }
@@ -1208,12 +1490,19 @@ extern "C" void mv_chrome_request_folder_summary(int32_t index) {
 extern "C" void mv_chrome_set_folder_summary_callback(mv_chrome_folder_summary_fn callback) {
   g_folder_summary_callback = callback;
 }
+extern "C" void mv_chrome_set_folder_cover_callback(mv_chrome_folder_cover_fn callback) {
+  g_folder_cover_callback = callback;
+}
 extern "C" int32_t mv_chrome_crumb_count(void) {
   return g_chrome_app ? static_cast<int32_t>([g_chrome_app crumbCount]) : 0;
 }
 extern "C" bool mv_chrome_crumb_path(int32_t index, char* out_buf, int32_t out_buf_size) {
   if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
   return [g_chrome_app crumbPathAtIndex:index into:out_buf size:out_buf_size] == YES;
+}
+extern "C" bool mv_chrome_crumb_name(int32_t index, char* out_buf, int32_t out_buf_size) {
+  if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
+  return [g_chrome_app crumbNameAtIndex:index into:out_buf size:out_buf_size] == YES;
 }
 extern "C" void mv_chrome_open_crumb(int32_t index) {
   if (g_chrome_app) [g_chrome_app openCrumbAtIndex:index];
@@ -1223,6 +1512,62 @@ extern "C" bool mv_chrome_can_go_up(void) {
 }
 extern "C" void mv_chrome_navigate_up(void) {
   if (g_chrome_app) [g_chrome_app navigateUp];
+}
+static std::string MvPlaceName(const std::string& path);
+static std::int64_t MvTransferNowMs() { return static_cast<std::int64_t>(CACurrentMediaTime() * 1000.0); }
+extern "C" bool mv_chrome_can_go_back(void) { return g_chrome_app && [g_chrome_app canGoBack]; }
+extern "C" bool mv_chrome_can_go_forward(void) { return g_chrome_app && [g_chrome_app canGoForward]; }
+extern "C" void mv_chrome_go_back(void) {
+  if (g_chrome_app && ![g_chrome_app navigateHistory:-1]) NSBeep();
+}
+extern "C" void mv_chrome_go_forward(void) {
+  if (g_chrome_app && ![g_chrome_app navigateHistory:1]) NSBeep();
+}
+extern "C" uint64_t mv_chrome_history_generation(void) {
+  return g_chrome_app ? [g_chrome_app historyGeneration] : 0;
+}
+static std::vector<std::string> MvPathList(const char* const* paths, int32_t count) {
+  std::vector<std::string> out;
+  for (int32_t i = 0; paths && i < count; ++i) {
+    if (paths[i] && *paths[i]) out.emplace_back(paths[i]);
+  }
+  return out;
+}
+extern "C" int32_t mv_chrome_drop_verdict(const char* const* paths, int32_t count, const char* target, int32_t flags) {
+  if (!g_chrome_app || !target) return static_cast<int32_t>(mv::shell::drop_refusal::nothing) << 8;
+  const auto d = [g_chrome_app dropDecision:MvPathList(paths, count) into:target flags:flags];
+  return static_cast<int32_t>(d.verb) | (static_cast<int32_t>(d.refusal) << 8);
+}
+extern "C" bool mv_chrome_drop_files(const char* const* paths, int32_t count, const char* target, int32_t flags) {
+  return g_chrome_app && target && [g_chrome_app dropPaths:MvPathList(paths, count) into:target flags:flags];
+}
+extern "C" int32_t mv_chrome_write_problem(const char* key, char* buf, int32_t size) {
+  std::string words;
+  if (key && mv::remote::is_key(key)) {
+    if (mv::remote::library* lib = mv::remote::library::shared()) words = lib->write_problem(key);
+  }
+  if (buf && size > 0) {
+    const std::size_t n = std::min<std::size_t>(words.size(), static_cast<std::size_t>(size) - 1);
+    std::memcpy(buf, words.data(), n);
+    buf[n] = '\0';
+  }
+  return static_cast<int32_t>(words.size());
+}
+extern "C" uint64_t mv_chrome_drop_generation(void) {
+  return g_chrome_app ? [g_chrome_app dropGeneration] : 0;
+}
+extern "C" int32_t mv_chrome_drop_refusal_text(int32_t refusal, char* buf, int32_t size) {
+  const std::string_view words = mv::shell::drop_refusal_words(static_cast<mv::shell::drop_refusal>(refusal));
+  if (buf && size > 0) {
+    const std::size_t n = std::min<std::size_t>(words.size(), static_cast<std::size_t>(size) - 1);
+    std::memcpy(buf, words.data(), n);
+    buf[n] = '\0';
+  }
+  return static_cast<int32_t>(words.size());
+}
+// One click on a folder tile selects it (Finder); two open it.
+extern "C" void mv_chrome_set_folder_cursor(int32_t index) {
+  if (g_chrome_app) [g_chrome_app setFolderCursorFromChrome:index];
 }
 extern "C" int32_t mv_chrome_folder_cursor(void) {
   return g_chrome_app ? static_cast<int32_t>([g_chrome_app folderCursor]) : -1;
@@ -1308,6 +1653,14 @@ int32_t MvCopyOut(const std::string& out, char* buf, int32_t size) {
   }
   return static_cast<int32_t>(out.size());
 }
+
+// #612 (docs/design/04 "Thumbnail cache upkeep"): Settings -> Storage's cap
+// for the thumbnail cache in bytes, 0 (the default) none; kept in the user's
+// defaults, read at launch, applied by the next sweep. And the host's folder
+// model, for Clear from Swift's background task (it lives as long as the app).
+std::atomic<std::uint64_t> g_thumb_cache_cap{0};
+std::atomic<mv::shell::folder_model*> g_storage_folder{nullptr};
+NSString* const kThumbCacheCapDefault = @"mv.thumbCacheCap";
 
 // What a path handed to the app names: the folder to open and, for a file, the
 // file to select there. One stat (containing_dir() would take a second); false
@@ -1554,6 +1907,17 @@ extern "C" void mv_chrome_tree_blur(void) {
 // [any-thread]: a directory read, called from Swift's background task.
 extern "C" int32_t mv_chrome_list_subdirectories(const char* dir_utf8, char* buf, int32_t size) {
   if (!dir_utf8) return -1;
+  if (mv::remote::is_key(dir_utf8)) {
+    // docs/plans/desktop-client.md: a remote folder's folders, from its server
+    // (blocks: Swift's background task). Offline ones keep their place.
+    mv::remote::library* lib = mv::remote::library::shared();
+    if (!lib) return -1;
+    auto listed = lib->list(dir_utf8, /*person=*/true);
+    if (!listed) return MvCopyOut("", buf, size);
+    std::string out;
+    for (const auto& f : listed->folders) out += MvFlat(f.name) + "\t" + f.key + "\n";
+    return MvCopyOut(out, buf, size);
+  }
   auto dirs = mv::io::list_subdirectories(dir_utf8);
   if (!dirs) return -1;
   std::string out;
@@ -1567,9 +1931,103 @@ extern "C" int32_t mv_chrome_tag_search(const char* query_utf8, char* buf, int32
 extern "C" uint64_t mv_chrome_tag_generation(void) {
   return g_chrome_app ? [g_chrome_app tagGeneration] : 0;
 }
+// #612: Settings -> Storage. [any-thread]: walks folders, called from Swift's
+// background task, never the main thread. The core's places (io/storage.h)
+// and the crash database; the Mac keeps no telemetry spool.
+extern "C" int32_t mv_chrome_storage_report(char* buf, int32_t size) {
+  std::vector<mv::io::storage_place> extra;
+  if (std::string crashes = mv::shell::crash::crashes_dir(); !crashes.empty()) {
+    extra.push_back({"crash_reports", std::move(crashes)});
+  }
+  return MvCopyOut(mv::io::storage_json(mv::io::measure_storage(extra)), buf, size);
+}
+// [any-thread], a background task: deletes every cached thumbnail.
+extern "C" bool mv_chrome_thumb_cache_clear(void) {
+  mv::shell::folder_model* folder = g_storage_folder.load(std::memory_order_acquire);
+  return folder != nullptr && folder->clear_thumb_cache().has_value();
+}
+extern "C" uint64_t mv_chrome_thumb_cache_cap(void) {
+  return g_thumb_cache_cap.load(std::memory_order_relaxed);
+}
+// [main-thread] Saves the cap, and sweeps now when there is one.
+extern "C" void mv_chrome_set_thumb_cache_cap(uint64_t bytes) {
+  g_thumb_cache_cap.store(bytes, std::memory_order_relaxed);
+  [[NSUserDefaults standardUserDefaults] setObject:@(bytes) forKey:kThumbCacheCapDefault];
+  if (bytes != 0 && g_chrome_app) [g_chrome_app startThumbSweep];
+}
 extern "C" int32_t mv_chrome_current_folder(char* buf, int32_t size) {
   if (!g_chrome_app) return MvCopyOut("", buf, size);
   return MvCopyOut(std::string([[g_chrome_app currentFolder] UTF8String]), buf, size);
+}
+// docs/plans/desktop-client.md: the pinned rows. One line per paired server,
+// "name\tkey\tstate" (state: reach_name). [any-thread][no-block]
+extern "C" int32_t mv_chrome_remote_servers(char* buf, int32_t size) {
+  mv::remote::library* lib = mv::remote::library::shared();
+  std::string out;
+  if (lib) {
+    for (const auto& s : lib->servers()) {
+      out += MvFlat(s.name) + "\t" + mv::remote::server_key(s.id) + "\t" + mv::remote::reach_name(s.state) + "\t" +
+             s.role + "\n";
+    }
+  }
+  return MvCopyOut(out, buf, size);
+}
+extern "C" uint64_t mv_chrome_remote_generation(void) {
+  mv::remote::library* lib = mv::remote::library::shared();
+  return lib ? lib->generation() : 0;
+}
+// The remote folder on screen ("" none). [main-thread]
+extern "C" int32_t mv_chrome_remote_open_key(char* buf, int32_t size) {
+  return MvCopyOut(g_chrome_app ? [g_chrome_app remoteOpenKey] : std::string{}, buf, size);
+}
+// The code or its mediaviewer://pair#… link: asks to confirm, then pairs on a
+// worker; the notice says how it went. The hook the Phone access add-on calls.
+// [main-thread]
+extern "C" void mv_chrome_remote_pair(const char* code_utf8) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app && code_utf8) [g_chrome_app connectToServerCode:code_utf8];
+}
+extern "C" void mv_chrome_remote_connect(void) {
+  if (g_chrome_app) [g_chrome_app connectToServerFromMenu:nil];
+}
+// Forgets a server here (its keys, its cache). [main-thread][no-block]
+extern "C" void mv_chrome_remote_forget(const char* server_key_utf8) {
+  if (!server_key_utf8) return;
+  auto k = mv::remote::parse_key(server_key_utf8);
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!k || !lib || !g_chrome_app) return;
+  const std::string id = k->server;
+  if (![g_chrome_app remoteOpenKey].empty() && [g_chrome_app remoteOpenKey].rfind(server_key_utf8, 0) == 0) {
+    [g_chrome_app returnToWelcome];
+  }
+  [g_chrome_app forgetFolder:mv::remote::server_key(id)];  // its pin on the card, if it has one
+  std::thread([lib, id] { (void)lib->forget(id); }).detach();
+}
+// docs/plans/desktop-client.md §6a: Settings' "Mount shares in the Finder at home". [main-thread]
+static NSString* const kLanShareAutoDefault = @"mv.lanShare.autoMount";
+
+// On by default (owner, 2026-11-27): it only mounts with a sign-in the Keychain already has.
+static bool MvLanShareAuto() {
+  NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+  return [d objectForKey:kLanShareAutoDefault] == nil || [d boolForKey:kLanShareAutoDefault];
+}
+
+extern "C" bool mv_chrome_lan_share_auto(void) { return MvLanShareAuto(); }
+extern "C" void mv_chrome_set_lan_share_auto(bool on) {
+  [[NSUserDefaults standardUserDefaults] setBool:on forKey:kLanShareAutoDefault];
+  // Turned on at home: mount now rather than at the next connect.
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (on && lib && g_chrome_app) {
+    for (const auto& s : lib->servers()) {
+      if (s.state == mv::remote::reach::online) [g_chrome_app lanShareMountServer:s.id asked:NO];
+    }
+  }
+}
+extern "C" void mv_chrome_lan_share_mount(void) {
+  if (g_chrome_app) [g_chrome_app mountServerSharesFromMenu:nil];
+}
+extern "C" void mv_chrome_lan_share_unmount(void) {
+  if (g_chrome_app) [g_chrome_app unmountServerShares];
 }
 extern "C" void mv_chrome_open_folder(const char* dir_utf8) {
   (void)mv::shell::crash::note_native_call();
@@ -1606,6 +2064,48 @@ extern "C" void mv_chrome_photos_backup_progress(mv_chrome_photos_backup* out) {
 extern "C" int32_t mv_chrome_photos_backup_destination(char* buf, int32_t size) {
   return MvCopyOut(g_chrome_app ? [g_chrome_app photosBackupDestination] : std::string{}, buf, size);
 }
+// Where a destination's manifest and report live: the folder itself, or for a server's
+// folder ("remote:…/") a folder of this Mac's, since only the photos go to the server.
+static std::string MvPhotosBackupHome(const std::string& destination) {
+  if (!mv::remote::is_key(destination)) return destination;
+  // A dev run against a throwaway server keeps this beside its servers, not in the installed app's folder.
+  if (const char* dev = std::getenv("MV_DEV_REMOTE_DIR"); dev && *dev) {
+    return mv::shell::backup::server_state_dir(std::string(dev) + "/photos-backup", destination);
+  }
+  NSString* support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+  if (!support) return {};
+  return mv::shell::backup::server_state_dir(std::string(support.UTF8String) + "/MediaViewer/Photos Backup Servers",
+                                             destination);
+}
+extern "C" int32_t mv_chrome_photos_backup_home(const char* destination_utf8, char* buf, int32_t size) {
+  return MvCopyOut(destination_utf8 ? MvPhotosBackupHome(destination_utf8) : std::string{}, buf, size);
+}
+// [any-thread]: one request to the server, called from Swift's background task. The folder
+// `name` inside a server's folder, for the backup to go into; its key, or -1 (refused, taken,
+// or the server did not answer).
+extern "C" int32_t mv_chrome_make_folder(const char* parent_key, const char* name_utf8, char* buf, int32_t size) {
+  if (!parent_key || !name_utf8 || !*name_utf8 || !mv::remote::is_key(parent_key)) return -1;
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib) return -1;
+  auto made = lib->make_folder(parent_key, name_utf8);
+  if (!made) return -1;
+  return MvCopyOut(made.value(), buf, size);
+}
+// "Home › Photos › 2024" for a server's folder (its key names nothing); "" for a path. No I/O.
+extern "C" int32_t mv_chrome_photos_backup_destination_name(const char* destination_utf8, char* buf, int32_t size) {
+  std::string out;
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (lib && destination_utf8 && mv::remote::is_key(destination_utf8)) {
+    for (const std::string& key : mv::remote::key_chain(destination_utf8)) {
+      std::string name = lib->display_name(key);
+      if (name.empty()) name = mv::remote::leaf_name(key);
+      if (name.empty()) continue;
+      if (!out.empty()) out += " \xE2\x80\xBA ";
+      out += name;
+    }
+  }
+  return MvCopyOut(out, buf, size);
+}
 extern "C" int32_t mv_chrome_photos_backup_layout(void) {
   return g_chrome_app ? [g_chrome_app photosBackupLayout] : 0;
 }
@@ -1614,6 +2114,42 @@ extern "C" void mv_chrome_set_photos_backup_layout(int32_t layout) {
 }
 extern "C" bool mv_chrome_photos_backup_last(mv_chrome_photos_backup* out) {
   return g_chrome_app && out && [g_chrome_app photosBackupLast:out] == YES;
+}
+// Check library (docs/plans/check-library.md).
+extern "C" bool mv_chrome_photos_check_start(const char* destination_utf8) {
+  (void)mv::shell::crash::note_native_call();
+  if (!g_chrome_app || !destination_utf8 || !*destination_utf8) return false;
+  return [g_chrome_app startPhotosCheckTo:std::string(destination_utf8)] == YES;
+}
+extern "C" int32_t mv_chrome_photos_check_json(char* buf, int32_t size) {
+  return MvCopyOut(g_chrome_app ? [g_chrome_app photosCheckJson] : std::string{}, buf, size);
+}
+extern "C" int32_t mv_chrome_photos_backup_scope(void) {
+  return g_chrome_app ? [g_chrome_app photosBackupScope] : 0;
+}
+extern "C" void mv_chrome_set_photos_backup_scope(int32_t scope) {
+  if (g_chrome_app) [g_chrome_app setPhotosBackupScope:scope];
+}
+extern "C" bool mv_chrome_photos_library_index(void) {
+  return g_chrome_app && [g_chrome_app photosLibraryIndexAvailable] == YES;
+}
+// Copy again / Leave deleted writes: one at a time, in the order chosen, on
+// their own serial queue. `pending` counts the ones not written yet (a backup
+// does not start meanwhile); `failed` says the last one did not land.
+static std::atomic<int> g_photos_decide_pending{0};
+static std::atomic<bool> g_photos_decide_failed{false};
+static dispatch_queue_t MvPhotosDecideQueue() {
+  static dispatch_queue_t q = dispatch_queue_create("mediaviewer.photos-backup.choices", DISPATCH_QUEUE_SERIAL);
+  return q;
+}
+extern "C" bool mv_chrome_photos_decide_deleted(const char* choices_json) {
+  (void)mv::shell::crash::note_native_call();
+  if (!g_chrome_app || !choices_json) return false;
+  return [g_chrome_app decidePhotosDeleted:std::string(choices_json)] == YES;
+}
+extern "C" int32_t mv_chrome_photos_decide_state(void) {
+  if (g_photos_decide_pending.load() > 0) return 1;
+  return g_photos_decide_failed.load() ? 2 : 0;
 }
 extern "C" int32_t mv_chrome_sort_order(void) {
   return g_chrome_app ? [g_chrome_app sortOrder] : 0;
@@ -1638,6 +2174,9 @@ extern "C" int32_t mv_chrome_update_auto_check(void) {
 }
 extern "C" void mv_chrome_set_update_auto_check(bool on) {
   if (g_chrome_app) [g_chrome_app setUpdateAutoCheck:on ? YES : NO];
+}
+extern "C" void mv_chrome_check_for_updates(void) {
+  if (g_chrome_app) [g_chrome_app checkForUpdatesNow];
 }
 
 extern "C" int32_t mv_chrome_export_last_choice(void) {
@@ -1671,6 +2210,45 @@ extern "C" void mv_chrome_adjust_reset(void) {
   (void)mv::shell::crash::note_native_call();
   if (g_chrome_app) [g_chrome_app adjustReset];
 }
+extern "C" void mv_chrome_adjust_auto(int32_t section) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app adjustAuto:section];
+}
+extern "C" void mv_chrome_adjust_reset_section(int32_t section) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app adjustResetSection:section];
+}
+extern "C" void mv_chrome_adjust_curve(int32_t channel, int32_t n, const float* xs, const float* ys) {
+  (void)mv::shell::crash::note_native_call();
+  if (!g_chrome_app || xs == nullptr || ys == nullptr) return;
+  mv::edit::curve k;
+  k.n = static_cast<std::uint8_t>(std::clamp<int32_t>(n, 0, mv::edit::kCurvePoints));
+  for (int i = 0; i < k.n; ++i) {
+    k.x[i] = xs[i];
+    k.y[i] = ys[i];
+  }
+  [g_chrome_app adjustCurve:channel curve:k];
+}
+extern "C" void mv_chrome_adjust_pick(int32_t mode, float size) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app adjustPick:mode size:size];
+}
+extern "C" void mv_chrome_adjust_prompt(const char* text) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app && text) [g_chrome_app adjustPrompt:std::string(text)];
+}
+extern "C" void mv_chrome_adjust_open_eyes(void) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app adjustOpenEyes];
+}
+extern "C" void mv_chrome_adjust_brush(int32_t action) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app adjustBrush:action];
+}
+extern "C" void mv_chrome_edit_faces(int32_t mode) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app adjustFaces:mode];
+}
 extern "C" void mv_chrome_adjust_close(void) {
   if (g_chrome_app) [g_chrome_app setAdjustVisible:NO];
 }
@@ -1682,6 +2260,8 @@ extern "C" void mv_chrome_adjust_blur(void) {
 // The Swift views hard-code these (EditStore.swift): keep them in step.
 static_assert(static_cast<int>(mv::shell::command_id::edit_workspace) == 150);
 static_assert(static_cast<int>(mv::shell::edit_tab::jobs) == 4);
+static_assert(static_cast<int>(mv::shell::edit_tab::enhance) == 5);
+static_assert(sizeof(mv_edit_view) == 4 * 17, "mv_edit_view: 17 words (EditStore.swift reads them)");
 static_assert(static_cast<int>(mv::shell::crop_aspect::r5_4) == 6);
 extern "C" uint64_t mv_chrome_edit_generation(void) {
   return g_chrome_app ? [g_chrome_app editGeneration] : 0;
@@ -1724,11 +2304,129 @@ extern "C" void mv_chrome_open_in_app(const char* app_path_utf8) {
                    : nil;
   [g_chrome_app openDocumentInApp:app];
 }
+extern "C" void mv_chrome_edit_rail(int32_t tab) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app editRailPick:tab];
+}
+extern "C" void mv_chrome_edit_tool(int32_t tool) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app editTool:tool];
+}
+extern "C" void mv_chrome_edit_auto(void) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) (void)[g_chrome_app runCommand:mv::shell::command_id::auto_enhance back:mv::shell::back_target::none];
+}
+// docs/plans/edit-refresh.md S3: the canvas tools' context bar (ToolBarView.swift).
+static_assert(sizeof(mv_tool_bar_view) == sizeof(mv::shell::tool_bar), "mv_tool_bar_view mirrors shell::tool_bar");
+static_assert(offsetof(mv_tool_bar_view, size_px) == offsetof(mv::shell::tool_bar, size_px));
+static_assert(offsetof(mv_tool_bar_view, eyes) == offsetof(mv::shell::tool_bar, eyes));
+static_assert(offsetof(mv_tool_bar_view, can_undo) == offsetof(mv::shell::tool_bar, can_undo));  // S4a
+static_assert(offsetof(mv_tool_bar_view, extend_preset) == offsetof(mv::shell::tool_bar, extend_preset));  // S6
+static_assert(offsetof(mv_tool_bar_view, extend_short) == offsetof(mv::shell::tool_bar, extend_short));  // the ratio
+static_assert(static_cast<int>(mv::shell::tool_bar_action::find_eyes) == 5);
+extern "C" bool mv_chrome_tool_bar(mv_tool_bar_view* out) {
+  if (!g_chrome_app || !out) return false;
+  const mv::shell::tool_bar b = [g_chrome_app toolBar];
+  std::memcpy(out, &b, sizeof(*out));
+  return true;
+}
+extern "C" void mv_chrome_tool_action(int32_t action) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app toolBarAction:action];
+}
+extern "C" void mv_chrome_tool_set_size(float px) {
+  if (g_chrome_app) [g_chrome_app toolSetSize:px];
+}
+// docs/plans/edit-refresh.md S8: the Faces panel (FacesPanelView.swift).
+static_assert(static_cast<int>(mv::shell::tool_bar_action::faces_do_all) == 8);
+static_assert(static_cast<int>(mv::shell::faces_status::failed) == 5);
+static_assert(static_cast<int>(mv::shell::face_action::improve) == 1 && mv::shell::kFaceDoAll == -1);
+static_assert(static_cast<int>(mv::addon::media::face_fix::improve) == static_cast<int>(mv::shell::face_action::improve) &&
+              static_cast<int>(mv::addon::media::face_fix::do_all) == mv::shell::kFaceDoAll);
+extern "C" bool mv_chrome_faces_panel(mv_faces_panel_view* out) {
+  if (!g_chrome_app || !out) return false;
+  const mv::shell::faces_tool& f = [g_chrome_app facesTool];
+  *out = {};
+  out->armed = [g_chrome_app facesArmed] ? 1 : 0;  // polled every pass: no tool_bar built here
+  out->status = static_cast<std::int32_t>(f.status);
+  out->count = f.count();
+  out->chosen = static_cast<std::int32_t>(f.chosen);
+  out->running = f.running_here() ? 1 : 0;  // not a fix left running on another photo
+  out->running_face = f.running_face;
+  out->running_action = f.running_action;
+  out->revision = f.revision;
+  return true;
+}
+extern "C" bool mv_chrome_face_card(int32_t index, mv_face_card_view* out, char* name, int32_t name_cap, char* source,
+                                    int32_t source_cap, uint8_t* rgba, int32_t rgba_cap) {
+  if (!g_chrome_app || !out) return false;
+  const mv::shell::faces_tool& f = [g_chrome_app facesTool];
+  if (index < 0 || index >= f.count()) return false;
+  const mv::shell::face_card& c = f.faces[static_cast<std::size_t>(index)];
+  *out = {};
+  out->person = c.person;
+  out->photos = static_cast<std::int32_t>(c.photos);
+  out->actions = static_cast<std::int32_t>(mv::shell::actions_of(
+      c, mv::shell::find_addon_command("enhance", "faces") != mv::shell::command_id::none));
+  out->shut = c.shut ? 1 : 0;
+  out->thumb_w = static_cast<std::int32_t>(c.thumb_w);
+  out->thumb_h = static_cast<std::int32_t>(c.thumb_h);
+  auto copy = [](const std::string& text, char* dst, int32_t cap) {
+    if (!dst || cap <= 0) return;
+    const std::size_t n = std::min(text.size(), static_cast<std::size_t>(cap - 1));
+    std::memcpy(dst, text.data(), n);
+    dst[n] = '\0';
+  };
+  copy(c.name, name, name_cap);
+  copy(mv::shell::face_source_line(c), source, source_cap);
+  if (rgba && rgba_cap > 0 && !c.thumb.empty() && static_cast<std::size_t>(rgba_cap) >= c.thumb.size()) {
+    std::memcpy(rgba, c.thumb.data(), c.thumb.size());
+  }
+  return true;
+}
+extern "C" void mv_chrome_faces_op(int32_t packed) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app facesOp:packed];
+}
+extern "C" void mv_chrome_tool_set_erase(int32_t on) {
+  if (g_chrome_app) [g_chrome_app toolSetErase:on != 0];
+}
 extern "C" void mv_chrome_edit_cancel_crop(void) {
   if (g_chrome_app) [g_chrome_app editCancelCrop];
 }
 extern "C" void mv_chrome_edit_show_original(int32_t on) {
-  if (g_chrome_app) [g_chrome_app editShowOriginal:on != 0];
+  // docs/design/20 "Compare": the header's and the rail's Compare put the
+  // before/after split up or down (Y held is the before alone).
+  if (g_chrome_app) [g_chrome_app compareSet:on != 0];
+}
+extern "C" void mv_chrome_edit_enhance(void) {
+  // One-click (owner 2026-11-05): the photo's Enhance is the Edit pane's
+  // Enhance tab, never the sheet.
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) (void)[g_chrome_app enhanceOpenTabFor:{}];
+}
+extern "C" void mv_chrome_edit_enhance_command(const char* command) {
+  (void)mv::shell::crash::note_native_call();
+  if (!g_chrome_app || !command) return;
+  (void)[g_chrome_app enhanceOpenTabFor:{}];
+}
+extern "C" void mv_chrome_edit_enhance_run(int32_t state, uint64_t run, const char* result) {
+  if (g_chrome_app) [g_chrome_app enhanceRunState:state run:run result:result ? std::string(result) : std::string()];
+}
+// The context menu's Enhance… on files (slots_mac.mm): a photo on screen goes
+// to the Enhance tab (one click); anything else to Enhance's sheet.
+bool MvEnhanceTakesItem(const std::vector<std::string>& paths) {
+  return g_chrome_app && [g_chrome_app enhanceOpenTabFor:paths];
+}
+extern "C" void mv_chrome_edit_enhance_tool(const char* photo, int32_t run) {
+  (void)mv::shell::crash::note_native_call();
+  if (!g_chrome_app || !photo) return;
+  [g_chrome_app enhanceTool:photo run:run != 0];
+}
+extern "C" void mv_chrome_edit_enhance_result(const char* path, int32_t keep) {
+  (void)mv::shell::crash::note_native_call();
+  if (!g_chrome_app || !path || !*path) return;
+  [g_chrome_app enhanceShowResult:path keep:keep != 0];
 }
 extern "C" void mv_chrome_edit_save_copy(void) {
   (void)mv::shell::crash::note_native_call();
@@ -1783,6 +2481,14 @@ extern "C" void mv_chrome_editor_toggle_play(void) {
 }
 extern "C" void mv_chrome_editor_step(int32_t frames) {
   if (g_chrome_app) [g_chrome_app editorStep:frames];
+}
+extern "C" void mv_chrome_editor_set_sound(int32_t param, float value, int32_t phase) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app editorSetSound:param value:value phase:phase];
+}
+extern "C" void mv_chrome_editor_set_light(int32_t param, float value, int32_t phase) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app editorSetLight:param value:value phase:phase];
 }
 extern "C" void mv_chrome_editor_edit(int32_t what) {
   (void)mv::shell::crash::note_native_call();
@@ -1879,21 +2585,42 @@ extern "C" bool mv_chrome_jobs_visible(void) {
   return g_chrome_app && [g_chrome_app jobsVisible];
 }
 extern "C" uint64_t mv_chrome_jobs_generation(void) {
-  return g_chrome_app ? [g_chrome_app jobsGeneration] : 0;
+  return g_chrome_app ? [g_chrome_app jobsGeneration] + [g_chrome_app transfers].generation() : 0;
 }
+// "Drag and drop into folders": a drop's or a paste's row (transfer_board),
+// beside the clip jobs; its ids carry kTransferJobBit.
+static bool MvTransferJob(uint64_t id) { return (id & mv::shell::kTransferJobBit) != 0; }
 extern "C" int32_t mv_chrome_jobs(uint64_t* ids, int32_t cap) {
   mv::abi::clip_session* jobs = g_chrome_app ? [g_chrome_app clipJobs] : nullptr;
-  if (!jobs) return 0;
+  std::vector<std::uint64_t> all;
   std::uint32_t count = 0;
-  if (jobs->jobs(nullptr, 0, &count) != mv::status::ok || count == 0) return 0;
-  std::vector<std::uint64_t> all(count);
-  if (jobs->jobs(all.data(), count, &count) != mv::status::ok) return 0;
-  all.resize(std::min<std::size_t>(count, all.size()));
+  if (jobs && jobs->jobs(nullptr, 0, &count) == mv::status::ok && count > 0) {
+    all.resize(count);
+    if (jobs->jobs(all.data(), count, &count) != mv::status::ok) count = 0;
+    all.resize(std::min<std::size_t>(count, all.size()));
+  }
+  if (g_chrome_app) {
+    const auto t = [g_chrome_app transfers].ids();
+    all.insert(all.end(), t.begin(), t.end());
+  }
+  if (all.empty()) return 0;
   std::reverse(all.begin(), all.end());  // newest first
   if (ids != nullptr && cap > 0) std::copy_n(all.begin(), std::min<std::size_t>(all.size(), cap), ids);
   return static_cast<int32_t>(all.size());
 }
 extern "C" bool mv_chrome_job_info(uint64_t id, mv_chrome_job* out) {
+  if (MvTransferJob(id)) {
+    mv::shell::transfer_job_view v;
+    if (!g_chrome_app || !out || ![g_chrome_app transfers].view(id, MvTransferNowMs(), v)) return false;
+    *out = mv_chrome_job{};
+    out->id = v.id;
+    out->state = v.state;
+    out->fraction = v.fraction;
+    out->elapsed_ms = v.elapsed_ms;
+    out->eta_ms = -1;
+    out->output_count = v.done_items;
+    return true;
+  }
   mv::abi::clip_session* jobs = g_chrome_app ? [g_chrome_app clipJobs] : nullptr;
   mv_clip_progress p{};
   if (!jobs || !out || jobs->progress(id, p) != mv::status::ok) return false;
@@ -1909,6 +2636,13 @@ extern "C" bool mv_chrome_job_info(uint64_t id, mv_chrome_job* out) {
   return true;
 }
 extern "C" int32_t mv_chrome_job_text(uint64_t id, int32_t which, char* buf, int32_t size) {
+  if (MvTransferJob(id)) {
+    mv::shell::transfer_job_view v;
+    if (!g_chrome_app || ![g_chrome_app transfers].view(id, MvTransferNowMs(), v)) return MvCopyText({}, buf, size);
+    if (which == 0) return MvCopyText(v.title, buf, size);
+    if (which == 1) return MvCopyText(MvPlaceName(v.target), buf, size);
+    return MvCopyText(v.target, buf, size);
+  }
   mv::abi::clip_session* jobs = g_chrome_app ? [g_chrome_app clipJobs] : nullptr;
   if (!jobs) return MvCopyText({}, buf, size);
   if (which == 2) {
@@ -1922,15 +2656,32 @@ extern "C" int32_t mv_chrome_job_text(uint64_t id, int32_t which, char* buf, int
   return MvCopyText(which == 0 ? p.title_utf8 : p.source_name_utf8, buf, size);
 }
 extern "C" void mv_chrome_job_cancel(uint64_t id) {
+  if (MvTransferJob(id)) {
+    if (g_chrome_app) [g_chrome_app transfers].cancel(id);
+    return;
+  }
   mv::abi::clip_session* jobs = g_chrome_app ? [g_chrome_app clipJobs] : nullptr;
   if (jobs) (void)jobs->cancel(id);
 }
 extern "C" void mv_chrome_job_retry(uint64_t id) {
+  if (MvTransferJob(id)) return;  // drop it again: the files say what is left
   mv::abi::clip_session* jobs = g_chrome_app ? [g_chrome_app clipJobs] : nullptr;
   std::uint64_t again = 0;
   if (jobs) (void)jobs->retry(id, again);
 }
 extern "C" void mv_chrome_job_reveal(uint64_t id) {
+  if (MvTransferJob(id)) {
+    mv::shell::transfer_job_view v;
+    if (!g_chrome_app || ![g_chrome_app transfers].view(id, MvTransferNowMs(), v) || v.target.empty()) return;
+    if (mv::remote::is_key(v.target)) {
+      [g_chrome_app openRemoteFolder:v.target];  // on another computer: shown here, not in Finder
+      return;
+    }
+    if (NSString* p = [NSString stringWithUTF8String:v.target.c_str()]) {
+      [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:p isDirectory:YES]];
+    }
+    return;
+  }
   mv::abi::clip_session* jobs = g_chrome_app ? [g_chrome_app clipJobs] : nullptr;
   if (!jobs) return;
   char path[4096];
@@ -1941,6 +2692,7 @@ extern "C" void mv_chrome_job_reveal(uint64_t id) {
   [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:p] ]];
 }
 extern "C" void mv_chrome_jobs_clear_finished(void) {
+  if (g_chrome_app) [g_chrome_app transfers].clear_finished();
   mv::abi::clip_session* jobs = g_chrome_app ? [g_chrome_app clipJobs] : nullptr;
   if (jobs) jobs->clear_finished();
 }
@@ -1962,6 +2714,12 @@ extern "C" bool mv_chrome_update_version(char* out, int32_t cap) {
   NSString* v = [g_chrome_app updateVersion];
   if (v.length == 0) return false;
   return [v getCString:out maxLength:static_cast<NSUInteger>(cap) encoding:NSUTF8StringEncoding];
+}
+extern "C" bool mv_chrome_update_notes(char* out, int32_t cap) {
+  if (!g_chrome_app || !out || cap <= 0) return false;
+  NSString* n = [g_chrome_app updateNotes];
+  if (n.length == 0) return false;
+  return [n getCString:out maxLength:static_cast<NSUInteger>(cap) encoding:NSUTF8StringEncoding];
 }
 extern "C" void mv_chrome_restart_to_update(void) {
   if (g_chrome_app) [g_chrome_app restartToUpdate];
@@ -2082,6 +2840,140 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
 }
 @end
 
+// docs/plans/edit-refresh.md §2.3: the right column's edge. 6 pt wide and centred
+// on the column's leading edge, above the panes; drag it to widen or narrow
+// every right pane at once, double-click for the default. Its own layer draws
+// a 1 px hairline, a 2 px accent line with a grip pill while hovered or
+// dragged. Accessibility: a splitter whose value steps like pane_wider /
+// pane_narrower.
+@interface MvPaneEdgeView : NSView
+@property(nonatomic, assign) MvLabApp* app;
+// The theme's hairline and accent changed (MVChromeThemeDidChange).
+- (void)restyle;
+@end
+
+@implementation MvPaneEdgeView {
+  CALayer* _line;
+  CALayer* _grip;
+  NSTrackingArea* _tracking;
+  BOOL _hot;
+  BOOL _dragging;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+  if ((self = [super initWithFrame:frame])) {
+    self.wantsLayer = YES;
+    _line = [CALayer layer];
+    _grip = [CALayer layer];
+    _grip.cornerRadius = 2.0;
+    [self.layer addSublayer:_line];
+    [self.layer addSublayer:_grip];
+  }
+  return self;
+}
+- (BOOL)isFlipped {
+  return YES;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+  (void)event;
+  return YES;
+}
+- (void)layout {
+  [super layout];
+  [self restyle];
+}
+- (void)viewDidChangeEffectiveAppearance {
+  [super viewDidChangeEffectiveAppearance];
+  [self restyle];
+}
+- (void)restyle {
+  const BOOL lit = _hot || _dragging;
+  const NSRect b = self.bounds;
+  const CGFloat w = lit ? 2.0 : 1.0;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  _line.frame = CGRectMake(NSMidX(b) - w * 0.5, 0.0, w, NSHeight(b));
+  _grip.frame = CGRectMake(NSMidX(b) - 2.0, NSMidY(b) - 14.0, 4.0, 28.0);
+  _grip.hidden = !lit;
+  NSColor* line = lit ? MVChromeHost.paneEdgeAccent : MVChromeHost.paneEdgeHairline;
+  NSColor* grip = MVChromeHost.paneEdgeAccent;
+  CALayer* lineLayer = _line;
+  CALayer* gripLayer = _grip;
+  [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+    lineLayer.backgroundColor = line.CGColor;
+    gripLayer.backgroundColor = grip.CGColor;
+  }];
+  [CATransaction commit];
+}
+- (void)resetCursorRects {
+  [self addCursorRect:self.bounds cursor:[NSCursor resizeLeftRightCursor]];
+}
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  if (_tracking) [self removeTrackingArea:_tracking];
+  _tracking = [[NSTrackingArea alloc]
+      initWithRect:self.bounds
+           options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+             owner:self
+          userInfo:nil];
+  [self addTrackingArea:_tracking];
+}
+- (void)mouseEntered:(NSEvent*)event {
+  (void)event;
+  _hot = YES;
+  [self restyle];
+}
+- (void)mouseExited:(NSEvent*)event {
+  (void)event;
+  _hot = NO;
+  [self restyle];
+}
+- (void)mouseDown:(NSEvent*)event {
+  if (event.clickCount == 2) {
+    [self.app paneEdgeReset];
+    return;
+  }
+  _dragging = YES;
+  [self restyle];
+  [self.app paneEdgeDown:event];
+}
+- (void)mouseDragged:(NSEvent*)event {
+  if (_dragging) [self.app paneEdgeDragged:event];
+}
+- (void)mouseUp:(NSEvent*)event {
+  if (!_dragging) return;
+  _dragging = NO;
+  [self restyle];
+  [self.app paneEdgeUp:event];
+}
+- (void)setHidden:(BOOL)hidden {
+  [super setHidden:hidden];
+  if (hidden && _hot) {
+    _hot = NO;
+    [self restyle];
+  }
+}
+- (BOOL)isAccessibilityElement {
+  return YES;
+}
+- (NSAccessibilityRole)accessibilityRole {
+  return NSAccessibilitySplitterRole;
+}
+- (NSString*)accessibilityLabel {
+  return @"Side pane width";
+}
+- (id)accessibilityValue {
+  return @(static_cast<int>(self.app ? [self.app paneShownPoints] : 0.0));
+}
+- (BOOL)accessibilityPerformIncrement {
+  [self.app paneStep:1];
+  return YES;
+}
+- (BOOL)accessibilityPerformDecrement {
+  [self.app paneStep:-1];
+  return YES;
+}
+@end
+
 @interface MvMetalView : NSView <NSDraggingSource>
 @property(nonatomic, assign) mv::shell::present_lab_mac* lab;
 @property(nonatomic, assign) mv::shell::input_snapshot* snap;
@@ -2091,11 +2983,17 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
 // that need folder_model/browse_index state MvLabApp owns, not just an
 // input_snapshot bump like every other key here.
 @property(nonatomic, assign) MvLabApp* app;
+- (void)syncSize;
+- (void)syncChrome;
 @end
 
 @implementation MvMetalView {
   int _welcomePress;  // welcome row under the left press, + 1; 0 = none
   BOOL _welcomePressRemove;  // ... and the press was on its remove button
+  BOOL _brushStroke;  // slice 7: the left press is a Remove brush stroke
+  BOOL _cropDrag;     // docs/design/20: the left press holds a crop handle
+  BOOL _compareDrag;  // docs/design/20 "Compare": the left press holds the split's divider
+  BOOL _compareCursor;  // the left-right cursor is up over the divider
   BOOL _textBeam;            // the I-beam is up over text in a still
   // Issue #212 (shell/gesture.h): a pinch's sub-notch remainder, and the
   // two-finger sideways swipe that steps one item.
@@ -2154,7 +3052,34 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
   if (self.lab && self.snap) self.lab->publish(*self.snap);
 }
 
+// A real size, scale or backing change: the layer's drawable follows it
+// (resize_seq). setFrameSize and the backing properties only.
 - (void)syncSize {
+  [self fillCanvasRect];
+  ++self.snap->resize_seq;
+  [self publish];
+  if (self.lab) self.lab->wake();
+}
+
+// docs/design/12 2026-11-04 (refit_seq): the chrome moved the canvas rect (a
+// pane docked, the right column's edge, the filmstrip, the bar, the page
+// sidebar) and the window did not. The render thread re-fits the picture and
+// never touches the layer. If the backing size did change under it (it should
+// not: setFrameSize comes first), it is a resize after all.
+- (void)syncChrome {
+  const std::uint32_t w = self.snap->width, h = self.snap->height;
+  const float scale = self.snap->dpi_scale;
+  [self fillCanvasRect];
+  if (self.snap->width != w || self.snap->height != h || self.snap->dpi_scale != scale) {
+    ++self.snap->resize_seq;
+  } else {
+    ++self.snap->refit_seq;
+  }
+  [self publish];
+  if (self.lab) self.lab->wake();
+}
+
+- (void)fillCanvasRect {
   const NSSize backing = [self convertSizeToBacking:self.bounds.size];
   self.snap->width = static_cast<std::uint32_t>(std::max(1.0, backing.width));
   self.snap->height = static_cast<std::uint32_t>(std::max(1.0, backing.height));
@@ -2171,6 +3096,11 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
   self.snap->chrome_bottom_px = (self.app && [self.app filmstripVisible] && ![self.app editorOwnsCanvas])
       ? static_cast<std::uint32_t>(kFilmstripHeightPoints * self.window.backingScaleFactor)
       : 0;
+  // docs/plans/edit-refresh.md S3: the context bar's band below the photo
+  // while a tool is armed (the transport's slot; nothing over the picture).
+  if (self.app && [self.app toolBandShown]) {
+    self.snap->chrome_bottom_px += static_cast<std::uint32_t>(mv::shell::kToolBarBand * self.window.backingScaleFactor);
+  }
   // Issue #429: the page sidebar reserves the left edge the same way.
   self.snap->chrome_left_px = (self.app && [self.app pageSidebarShown])
       ? static_cast<std::uint32_t>(kPageSidebarWidthPoints * self.window.backingScaleFactor)
@@ -2179,9 +3109,6 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
   self.snap->chrome_right_px = self.app
       ? static_cast<std::uint32_t>([self.app dockedRightPoints] * self.window.backingScaleFactor)
       : 0;
-  ++self.snap->resize_seq;
-  [self publish];
-  if (self.lab) self.lab->wake();
 }
 
 - (void)viewDidMoveToWindow {
@@ -2228,6 +3155,9 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
 
 - (void)setFrameSize:(NSSize)newSize {
   [super setFrameSize:newSize];
+  // The right column re-clamps to the new width first (pane_width.h), so the
+  // docked rect this publishes is the one laid out.
+  if (self.app) [self.app applyPaneWidth];
   [self syncSize];
 }
 
@@ -2267,12 +3197,41 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
     }
   }
   [self trackPointer:event];
+  // docs/design/20 "Compare": a press on the split's divider drags it; nothing
+  // pans (mouse_down is never published for it).
+  if (self.app && [self.app compareGrabX:self.snap->mouse_x y:self.snap->mouse_y]) {
+    _compareDrag = YES;
+    return;
+  }
+  // docs/design/20 Behaviour 4: in crop mode a press on the draft's edge or
+  // corner resizes it and one inside moves it; anywhere else pans as before.
+  if (self.app && [self.app cropPressX:self.snap->mouse_x y:self.snap->mouse_y]) {
+    _cropDrag = YES;
+    return;
+  }
+  // docs/plans/edit-refresh.md S3: an armed canvas tool takes the press on the
+  // photo (the brush strokes while the button is down; red-eye and the
+  // white-balance picker click); nothing pans. Space held pans instead.
+  if (self.app && [self.app toolArmed] && ![self.app toolPanHeld]) {
+    if ([self.app brushActive]) {
+      [self.app toolModifiers:(event.modifierFlags & NSEventModifierFlagOption) != 0];
+      _brushStroke = [self.app brushPressX:self.snap->mouse_x y:self.snap->mouse_y];
+    } else if ([self.app extendActive]) {
+      // S6: a press on an edge (or inside) of Extend's frame drags it; the
+      // drag and release go through the brush's path (-brushDragX:, -brushRelease).
+      _brushStroke = [self.app extendPressX:self.snap->mouse_x y:self.snap->mouse_y];
+    } else {
+      [self.app adjustPickAtX:self.snap->mouse_x y:self.snap->mouse_y];
+    }
+    return;
+  }
   _welcomePress = self.app ? [self.app welcomeRowAtPointerOnRemove:&_welcomePressRemove] + 1 : 0;
   // Text in images: a press on a word selects (published with the press, so
   // the render thread never starts a pan for it).
-  self.snap->text_press = self.app && [self.app textPressX:self.snap->mouse_x
-                                                         y:self.snap->mouse_y
-                                                    clicks:event.clickCount];
+  // S3: with a tool armed (Space held) a press pans, never selects words.
+  self.snap->text_press = self.app && ![self.app toolArmed] && [self.app textPressX:self.snap->mouse_x
+                                                                                y:self.snap->mouse_y
+                                                                           clicks:event.clickCount];
   self.snap->mouse_down[0] = true;
   ++self.snap->activity_seq;
   [self publish];
@@ -2280,6 +3239,21 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
   if (self.app) [self.app transportActivity];
 }
 - (void)mouseUp:(NSEvent*)event {
+  if (_compareDrag) {
+    _compareDrag = NO;
+    [self trackPointer:event];
+    if (self.app) [self.app compareReleaseX:self.snap->mouse_x y:self.snap->mouse_y];
+    return;
+  }
+  if (_cropDrag) {
+    _cropDrag = NO;
+    if (self.app) [self.app cropRelease];
+    return;
+  }
+  if (_brushStroke) {
+    _brushStroke = NO;
+    if (self.app) [self.app brushRelease];
+  }
   self.snap->mouse_down[0] = false;
   if (self.snap->text_press) {
     self.snap->text_press = false;
@@ -2324,9 +3298,15 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
 // so no menu, over the gallery, the editor, an empty window, or when no add-on
 // contributes an entry.
 - (NSMenu*)menuForEvent:(NSEvent*)event {
-  (void)event;
   NSMenu* menu = nil;
-  if (self.app && ![self.app galleryVisible] && ![self.app editorOwnsCanvas] && [self.app hasFolder]) {
+  // Issue #617: a welcome card folder row's own menu. The card lists rows only
+  // while nothing is open, so it never competes with the add-ons' menu.
+  if (self.app) {
+    [self trackPointer:event];
+    const int row = [self.app welcomeRowAtPointer];
+    if (row >= 0) menu = [self.app welcomeRowMenu:row];
+  }
+  if (!menu && self.app && ![self.app galleryVisible] && ![self.app editorOwnsCanvas] && [self.app hasFolder]) {
     menu = [MVChromeHost canvasContextMenu];
   }
   _contextMenuShown = menu != nil;
@@ -2338,6 +3318,11 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
   [self publish];
 }
 - (void)scrollWheel:(NSEvent*)event {
+  // docs/plans/edit-refresh.md S3: ⌥ + wheel sizes the armed tool's ring.
+  if ((event.modifierFlags & NSEventModifierFlagOption) != 0 && self.app &&
+      [self.app toolWheel:event.scrollingDeltaY precise:event.hasPreciseScrollingDeltas]) {
+    return;
+  }
   // Over a document with the filmstrip hidden the wheel scrolls; Cmd zooms, as
   // does a pinch (docs/design/04 "Pages").
   if ((event.modifierFlags & NSEventModifierFlagCommand) == 0 && self.app && [self.app documentScrolls]) {
@@ -2402,6 +3387,10 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
 - (void)mouseExited:(NSEvent*)event {
   (void)event;
   self.snap->mouse_in_client = false;
+  if (self.app) [self.app toolCursorRestore];  // S3: the ring goes, the arrow comes back
+  if (self.app && !_cropDrag) [self.app cropHoverX:self.snap->mouse_x y:self.snap->mouse_y];  // off the canvas: the arrow
+  if (self.app && !_compareDrag) (void)[self.app compareHoverX:-1.0e9f y:-1.0e9f];
+  _compareCursor = NO;
   if (_textBeam) {
     _textBeam = NO;
     [NSCursor.arrowCursor set];
@@ -2424,15 +3413,45 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
 }
 - (void)mouseMoved:(NSEvent*)event {
   [self trackPointer:event];
+  // docs/design/20 "Compare": dragging the split's divider, or over it (the
+  // left-right cursor, the divider in the accent).
+  if (self.app && _compareDrag) {
+    [self.app compareDragX:self.snap->mouse_x];
+    return;
+  }
+  const BOOL overDivider =
+      self.app && self.snap->mouse_in_client && [self.app compareHoverX:self.snap->mouse_x y:self.snap->mouse_y];
+  // Slice 7 / S3: the tool's ring follows the pointer (it is the cursor over
+  // the canvas); a drag paints. The red-eye ring snaps to an eye.
+  if (self.app && [self.app toolArmed]) {
+    if (_brushStroke) [self.app brushDragX:self.snap->mouse_x y:self.snap->mouse_y];
+    else [self.app brushHoverX:self.snap->mouse_x y:self.snap->mouse_y];
+    [self.app toolCursor];
+  }
+  // docs/design/20 Behaviour 4: a held crop handle drags the draft; the one
+  // under the pointer picks the cursor (and gives it back once crop mode ends).
+  const BOOL cropping = self.app && [self.app cropHandles];
+  if (cropping && _cropDrag) [self.app cropDragX:self.snap->mouse_x y:self.snap->mouse_y];
+  else if (self.app) [self.app cropHoverX:self.snap->mouse_x y:self.snap->mouse_y];
   // A recent folder under the pointer reads as a link. Only a change of row
   // redraws (the app bumps the snapshot); an empty welcome stays idle.
   if (self.app && self.snap->recents.count > 0) {
     [([self.app welcomePointerMoved] ? NSCursor.pointingHandCursor : NSCursor.arrowCursor) set];
-  } else if (self.app && (event.type == NSEventTypeMouseMoved || self.snap->text_press)) {
+  } else if (self.app && !cropping && (event.type == NSEventTypeMouseMoved || self.snap->text_press)) {
     // Text in images: the I-beam over words in a still.
     const BOOL beam = self.snap->mouse_in_client && [self.app textHoverX:self.snap->mouse_x y:self.snap->mouse_y];
     if (beam || _textBeam) [(beam ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set];
     _textBeam = beam;
+  }
+  // docs/design/20 "Compare": the left-right cursor over the split's divider,
+  // set last so it wins over the ring and the I-beam.
+  if (overDivider) {
+    [NSCursor.resizeLeftRightCursor set];
+    _compareCursor = YES;
+  } else if (_compareCursor) {
+    _compareCursor = NO;
+    [NSCursor.arrowCursor set];
+    if (self.app && [self.app toolArmed]) [self.app toolCursor];
   }
   if (self.snap->eyedropper || self.snap->loupe) ++self.snap->activity_seq;
   [self publish];
@@ -2445,6 +3464,7 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
 }
 - (void)mouseDragged:(NSEvent*)event {
   [self mouseMoved:event];
+  if (_compareDrag) return;
   if (self.snap->text_press && self.app) [self.app textDragX:self.snap->mouse_x y:self.snap->mouse_y];
   ++self.snap->activity_seq;
   [self publish];
@@ -2455,6 +3475,13 @@ static mv::shell::key MvKeyFromEvent(NSEvent* event, std::uint8_t* mods_out) {
   // command. An unhandled key is simply ignored -- no system beep per stray key.
   if (self.app) (void)[self.app handleKeyEvent:event];
 }
+// docs/plans/edit-refresh.md S3: Option held makes the brush erase (its ring
+// dashes at once, before the next move).
+- (void)flagsChanged:(NSEvent*)event {
+  if (self.app) [self.app toolModifiers:(event.modifierFlags & NSEventModifierFlagOption) != 0];
+  [super flagsChanged:event];
+}
+
 - (void)keyUp:(NSEvent*)event {
   if (self.app) (void)[self.app handleKeyEvent:event];
 }
@@ -2549,7 +3576,252 @@ static void MvAdoptNewDefaultViewerTypes() {
 }
 #endif
 
+// ---- Issue #614: Print (⌘P; docs/design/16 "Print", shell/print_layout.h) ---------
+//
+// The bake runs on the pool before the panel opens ("Preparing to print…"),
+// sized for the paper Page Setup holds; nothing is written, so Cancel leaves no
+// file. NSPrintOperation then runs modal for the window (a sheet) over
+// MvPrintView, with MvPrintOptions as the panel's accessory: fit or fill, the
+// sheet's layout and its file names. The operation spools on its own thread
+// (canSpawnSeparateThread), so the main thread never draws a page.
+
+// A CGImage over a baked picture: tagged sRGB (the bake), or with the picture's
+// own ICC profile (the re-encode path keeps it), so Quartz colour-manages to
+// the printer what the export's PNG holds. Any thread. The pixels are copied:
+// the raster can go once this returns.
+static CGImageRef MvPrintImage(const mv::codec::raster& r) {
+  if (r.width == 0 || r.height == 0 || r.rgba.size() < static_cast<std::size_t>(r.width) * r.height * 4) {
+    return nullptr;
+  }
+  CFDataRef bytes = CFDataCreate(nullptr, r.rgba.data(), static_cast<CFIndex>(r.rgba.size()));
+  CGDataProviderRef provider = bytes ? CGDataProviderCreateWithCFData(bytes) : nullptr;
+  if (bytes) CFRelease(bytes);
+  CGColorSpaceRef space = nullptr;
+  if (!r.icc.empty()) {
+    CFDataRef icc = CFDataCreate(nullptr, r.icc.data(), static_cast<CFIndex>(r.icc.size()));
+    if (icc) {
+      space = CGColorSpaceCreateWithICCData(icc);
+      CFRelease(icc);
+    }
+  }
+  if (!space) space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGImageRef cg = provider && space
+                      ? CGImageCreate(r.width, r.height, 8, 32, static_cast<std::size_t>(r.width) * 4, space,
+                                      static_cast<CGBitmapInfo>(kCGImageAlphaLast), provider, nullptr, true,
+                                      kCGRenderingIntentPerceptual)
+                      : nullptr;
+  CGColorSpaceRelease(space);
+  CGDataProviderRelease(provider);
+  return cg;
+}
+
+// The paper NSPrintInfo describes, in print_layout's terms (top-left origin).
+static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
+  const NSSize paper = info.paperSize;
+  const NSRect ib = info.imageablePageBounds;  // bottom-left origin
+  mv::shell::print_page page;
+  page.width = paper.width;
+  page.height = paper.height;
+  page.printable = {ib.origin.x, paper.height - NSMaxY(ib), ib.size.width, ib.size.height};
+  return page;
+}
+
+// The print panel's accessory. Each property is KVO-observed by the panel
+// (keyPathsForValuesAffectingPreview), so the preview follows the controls.
+@interface MvPrintOptions : NSViewController <NSPrintPanelAccessorizing>
+@property(nonatomic) BOOL sheet;
+@property(nonatomic) BOOL fill;
+@property(nonatomic) BOOL captions;
+@property(nonatomic) NSInteger grid;  // index into kContactGrids; -1 automatic
+@end
+
+@implementation MvPrintOptions
+
+- (void)loadView {
+  NSButton* fill = [NSButton checkboxWithTitle:@"Fill the page (crops the photo to the paper’s shape)"
+                                        target:self
+                                        action:@selector(fillChanged:)];
+  fill.state = self.fill ? NSControlStateValueOn : NSControlStateValueOff;
+  fill.enabled = !self.sheet;
+  NSTextField* label = [NSTextField labelWithString:@"Contact sheet layout:"];
+  NSPopUpButton* grid = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+  for (int i = -1; i < mv::shell::kContactGridCount; ++i) {
+    [grid addItemWithTitle:@(mv::shell::contact_grid_label(i))];
+  }
+  [grid selectItemAtIndex:self.grid + 1];
+  grid.target = self;
+  grid.action = @selector(gridChanged:);
+  grid.enabled = self.sheet;
+  NSButton* captions = [NSButton checkboxWithTitle:@"Print file names" target:self action:@selector(captionsChanged:)];
+  captions.state = self.captions ? NSControlStateValueOn : NSControlStateValueOff;
+  captions.enabled = self.sheet;
+  NSStackView* row = [NSStackView stackViewWithViews:@[ label, grid ]];
+  NSStackView* stack = [NSStackView stackViewWithViews:@[ fill, row, captions ]];
+  stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+  stack.alignment = NSLayoutAttributeLeading;
+  stack.edgeInsets = NSEdgeInsetsMake(12, 20, 12, 20);
+  [stack setFrameSize:stack.fittingSize];
+  self.view = stack;
+}
+
+- (void)fillChanged:(NSButton*)sender {
+  self.fill = sender.state == NSControlStateValueOn;
+}
+
+- (void)captionsChanged:(NSButton*)sender {
+  self.captions = sender.state == NSControlStateValueOn;
+}
+
+- (void)gridChanged:(NSPopUpButton*)sender {
+  self.grid = sender.indexOfSelectedItem - 1;
+}
+
+- (NSSet<NSString*>*)keyPathsForValuesAffectingPreview {
+  return [NSSet setWithObjects:@"fill", @"captions", @"grid", nil];
+}
+
+- (NSArray<NSDictionary<NSPrintPanelAccessorySummaryKey, NSString*>*>*)localizedSummaryItems {
+  NSString* layout = self.sheet ? @(mv::shell::contact_grid_label(static_cast<int>(self.grid)))
+                                : (self.fill ? @"Fill the page" : @"Fit to the page");
+  return @[ @{NSPrintPanelAccessorySummaryItemNameKey : @"Layout",
+              NSPrintPanelAccessorySummaryItemDescriptionKey : layout} ];
+}
+
+- (mv::shell::print_options)chosenOptions {
+  mv::shell::print_options o;
+  o.fit = self.fill ? mv::shell::print_fit::fill : mv::shell::print_fit::fit;
+  o.captions = self.captions;
+  o.grid = static_cast<int>(self.grid);
+  return o;
+}
+
+@end
+
+// The pages: one photo, or the sheet's cells page by page, stacked down a
+// flipped view one paper-height apart. Immutable once made, so the print
+// thread may draw it.
+@interface MvPrintView : NSView
+- (instancetype)initWithImages:(NSArray*)images
+                         names:(std::vector<std::string>)names
+                         sheet:(BOOL)sheet
+                       options:(MvPrintOptions*)options;
+@end
+
+@implementation MvPrintView {
+  NSArray* _images;  // CGImageRef, bridged
+  std::vector<std::string> _names;
+  BOOL _sheet;
+  MvPrintOptions* _options;
+  mv::shell::print_page _page;
+}
+
+- (instancetype)initWithImages:(NSArray*)images
+                         names:(std::vector<std::string>)names
+                         sheet:(BOOL)sheet
+                       options:(MvPrintOptions*)options {
+  const mv::shell::print_page page = MvPrintPage(NSPrintInfo.sharedPrintInfo);
+  self = [super initWithFrame:NSMakeRect(0, 0, page.width, page.height)];
+  if (self) {
+    _page = page;
+    _images = images;
+    _names = std::move(names);
+    _sheet = sheet;
+    _options = options;
+  }
+  return self;
+}
+
+- (BOOL)isFlipped {
+  return YES;
+}
+
+- (mv::shell::print_grid)grid {
+  return mv::shell::contact_grid(_images.count, static_cast<int>(_options.grid));
+}
+
+- (BOOL)knowsPageRange:(NSRangePointer)range {
+  NSPrintOperation* op = [NSPrintOperation currentOperation];
+  _page = MvPrintPage(op ? op.printInfo : NSPrintInfo.sharedPrintInfo);
+  const NSInteger pages =
+      _sheet ? std::max<NSInteger>(1, mv::shell::contact_pages(_images.count, [self grid])) : 1;
+  [self setFrameSize:NSMakeSize(_page.width, _page.height * pages)];
+  *range = NSMakeRange(1, static_cast<NSUInteger>(pages));
+  return YES;
+}
+
+- (NSRect)rectForPage:(NSInteger)page {
+  return NSMakeRect(0, _page.height * static_cast<CGFloat>(page - 1), _page.width, _page.height);
+}
+
+// `image` at `at` on page `page`: the drawn part of the picture into its rect.
+- (void)drawImage:(CGImageRef)image at:(const mv::shell::print_placement&)at page:(std::uint32_t)page {
+  const CGFloat w = CGImageGetWidth(image);
+  const CGFloat h = CGImageGetHeight(image);
+  NSImage* ns = [[NSImage alloc] initWithCGImage:image size:NSMakeSize(w, h)];
+  // NSImage's own space is bottom-up: the top-left source rect flips.
+  const NSRect from = NSMakeRect(at.source.x * w, (1.0 - at.source.y - at.source.h) * h, at.source.w * w,
+                                 at.source.h * h);
+  const NSRect to = NSMakeRect(at.dest.x, at.dest.y + _page.height * page, at.dest.w, at.dest.h);
+  [ns drawInRect:to fromRect:from operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
+}
+
+- (void)drawRect:(NSRect)dirty {
+  [[NSColor whiteColor] setFill];
+  NSRectFill(dirty);
+  const mv::shell::print_rect area = mv::shell::print_area(_page);
+  if (!_sheet) {
+    CGImageRef image = (__bridge CGImageRef)_images.firstObject;
+    if (!image) return;
+    const mv::shell::print_fit fit = _options.fill ? mv::shell::print_fit::fill : mv::shell::print_fit::fit;
+    [self drawImage:image
+                 at:mv::shell::place_picture(area, static_cast<std::uint32_t>(CGImageGetWidth(image)),
+                                             static_cast<std::uint32_t>(CGImageGetHeight(image)), fit)
+               page:0];
+    return;
+  }
+  const mv::shell::print_grid grid = [self grid];
+  const bool captions = _options.captions;
+  NSMutableParagraphStyle* para = [[NSMutableParagraphStyle alloc] init];
+  para.alignment = NSTextAlignmentCenter;
+  para.lineBreakMode = NSLineBreakByTruncatingMiddle;
+  NSDictionary* attrs = @{
+    NSFontAttributeName : [NSFont systemFontOfSize:mv::shell::kCaptionPoints],
+    NSForegroundColorAttributeName : [NSColor colorWithWhite:0.25 alpha:1.0],
+    NSParagraphStyleAttributeName : para,
+  };
+  for (NSUInteger i = 0; i < _images.count; ++i) {
+    const mv::shell::contact_cell cell = mv::shell::contact_cell_at(area, grid, i, captions);
+    const CGFloat top = _page.height * cell.page;
+    const NSRect bounds = NSMakeRect(cell.frame.x, cell.frame.y + top, cell.frame.w,
+                                     cell.frame.h + (captions ? cell.caption.h : 0.0));
+    if (!NSIntersectsRect(bounds, dirty)) continue;
+    CGImageRef image = (__bridge CGImageRef)_images[i];
+    [self drawImage:image
+                 at:mv::shell::place_picture(cell.frame, static_cast<std::uint32_t>(CGImageGetWidth(image)),
+                                             static_cast<std::uint32_t>(CGImageGetHeight(image)),
+                                             mv::shell::print_fit::fit)
+               page:cell.page];
+    if (captions && i < _names.size()) {
+      const std::string_view name = mv::shell::print_caption(_names[i]);
+      NSString* text = [[NSString alloc] initWithBytes:name.data() length:name.size() encoding:NSUTF8StringEncoding];
+      [text drawWithRect:NSMakeRect(cell.caption.x, cell.caption.y + top, cell.caption.w, cell.caption.h)
+                 options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+              attributes:attrs
+                 context:nil];
+    }
+  }
+}
+
+@end
+
 @implementation MvLabApp {
+  // docs/plans/edit-refresh.md §2.3: the right column's preferred width (points),
+  // the edge drag's grab offset, and whether a drag is under way. A
+  // --pane-drag-soak never saves the width.
+  CGFloat _panePref;
+  CGFloat _paneGrabDx;
+  BOOL _paneDragging;
+  BOOL _paneDragSoak;
   mv::shell::present_lab_mac _lab;
   mv::shell::input_snapshot _snap;
   mv::job_system _jobs;
@@ -2586,6 +3858,22 @@ static void MvAdoptNewDefaultViewerTypes() {
   // Child folder we just left. Applied once, when that parent's listing arrives,
   // so Up and a breadcrumb click land on the tile that was open.
   std::string _revealChild;
+  // docs/design/16 "Folder navigation": Back / Forward, with the selection each
+  // folder had. `_historyMove` while a Back or Forward opens its folder (not
+  // itself a visit); `_historyReveal` is the tile it lands on.
+  mv::shell::browse_history _history;
+  BOOL _historyMove;
+  std::string _historyReveal;
+  uint64_t _historyGeneration;
+  int _historyDirection;  // -1 Back, 1 Forward, while _historyMove
+  // The item a Back / Forward onto a remote folder lands on when its listing arrives.
+  std::string _remoteSelectWant;
+  // "Drag and drop into folders": drops, pastes and New Folder run on the pool;
+  // their rows sit in the Jobs pane beside clip jobs. `_dropGeneration` moves
+  // when one lands, so the chrome refreshes its folder tiles' counts.
+  mv::shell::transfer_board _transfers;
+  uint64_t _dropGeneration;
+  id _unmountObserver;
   // Sibling folders of the one open, so Cmd+Left / Cmd+Right can move sideways
   // without listing the parent on the UI thread. Filled from the listing we
   // left, then confirmed by a background read of the parent.
@@ -2675,6 +3963,7 @@ static void MvAdoptNewDefaultViewerTypes() {
   std::int64_t _shownMoment;
   NSTimer* _browseTimer;
   NSTimer* _pageSoakTimer;  // --page-soak (issue #429)
+  NSTimer* _paneDragTimer;  // --pane-drag-soak (docs/plans/edit-refresh.md S1)
   // Issue #486: polls for "ready" until the boot timeline is logged / reported.
   NSTimer* _bootTimer;
   BOOL _bootWithPath;
@@ -2692,6 +3981,8 @@ static void MvAdoptNewDefaultViewerTypes() {
   // metadata write) and refreshes its size / mtime without a relist: Swift
   // re-reads the thumbnail keys when it moves (mv_chrome_thumb_generation).
   std::uint64_t _thumbGeneration;
+  // #612: the thumbnail cache's sweep, once a launch, after the first image.
+  BOOL _thumbSweepStarted;
   BOOL _helpVisible;
 
   // Settings screen + the router. _viewFlags uses the same bit layout as
@@ -2747,6 +4038,11 @@ static void MvAdoptNewDefaultViewerTypes() {
   std::set<std::string> _kindKept;
   BOOL _kindFilterChanged;
   BOOL _renamePending;  // issue #210: one F2 rename at a time
+  // Issue #614: ⌘P. One print prepared at a time; the panel's last answer
+  // (this run only) and the accessory of the panel on screen.
+  BOOL _printBusy;
+  mv::shell::print_options _printOptions;
+  MvPrintOptions* _printOptionsPanel;
 
   // Slideshow (docs/design/16 "Slideshow", folded into PR 18 -- stills only, no
   // video on Mac yet, PR 19). _enteredFullscreenForSlideshow distinguishes
@@ -2852,13 +4148,32 @@ static void MvAdoptNewDefaultViewerTypes() {
   std::uint64_t _photosResolveSeq;
   NSTimer* _photosFetchTimer;
   std::shared_ptr<std::atomic<bool>> _photosFetchCancel;
+  // S0: the last whole percent of an iCloud fetch the notice shows (it
+  // changes once a percent, not per report); the working-image build waiting
+  // for the original of a library item (its token, 0 none): the sliders say
+  // Preparing meanwhile, as for a RAW.
+  int _photosFetchPercent;
+  std::uint64_t _adjustAwaitingOriginal;
+  std::string _photosFetchingKey;  // the viewer's own fetch in flight ("" none)
   // A library listing is on a worker: a second Open Photos Library waits for it
   // rather than starting another (#420).
   BOOL _photosListing;
+  // docs/plans/desktop-client.md: the remote folder on screen ("" none), what its
+  // keys resolved to (their originals in the cache), and the viewer's fetch.
+  std::string _remoteFolderKey;
+  std::unordered_map<std::string, std::string> _remoteResolved;
+  std::uint64_t _remoteResolveSeq;
+  std::uint64_t _remoteOpenSeq;  // the latest remote folder asked for: a slower listing lands nowhere
+  std::shared_ptr<mv::mobile::cancel_flag> _remoteFetchCancel;
+  int _remoteFetchPercent;
   // docs/design/26 "Backup": the one run, on its own thread; whether its end has
   // been written to the defaults (the "last backup" line).
   std::unique_ptr<mv::shell::backup::engine> _photosBackup;
+  // Servers whose shares are being mounted now (main thread): a connect while one runs adds none.
+  std::set<std::string> _lanShareBusy;
   BOOL _photosBackupRecorded;
+  // The running backup or check holds Import's mv.import.1 table.
+  BOOL _photosBackupUsesIndex;
   BOOL _exportVisible;
   int32_t _exportChoice;  // pack_export; 0 until the first export picks defaults
   // PR 11 (docs/design/07, docs/design/16). The adjust pane's state and the preview-sized
@@ -2876,8 +4191,70 @@ static void MvAdoptNewDefaultViewerTypes() {
   BOOL _jobsVisible;
   BOOL _clipToolsVisible;
   std::shared_ptr<const mv::image::linear_image> _working;
+  // Slice 4: the working image as built, before the detail pass; the pass
+  // shown on the canvas (_working is its result), and the one in flight.
+  std::shared_ptr<const mv::image::linear_image> _workingBase;
+  mv::edit::detail_params _detailShown;
+  std::uint64_t _detailToken;
+  NSTimer* _detailDebounce;
   std::atomic<mv::generation> _adjustGen;
   std::uint64_t _adjustViewGeneration;
+  // Slice 7: the Remove brush's strokes over the shown still, the ring under
+  // the pointer, and a count of changes the canvas redraws on.
+  mv::shell::remove_brush _brush;
+  // docs/plans/edit-refresh.md S4a: what the canvas's tint texture of the
+  // committed strokes holds, the worker-side builder (one build at a time),
+  // and whether the lab may hold a texture (dropped when the brush empties).
+  mv::shell::brush_mask_sync _brushMask;
+  std::shared_ptr<mv::shell::brush_mask_builder> _brushMaskBuilder;
+  BOOL _brushMaskHeld;
+  // docs/plans/edit-refresh.md S3: the canvas tool armed (shell/canvas_tool.h):
+  // the brush, red-eye or the white-balance picker, their sizes in points,
+  // Space / Option held, the Erase toggle and the size label's deadline.
+  mv::shell::tool_state _tool;
+  BOOL _toolBand;           // the context bar's band is reserved below the photo
+  int _toolHoverPlus1;      // the red-eye fix under the pointer, + 1 (0 none)
+  float _toolSnap[3];       // the red-eye ring snapped to an eye (shown uv, r over long; r 0 none)
+  // docs/plans/edit-refresh.md S6: Extend's frame (shell/edit_workspace.h), the
+  // edges a press holds and the draft and point it started from, the edges
+  // under the pointer.
+  mv::shell::extend_draft _extend;
+  mv::shell::extend_draft _extendStart;
+  float _extendPress[2];
+  std::uint8_t _extendGrab;
+  std::uint8_t _extendHover;
+  // Extend's ratio (2026-11-05): the one the bar's Ratio menu or a ratio chip
+  // holds, and what the last choice grew (shell/edit_workspace.h extend_lock).
+  mv::shell::extend_lock _extendLock;
+  // docs/design/20 Behaviour 4: crop mode's handles (shell/crop_drag.h): the
+  // edges a press holds, the draft and point it started from, the edges
+  // under the pointer, and whether their cursor is up.
+  mv::edit::rect _cropStart;
+  float _cropPress[2];
+  std::uint8_t _cropGrab;
+  std::uint8_t _cropHover;
+  BOOL _cropCursorSet;
+  float _toolPulse[3];      // a fix just made (shown uv, r over long)
+  std::uint64_t _toolPulseUntil;
+  // The eyes the AI pack found on the photo (People on): the ring snaps to
+  // them and Find eyes reads them. Fetched once per item when red-eye is armed.
+  std::vector<mv::shell::eye_point> _eyes;
+  std::uint64_t _eyesItem;   // the item they belong to (0 none)
+  BOOL _eyesFetching;
+  BOOL _findEyesBusy;
+  NSCursor* _blankCursor;
+  BOOL _toolCursorSet;  // the tool's cursor is up over the canvas
+  float _brushCursor[3];
+  std::uint32_t _brushRev;
+  std::vector<mv::edit::adjust_section> _pendingAutos;  // slice 5b: a typed request's Autos still to run
+  BOOL _eyesRunning;  // slice 6: Open closed eyes is on the pool
+  // docs/plans/edit-refresh.md S8: the Faces tool's faces of the photo on
+  // screen (read once per item when the tool is armed), which are chosen, the
+  // one under the pointer and the fix running (shell/faces_tool.h).
+  mv::shell::faces_tool _faces;
+  bool _facesAwaitAi;  // facesFetch started Local search: a no-pack read waits for it
+  bool _facesWokeAi;   // once: a load that failed is not started again by every read
+  int _facesPeopleRetries;  // after that load: People's model comes a moment after the pack
   NSTimer* _histogramDebounce;
   // PR 29 (docs/design/20): the Edit workspace (shell/edit_workspace.h) and Show
   // original. _wsShown is what the panes were last synced to, so closing the
@@ -2885,7 +4262,34 @@ static void MvAdoptNewDefaultViewerTypes() {
   mv::shell::edit_workspace _ws;
   BOOL _wsShown;
   BOOL _wsSyncing;
-  BOOL _showOriginal;
+  // docs/plans/edit-refresh.md S2: the inspector was folded to the rail at the
+  // last sync; ✦ Auto waiting for the working image, and its job's token.
+  BOOL _wsFolded;
+  BOOL _autoEnhancePending;
+  // docs/plans/edit-refresh.md S5: the photo Enhance's docked panel (place
+  // "edit") was opened on, "" while it is closed.
+  std::string _enhanceDockPath;
+  // One-click Enhance: the run the cards' "run" node describes (the glow, the
+  // tool bar's band, the result opened once), and the photo it works on.
+  mv::shell::enhance_run_follow _enhanceRun;
+  std::string _enhanceRunPath;
+  std::uint64_t _autoEnhanceItem;  // the adjust item the waiting click was for
+  std::uint64_t _autoEnhanceToken;
+  int _selfTestEditsBeforeAuto;  // MV_EDIT_SELFTEST's ✦ Auto line
+  BOOL _showOriginal;  // Y held: the before alone (docs/design/20 "Compare")
+  // docs/design/20 "Compare" (shell/compare_source.h): the split is up (the
+  // header's or the rail's Compare); for an Enhance result, what its source is
+  // (source, missing, looking; none for any other photo), the source as noted
+  // or listed (a path or a photos: key), the file to decode once known, its
+  // place in the result, the lab's side-still token, and the lookup's seq.
+  BOOL _compareOn;
+  BOOL _compareDragging;
+  mv::shell::compare_kind _compareResult;
+  std::string _compareSourceKey;
+  std::string _compareSourcePath;
+  mv::shell::compare_rect _compareRect;
+  std::uint64_t _compareToken;
+  std::uint64_t _compareSeq;
   std::uint64_t _editGeneration;
   // PR 30 (docs/design/21): the Video Editor. _editorToken bumps on open and close, so
   // a strip job that lands for an older clip is dropped.
@@ -2921,6 +4325,10 @@ static void MvAdoptNewDefaultViewerTypes() {
   std::string _currentDir;
   // PR 15: the Dock menu's recent folders (mv.recentFolders), most recent first.
   std::vector<std::string> _recentFolders;
+  // Issue #617: the pinned folders (mv.pinnedFolders), oldest pin first. They
+  // lead the card, the Dock menu and Open Recent (-shownFolders); the MRU
+  // list above is kept as it would be without them.
+  std::vector<std::string> _pinnedFolders;
   NSMenu* _openRecentMenu;  // File > Open Recent, rebuilt as it opens
   // PR 15: Now Playing. The timer runs only while a clip is on the canvas.
   NSTimer* _nowPlayingTimer;
@@ -2952,6 +4360,7 @@ static void MvAdoptNewDefaultViewerTypes() {
   // while Sparkle is in that step; ready while _installUpdateNow is held.
   int32_t _updateActivity;  // 0 idle, 1 checking, 2 downloading
   NSString* _updateVersionShown;
+  NSString* _updateNotesShown;  // #620: -updateNotes
   // The preview channel's appcast: the newest release's, stable or not
   // (-resolveFeedThenCheck:). nil = Info.plist SUFeedURL, the stable feed.
   NSString* _previewFeedURL;
@@ -2968,6 +4377,13 @@ static void MvAdoptNewDefaultViewerTypes() {
     // context must start at a real view intent.
     _adjustGen.store(1, std::memory_order_relaxed);
     _loginItemKept = -1;
+    // The right column's width, read before the first layout (never waited
+    // on by the core open: a defaults read).
+    _panePref = mv::shell::preferred_width(
+        static_cast<std::int32_t>([NSUserDefaults.standardUserDefaults integerForKey:kRightPaneWidthKey]),
+        kPaneLimits);
+    // A harness never saves the width it drags to.
+    _paneDragSoak = g_pane_drag.enabled || std::getenv("MV_EDIT_SELFTEST") != nullptr;
   }
   return self;
 }
@@ -3028,6 +4444,9 @@ static void MvAdoptNewDefaultViewerTypes() {
   if (std::getenv("MV_EDIT_SELFTEST_SOAK") == nullptr) {
     MvAddonsSetFolderModel(&_folder);  // docs/design/25 PR 57: scripts with folder.read
     if (MvClaimAddonHost()) {
+      // docs/plans/self-hosted.md "Tray": the host's rows in the menu-bar item
+      // while `driftwire host` runs (a soak or a harness run measures the viewer).
+      if (_options.soak_seconds <= 0.0 && !_options.harness) mv::abi::start_host_tray();
       MvAddonsStart(open_from_addon, nullptr);
       // docs/design/23: Final Cut Pro search stays as Settings left it (background, later).
       MvFcpStart();
@@ -3172,10 +4591,12 @@ static void MvAdoptNewDefaultViewerTypes() {
   [container addSubview:self.filmstripHost];
   [NSLayoutConstraint activateConstraints:@[
     [self.filmstripHost.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
-    [self.filmstripHost.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
     [self.filmstripHost.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
     [self.filmstripHost.heightAnchor constraintEqualToConstant:kFilmstripHeightPoints],
   ]];
+  // Its trailing edge is the canvas's (below, once canvasGuide exists): the
+  // docked Edit column pushes the strip over and runs to the window's foot
+  // (owner 2026-11-05).
 
   // Clip transport (PR 19): bottom-centre, floating above the filmstrip. Hidden
   // until a clip is on screen (-pollTransport flips it).
@@ -3188,17 +4609,57 @@ static void MvAdoptNewDefaultViewerTypes() {
                      constant:-10.0];
   NSLayoutConstraint* preferredWidth =
       [self.transportHost.widthAnchor constraintEqualToConstant:720.0];
-  preferredWidth.priority = NSLayoutPriorityDefaultHigh;
+  // Below NSLayoutPriorityWindowSizeStayPut: a wish, never a reason to resize
+  // the window. At DefaultHigh (750) it outranked the window's own size, so a
+  // canvas narrower than 752 pt (the docked column dragged wide) grew the
+  // window instead of shrinking the transport (S1 review, 2026-11-05).
+  preferredWidth.priority = kChromeWishPriority;
+  // Centred on the canvas, not the window (docs/plans/edit-refresh.md §2.3):
+  // the right column's guide pins the docked edge (-syncCanvasGuide).
+  self.canvasGuide = [[NSLayoutGuide alloc] init];
+  [container addLayoutGuide:self.canvasGuide];
+  self.canvasLeading = [self.canvasGuide.leadingAnchor constraintEqualToAnchor:container.leadingAnchor];
+  self.canvasTrailingFull = [self.canvasGuide.trailingAnchor constraintEqualToAnchor:container.trailingAnchor];
   [NSLayoutConstraint activateConstraints:@[
-    [self.transportHost.centerXAnchor constraintEqualToAnchor:container.centerXAnchor],
+    self.canvasLeading,
+    self.canvasTrailingFull,
+    [self.canvasGuide.topAnchor constraintEqualToAnchor:container.topAnchor],
+    [self.canvasGuide.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+  ]];
+  [self.filmstripHost.trailingAnchor constraintEqualToAnchor:self.canvasGuide.trailingAnchor].active = YES;
+  [NSLayoutConstraint activateConstraints:@[
+    [self.transportHost.centerXAnchor constraintEqualToAnchor:self.canvasGuide.centerXAnchor],
     [self.transportHost.widthAnchor constraintLessThanOrEqualToConstant:720.0],
-    [self.transportHost.leadingAnchor constraintGreaterThanOrEqualToAnchor:container.leadingAnchor
+    [self.transportHost.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.canvasGuide.leadingAnchor
                                                                   constant:16.0],
-    [self.transportHost.trailingAnchor constraintLessThanOrEqualToAnchor:container.trailingAnchor
+    [self.transportHost.trailingAnchor constraintLessThanOrEqualToAnchor:self.canvasGuide.trailingAnchor
                                                                 constant:-16.0],
     [self.transportHost.heightAnchor constraintEqualToConstant:44.0],
     self.transportBottom,
     preferredWidth,
+  ]];
+
+  // docs/plans/edit-refresh.md S3: the canvas tools' context bar, in the
+  // transport's slot (a still has no transport) and the band the canvas leaves
+  // for it (chrome_bottom_px + kToolBarBand), so it never covers the photo.
+  self.toolBarHost = [MVChromeHost makeToolBarView];
+  self.toolBarHost.hidden = YES;
+  self.toolBarHost.translatesAutoresizingMaskIntoConstraints = NO;
+  [container addSubview:self.toolBarHost];
+  self.toolBarBottom = [self.toolBarHost.bottomAnchor constraintEqualToAnchor:container.bottomAnchor
+                                                                     constant:-8.0];
+  NSLayoutConstraint* toolBarWidth = [self.toolBarHost.widthAnchor constraintEqualToConstant:640.0];
+  toolBarWidth.priority = kChromeWishPriority;  // as the transport's: never grows the window
+  [NSLayoutConstraint activateConstraints:@[
+    [self.toolBarHost.centerXAnchor constraintEqualToAnchor:self.canvasGuide.centerXAnchor],
+    [self.toolBarHost.widthAnchor constraintLessThanOrEqualToConstant:640.0],
+    [self.toolBarHost.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.canvasGuide.leadingAnchor
+                                                                constant:8.0],
+    [self.toolBarHost.trailingAnchor constraintLessThanOrEqualToAnchor:self.canvasGuide.trailingAnchor
+                                                              constant:-8.0],
+    [self.toolBarHost.heightAnchor constraintEqualToConstant:44.0],
+    self.toolBarBottom,
+    toolBarWidth,
   ]];
 
   // #345: the AI-generated badge. Chrome over the canvas like the transport, so
@@ -3234,8 +4695,9 @@ static void MvAdoptNewDefaultViewerTypes() {
   [self.galleryHost setContentHuggingPriority:NSLayoutPriorityDefaultLow
                                 forOrientation:NSLayoutConstraintOrientationHorizontal];
   [container addSubview:self.galleryHost];
+  self.galleryLeading = [self.galleryHost.leadingAnchor constraintEqualToAnchor:container.leadingAnchor];
   [NSLayoutConstraint activateConstraints:@[
-    [self.galleryHost.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+    self.galleryLeading,
     [self.galleryHost.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
     [self.galleryHost.topAnchor constraintEqualToAnchor:self.commandBar.bottomAnchor],
     [self.galleryHost.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
@@ -3282,6 +4744,22 @@ static void MvAdoptNewDefaultViewerTypes() {
   [container addSubview:self.treeHost];
   self.treeBottom = [self.treeHost.bottomAnchor constraintEqualToAnchor:container.bottomAnchor
                                                                constant:0.0];
+  // docs/plans/edit-refresh.md §2.3: the right column. Every right pane pins its
+  // leading edge to it; its one width is the user's (-applyPaneWidth).
+  self.rightColumn = [[NSLayoutGuide alloc] init];
+  [container addLayoutGuide:self.rightColumn];
+  self.rightColumnWidth = [self.rightColumn.widthAnchor
+      constraintEqualToConstant:mv::shell::shown_inspector(static_cast<float>(_panePref),
+                                                           static_cast<float>(NSWidth(container.bounds)),
+                                                           static_cast<float>(MVChromeHost.inspectorMinimumWidth),
+                                                           kPaneLimits)];
+  self.columnTrailingFull = [self.rightColumn.trailingAnchor constraintEqualToAnchor:container.trailingAnchor];
+  [NSLayoutConstraint activateConstraints:@[
+    self.columnTrailingFull,
+    [self.rightColumn.topAnchor constraintEqualToAnchor:self.commandBar.bottomAnchor],
+    [self.rightColumn.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    self.rightColumnWidth,
+  ]];
   // PR 11: the adjust pane, same edge and width as the metadata pane.
   self.adjustHost = [MVChromeHost makeAdjustView];
   self.adjustHost.hidden = YES;
@@ -3289,10 +4767,14 @@ static void MvAdoptNewDefaultViewerTypes() {
   [container addSubview:self.adjustHost];
   self.adjustBottom = [self.adjustHost.bottomAnchor constraintEqualToAnchor:container.bottomAnchor
                                                                    constant:0.0];
+  // docs/plans/edit-refresh.md S2: the Adjust pane's cards and scopes never spill
+  // over the command bar or the rail.
+  self.adjustHost.wantsLayer = YES;
+  self.adjustHost.layer.masksToBounds = YES;
   [NSLayoutConstraint activateConstraints:@[
-    [self.adjustHost.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+    [self.adjustHost.trailingAnchor constraintEqualToAnchor:self.rightColumn.trailingAnchor],
     self.adjustTop = [self.adjustHost.topAnchor constraintEqualToAnchor:self.commandBar.bottomAnchor],
-    [self.adjustHost.widthAnchor constraintEqualToConstant:kMetaPaneWidthPoints],
+    [self.adjustHost.leadingAnchor constraintEqualToAnchor:self.rightColumn.leadingAnchor],
     self.adjustBottom,
   ]];
   // PR 13 / 14: the Jobs pane, same edge and width again (one at a time).
@@ -3303,14 +4785,24 @@ static void MvAdoptNewDefaultViewerTypes() {
   self.jobsBottom = [self.jobsHost.bottomAnchor constraintEqualToAnchor:container.bottomAnchor
                                                                constant:0.0];
   [NSLayoutConstraint activateConstraints:@[
-    [self.jobsHost.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+    [self.jobsHost.trailingAnchor constraintEqualToAnchor:self.rightColumn.trailingAnchor],
     self.jobsTop = [self.jobsHost.topAnchor constraintEqualToAnchor:self.commandBar.bottomAnchor],
-    [self.jobsHost.widthAnchor constraintEqualToConstant:kMetaPaneWidthPoints],
+    [self.jobsHost.leadingAnchor constraintEqualToAnchor:self.rightColumn.leadingAnchor],
     self.jobsBottom,
   ]];
   // PR 29 (docs/design/20): the Edit workspace. The strip sits where the panes'
-  // tops were; while it is open they (and the Crop / Trim pane) start under it.
+  // tops were; while it is open they (and the Crop / Trim / Enhance pane)
+  // start under it. docs/plans/edit-refresh.md S2: the strip is the header,
+  // as tall as its content (one row or two, labels or icons, the type scale).
   self.editStripHost = [MVChromeHost makeEditStripView];
+  [self.editStripHost setContentHuggingPriority:NSLayoutPriorityDefaultLow
+                                 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [self.editStripHost setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [self.editStripHost setContentHuggingPriority:NSLayoutPriorityRequired
+                                 forOrientation:NSLayoutConstraintOrientationVertical];
+  [self.editStripHost setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                               forOrientation:NSLayoutConstraintOrientationVertical];
   self.editStripHost.hidden = YES;
   self.editStripHost.translatesAutoresizingMaskIntoConstraints = NO;
   // Below the transport, so a clip's volume and More stay on top of the pane.
@@ -3326,16 +4818,73 @@ static void MvAdoptNewDefaultViewerTypes() {
     host.layer.masksToBounds = YES;
   }
   [NSLayoutConstraint activateConstraints:@[
-    [self.editStripHost.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+    [self.editStripHost.trailingAnchor constraintEqualToAnchor:self.rightColumn.trailingAnchor],
     [self.editStripHost.topAnchor constraintEqualToAnchor:self.commandBar.bottomAnchor],
-    [self.editStripHost.widthAnchor constraintEqualToConstant:kMetaPaneWidthPoints],
-    [self.editStripHost.heightAnchor constraintEqualToConstant:kEditStripHeightPoints],
-    [self.editPaneHost.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
-    self.editPaneTop = [self.editPaneHost.topAnchor constraintEqualToAnchor:self.commandBar.bottomAnchor
-                                                                   constant:kEditStripHeightPoints],
-    [self.editPaneHost.widthAnchor constraintEqualToConstant:kMetaPaneWidthPoints],
+    [self.editStripHost.leadingAnchor constraintEqualToAnchor:self.rightColumn.leadingAnchor],
+    [self.editPaneHost.trailingAnchor constraintEqualToAnchor:self.rightColumn.trailingAnchor],
+    [self.editPaneHost.topAnchor constraintEqualToAnchor:self.editStripHost.bottomAnchor],
+    [self.editPaneHost.leadingAnchor constraintEqualToAnchor:self.rightColumn.leadingAnchor],
     [self.editPaneHost.bottomAnchor constraintEqualToAnchor:self.adjustHost.bottomAnchor],
   ]];
+  self.adjustTopUnder = [self.adjustHost.topAnchor constraintEqualToAnchor:self.editStripHost.bottomAnchor];
+  self.jobsTopUnder = [self.jobsHost.topAnchor constraintEqualToAnchor:self.editStripHost.bottomAnchor];
+  // The icon rail (EditRailView.swift): the window's right edge, from the
+  // command bar to where the panes end (above the filmstrip), only while the
+  // workspace is open. The column's trailing edge moves to its leading edge.
+  self.railHost = [MVChromeHost makeEditRailView];
+  self.railHost.hidden = YES;
+  self.railHost.translatesAutoresizingMaskIntoConstraints = NO;
+  [container addSubview:self.railHost positioned:NSWindowBelow relativeTo:self.transportHost];
+  [NSLayoutConstraint activateConstraints:@[
+    [self.railHost.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+    [self.railHost.topAnchor constraintEqualToAnchor:self.commandBar.bottomAnchor],
+    [self.railHost.bottomAnchor constraintEqualToAnchor:self.adjustHost.bottomAnchor],
+    [self.railHost.widthAnchor constraintEqualToConstant:kRailLimits.rail],
+  ]];
+  self.columnTrailingRail = [self.rightColumn.trailingAnchor constraintEqualToAnchor:self.railHost.leadingAnchor];
+  // The column's edge: above every right pane (Info, Adjust and Jobs are added
+  // over the transport, the workspace's strip and pane under it), so all 6 pt
+  // of it take the pointer. The transport centres on the canvas guide, clear
+  // of a docked column. It shows only while a right pane does and the
+  // gallery, Settings and the Video Editor are away (-syncPaneEdge).
+  {
+    MvPaneEdgeView* edge = [[MvPaneEdgeView alloc] initWithFrame:NSZeroRect];
+    edge.app = self;
+    edge.hidden = YES;
+    edge.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:edge];
+    [NSLayoutConstraint activateConstraints:@[
+      [edge.centerXAnchor constraintEqualToAnchor:self.rightColumn.leadingAnchor],
+      [edge.widthAnchor constraintEqualToConstant:mv::shell::kPaneEdgeGrab],
+      [edge.topAnchor constraintEqualToAnchor:self.commandBar.bottomAnchor],
+      [edge.bottomAnchor constraintEqualToAnchor:self.adjustHost.bottomAnchor],
+    ]];
+    self.paneEdge = edge;
+    // A theme's density or type scale moves the column's minimum, and its
+    // hairline and accent are the edge's colours: re-clamp and repaint when
+    // the chrome repaints (posted after every theme change, Theme.swift).
+    __weak MvLabApp* weakSelf = self;
+    __weak MvPaneEdgeView* weakEdge = edge;
+    (void)[NSNotificationCenter.defaultCenter addObserverForName:@"MVChromeThemeDidChange"
+                                                          object:nil
+                                                           queue:NSOperationQueue.mainQueue
+                                                      usingBlock:^(NSNotification*) {
+                                                        [weakEdge restyle];
+                                                        [weakSelf paneThemeChanged];
+                                                      }];
+  }
+  // Faces started Local search (facesFetch): when the load settles, attached
+  // or not, the faces are read again (addons_mac.h MvAddonsWakeAi).
+  {
+    __weak MvLabApp* weakSelf = self;
+    (void)[NSNotificationCenter.defaultCenter addObserverForName:@"MvAiLoadEnded"
+                                                          object:nil
+                                                           queue:NSOperationQueue.mainQueue
+                                                      usingBlock:^(NSNotification*) {
+                                                        [weakSelf facesAiSettled];
+                                                      }];
+  }
+  self.canvasTrailingDocked = [self.canvasGuide.trailingAnchor constraintEqualToAnchor:self.rightColumn.leadingAnchor];
   // The clip job queue. Its completions arrive on its workers and hop to the
   // main queue here (docs/design/14: the core never calls the host's dispatcher).
   {
@@ -3357,10 +4906,11 @@ static void MvAdoptNewDefaultViewerTypes() {
     NSString* helper = [fm isExecutableFileAtPath:bundled] || ![fm isExecutableFileAtPath:beside] ? bundled : beside;
     _clipJobs->set_helper(helper.UTF8String ? helper.UTF8String : "");
   }
+  self.metaTopUnder = [self.metaHost.topAnchor constraintEqualToAnchor:self.editStripHost.bottomAnchor];
   [NSLayoutConstraint activateConstraints:@[
-    [self.metaHost.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+    [self.metaHost.trailingAnchor constraintEqualToAnchor:self.rightColumn.trailingAnchor],
     self.metaTop = [self.metaHost.topAnchor constraintEqualToAnchor:self.commandBar.bottomAnchor],
-    [self.metaHost.widthAnchor constraintEqualToConstant:kMetaPaneWidthPoints],
+    [self.metaHost.leadingAnchor constraintEqualToAnchor:self.rightColumn.leadingAnchor],
     self.metaBottom,
     [self.treeHost.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
     [self.treeHost.topAnchor constraintEqualToAnchor:self.commandBar.bottomAnchor],
@@ -3443,6 +4993,13 @@ static void MvAdoptNewDefaultViewerTypes() {
   // The Mac host has no mv_session: its job workers are the session's twin.
   mv::boot::mark(mv::boot::stage::session_created);
   _options.jobs = &_jobs;
+  // #612: Clear reaches the folder model from Swift's background task; the
+  // cache's cap is the user's choice from before (no file read: defaults).
+  g_storage_folder.store(&_folder, std::memory_order_release);
+  g_thumb_cache_cap.store(static_cast<std::uint64_t>(std::max<long long>(
+                              0, [[[NSUserDefaults standardUserDefaults] objectForKey:kThumbCacheCapDefault]
+                                     longLongValue])),
+                          std::memory_order_relaxed);
   _tags = std::make_unique<mv::meta::tag_index>(
       mv::meta::tag_index::cache_fn([] { return &mv::meta::default_meta_cache(); }),
       [](std::string_view path) -> mv::result<mv::meta::search_facts> {
@@ -3528,9 +5085,55 @@ static void MvAdoptNewDefaultViewerTypes() {
   // "photos:" key; every file in the cache folder (previews, on-view
   // downloads) is read-only; the folder starts the session empty.
   mv::shell::set_read_only_prefix(mv::shell::photos::cache_dir());
+  // Owner 2026-11-04: Enhance, faces and Save copy read a library item's file
+  // and add what they make back to the library as a new photo. S0: an
+  // original only iCloud has shows its progress in the notice while it comes
+  // (the job's cancel stops it), and the new photo is listed beside its
+  // source (Show, or the arrow, reaches it).
+  // 2026-11-07: a face's points read again upright by the pack's detector
+  // (media::refine_landmarks), for the Faces tool's eyes and fixes.
+  mv::addon::media::set_face_redetect(
+      [](const std::uint8_t* rgb, std::uint32_t w, std::uint32_t h, std::uint32_t stride) {
+        return mv::addon::ai_faces_json(rgb, w, h, stride, nullptr);
+      });
+  // And a person's photos from People, offered to a fix as more donors
+  // (media::eyes_answer).
+  mv::addon::media::set_person_photos([](std::uint64_t person) { return mv::addon::ai_person_faces_json(person); });
+  mv::addon::media::set_photos_hooks(
+      [](const std::string& key, const mv::job_context* ctx) -> mv::result<std::string> {
+        auto reported = std::make_shared<std::atomic<bool>>(false);
+        const mv::shell::photos::fetch_progress progress = [ctx, reported](double fraction) {
+          reported->store(true, std::memory_order_release);
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [g_chrome_app photosFetchProgress:fraction];
+          });
+          return !(ctx && ctx->cancelled());
+        };
+        auto r = mv::shell::photos::resolve(key, /*want_original=*/true, nullptr, progress);
+        // Only a fetch from iCloud reports progress (PhotoKit's queue, before
+        // resolve returns); a file this Mac has says nothing.
+        if (reported->load(std::memory_order_acquire)) {
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [g_chrome_app photosFetchEnded];
+          });
+        }
+        if (!r) return mv::err(r.error());
+        return std::move(r).value().path;
+      },
+      [](const std::string& file, const std::string& source) -> mv::result<std::string> {
+        auto key = mv::shell::photos::add_photo(file);
+        if (key) {
+          const std::string added = *key;
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [g_chrome_app photosAdded:added source:source];
+          });
+        }
+        return key;
+      });
   _folder.set_virtual_items(std::string(mv::shell::photos::kKeyPrefix), [](const std::string& key) {
     return mv::shell::photos::thumb_jpeg(key, mv::image::kThumbLongEdge);
   });
+  [self startRemoteFolders];
   _jobs.submit_at(mv::background_generation, [](const mv::job_context&) -> mv::status {
     mv::shell::photos::clear_cache();
     return mv::status::ok;
@@ -3561,6 +5164,24 @@ static void MvAdoptNewDefaultViewerTypes() {
                                                     selector:@selector(pageSoakTick)
                                                     userInfo:nil
                                                      repeats:YES];
+  }
+  if (g_pane_drag.enabled) {
+    _paneDragTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 120.0
+                                                      target:self
+                                                    selector:@selector(paneDragTick)
+                                                    userInfo:nil
+                                                     repeats:YES];
+  }
+  if (g_work_glow) {
+    // --work-glow: once a still shows, Edit opens and the glow comes on.
+    __weak MvLabApp* weakSelf = self;
+    [NSTimer scheduledTimerWithTimeInterval:0.05
+                                    repeats:YES
+                                      block:^(NSTimer* timer) {
+                                        MvLabApp* strongSelf = weakSelf;
+                                        if (!strongSelf) return [timer invalidate];
+                                        [strongSelf workGlowStart:timer];
+                                      }];
   }
   if (g_mac_browse.enabled) {
     _browseTimer = [NSTimer scheduledTimerWithTimeInterval:0.01
@@ -3764,6 +5385,106 @@ static void MvAdoptNewDefaultViewerTypes() {
   }
 }
 
+// --- --pane-drag-soak (see mac_pane_drag_run) -------------------------------
+
+- (void)paneDragFinish:(const char*)error {
+  auto& d = g_pane_drag;
+  if (d.step == mac_pane_drag_phase::finish) return;
+  d.step = mac_pane_drag_phase::finish;
+  [_paneDragTimer invalidate];
+  _paneDragTimer = nil;
+  char hidden[128];
+  if (!error && d.hidden_s > 0.5) {
+    std::snprintf(hidden, sizeof hidden, "window hidden for %.1f s; rerun with it on screen", d.hidden_s);
+    error = hidden;
+  }
+  const auto frames = mv::shell::summarise(_lab.drag_log().intervals(), _lab.drag_log().refresh_ms());
+  const float layout_p50 = mv::shell::percentile(d.layout_ms, 0.50);
+  const float layout_p95 = mv::shell::percentile(d.layout_ms, 0.95);
+  const float layout_max = d.layout_ms.empty() ? 0.0f : *std::max_element(d.layout_ms.begin(), d.layout_ms.end());
+  const bool pass = !error && frames.frames > 0 && frames.over_2x == 0 && d.presents_after_settle == 0 &&
+                    d.drawable_sets_during == 0;
+  if (FILE* f = std::fopen(d.json_path.c_str(), "wb")) {
+    std::fputs("{\n  \"schema\": 1,\n  \"host\": \"mac\",\n  \"error\": ", f);
+    if (error) browse_json_string(f, error);
+    else std::fputs("null", f);
+    std::fprintf(f,
+                 ",\n  \"sweep_s\": %.1f,\n  \"leg_s\": %.1f,\n  \"min_width\": %.0f,\n  \"max_width\": %.0f,\n"
+                 "  \"frames\": %u,\n  \"refresh_ms\": %.3f,\n  \"p50_ms\": %.3f,\n  \"p99_ms\": %.3f,\n"
+                 "  \"max_ms\": %.3f,\n  \"over_2x\": %u,\n  \"layout_steps\": %zu,\n"
+                 "  \"layout_p50_ms\": %.3f,\n  \"layout_p95_ms\": %.3f,\n  \"layout_max_ms\": %.3f,\n"
+                 "  \"drawable_sets_during_drag\": %u,\n  \"presents_after_settle\": %llu,\n  \"pass\": %s\n}\n",
+                 kPaneDragSweepSeconds, kPaneDragLegSeconds, kPaneLimits.min, kPaneLimits.max, frames.frames,
+                 frames.refresh_ms, frames.p50_ms, frames.p99_ms, frames.max_ms, frames.over_2x, d.layout_ms.size(),
+                 layout_p50, layout_p95, layout_max, d.drawable_sets_during,
+                 static_cast<unsigned long long>(d.presents_after_settle), pass ? "true" : "false");
+    std::fclose(f);
+  }
+  [NSApp terminate:nil];
+}
+
+- (void)paneDragTick {
+  auto& d = g_pane_drag;
+  const double now = browse_now();
+  if (d.t0 == 0.0) d.t0 = d.phase_t = d.last_tick = now;
+  if (d.step != mac_pane_drag_phase::finish && !(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+    d.hidden_s += now - d.last_tick;
+  }
+  d.last_tick = now;
+  switch (d.step) {
+    case mac_pane_drag_phase::wait_media:
+      if (_lab.showing_still()) {
+        // The docked column: the Edit workspace takes its width from the canvas.
+        if (!_ws.open) (void)[self runCommand:mv::shell::command_id::edit_workspace back:mv::shell::back_target::none];
+        if (!_ws.open) return [self paneDragFinish:"the Edit workspace did not open"];
+        d.step = mac_pane_drag_phase::dwell;
+        d.phase_t = now;
+      } else if (now - d.t0 > kMacBrowseOpenTimeout) {
+        [self paneDragFinish:"no photo appeared"];
+      }
+      return;
+    case mac_pane_drag_phase::dwell:
+      if (now - d.phase_t < kPaneDragDwellSeconds) return;
+      d.drawable_sets_before = _lab.drawable_sets();
+      [self paneEdgeDown:nil];
+      d.step = mac_pane_drag_phase::drag;
+      d.phase_t = now;
+      return;
+    case mac_pane_drag_phase::drag: {
+      const double t = now - d.phase_t;
+      if (t >= kPaneDragSweepSeconds) {
+        d.drawable_sets_during = _lab.drawable_sets() - d.drawable_sets_before;
+        [self paneEdgeUp:nil];
+        d.step = mac_pane_drag_phase::settle;
+        d.phase_t = now;
+        return;
+      }
+      // A triangle: min -> max in one leg, back in the next.
+      const double phase = std::fmod(t, 2.0 * kPaneDragLegSeconds) / kPaneDragLegSeconds;
+      const double tri = phase <= 1.0 ? phase : 2.0 - phase;
+      const CGFloat want = kPaneLimits.min + (kPaneLimits.max - kPaneLimits.min) * tri;
+      const double t_layout = browse_now();
+      [self paneDragTo:[self paneClientPoints] - [self paneLimits].rail - want];
+      [self.window.contentView layoutSubtreeIfNeeded];
+      d.layout_ms.push_back(static_cast<float>((browse_now() - t_layout) * 1000.0));
+      return;
+    }
+    case mac_pane_drag_phase::settle:
+      if (now - d.phase_t < kPaneDragSettleSeconds) return;
+      d.presents_before = _lab.drag_log().presents();
+      d.step = mac_pane_drag_phase::measure;
+      d.phase_t = now;
+      return;
+    case mac_pane_drag_phase::measure:
+      if (now - d.phase_t < kPaneDragMeasureSeconds) return;
+      d.presents_after_settle = _lab.drag_log().presents() - d.presents_before;
+      [self paneDragFinish:nullptr];
+      return;
+    case mac_pane_drag_phase::finish:
+      return;
+  }
+}
+
 // --- --browse-soak (see mac_browse_run) ------------------------------------
 
 - (BOOL)browseSelect:(std::size_t)index record:(BOOL)record cold:(BOOL)cold {
@@ -3821,8 +5542,8 @@ static void MvAdoptNewDefaultViewerTypes() {
   [_browseTimer invalidate];
   _browseTimer = nil;
   if (FILE* f = std::fopen(g_mac_browse.json_path.c_str(), "wb")) {
-    std::fprintf(f, "{\n  \"schema\": 1,\n  \"dwell_s\": %.1f,\n  \"count\": %zu,\n  \"error\": ",
-                 kMacBrowseDwell, g_mac_browse.count);
+    std::fprintf(f, "{\n  \"schema\": 1,\n  \"dwell_s\": %.1f,\n  \"count\": %zu,\n  \"edit_tab\": %d,\n  \"error\": ",
+                 kMacBrowseDwell, g_mac_browse.count, g_browse_edit_tab);
     if (error) browse_json_string(f, error);
     else std::fputs("null", f);
     std::fputs(",\n  \"steps\": [\n", f);
@@ -3842,6 +5563,15 @@ static void MvAdoptNewDefaultViewerTypes() {
   [NSApp terminate:nil];
 }
 
+- (void)workGlowStart:(NSTimer*)timer {
+  if (!_lab.showing_still()) return;
+  [timer invalidate];
+  if (!_ws.open) (void)[self runCommand:mv::shell::command_id::edit_workspace back:mv::shell::back_target::none];
+  g_work_glow_on_ms = mv::shell::steady_ms();
+  [self toolApplyView];
+  [self.view syncChrome];
+}
+
 - (void)browseTick {
   auto& b = g_mac_browse;
   if (b.t0 == 0.0) b.t0 = b.phase_t = b.last_tick = browse_now();
@@ -3857,6 +5587,11 @@ static void MvAdoptNewDefaultViewerTypes() {
       if (_lab.showing_still() && !_items.empty()) {
         b.count = _items.size();
         if (b.count < 2) return [self browseFinish:"fewer than 2 items"];
+        if (g_browse_edit_tab >= 0) {
+          if (!_ws.open) (void)[self runCommand:mv::shell::command_id::edit_workspace back:mv::shell::back_target::none];
+          if (!_ws.open) return [self browseFinish:"the Edit workspace did not open"];
+          [self editSelectTab:g_browse_edit_tab];
+        }
         b.cold_n = 0;
         for (std::size_t i = 3; i < b.count && b.cold_n < 6; ++i) b.cold_targets[b.cold_n++] = static_cast<int>(i);
         b.warm_left = static_cast<int>(std::min<std::size_t>(b.count - 1, 12));
@@ -4005,12 +5740,23 @@ static void MvAdoptNewDefaultViewerTypes() {
 // goes through -openEntryPaths:failed:, which starts a new trail.
 - (BOOL)openPath:(const char*)utf8_path navigation:(BOOL)navigation {
   if (!utf8_path || !*utf8_path) return NO;
+  // A folder tile of another computer's folder: listed over the network.
+  if (mv::remote::is_key(utf8_path)) {
+    [self openRemoteFolder:utf8_path];
+    return YES;
+  }
   [self openDir:utf8_path select:std::string() navigation:navigation];
   return YES;
 }
 
 // `dir` is a folder; `select_path` the file in it to show, or empty.
 - (void)openDir:(const std::string&)dir select:(const std::string&)select_path navigation:(BOOL)navigation {
+  // Back / Forward (browse_history.h): the place being left, read before
+  // anything below clears it. Every way to another folder lands here.
+  if (!_historyMove) {
+    const mv::shell::browse_place here = [self herePlace];
+    if (!here.dir.empty() && dir != here.dir) _history.visit(here, dir);
+  }
   // Moving up into a folder that contains the one we are leaving: remember
   // that child so its tile is selected when the parent listing arrives.
   if (navigation && !_currentDir.empty() && dir != _currentDir &&
@@ -4019,6 +5765,8 @@ static void MvAdoptNewDefaultViewerTypes() {
   } else {
     _revealChild.clear();
   }
+  // Back / Forward land on the tile the keyboard was on when the folder was left.
+  if (_historyMove) _revealChild = _historyReveal;
   // The destination is one of the folders on screen: those paths are its
   // siblings, already in memory, so sideways navigation does not wait.
   bool seeded = false;
@@ -4109,11 +5857,13 @@ static void MvAdoptNewDefaultViewerTypes() {
   // because a folder_model *can* be destroyed mid-job in general.
   mv::shell::folder_model* folder = &_folder;
   mv::job_system* jobs = &_jobs;
+  // A Back / Forward onto a folder that has gone steps on past it (folderOpenFailed).
+  const int history_step = _historyMove ? _historyDirection : 0;
   const std::uint64_t my_generation = _openGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
   std::atomic<std::uint64_t>* open_generation = &_openGeneration;
   std::mutex* open_mutex = &_folderOpenMutex;
   _jobs.submit_at(mv::background_generation,
-                  [folder, jobs, dir, my_generation, open_generation, open_mutex](
+                  [folder, jobs, dir, my_generation, open_generation, open_mutex, history_step](
                       const mv::job_context&) -> mv::status {
                     // A newer -openDir: call already arrived: calling
                     // folder->open() now would race that one's own open()
@@ -4128,6 +5878,7 @@ static void MvAdoptNewDefaultViewerTypes() {
                     if (!opened) {
                       dispatch_async(dispatch_get_main_queue(), ^{
                         NSBeep();
+                        if (g_chrome_app) [g_chrome_app folderOpenFailed:dir historyStep:history_step];
                       });
                       return opened.error();
                     }
@@ -4199,6 +5950,7 @@ static void MvAdoptNewDefaultViewerTypes() {
     }
   }
   [self startTagScanIfDue];
+  [self startThumbSweepIfDue];
   // Issue #207: ratings and labels arriving on the pool re-apply a cull filter.
   if (_meta.consume_cull_changed() && mv::io::needs_cull_marks(mv::io::kind_filter_mask(_kindFilter))) {
     _refilterListing = YES;
@@ -4213,6 +5965,10 @@ static void MvAdoptNewDefaultViewerTypes() {
   // firing just as a result list opens, or the list a folder open is
   // replacing) is not what is on screen now.
   if (listing.is_list != static_cast<bool>(_listOpen)) return;
+  // Nothing is open (Home, returnToWelcome): the model closes on a worker, and
+  // its watch can fire first. That listing is the folder just left, not one
+  // asked for (-openPath: sets _currentDir before any listing can land).
+  if (!listing.is_list && _currentDir.empty()) return;
   const std::uint32_t filter = mv::io::kind_filter_mask(_kindFilter);
   // Issue #207: a cull filter (Picks, Not rejected, a colour) needs every
   // file's rating and label. Here they are only looked up (one lock, no file
@@ -4359,6 +6115,8 @@ static void MvAdoptNewDefaultViewerTypes() {
     }
   }
   if (revealed) [self setGalleryVisible:YES];
+  // Another computer's folder of folders alone: the keyboard starts on its first tile.
+  if (_listOpen && !revealed && _items.empty() && !_subdirs.empty() && _folderCursor < 0) _folderCursor = 0;
   [self refreshSiblings];
 }
 
@@ -4403,7 +6161,13 @@ static void MvAdoptNewDefaultViewerTypes() {
                       (_shownMtime == kShownStampUnknown ||
                        (_shownMtime == entry.mtime_unix && _shownSize == entry.size));
     if (!same) {
-      if (mv::shell::photos::is_key(entry.path_utf8)) {
+      if (mv::remote::is_key(entry.path_utf8)) {
+        // docs/plans/desktop-client.md: its tile, then its original, on a worker.
+        if (_remoteFetchCancel) _remoteFetchCancel->stop.store(true);
+        _remoteFetchCancel.reset();
+        _shownItem = 0;
+        [self openRemoteEntry:entry moment:moment];
+      } else if (mv::shell::photos::is_key(entry.path_utf8)) {
         // docs/design/26: through its file, resolved on a worker if not yet.
         if (_photosFetchCancel) _photosFetchCancel->store(true, std::memory_order_release);
         _photosFetchCancel.reset();
@@ -4437,8 +6201,9 @@ static void MvAdoptNewDefaultViewerTypes() {
         const auto i = static_cast<std::ptrdiff_t>(cur) + off;
         if (i >= 0 && static_cast<std::size_t>(i) < _items.size()) {
           const std::string& p = _items[static_cast<std::size_t>(i)].path_utf8;
-          // A Photos item prefetches through its resolve (openPhotosEntry).
-          if (!mv::shell::photos::is_key(p)) near.push_back(p);
+          // A Photos item prefetches through its resolve (openPhotosEntry), a
+          // remote one through its fetch (openRemoteEntry).
+          if (!mv::shell::photos::is_key(p) && !mv::remote::is_key(p)) near.push_back(p);
         }
       }
       if (!near.empty()) _lab.prefetch(near);
@@ -4523,6 +6288,16 @@ static void MvAdoptNewDefaultViewerTypes() {
                     object:nil
                      queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification*) { [weakSelf syncHomeAppearance]; }];
+    // An ejected card or drive leaves Back / Forward (docs/design/16 "Folder navigation").
+    _unmountObserver = [[NSWorkspace sharedWorkspace].notificationCenter
+        addObserverForName:NSWorkspaceDidUnmountNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification* note) {
+                  NSURL* volume = note.userInfo[NSWorkspaceVolumeURLKey];
+                  MvLabApp* strongSelf = weakSelf;
+                  if (strongSelf && volume.path.UTF8String) strongSelf->_history.forget(volume.path.UTF8String);
+                }];
     // Default's accent is the system's: follow a change made in System Settings.
     _systemColoursObserver = [NSNotificationCenter.defaultCenter
         addObserverForName:NSSystemColorsDidChangeNotification
@@ -4639,7 +6414,7 @@ static void MvAdoptNewDefaultViewerTypes() {
 - (BOOL)refuseWriteTo:(const std::string&)path {
   if (!mv::shell::write_protected(path)) return NO;
   NSBeep();
-  [self noticeShow:std::string(mv::shell::kWriteProtectedNotice)];
+  [self noticeShow:std::string(mv::shell::write_protected_notice(path))];
   return YES;
 }
 
@@ -4660,6 +6435,7 @@ static void MvAdoptNewDefaultViewerTypes() {
 - (BOOL)renameCurrentItem {
   const mv::io::dir_entry* entry = [self currentEntry];
   if (!entry) return NO;
+  if (mv::remote::is_key(entry->path_utf8)) return [self renameRemoteEntry:*entry];
   if (_listOpen) {
     [self noticeShow:"Rename it from its own folder"];
     return YES;
@@ -4798,7 +6574,8 @@ static void MvAdoptNewDefaultViewerTypes() {
   if (_items.empty()) return;
   const std::vector<mv::io::dir_entry> entries = [self markedOrCurrentEntries];
   if (entries.empty()) return;
-  if (move && [self refuseWriteToEntries:entries]) return;  // copying out is fine
+  const bool remote = mv::remote::is_key(entries[0].path_utf8);
+  if (move && !remote && [self refuseWriteToEntries:entries]) return;  // copying out is fine
 
   if (pick || !_lastDestination) {
     NSOpenPanel* panel = [NSOpenPanel openPanel];
@@ -4812,6 +6589,14 @@ static void MvAdoptNewDefaultViewerTypes() {
   }
 
   NSURL* destDir = _lastDestination;
+  if (remote) {
+    // Another computer's files come down through the drop rule: a move takes them off the
+    // server only after the copy here reads back right (file_transfer.h).
+    std::vector<std::string> keys;
+    for (const auto& e : entries) keys.push_back(e.path_utf8);
+    (void)[self dropPaths:keys into:destDir.path.UTF8String flags:1 | (move ? 0 : 2)];
+    return;
+  }
   std::vector<std::string> src_paths;
   std::vector<std::string> src_names;
   src_paths.reserve(entries.size());
@@ -4927,6 +6712,20 @@ static void MvAdoptNewDefaultViewerTypes() {
   if (_items.empty()) return;
   const std::vector<mv::io::dir_entry> entries = [self markedOrCurrentEntries];
   if (entries.empty()) return;
+  // All here, all on one server, or refused as a mix: never half sent to one backend.
+  std::vector<std::string> paths;
+  for (const auto& e : entries) paths.push_back(e.path_utf8);
+  switch (mv::shell::trash_kind_of(paths)) {
+    case mv::shell::trash_kind::mixed:
+      NSBeep();
+      [self noticeShow:mv::shell::kMixedTrashWords];
+      return;
+    case mv::shell::trash_kind::remote:
+      [self deleteRemoteEntries:entries];
+      return;
+    case mv::shell::trash_kind::local:
+      break;
+  }
   if ([self refuseWriteToEntries:entries]) return;
 
   NSAlert* alert = [[NSAlert alloc] init];
@@ -4962,6 +6761,132 @@ static void MvAdoptNewDefaultViewerTypes() {
           [strongSelf publish];
         });
       }];
+}
+
+// Plan §6: Delete on another computer's files sends them to that folder's trash on the
+// server (its service's delete), which only the server's owner empties.
+- (void)deleteRemoteEntries:(const std::vector<mv::io::dir_entry>&)entries {
+  for (const auto& e : entries) {
+    if (!mv::shell::change_allowed(e.path_utf8, mv::shell::file_change::remove)) {
+      [self refuseChangeAt:e.path_utf8];
+      return;
+    }
+  }
+  const std::string server = MvPlaceName(mv::remote::server_key(mv::remote::parse_key(entries[0].path_utf8)->server));
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.messageText = entries.size() == 1
+      ? [NSString stringWithFormat:@"Move “%s” to the trash on %s?", entries[0].name_utf8.c_str(), server.c_str()]
+      : [NSString stringWithFormat:@"Move %lu items to the trash on %s?", (unsigned long)entries.size(), server.c_str()];
+  alert.informativeText = [NSString stringWithFormat:@"They leave every listing. Only %s's owner can empty that trash, on that computer.",
+                                                     server.c_str()];
+  alert.alertStyle = NSAlertStyleWarning;
+  [alert addButtonWithTitle:@"Move to Trash"];
+  [alert addButtonWithTitle:@"Cancel"];
+  if ([alert runModal] != NSAlertFirstButtonReturn) return;
+  std::vector<std::string> keys;
+  for (const auto& e : entries) keys.push_back(e.path_utf8);
+  [self noticeShowUntilCleared:"Moving to the trash on " + server + "…"];
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [keys, server, weakSelf](const mv::job_context&) -> mv::status {
+    mv::remote::library* lib = mv::remote::library::shared();
+    auto gone = std::make_shared<std::vector<std::string>>();
+    std::string problem;
+    for (const auto& k : keys) {
+      mv::remote::library::change_refused why;
+      auto r = lib ? lib->remove(k, &why) : mv::result<std::string>(mv::err(mv::status::not_found));
+      if (r) {
+        gone->push_back(k);
+      } else if (problem.empty()) {
+        problem = r.error() == mv::status::busy ? "in use on " + server + " right now: try again in a moment"
+                  : lib                         ? lib->write_problem(k)
+                                                : std::string();
+      }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* strongSelf = weakSelf;
+      if (!strongSelf) return;
+      for (const auto& k : *gone) strongSelf->_marks.erase(k);
+      [strongSelf marksDidChange];
+      const std::size_t n = gone->size();
+      if (n < keys.size()) NSBeep();
+      std::string words = n == 0 ? "Nothing moved to the trash on " + server
+                          : n == 1 ? "Moved 1 item to the trash on " + server
+                                   : "Moved " + std::to_string(n) + " items to the trash on " + server;
+      if (n < keys.size()) words += problem.empty() ? std::string(" · the rest could not go") : " · " + problem;
+      [strongSelf noticeShow:words];
+      [strongSelf relistRemoteFolder];
+      ++strongSelf->_dropGeneration;
+      [strongSelf publish];
+    });
+    return mv::status::ok;
+  });
+}
+
+// F2 on another computer's file: the service's rename (a move within its folder). A taken
+// name keeps both, as a drop does: the next free "name (2).ext", and the notice says so.
+- (BOOL)renameRemoteEntry:(const mv::io::dir_entry&)entry {
+  const std::string key = entry.path_utf8;
+  if (!mv::shell::change_allowed(key, mv::shell::file_change::rename)) {
+    [self refuseChangeAt:key];
+    return YES;
+  }
+  const std::string oldStem(mv::io::stem_of(entry.name_utf8));
+  const std::string ext = entry.name_utf8.substr(oldStem.size());
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.messageText = @"Rename";
+  alert.informativeText = [NSString stringWithFormat:@"On %s.", MvPlaceName(mv::remote::parent_key(key)).c_str()];
+  [alert addButtonWithTitle:@"Rename"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+  field.stringValue = [NSString stringWithUTF8String:oldStem.c_str()] ?: @"";
+  alert.accessoryView = field;
+  alert.window.initialFirstResponder = field;
+  [alert layout];
+  [field selectText:nil];
+  if ([alert runModal] != NSAlertFirstButtonReturn) return YES;
+  NSString* trimmed = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+  if (trimmed.length == 0 || [trimmed containsString:@"/"] || [trimmed hasPrefix:@"."]) {
+    NSBeep();
+    [self noticeShow:"A name can't be empty, start with a dot or hold /"];
+    return YES;
+  }
+  const std::string name = std::string(trimmed.UTF8String) + ext;
+  if (name == entry.name_utf8) return YES;
+  const std::string folder = mv::remote::parent_key(key);
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [key, folder, name, weakSelf](const mv::job_context&) -> mv::status {
+    mv::remote::library* lib = mv::remote::library::shared();
+    std::string words;
+    if (!lib) {
+      words = "Could not rename it";
+    } else {
+      mv::remote::library::change_refused why;
+      auto r = lib->move(key, folder, name, &why);
+      if (!r && why.why == mv::driftwire::serve::client::change_why::exists) {
+        const std::string kept = mv::io::unique_name(name, [&](std::string_view c) {
+          auto there = lib->exists(folder + std::string(c));
+          return !there || there.value();
+        });
+        if (!kept.empty()) r = lib->move(key, folder, kept, &why);
+        words = r ? "“" + name + "” was taken: renamed to “" + kept + "”" : std::string();
+      } else if (r) {
+        words = "Renamed to “" + name + "”";
+      }
+      if (!r && r.error() == mv::status::busy) {
+        words = "It is in use on the server right now: try again in a moment";
+      } else if (!r) {
+        words = lib->write_problem(key).empty() ? std::string("Could not rename it") : lib->write_problem(key);
+      }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* strongSelf = weakSelf;
+      if (!strongSelf) return;
+      [strongSelf noticeShow:words];
+      [strongSelf relistRemoteFolder];
+    });
+    return mv::status::ok;
+  });
+  return YES;
 }
 
 - (void)toggleFullscreen {
@@ -5122,7 +7047,9 @@ static void MvAdoptNewDefaultViewerTypes() {
   if (!visible) [self clearGalleryRange];  // #413: the range belongs to the grid
   _galleryVisible = visible;
   self.galleryHost.hidden = !visible;
+  [self syncTreeBottom];
   [self applyPageSidebarLayout];  // issue #429: not under the grid
+  [self syncToolBar];  // S3: the tool bar is not over the grid
   [self textSync];
   [self layoutAIBadge];  // #345
   if (changed && visible) [self followGalleryFilter];
@@ -5152,6 +7079,12 @@ static void MvAdoptNewDefaultViewerTypes() {
   [self stripHintToggled];
   [self setFilmstripVisible:!_filmstripVisible];
 }
+// The folder pane stops above the filmstrip, except while the gallery is up: the grid covers
+// the strip then, and a pane that stopped short would leave the strip showing beneath it.
+- (void)syncTreeBottom {
+  const BOOL strip = !self.filmstripHost.hidden && !_galleryVisible;
+  self.treeBottom.constant = -(strip ? kFilmstripHeightPoints : 0.0);
+}
 - (void)setFilmstripVisible:(BOOL)visible {
   _filmstripVisible = visible;
   [self applyFilmstripLayout];
@@ -5165,19 +7098,19 @@ static void MvAdoptNewDefaultViewerTypes() {
   if (self.filmstripHost.hidden == !shown) return;
   self.filmstripHost.hidden = !shown;
   self.transportBottom.constant = -(shown ? kFilmstripHeightPoints + 10.0 : 10.0);
+  self.toolBarBottom.constant = -(shown ? kFilmstripHeightPoints + 8.0 : 8.0);  // S3
   const CGFloat pane_bottom = -(shown ? kFilmstripHeightPoints : 0.0);
-  self.metaBottom.constant = pane_bottom;
-  self.treeBottom.constant = pane_bottom;
-  self.adjustBottom.constant = pane_bottom;
-  self.jobsBottom.constant = pane_bottom;
+  [self syncTreeBottom];
   self.resumeBottom.constant = pane_bottom - 8.0;
+  [self syncColumnBottom];
   [self layoutHintNotice];
   [self layoutAIBadge];  // #345
   // chrome_bottom_px must reflect the toggle immediately (canvas fit/pan
   // math reads it via present_lab_mac.mm's usable_window_h()) -- -syncSize
   // already recomputes it from -filmstripVisible and republishes, the same
-  // "single source of truth" shape chrome_height_px already has.
-  [self.view syncSize];
+  // "single source of truth" shape chrome_height_px already has. A refit:
+  // the window did not change (refit_seq).
+  [self.view syncChrome];
 }
 - (void)toggleGallery {
   [self setGalleryVisible:!_galleryVisible];
@@ -5297,9 +7230,6 @@ static void MvAdoptNewDefaultViewerTypes() {
   ++_marksGeneration;
   [self updateMarkSnapshot];
 }
-- (BOOL)folderStrip {
-  return !_subdirs.empty() && !_items.empty();
-}
 // File search (2026-09-28): whether its name filter decides what the
 // gallery's keys move over. Only while the grid is up and only for the listing
 // it was made from (a relist waits for Swift's next push, ≤ 150 ms).
@@ -5346,22 +7276,8 @@ static void MvAdoptNewDefaultViewerTypes() {
     _folderCursor = -1;
     if (folders > 0 && count == 0) fpos = 0;
   }
-  // Mixed folder: the tiles are one horizontal row above the photos, not a
-  // block in the same grid. Down leaves that row for the first photo row.
-  if ([self folderStrip]) {
-    if (fpos >= 0) {
-      if (rows < 0 || count == 0) return;
-      const NSInteger col = std::min(fpos, cols - 1);
-      _folderCursor = -1;
-      [self selectIndex:[self galleryItemAt:std::min(col, count - 1)]];
-      return;
-    }
-    const NSInteger cur = std::max<NSInteger>(0, [self galleryItemPosition]);
-    if (rows < 0 && cur < cols) {
-      if (folders > 0) _folderCursor = [self galleryFolderAt:std::min(cur, folders - 1)];
-      return;
-    }
-  }
+  // docs/design/16 "Folder navigation": the tiles are a block of rows in the
+  // same grid, ahead of the photos (Finder's folders first), in every folder.
   // No images to move over (a folder of folders): the tiles are all there is.
   if (count == 0) {
     if (folders == 0) return;
@@ -5490,6 +7406,12 @@ static void MvAdoptNewDefaultViewerTypes() {
 - (NSInteger)folderCursor {
   return _folderCursor;
 }
+- (void)setFolderCursorFromChrome:(NSInteger)index {
+  if (index < -1 || index >= static_cast<NSInteger>(_subdirs.size())) return;
+  [self clearGalleryRange];
+  _folderCursor = index;
+  [self publish];
+}
 
 - (NSInteger)subfolderCount {
   return static_cast<NSInteger>(_subdirs.size());
@@ -5507,6 +7429,12 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
   return MvCopyUtf8(_subdirs[static_cast<std::size_t>(index)].path_utf8, buf, size);
 }
 
+// A tile's name: a remote folder's key names nothing a person knows.
+- (BOOL)subfolderNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size {
+  if (index < 0 || static_cast<std::size_t>(index) >= _subdirs.size()) return NO;
+  return MvCopyUtf8(_subdirs[static_cast<std::size_t>(index)].name_utf8, buf, size);
+}
+
 - (void)openSubfolderAtIndex:(NSInteger)index {
   if (index < 0 || static_cast<std::size_t>(index) >= _subdirs.size()) return;
   const std::string path = _subdirs[static_cast<std::size_t>(index)].path_utf8;
@@ -5520,6 +7448,9 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
 - (void)requestFolderSummaryAtIndex:(NSInteger)index {
   if (index < 0 || static_cast<std::size_t>(index) >= _subdirs.size()) return;
   const std::string dir = _subdirs[static_cast<std::size_t>(index)].path_utf8;
+  // Another computer's folder: no count or cover (each would be a listing over
+  // the network); the tile is a plain folder.
+  if (mv::remote::is_key(dir)) return;
   mv::shell::folder_model* folder = &_folder;
   auto deliver = [](std::string dir_path, bool ok, std::uint32_t media, std::uint32_t subs,
                     int32_t flags, std::string thumb) {
@@ -5545,25 +7476,77 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
         }
         const std::uint32_t media = summary.media_count;
         const std::uint32_t subs = summary.subdir_count;
-        folder->request_thumb(summary.cover.path_utf8, summary.cover.mtime_unix,
-                              summary.cover.size,
-                              [deliver, dir_path, media, subs, flags](std::string, std::string thumb) {
-                                deliver(dir_path, true, media, subs, flags, std::move(thumb));
-                              });
+        // The big photo first; the small ones are asked for only once it is
+        // delivered, so the tile's first pixel is never behind them, and the
+        // main queue keeps them in that order.
+        std::vector<mv::io::dir_entry> smalls;
+        for (std::size_t i = 1; i < summary.covers.size(); ++i) smalls.push_back(summary.covers[i]);
+        folder->request_thumb(
+            summary.cover.path_utf8, summary.cover.mtime_unix, summary.cover.size,
+            [folder, deliver, dir_path, media, subs, flags, smalls = std::move(smalls)](
+                std::string, std::string thumb) {
+              deliver(dir_path, true, media, subs, flags, std::move(thumb));
+              for (std::size_t i = 0; i < smalls.size(); ++i) {
+                const auto slot = static_cast<int32_t>(i + 1);
+                folder->request_thumb(
+                    smalls[i].path_utf8, smalls[i].mtime_unix, smalls[i].size,
+                    [dir_path, slot](std::string, std::string small) {
+                      if (small.empty()) return;
+                      dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!g_folder_cover_callback) return;
+                        g_folder_cover_callback(dir_path.c_str(), slot, small.c_str());
+                      });
+                    });
+              }
+            });
       });
 }
 
+// docs/design/16 "Folder navigation": another computer's folder has the same path bar as a
+// local one -- its server, its named folder, each folder below (remote::key_chain).
+- (std::string)remoteShown {
+  return _listOpen ? _remoteFolderKey : std::string();
+}
+
 - (NSInteger)crumbCount {
+  const std::string remote = [self remoteShown];
+  if (!remote.empty()) return static_cast<NSInteger>(mv::remote::key_chain(remote).size());
   return static_cast<NSInteger>(_browsePath.crumbs().size());
 }
 
 - (BOOL)crumbPathAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size {
+  const std::string remote = [self remoteShown];
+  if (!remote.empty()) {
+    const auto chain = mv::remote::key_chain(remote);
+    if (index < 0 || static_cast<std::size_t>(index) >= chain.size()) return NO;
+    return MvCopyUtf8(chain[static_cast<std::size_t>(index)], buf, size);
+  }
   const auto crumbs = _browsePath.crumbs();
   if (index < 0 || static_cast<std::size_t>(index) >= crumbs.size()) return NO;
   return MvCopyUtf8(crumbs[static_cast<std::size_t>(index)].path, buf, size);
 }
 
+// What a crumb says: a remote folder's own name (its key names nothing a person knows).
+- (BOOL)crumbNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size {
+  const std::string remote = [self remoteShown];
+  if (!remote.empty()) {
+    const auto chain = mv::remote::key_chain(remote);
+    if (index < 0 || static_cast<std::size_t>(index) >= chain.size()) return NO;
+    return MvCopyUtf8(MvPlaceName(chain[static_cast<std::size_t>(index)]), buf, size);
+  }
+  const auto crumbs = _browsePath.crumbs();
+  if (index < 0 || static_cast<std::size_t>(index) >= crumbs.size()) return NO;
+  return MvCopyUtf8(crumbs[static_cast<std::size_t>(index)].name, buf, size);
+}
+
 - (void)openCrumbAtIndex:(NSInteger)index {
+  const std::string remote = [self remoteShown];
+  if (!remote.empty()) {
+    const auto chain = mv::remote::key_chain(remote);
+    if (index < 0 || static_cast<std::size_t>(index) + 1 >= chain.size()) return;  // the last is on screen
+    [self openRemoteFolder:chain[static_cast<std::size_t>(index)]];
+    return;
+  }
   const auto crumbs = _browsePath.crumbs();
   if (index < 0 || static_cast<std::size_t>(index) >= crumbs.size()) return;
   const std::string path = crumbs[static_cast<std::size_t>(index)].path;
@@ -5572,6 +7555,8 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
 }
 
 - (BOOL)canGoUp {
+  const std::string remote = [self remoteShown];
+  if (!remote.empty()) return !mv::remote::parent_key(remote).empty();
   return !_browsePath.parent().empty();
 }
 
@@ -5582,7 +7567,7 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
 
 - (void)updateChromeBarHeight {
   if (self.commandBarHeight) self.commandBarHeight.constant = [self chromeBarHeight];
-  if (self.view) [self.view syncSize];
+  if (self.view) [self.view syncChrome];
 }
 
 - (void)refreshSiblings {
@@ -5713,9 +7698,428 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
 }
 
 - (BOOL)navigateUp {
+  // Up from a remote folder: its parent there, the server's top at most.
+  if (const std::string remote = [self remoteShown]; !remote.empty()) {
+    const std::string parent = mv::remote::parent_key(remote);
+    if (parent.empty()) return NO;
+    [self openRemoteFolder:parent];
+    return YES;
+  }
   const std::string parent = _browsePath.parent();
   if (parent.empty()) return NO;
   return [self openPath:parent.c_str() navigation:YES];
+}
+
+// The folder on screen and what is selected in it, for Back / Forward. A
+// result list is no place (its items live in other folders).
+- (mv::shell::browse_place)herePlace {
+  mv::shell::browse_place p;
+  if (_listOpen) {
+    // A remote folder is a place (a list of its files here); a search result list is not.
+    if (_remoteFolderKey.empty()) return p;
+    p.dir = _remoteFolderKey;
+    if (const mv::io::dir_entry* e = [self currentEntry]) p.item = e->path_utf8;
+    if (_galleryVisible && _folderCursor >= 0 && static_cast<std::size_t>(_folderCursor) < _subdirs.size()) {
+      p.folder = _subdirs[static_cast<std::size_t>(_folderCursor)].path_utf8;
+    }
+    return p;
+  }
+  p.dir = _currentDir;
+  if (!_items.empty() && _index.current() < _items.size()) p.item = _items[_index.current()].path_utf8;
+  if (_galleryVisible && _folderCursor >= 0 && static_cast<std::size_t>(_folderCursor) < _subdirs.size()) {
+    p.folder = _subdirs[static_cast<std::size_t>(_folderCursor)].path_utf8;
+  }
+  return p;
+}
+// A folder that could not be opened (deleted, renamed elsewhere, its volume gone) leaves
+// Back / Forward, with everything below it; reached by one of them, the next one on.
+- (void)folderOpenFailed:(const std::string&)dir historyStep:(int)step {
+  _history.forget(dir);
+  [self noticeShow:"“" + std::string(mv::shell::browse_path::leaf(dir)) + "” is not there any more"];
+  if (step != 0 && dir == _currentDir) {
+    (void)[self navigateHistory:step];
+    _history.forget(dir);  // stepping on put the place it left (this one) on the other stack
+  }
+  [self publish];
+}
+
+- (BOOL)canGoBack { return _history.can_back(); }
+- (BOOL)canGoForward { return _history.can_forward(); }
+- (uint64_t)historyGeneration { return _historyGeneration; }
+
+// ⌘[ / ⌘] (and the bar's arrows). The folder opens as any navigation does,
+// from its cached listing, with the item and tile it had selected; a folder
+// that has gone since fails in folder_model::open() and beeps, as Up does.
+- (BOOL)navigateHistory:(int)direction {
+  const mv::shell::browse_place here = [self herePlace];
+  std::optional<mv::shell::browse_place> next = direction < 0 ? _history.back(here) : _history.forward(here);
+  if (!next) return NO;
+  _historyMove = YES;
+  _historyDirection = direction;
+  _historyReveal = next->folder;
+  ++_historyGeneration;
+  if (mv::remote::is_key(next->dir)) {
+    _remoteSelectWant = next->item;
+    [self openRemoteFolder:next->dir];
+    _historyMove = NO;
+    _historyReveal.clear();
+    return YES;
+  }
+  [self openDir:next->dir select:next->item navigation:YES];
+  _historyMove = NO;
+  _historyReveal.clear();
+  return YES;
+}
+
+// What a folder is to a drop (file_drop.h). Another computer's folder is
+// read-only until the service says this Mac may change it (plan §6).
+static mv::shell::place_kind MvPlaceKind(std::string_view path) {
+  if (mv::remote::is_key(path)) {
+    return mv::shell::change_allowed(path, mv::shell::file_change::add) ? mv::shell::place_kind::remote_writable
+                                                                         : mv::shell::place_kind::remote_read_only;
+  }
+  if (mv::shell::is_remote(path)) return mv::shell::place_kind::read_only;  // a cached original stands for one
+  if (mv::shell::write_protected(path)) return mv::shell::place_kind::read_only;
+  return mv::shell::place_kind::writable;
+}
+
+- (mv::shell::drop_decision)dropDecision:(const std::vector<std::string>&)paths
+                                    into:(const std::string&)target
+                                   flags:(int32_t)flags {
+  mv::shell::drop_request r;
+  r.sources = paths;
+  r.target_dir = target;
+  r.from_app = (flags & 1) != 0;
+  r.copy_key = (flags & 2) != 0;
+  r.move_key = (flags & 4) != 0;
+  return mv::shell::decide_drop(r, MvPlaceKind);
+}
+
+- (BOOL)dropPaths:(const std::vector<std::string>&)paths into:(const std::string&)target flags:(int32_t)flags {
+  const mv::shell::drop_decision d = [self dropDecision:paths into:target flags:flags];
+  if (!d.allowed()) {
+    if (d.refusal != mv::shell::drop_refusal::nothing && d.refusal != mv::shell::drop_refusal::none) {
+      NSBeep();
+      [self noticeShow:mv::shell::drop_refusal_words(d.refusal)];
+    }
+    return NO;
+  }
+  [self startTransfer:d.verb sources:paths target:target];
+  return YES;
+}
+
+- (uint64_t)dropGeneration { return _dropGeneration; }
+- (mv::shell::transfer_board&)transfers { return _transfers; }
+
+// What a place is called in a notice: a remote folder's own name, else the leaf.
+static std::string MvPlaceName(const std::string& path) {
+  if (mv::remote::is_key(path)) {
+    mv::remote::library* lib = mv::remote::library::shared();
+    std::string name = lib ? lib->display_name(path) : std::string();
+    return name.empty() ? std::string("the server") : name;
+  }
+  return std::string(mv::shell::browse_path::leaf(path));
+}
+
+// The remote side of the transfer seam (file_transfer.h remote_ops) over the remote
+// library; each call blocks, on the pool. The runner's cancel reaches the library's flag
+// through the progress callbacks.
+static mv::shell::remote_ops MvRemoteOps() {
+  mv::shell::remote_ops o;
+  o.exists = [](const std::string& key) -> mv::result<bool> {
+    mv::remote::library* lib = mv::remote::library::shared();
+    if (!lib) return mv::err(mv::status::not_found);
+    return lib->exists(key);
+  };
+  o.make_folder = [](const std::string& parent, const std::string& name) -> mv::result<std::string> {
+    mv::remote::library* lib = mv::remote::library::shared();
+    if (!lib) return mv::err(mv::status::not_found);
+    return lib->make_folder(parent, name);
+  };
+  o.add = [](const std::string& parent, const std::string& local, const std::string& name,
+             const std::atomic<bool>* cancel, std::atomic<std::uint64_t>* done) -> mv::result<std::string> {
+    mv::remote::library* lib = mv::remote::library::shared();
+    if (!lib) return mv::err(mv::status::not_found);
+    mv::mobile::cancel_flag flag;
+    if (cancel && cancel->load()) return mv::err(mv::status::cancelled);
+    std::uint64_t last = 0;
+    return lib->add_file(parent, local, name, &flag, [&](std::uint64_t sent) {
+      if (cancel && cancel->load()) flag.stop.store(true);
+      if (done && sent > last) done->fetch_add(sent - last);
+      last = std::max(last, sent);
+    });
+  };
+  o.move = [](const std::string& key, const std::string& to, const std::string& name,
+              bool& taken) -> mv::result<std::string> {
+    mv::remote::library* lib = mv::remote::library::shared();
+    if (!lib) return mv::err(mv::status::not_found);
+    mv::remote::library::change_refused why;
+    auto r = lib->move(key, to, name, &why);
+    taken = !r && why.why == mv::driftwire::serve::client::change_why::exists;
+    return r;
+  };
+  o.remove = [](const std::string& key) -> mv::result<std::string> {
+    mv::remote::library* lib = mv::remote::library::shared();
+    if (!lib) return mv::err(mv::status::not_found);
+    return lib->remove(key);
+  };
+  o.fetch = [](const std::string& key, const std::atomic<bool>* cancel,
+               std::atomic<std::uint64_t>* done) -> mv::result<std::string> {
+    mv::remote::library* lib = mv::remote::library::shared();
+    if (!lib) return mv::err(mv::status::not_found);
+    mv::mobile::cancel_flag flag;
+    std::uint64_t last = 0;
+    return lib->fetch(key, &flag, [&](std::uint64_t got, std::uint64_t) {
+      if (cancel && cancel->load()) flag.stop.store(true);
+      if (done && got > last) done->fetch_add(got - last);
+      last = std::max(last, got);
+    });
+  };
+  return o;
+}
+
+// The file work of a drop or a paste, on the pool at background priority (a
+// copy the user started finishes even if they browse on), with a row in the
+// Jobs pane. Never on the main thread: plan_transfer's stats, the copies and
+// the verify all run in the job.
+- (void)startTransfer:(mv::shell::drop_verb)verb
+              sources:(const std::vector<std::string>&)sources
+               target:(const std::string&)target {
+  const bool move = verb == mv::shell::drop_verb::move;
+  const std::string what = sources.size() == 1 ? std::string(mv::shell::browse_path::leaf(sources[0]))
+                                               : std::to_string(sources.size()) + " items";
+  // The Jobs row names the folder beside its title ("Moving Day2 — Trip");
+  // the notice says it whole.
+  const std::string title = std::string(move ? "Moving " : "Copying ") + what;
+  std::shared_ptr<mv::shell::transfer_board::job> job = _transfers.add(title, target, MvTransferNowMs());
+  [self noticeShowUntilCleared:title + " to " + MvPlaceName(target) + "…"];
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [job, verb, sources, target, weakSelf](const mv::job_context&) -> mv::status {
+    job->state.store(2);
+    // docs/design/26: a Photos item lands as its original, as F7 copies it.
+    std::vector<std::string> local;
+    local.reserve(sources.size());
+    for (const std::string& s : sources) {
+      if (!mv::shell::photos::is_key(s)) {
+        local.push_back(s);
+      } else if (auto r = mv::shell::photos::resolve(s, true)) {
+        local.push_back(std::move(r).value().path);
+      }
+    }
+    // Local paths as they are; another computer's through its service (plan §6).
+    auto t = mv::shell::mixed_target(MvRemoteOps());
+    auto result = std::make_shared<mv::shell::transfer_result>(
+        mv::shell::run_transfer(verb, local, target, *t, job->progress, &job->cancel));
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* strongSelf = weakSelf;
+      if (!strongSelf) return;
+      [strongSelf transferEnded:job result:*result target:target];
+    });
+    return result->failed() == 0 ? mv::status::ok : mv::status::io;
+  });
+  // A long one shows its row, as Finder shows its progress window.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    MvLabApp* strongSelf = weakSelf;
+    if (strongSelf && job->state.load() <= 2 && ![strongSelf jobsVisible]) [strongSelf setJobsVisible:YES focus:NO];
+  });
+}
+
+- (void)transferEnded:(const std::shared_ptr<mv::shell::transfer_board::job>&)job
+               result:(const mv::shell::transfer_result&)result
+               target:(const std::string&)target {
+  _transfers.finish(job, result, MvTransferNowMs());
+  ++_jobsGeneration;
+  if (result.failed() > 0) NSBeep();
+  std::string summary = mv::shell::transfer_summary(result, MvPlaceName(target));
+  // Refused because the server changed what this Mac may do since it last said: its reason.
+  if (result.failed() > 0 && mv::remote::is_key(target) &&
+      !mv::shell::change_allowed(target, mv::shell::file_change::add)) {
+    summary += " · " + [self remoteProblem:target];
+  }
+  [self noticeShow:summary];
+  if (result.verb == mv::shell::drop_verb::move) {
+    for (const auto& item : result.items) {
+      if (item.status != mv::status::ok) continue;
+      _marks.erase(item.source);
+      _history.renamed(item.source, item.dest);  // Back finds a moved folder where it went
+    }
+    [self marksDidChange];
+  }
+  // The watcher would relist too; this does not wait for FSEvents. A remote folder on
+  // screen has no watcher: it is listed again, quietly, keeping the selection.
+  if (!_listOpen) _folder.relist();
+  [self relistRemoteFolder];
+  ++_dropGeneration;
+  [self publish];
+}
+
+// A remote listing as the gallery shows it: its folders as tiles (by key, the
+// service's order), then its files as virtual items; `select` is `want`'s index.
+static void MvRemoteListParts(const mv::remote::listing& l, const std::string& want,
+                              std::vector<mv::shell::folder_model::list_entry>& entries,
+                              std::vector<mv::io::subdir_entry>& folders, std::size_t& select) {
+  select = 0;
+  folders.reserve(l.folders.size());
+  for (const auto& f : l.folders) {
+    mv::io::subdir_entry d;
+    d.path_utf8 = f.key;
+    d.name_utf8 = f.name;
+    folders.push_back(std::move(d));
+  }
+  entries.reserve(l.files.size());
+  for (const auto& f : l.files) {
+    if (f.key == want) select = entries.size();
+    mv::shell::folder_model::list_entry e;
+    e.path_utf8 = f.key;
+    e.is_virtual = true;
+    e.name_utf8 = f.name;
+    e.mtime_unix = f.mtime;
+    e.size = f.size;
+    entries.push_back(std::move(e));
+  }
+}
+
+// The remote folder on screen, listed again after a change made here, without the
+// "Opening…" notice and on the item that was selected (else the first).
+- (void)relistRemoteFolder {
+  if (!_listOpen || _remoteFolderKey.empty()) return;
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib) return;
+  const std::string key = _remoteFolderKey;
+  const mv::io::dir_entry* cur = [self currentEntry];
+  const std::string selected = cur ? cur->path_utf8 : std::string();
+  const std::string tile = [self herePlace].folder;  // the folder tile the keyboard is on
+  const std::uint64_t open_seq = _remoteOpenSeq;
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [weakSelf, lib, key, selected, tile, open_seq](const mv::job_context&) -> mv::status {
+    auto listed = lib->list(key, /*person=*/true);
+    auto out = std::make_shared<std::optional<mv::remote::listing>>();
+    if (listed) *out = std::move(listed).value();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* strongSelf = weakSelf;
+      if (!strongSelf || !*out || open_seq != strongSelf->_remoteOpenSeq || strongSelf->_remoteFolderKey != key) return;
+      const mv::remote::listing& l = **out;
+      if (l.files.empty() && l.folders.empty()) {
+        [strongSelf openRemoteFolder:key];  // nothing left to show: as opening it says
+        return;
+      }
+      std::vector<mv::shell::folder_model::list_entry> entries;
+      std::vector<mv::io::subdir_entry> folders;
+      std::size_t select = 0;
+      MvRemoteListParts(l, selected, entries, folders, select);
+      const std::string title = l.title.empty() ? MvPlaceName(key) : l.title;
+      if ([strongSelf openListTitled:title
+                             entries:std::move(entries)
+                          subfolders:std::move(folders)
+                              select:select
+                             gallery:strongSelf->_galleryVisible]) {
+        strongSelf->_remoteFolderKey = key;
+        strongSelf->_revealChild = tile;
+      }
+    });
+    return mv::status::ok;
+  });
+}
+
+- (std::string)remoteProblem:(const std::string&)key {
+  mv::remote::library* lib = mv::remote::library::shared();
+  return lib ? lib->write_problem(key) : std::string(mv::shell::kRemoteWriteProtectedNotice);
+}
+
+// The folder New Folder and Paste act on: the one on screen, or the remote folder shown.
+- (std::string)changeFolder {
+  if (!_listOpen) return _currentDir;
+  return _remoteFolderKey;
+}
+
+// A refusal's words for `path`: the server's reason for a remote one, else the guard's.
+- (void)refuseChangeAt:(const std::string&)path {
+  NSBeep();
+  if (mv::remote::is_key(path)) {
+    mv::remote::library* lib = mv::remote::library::shared();
+    [self noticeShow:lib ? lib->write_problem(path) : std::string(mv::shell::kRemoteWriteProtectedNotice)];
+    return;
+  }
+  [self noticeShow:mv::shell::drop_refusal_words(mv::shell::drop_refusal::read_only_target)];
+}
+
+// ⇧⌘N, File ▸ New Folder: named first in a sheet-sized alert (Finder's
+// untitled folder, selected), made on the pool, then selected as a tile.
+- (BOOL)newFolderHere {
+  const std::string parent = [self changeFolder];
+  if (parent.empty()) return NO;
+  if (!mv::shell::change_allowed(parent, mv::shell::file_change::make_folder)) {
+    [self refuseChangeAt:parent];
+    return YES;
+  }
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.messageText = [NSString stringWithFormat:@"New folder in “%s”", MvPlaceName(parent).c_str()];
+  [alert addButtonWithTitle:@"Create"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+  field.stringValue = @"untitled folder";
+  alert.accessoryView = field;
+  alert.window.initialFirstResponder = field;
+  [alert layout];
+  [field selectText:nil];
+  if ([alert runModal] != NSAlertFirstButtonReturn) return YES;
+  NSString* trimmed = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+  if (trimmed.length == 0 || [trimmed containsString:@"/"] || [trimmed isEqualToString:@"."] ||
+      [trimmed isEqualToString:@".."] || [trimmed containsString:@":"]) {
+    NSBeep();
+    [self noticeShow:"A folder name can't be empty or hold / or :"];
+    return YES;
+  }
+  const std::string name = trimmed.UTF8String;
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [name, parent, weakSelf](const mv::job_context&) -> mv::status {
+    auto t = mv::shell::mixed_target(MvRemoteOps());
+    const std::string made = mv::shell::make_new_folder(parent, name, *t);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* strongSelf = weakSelf;
+      if (!strongSelf) return;
+      [strongSelf newFolderMade:made in:parent];
+    });
+    return made.empty() ? mv::status::io : mv::status::ok;
+  });
+  return YES;
+}
+
+- (void)newFolderMade:(const std::string&)made in:(const std::string&)parent {
+  if (made.empty()) {
+    NSBeep();
+    [self noticeShow:"Could not make the folder"];
+    return;
+  }
+  [self noticeShow:"Made “" + std::string(mv::shell::browse_path::leaf(made)) + "”"];
+  ++_dropGeneration;  // the folder pane lists it
+  if (mv::remote::is_key(parent)) return;  // a remote folder's subfolders are in the pane
+  if (_currentDir != parent || _listOpen) return;
+  // Selected once the relist lists it, the way Up lands on the tile it left.
+  _revealChild = made;
+  _folder.relist();
+}
+
+// ⌘V, File ▸ Paste Files Here: the files on the clipboard (⌘C here or in
+// Finder) are copied into the folder on screen, as a drop from Finder is.
+// The pasteboard read is an in-memory list of URLs, not file I/O.
+- (BOOL)pasteFilesHere {
+  const std::string here = [self changeFolder];
+  if (here.empty()) return NO;
+  NSArray<NSURL*>* urls = [NSPasteboard.generalPasteboard
+      readObjectsForClasses:@[ NSURL.class ]
+                    options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+  std::vector<std::string> paths;
+  for (NSURL* url in urls) {
+    if (url.path) paths.emplace_back(url.path.UTF8String);
+  }
+  if (paths.empty()) {
+    NSBeep();
+    [self noticeShow:"Nothing to paste: copy files first"];
+    return YES;
+  }
+  (void)[self dropPaths:paths into:here flags:0];
+  return YES;
 }
 - (void)adjustGalleryCellSize:(NSInteger)direction {
   [MVChromeHost adjustGalleryCellSize:direction];
@@ -5736,6 +8140,8 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
     if (under_mode == mv::shell::mode::trim || under_mode == mv::shell::mode::skim) {
       modes |= mv::shell::kVideo;
     }
+    // S3: a tool layers over browse.
+    if (under_mode == mv::shell::mode::tool) modes |= mv::shell::kBrowse;
     [MVChromeHost reloadHelpWithModes:modes];
   }
   self.helpHost.hidden = !visible;
@@ -5770,6 +8176,13 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuOneToOne: return one_to_one;
     case kMenuFilmstrip: return toggle_filmstrip;
     case kMenuPageSidebar: return toggle_page_sidebar;
+    case kMenuPaneWider: return pane_wider;
+    case kMenuPaneNarrower: return pane_narrower;
+    case kMenuAutoEnhance: return auto_enhance;
+    case kMenuToolBrush: return tool_brush;
+    case kMenuToolRedEye: return tool_red_eye;
+    case kMenuToolExtend: return tool_extend;
+    case kMenuToolFaces: return tool_faces;
     case kMenuGallery: return toggle_gallery;
     case kMenuFullscreen: return fullscreen;
     case kMenuSlideshow: return slideshow_start;
@@ -5786,8 +8199,14 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuShare: return share;
     case kMenuCopyPath: return copy_path;
     case kMenuCopyEdited: return copy_flattened;
+    case kMenuPrint: return print;
     case kMenuNewWindow: return new_window;
     case kMenuRename: return rename_file;
+    case kMenuBack: return folder_back;
+    case kMenuForward: return folder_forward;
+    case kMenuEnclosing: return folder_up;
+    case kMenuNewFolder: return new_folder;
+    case kMenuPasteFiles: return paste_files;
     default: return none;
   }
 }
@@ -5804,6 +8223,7 @@ static mv::shell::command_id MvMenuChordCommand(NSMenuItem* item) {
     case kMenuNewWindow: return new_window;
     case kMenuOpen: return open;
     case kMenuFolderTree: return folder_tree;
+    case kMenuPrint: return print;
     default: return none;
   }
 }
@@ -5951,6 +8371,14 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuOneToOne: mv_chrome_one_to_one(); break;
     case kMenuFilmstrip: [self toggleFilmstrip]; break;
     case kMenuPageSidebar: [self togglePageSidebar]; break;
+    case kMenuPaneWider: [self paneStep:1]; break;
+    case kMenuPaneNarrower: [self paneStep:-1]; break;
+    case kMenuAutoEnhance: [self autoEnhance]; break;
+    // docs/plans/edit-refresh.md S3: the canvas tools, as their keys.
+    case kMenuToolBrush: (void)[self runCommand:mv::shell::command_id::tool_brush back:mv::shell::back_target::none]; break;
+    case kMenuToolRedEye: (void)[self runCommand:mv::shell::command_id::tool_red_eye back:mv::shell::back_target::none]; break;
+    case kMenuToolExtend: (void)[self runCommand:mv::shell::command_id::tool_extend back:mv::shell::back_target::none]; break;
+    case kMenuToolFaces: (void)[self runCommand:mv::shell::command_id::tool_faces back:mv::shell::back_target::none]; break;
     case kMenuGallery: [self toggleGallery]; break;
     case kMenuFullscreen: [self toggleFullscreen]; break;
     case kMenuSlideshow: [self startSlideshow]; break;
@@ -5960,6 +8388,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuLast: [self navigateLast]; break;
     case kMenuHelp: [self toggleHelp]; break;
     case kMenuSettings: [self setSettingsVisible:!_settingsVisible]; break;
+    case kMenuHome: [self goHome]; break;
+    case kMenuBack: if (![self navigateHistory:-1]) NSBeep(); break;
+    case kMenuForward: if (![self navigateHistory:1]) NSBeep(); break;
+    case kMenuEnclosing: if (![self navigateUp]) NSBeep(); break;
+    case kMenuNewFolder: if (![self newFolderHere]) NSBeep(); break;
+    case kMenuPasteFiles: if (![self pasteFilesHere]) NSBeep(); break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
     case kMenuMetadata: [self runCommand:mv::shell::command_id::metadata_pane back:mv::shell::back_target::none]; break;
@@ -5968,6 +8402,9 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuCopyPath: [self runCommand:mv::shell::command_id::copy_path back:mv::shell::back_target::none]; break;
     case kMenuCopyEdited:
       if (![self runCommand:mv::shell::command_id::copy_flattened back:mv::shell::back_target::none]) NSBeep();
+      break;
+    case kMenuPrint:
+      if (![self runCommand:mv::shell::command_id::print back:mv::shell::back_target::none]) NSBeep();
       break;
     case kMenuEditWorkspace: [self runCommand:mv::shell::command_id::edit_workspace back:mv::shell::back_target::none]; break;
     case kMenuEditCrop: [self runCommand:mv::shell::command_id::crop_mode back:mv::shell::back_target::none]; break;
@@ -6009,7 +8446,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   const mv::shell::command_id command = MvMenuCommand(cmd);
   if (command == mv::shell::command_id::none) return NO;
   if (cmd == kMenuSettings && _settingsVisible) return NO;
-  if (mv::shell::resolve_mode([self currentViewState]) != mv::shell::mode::crop) return NO;
+  if (!_brush.empty() && mv::shell::blocked_by_strokes(command)) return YES;  // S4a
+  const mv::shell::view_state vs = [self currentViewState];
+  const mv::shell::mode m = mv::shell::resolve_mode(vs);
+  // S3: what tool mode refuses on a key it refuses from the menu too.
+  if (m == mv::shell::mode::tool) return mv::shell::blocked_in_tool(command, vs.tool_pending) ? YES : NO;
+  if (m != mv::shell::mode::crop) return NO;
   return !mv::shell::command_live_in(command, mv::shell::kCrop);
 }
 
@@ -6021,6 +8463,10 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     return YES;
   }
 #endif
+  if (item.action == @selector(mountServerSharesFromMenu:) || item.action == @selector(unmountServerSharesFromMenu:)) {
+    mv::remote::library* lib = mv::remote::library::shared();
+    return lib && !lib->servers().empty();
+  }
   if (item.action != @selector(menuAction:)) return YES;
   const NSInteger tag = item.tag;
   if (tag >= kMenuSortName && tag <= kMenuSortDateTaken) {
@@ -6040,6 +8486,11 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   if (tag == kMenuMetadata) item.state = _metaPaneVisible ? NSControlStateValueOn : NSControlStateValueOff;
   if (tag >= kMenuEditWorkspace && tag <= kMenuTrim) {
     const mv::shell::edit_subject subject = [self editSubject];
+    // S3: the geometry greys while a tool is armed (strokes are never wiped).
+    if ([self toolArmed] && (tag == kMenuRotateLeft || tag == kMenuRotateRight || tag == kMenuFlipH ||
+                             tag == kMenuFlipV || tag == kMenuEditCrop)) {
+      return NO;
+    }
     if (tag == kMenuEditWorkspace) {
       item.title = @(mv::shell::workspace_title(subject == mv::shell::edit_subject::none
                                                     ? mv::shell::edit_subject::still : subject));
@@ -6054,6 +8505,15 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     }
     return subject == mv::shell::edit_subject::still;
   }
+  // S3: the canvas tools are for a still; the armed one shows checked.
+  if (tag >= kMenuToolBrush && tag <= kMenuToolFaces) {
+    item.state = (tag == kMenuToolBrush && _tool.tool == mv::shell::canvas_tool::remove_brush) ||
+                         (tag == kMenuToolRedEye && _tool.tool == mv::shell::canvas_tool::red_eye) ||
+                         (tag == kMenuToolExtend && _tool.tool == mv::shell::canvas_tool::extend)
+                     ? NSControlStateValueOn
+                     : NSControlStateValueOff;
+    return [self editSubject] == mv::shell::edit_subject::still;
+  }
   if (tag == kMenuFolderTree) item.state = _treeVisible ? NSControlStateValueOn : NSControlStateValueOff;
   if (tag == kMenuPageSidebar) item.state = _pageSidebarWanted ? NSControlStateValueOn : NSControlStateValueOff;
   if ([self menuCmdBlocked:tag]) return NO;
@@ -6064,8 +8524,26 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuOpenPhotos:
       item.hidden = ![self photosLibraryAvailable];
       return !item.hidden;
-    case kMenuRename:
-      return [self currentEntry] != nullptr && !_listOpen && !_slideshowActive && !_edits.crop_active();
+    case kMenuRename: {
+      const mv::io::dir_entry* e = [self currentEntry];
+      if (e && mv::remote::is_key(e->path_utf8)) {
+        // Plan §6: on a server that lets this computer change files; else greyed, the reason in its tip.
+        const bool ok = mv::shell::change_allowed(e->path_utf8, mv::shell::file_change::rename);
+        item.toolTip = ok ? nil : @([self remoteProblem:e->path_utf8].c_str());
+        return ok && !_slideshowActive;
+      }
+      return e != nullptr && !_listOpen && !_slideshowActive && !_edits.crop_active();
+    }
+    case kMenuNewFolder:
+    case kMenuPasteFiles: {
+      const std::string here = [self changeFolder];
+      if (here.empty()) return NO;
+      const bool ok = mv::shell::change_allowed(here, mv::shell::file_change::add);
+      item.toolTip = ok ? nil : @((mv::remote::is_key(here) ? [self remoteProblem:here]
+                                                             : std::string(mv::shell::drop_refusal_words(
+                                                                   mv::shell::drop_refusal::read_only_target))).c_str());
+      return ok;
+    }
     case kMenuTrash:
       // The menu answers ⌘⌫ before any first responder sees it (issue #180).
       // A text field's ⌘⌫ is "delete to start of line"; in trim and crop
@@ -6080,14 +8558,17 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
       // Photos library files are never trashed or moved (issue #72). The
       // marks themselves, not a copy of their entries: this runs per validation.
       if (![self hasFolder]) return NO;
+      // Plan §6: another computer's files move off it, or go to its trash, where it allows.
+      const auto op = tag == kMenuTrash ? mv::shell::file_change::remove : mv::shell::file_change::move;
       if (!_marks.empty()) {
         for (const std::string& path : _marks) {
-          if (mv::shell::write_protected(path)) return NO;
+          if (mv::shell::write_protected(path) && !mv::shell::change_allowed(path, op)) return NO;
         }
         return YES;
       }
       const mv::io::dir_entry* entry = [self currentEntry];
-      return entry == nullptr || !mv::shell::write_protected(entry->path_utf8);
+      return entry == nullptr || !mv::shell::write_protected(entry->path_utf8) ||
+             mv::shell::change_allowed(entry->path_utf8, op);
     }
     // A pane with nothing to show is off; one already up can still be closed.
     // The tree lists the open folder (even an empty one) and the Photos row.
@@ -6096,6 +8577,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuSlideshow: return [self hasFolder] && !_slideshowActive;
     // A clip or an animation has no still to bake (-copyFlattened refuses it).
     case kMenuCopyEdited: return [self hasFolder] && ![self currentItemIsVideo] && !_lab.anim_active();
+    // Issue #614: the marks as a sheet, or a still (-printRequest refuses the rest).
+    // Not in a slideshow, as the key's row; mid-crop menuCmdBlocked says no.
+    case kMenuPrint:
+      return [self hasFolder] && !_slideshowActive &&
+             (mv::shell::print_as_sheet(std::max(_marks.size(), _galleryRange.size())) ||
+              (![self currentItemIsVideo] && !_lab.anim_active()));
     default:
       return [self hasFolder];
   }
@@ -6183,12 +8670,28 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [self addMenuItem:@"Open…" cmd:kMenuOpen key:@"" mods:0 toMenu:file];
   // docs/design/26: shown once the library was added in Settings (validateMenuItem:).
   [self addMenuItem:@"Open Photos Library" cmd:kMenuOpenPhotos key:@"" mods:0 toMenu:file];
+  // docs/plans/desktop-client.md: another computer's folders, from its code.
+  NSMenuItem* connect = [file addItemWithTitle:@"Connect to a Server…" action:@selector(connectToServerFromMenu:)
+                                 keyEquivalent:@""];
+  connect.target = self;
+  // desktop-client.md §6a: the share in the Finder. Mounting also happens by itself at home (Settings).
+  NSMenuItem* mountShares = [file addItemWithTitle:@"Mount Server Shares in Finder"
+                                            action:@selector(mountServerSharesFromMenu:)
+                                     keyEquivalent:@""];
+  mountShares.target = self;
+  NSMenuItem* unmountShares = [file addItemWithTitle:@"Unmount Server Shares"
+                                              action:@selector(unmountServerSharesFromMenu:)
+                                       keyEquivalent:@""];
+  unmountShares.target = self;
   NSMenuItem* openRecent = [file addItemWithTitle:@"Open Recent" action:nil keyEquivalent:@""];
   _openRecentMenu = [[NSMenu alloc] initWithTitle:@"Open Recent"];
   _openRecentMenu.delegate = self;
   openRecent.submenu = _openRecentMenu;
   [file addItem:[NSMenuItem separatorItem]];
   [self addMenuItem:@"Mark / Unmark" cmd:kMenuMark key:@"" mods:0 toMenu:file];
+  // "Drag and drop into folders": the keyboard's twins of a drop.
+  [self addMenuItem:@"New Folder…" cmd:kMenuNewFolder key:@"" mods:0 toMenu:file];
+  [self addMenuItem:@"Paste Files Here" cmd:kMenuPasteFiles key:@"" mods:0 toMenu:file];
   [self addMenuItem:@"Copy Marked To…" cmd:kMenuCopyTo key:@"" mods:0 toMenu:file];
   [self addMenuItem:@"Move Marked To…" cmd:kMenuMoveTo key:@"" mods:0 toMenu:file];
   // No key equivalent: F2 is a row in the remappable table.
@@ -6204,6 +8707,9 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [self addMenuItem:@"Copy Path" cmd:kMenuCopyPath key:@"" mods:0 toMenu:file];
   [self addMenuItem:@"Copy Edited Image" cmd:kMenuCopyEdited key:@"" mods:0 toMenu:file];
   [file addItem:[NSMenuItem separatorItem]];
+  // Issue #614. ⌘P comes from the live table (MvMenuChordCommand), as Open's ⌘O.
+  [self addMenuItem:@"Print…" cmd:kMenuPrint key:@"" mods:0 toMenu:file];
+  [file addItem:[NSMenuItem separatorItem]];
   [file addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@""];
 
   // PR 29 (docs/design/20). No key equivalents: the router owns Return, ⇧C, ⇧A, [ ]
@@ -6212,7 +8718,13 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [self addMenuItem:@"Edit Image" cmd:kMenuEditWorkspace key:@"" mods:0 toMenu:edit];
   [edit addItem:[NSMenuItem separatorItem]];
   [self addMenuItem:@"Crop and Straighten" cmd:kMenuEditCrop key:@"" mods:0 toMenu:edit];
-  [self addMenuItem:@"Colour" cmd:kMenuEditColour key:@"" mods:0 toMenu:edit];
+  [self addMenuItem:@"Adjust" cmd:kMenuEditColour key:@"" mods:0 toMenu:edit];
+  [self addMenuItem:@"Auto Enhance" cmd:kMenuAutoEnhance key:@"" mods:0 toMenu:edit];
+  // S3: the canvas tools (B arms the brush; the others ship unbound).
+  [self addMenuItem:@"Remove Brush" cmd:kMenuToolBrush key:@"" mods:0 toMenu:edit];
+  [self addMenuItem:@"Red-Eye" cmd:kMenuToolRedEye key:@"" mods:0 toMenu:edit];
+  [self addMenuItem:@"Faces" cmd:kMenuToolFaces key:@"" mods:0 toMenu:edit];
+  [self addMenuItem:@"Extend Edges" cmd:kMenuToolExtend key:@"" mods:0 toMenu:edit];
   [self addMenuItem:@"Rotate Left" cmd:kMenuRotateLeft key:@"" mods:0 toMenu:edit];
   [self addMenuItem:@"Rotate Right" cmd:kMenuRotateRight key:@"" mods:0 toMenu:edit];
   [self addMenuItem:@"Flip Horizontal" cmd:kMenuFlipH key:@"" mods:0 toMenu:edit];
@@ -6233,6 +8745,8 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [self addMenuItem:@"Gallery" cmd:kMenuGallery key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Metadata" cmd:kMenuMetadata key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Folder Tree" cmd:kMenuFolderTree key:@"" mods:0 toMenu:view];
+  [self addMenuItem:@"Wider Side Pane" cmd:kMenuPaneWider key:@"" mods:0 toMenu:view];
+  [self addMenuItem:@"Narrower Side Pane" cmd:kMenuPaneNarrower key:@"" mods:0 toMenu:view];
   NSMenuItem* sortHolder = [view addItemWithTitle:@"Sort By" action:nil keyEquivalent:@""];
   NSMenu* sortMenu = [[NSMenu alloc] initWithTitle:@"Sort By"];
   sortHolder.submenu = sortMenu;
@@ -6269,6 +8783,11 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [self addMenuItem:@"Start Slideshow" cmd:kMenuSlideshow key:@"" mods:0 toMenu:view];
 
   NSMenu* go = submenu(@"Go");
+  // docs/design/16 "Folder navigation": Finder's Go menu, chords from the table.
+  [self addMenuItem:@"Back" cmd:kMenuBack key:@"" mods:0 toMenu:go];
+  [self addMenuItem:@"Forward" cmd:kMenuForward key:@"" mods:0 toMenu:go];
+  [self addMenuItem:@"Enclosing Folder" cmd:kMenuEnclosing key:@"" mods:0 toMenu:go];
+  [go addItem:[NSMenuItem separatorItem]];
   [self addMenuItem:@"Next" cmd:kMenuNext key:@"" mods:0 toMenu:go];
   [self addMenuItem:@"Previous" cmd:kMenuPrev key:@"" mods:0 toMenu:go];
   [self addMenuItem:@"First" cmd:kMenuFirst key:@"" mods:0 toMenu:go];
@@ -6415,6 +8934,14 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
 #endif
 }
 
+- (NSString*)updateNotes {
+#if MV_WITH_SPARKLE
+  return _installUpdateNow != nil ? _updateNotesShown : nil;
+#else
+  return nil;
+#endif
+}
+
 - (void)restartToUpdate {
 #if MV_WITH_SPARKLE
   if (!_installUpdateNow) return;
@@ -6507,6 +9034,20 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
 }
 
 #if MV_WITH_SPARKLE
+// #620: "What's new" is the appcast item's description, which the feed's EdDSA
+// signature covers and which arrived with the feed (the release embeds it;
+// tools/mac/macpack.py refuses a releaseNotesLink, so nothing else is fetched).
+// Only plain text is shown, and only within the rule the Windows manifest
+// applies (tools/package/whats_new.py): up to three lines, 400 bytes.
+static NSString* MvUpdateNotes(SUAppcastItem* item) {
+  NSString* text = item.itemDescription;
+  if (text.length == 0 || ![item.itemDescriptionFormat isEqualToString:@"plain-text"]) return nil;
+  text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  if (text.length == 0 || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 400) return nil;
+  if ([text componentsSeparatedByString:@"\n"].count > 3) return nil;
+  return text;
+}
+
 // Sparkle has a verified update staged. YES = we own the timing: nothing
 // installs until the user clicks "Update ready — restart", or quits normally
 // (then it installs on the way out, without a relaunch). Never a modal, never
@@ -6518,6 +9059,7 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   _installUpdateNow = [immediateInstallHandler copy];
   _updateActivity = 0;
   _updateVersionShown = [item.displayVersionString copy];
+  _updateNotesShown = MvUpdateNotes(item);
   dispatch_async(dispatch_get_main_queue(), ^{
     [self applyUpdateInBackground];
   });
@@ -6718,6 +9260,14 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
 #endif
 }
 
+// Settings' "Check now" (Windows' row, issue #220): what the app menu's
+// "Check for Updates…" does, Sparkle's own window saying what it found.
+- (void)checkForUpdatesNow {
+#if MV_WITH_SPARKLE
+  if (_updater) [_updater checkForUpdates:nil];
+#endif
+}
+
 // ---- Keys, commands, settings -----------------------------------------------
 
 - (void)pokeSnapshot {
@@ -6750,6 +9300,9 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   // Milestone H: Esc from a result list is the path bar's "Back to folder".
   s.list_open = _listOpen;
   s.text_selected = _text.has_selection();
+  // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
+  s.tool = [self toolArmed] == YES;
+  s.tool_pending = [self toolPending] == YES;
   return s;
 }
 
@@ -6796,6 +9349,11 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   // Issue #38: a transport key, or Tab heading for the controls, also wakes
   // them. The key still runs exactly its own command, nothing more.
   if (!up && (k == key::tab || is_transport_command(r.command))) [self transportActivity];
+  // S3: tool mode refused the key (blocked_in_tool): say why, once.
+  if (r.blocked) {
+    [self toolBlocked];
+    return YES;
+  }
   if (r.command == command_id::none) return r.handled;
   return [self runCommand:r.command back:r.back];
 }
@@ -6872,6 +9430,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
           [self pokeSnapshot];
           break;
         case mv::shell::back_target::trim: [self setTrimArmed:NO]; break;
+        case mv::shell::back_target::tool: [self toolDown]; break;
         case mv::shell::back_target::pane:
           if (_ws.open) {
             [self editClose];
@@ -6899,6 +9458,9 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case toggle_gallery: [self toggleGallery]; return YES;
     case toggle_filmstrip: [self toggleFilmstrip]; return YES;
     case toggle_page_sidebar: [self togglePageSidebar]; return YES;
+    case pane_wider: [self paneStep:1]; return YES;
+    case pane_narrower: [self paneStep:-1]; return YES;
+    case auto_enhance: [self autoEnhance]; return YES;
     case gallery_up: [self galleryMoveRows:-1]; return YES;
     case gallery_down: [self galleryMoveRows:1]; return YES;
     case gallery_open_selected:
@@ -6913,6 +9475,10 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case folder_up: return [self navigateUp];
     case folder_prev: return [self navigateSibling:-1];
     case folder_next: return [self navigateSibling:1];
+    case folder_back: return [self navigateHistory:-1];
+    case folder_forward: return [self navigateHistory:1];
+    case new_folder: return [self newFolderHere];
+    case paste_files: return [self pasteFilesHere];
     case typeahead: {
       const bool on_folders = _galleryVisible && !_subdirs.empty() &&
                               (_folderCursor >= 0 || _items.empty());
@@ -7114,6 +9680,8 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
       return [board setString:[NSString stringWithUTF8String:text.c_str()] forType:NSPasteboardTypeString];
     }
     case copy_flattened: return [self copyFlattened];
+    // Issue #614 (docs/design/16 "Print"): the photo on screen, or the marks as a sheet.
+    case print: return [self printRequest];
     case share: return [self shareRequest:{}];  // the key's request: the menu, on the selection
     default:
       // command_coverage.inc sent this id here. A missing case is a
@@ -7162,13 +9730,28 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case crop_move_down: case crop_narrower: case crop_wider: case crop_shorter:
     case crop_taller: case straighten_ccw: case straighten_cw: case export_image:
     case undo_edit: case reset_edits:
-    case crop_aspect_cycle: case crop_aspect_swap:
+    case crop_aspect_cycle:
+      return [self runEditCommand:command];
+    // X: Crop's turn, and Extend's with a ratio held (its tool-mode row);
+    // in any other tool X is still Reject, as it was before that row.
+    case crop_aspect_swap:
+      if (!_edits.crop_active() && _extend.on) {
+        [self extendAspect:0 turn:YES];
+        return YES;
+      }
+      if (!_edits.crop_active()) return [self rejectCurrentItem];
       return [self runEditCommand:command];
     // PR 29: Y held shows the original pixels; the stack is untouched.
     case show_original: case show_original_release:
       if (_items.empty() || clip || anim) return NO;
       [self editShowOriginal:command == show_original];
       return YES;
+    // docs/plans/edit-refresh.md S3: canvas tools (shell/canvas_tool.h).
+    case tool_smaller: case tool_bigger: case tool_undo: case tool_redo: case tool_clear:
+    case tool_apply: case tool_pan: case tool_pan_release: case tool_brush: case tool_red_eye:
+    case tool_extend: case tool_faces:
+      if (clip || anim) return NO;
+      return [self runToolCommand:command];
     default:
       // command_coverage.inc sent this id here. A missing case is a
       // no-op, the same as the old switch's default.
@@ -7203,6 +9786,14 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case addon_cmd_4: case addon_cmd_5: case addon_cmd_6: case addon_cmd_7: {
       const mv::shell::addon_command_row* row = mv::shell::addon_command(command);
       if (!row) return NO;
+      // One-click (owner 2026-11-05): Enhance's palette rows on the photo on
+      // screen open the Edit pane's Enhance tab, never the sheet (a clip or an
+      // audio file keeps the sheet: there is no Edit pane for it).
+      if (row->addon == "enhance" && (row->id == "open" || row->id == "restyle" || row->id == "faces")) {
+        std::vector<std::string> paths;
+        for (const auto& entry : [self markedOrCurrentEntries]) paths.push_back(entry.path_utf8);
+        if ([self enhanceOpenTabFor:paths]) return YES;
+      }
       mv::json::writer w;
       if (row->payload == "marks") {
         w.begin_array();
@@ -7236,7 +9827,8 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case search_open:
     case search_similar:
     case search_next_match:
-    case search_prev_match: {
+    case search_prev_match:
+    case search_this_person: {
       if (!mv::shell::addon_command_available(command)) {
         if (command != search_open) return NO;
         // The pack waiting since launch (issue #292), or a later window's
@@ -7245,10 +9837,11 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
         if ([MVChromeHost openLocalSearchWhenStarting]) return YES;
         return [self openFileSearch];
       }
-      const char* name = command == search_open         ? "search_open"
-                         : command == search_similar    ? "search_similar"
-                         : command == search_next_match ? "search_next_match"
-                                                        : "search_prev_match";
+      const char* name = command == search_open          ? "search_open"
+                         : command == search_similar     ? "search_similar"
+                         : command == search_next_match  ? "search_next_match"
+                         : command == search_prev_match  ? "search_prev_match"
+                                                         : "search_this_person";
       return MvAddonsRunCommand(name) ? YES : NO;
     }
     case metadata_pane:
@@ -7283,6 +9876,18 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   // PR 11 (docs/design/13): every command is a native call with its own id, so a
   // chrome exception or a crash in the work it starts carries the same one.
   (void)mv::shell::crash::note_native_call();
+  // docs/plans/edit-refresh.md S3: what tool mode refuses on a key it refuses
+  // from the chrome's buttons too (Rotate, Flip, Crop, the Bin; and walking away
+  // while strokes are pending), so strokes are never wiped.
+  if ([self toolArmed] && mv::shell::blocked_in_tool(command, [self toolPending] == YES)) {
+    [self toolBlocked];
+    return YES;
+  }
+  // S4a: strokes kept with the tool put down refuse a turn or a flip too.
+  if (!_brush.empty() && mv::shell::blocked_by_strokes(command)) {
+    [self noticeShow:"Remove or clear the strokes first"];
+    return YES;
+  }
   // PR 29 (docs/design/20): the keys that open a tab of the Edit workspace. The
   // workspace decides the tab; crop_mode and trim_mode then do their own work.
   // PR 30 (docs/design/21, owner): video is edited in its own window, not a pane.
@@ -7350,27 +9955,58 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   e.jpeg = [ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"] || [ext isEqualToString:@"jpe"];
   const bool carried_turn = _edits.set_item(e);
   _showOriginal = NO;
+  [self compareItemChanged:entry.path_utf8];
   [self publishEdit];
   if (carried_turn) [self scheduleRotationWrite];
   [self adjustItemChanged:mv::shell::is_video_name(entry.name_utf8) ? 0 : item];
+  // One-click: the Enhance tab's cards follow the photo (a run on the last
+  // one stops, as leaving it always did).
+  [self enhanceCardsFollow:entry.path_utf8];
   // PR 29: an open workspace follows the item to a tab it offers.
   if (mv::shell::follow_subject(_ws, [self editSubject])) [self syncWorkspace];
+  // S3: an armed tool stays armed on the next still (the bar and its band go
+  // on a clip); red-eye reads the new photo's eyes, Faces its faces (S8).
+  if (_tool.tool == mv::shell::canvas_tool::red_eye) [self toolFetchEyes];
+  if (_tool.tool == mv::shell::canvas_tool::faces && [self adjustStill]) [self facesFetch];
+  if (_tool.tool == mv::shell::canvas_tool::extend) [self extendReset];  // S6: a frame is the photo's own
+  [self syncToolBar];
+  [self toolCursor];
   // A document or a clip arriving under the filmstrip: say what T changes.
   [self stripHintShow];
 }
 
 - (void)publishEdit {
-  if (_showOriginal && _edits.has_item() && _itemId != 0) {
-    // Show original (PR 29): the item with no geometry and no colour.
-    mv::shell::edit_view v;
-    v.item = _itemId;
-    _snap.edit[0] = v;
-  } else {
+  // docs/design/20 "Compare": the before (Y held, or the split) is the lab's
+  // second draw (input_snapshot::before_after); the edit view stays the edit.
+  {
+    const mv::shell::edit_view before = _snap.edit[0];
     _snap.edit[0] = mv::shell::view_of(_edits, _itemId, 0);
+    // Slice 7: strokes lie over what was brushed only while the item and its
+    // geometry stay; otherwise they go (and Enhance's copy of them).
+    if (!_brush.pristine() &&
+        (before.item != _itemId || !mv::shell::same_geometry(before, _snap.edit[0]) || _edits.crop_active())) {
+      _brush.reset();     // S4a: forgotten with its history, not an undoable Clear
+      _brushMask.reset();  // whatever the lab holds or builds is stale
+      mv::addon::media::set_still_mask({}, {});
+      [self bumpAdjustView];
+    }
+    [self brushMaskSync];
+    ++_brushRev;
+    mv::shell::apply_brush(_snap.edit[0], _brush, _brushMask, [self brushActive] == YES, _brushRev, _brushCursor);
+    [self toolApplyView];  // S3: the tool's ring and red-eye fixes survive the new view
   }
   ++_editGeneration;  // the strip's edit count, the Crop pane's draft
+  // Slice 5: Enhance's copy of the photo being edited carries its edit.
+  if (_edits.has_item() && !_items.empty() && _index.current() < _items.size() &&
+      !(_edits.export_geometry().identity() && _edits.colour().identity())) {
+    mv::addon::media::set_still_edit(_items[_index.current()].path_utf8, _edits.export_geometry(),
+                                     _edits.colour());
+  } else {
+    mv::addon::media::clear_still_edit();
+  }
   // A new item, a turn or a crop: words read before no longer line up.
   [self textSync];
+  [self comparePublish];
 }
 
 - (BOOL)runEditCommand:(mv::shell::command_id)command {
@@ -7387,11 +10023,13 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   // it; neither is allowed (issue #72). Cropping and the adjust sliders only
   // change the view, and stay.
   using mv::shell::command_id;
-  if ((command == command_id::rotate_ccw || command == command_id::rotate_cw ||
-       command == command_id::flip_horizontal || command == command_id::flip_vertical ||
-       command == command_id::export_image) &&
-      [self refuseWriteTo:_items[std::min(_index.current(), _items.size() - 1)].path_utf8]) {
-    return YES;
+  // Owner 2026-11-04: a turn stays an edit (never written into the library;
+  // startRotationWrite skips protected files) and Save copy adds a new photo
+  // to the library (exportCurrentItem); a file merely inside the cache folder
+  // (not a library item) is still refused.
+  if (command == command_id::export_image) {
+    const std::string& current = _items[std::min(_index.current(), _items.size() - 1)].path_utf8;
+    if (!mv::shell::photos::is_key(current) && [self refuseWriteTo:current]) return YES;
   }
   [self applyEditEffect:_edits.run(command)];
   return YES;
@@ -7438,24 +10076,62 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   _wsSyncing = YES;
   const BOOL open = _ws.open ? YES : NO;
   const edit_tab tab = _ws.tab;
+  // A canvas tool belongs to Edit: closing it puts the tool down (S3), and
+  // Enhance's docked panel goes with it (S5).
+  if (!open && _tool.tool != mv::shell::canvas_tool::none) [self toolDown];
+  if (!open) [self enhanceDockClose];
+  // One-click: the Enhance tab shows its cards on the photo on screen.
+  if (open && tab == edit_tab::enhance) [self enhanceCardsSync];
+  // docs/design/20 "Compare": the split belongs to Edit; closing takes it down.
+  if (!open && _compareOn) {
+    [self comparePublish];
+    [self pokeSnapshot];
+  }
   // A crop draft belongs to the Crop tab: leaving it applies the draft
   // (Lightroom's rule), so no crop is lost to a tab click.
   if (_edits.crop_active() && !(open && tab == edit_tab::crop)) {
     [self runEditCommand:mv::shell::command_id::crop_commit];
   }
-  self.editStripHost.hidden = !open;
+  // docs/plans/edit-refresh.md S2: the icon rail docks at the window's edge
+  // while the workspace is open, and the column (the inspector) beside it. A
+  // folded inspector (the rail's active icon, or a window too narrow for any)
+  // shows the rail alone.
+  self.railHost.hidden = !open;
+  if (open != self.columnTrailingRail.active) {
+    if (open) {
+      self.columnTrailingFull.active = NO;
+      self.columnTrailingRail.active = YES;
+    } else {
+      self.columnTrailingRail.active = NO;
+      self.columnTrailingFull.active = YES;
+    }
+  }
+  (void)[self layoutPaneWidth];
+  const BOOL shown = open && ![self inspectorFolded];
+  self.editStripHost.hidden = !shown;
   [self textSync];
-  const CGFloat top = open ? kEditStripHeightPoints : 0.0;
-  self.metaTop.constant = top;
-  self.adjustTop.constant = top;
-  self.jobsTop.constant = top;
-  self.editPaneHost.hidden = !(open && (tab == edit_tab::crop || tab == edit_tab::trim));
+  // The panes start under the header while it shows (its height is its own).
+  for (NSArray<NSLayoutConstraint*>* pair in @[ @[ self.metaTop, self.metaTopUnder ],
+                                                 @[ self.adjustTop, self.adjustTopUnder ],
+                                                 @[ self.jobsTop, self.jobsTopUnder ] ]) {
+    if (pair[1].active != shown) {
+      if (shown) {
+        pair[0].active = NO;
+        pair[1].active = YES;
+      } else {
+        pair[1].active = NO;
+        pair[0].active = YES;
+      }
+    }
+  }
+  self.editPaneHost.hidden =
+      !(shown && (tab == edit_tab::crop || tab == edit_tab::trim || tab == edit_tab::enhance));
   [self layoutAIBadge];  // #345
   if (open || _wsShown) {
     // One right-edge pane at a time: each setter below closes the others.
-    const BOOL colour = open && tab == edit_tab::colour;
-    const BOOL info = open && tab == edit_tab::info;
-    const BOOL jobs = open && tab == edit_tab::jobs;
+    const BOOL colour = shown && tab == edit_tab::colour;
+    const BOOL info = shown && tab == edit_tab::info;
+    const BOOL jobs = shown && tab == edit_tab::jobs;
     if (!colour && _adjust.visible()) [self setAdjustVisible:NO];
     if (!info && _metaPaneVisible) [self setMetaPaneVisible:NO];
     if (!jobs && _jobsVisible) [self setJobsVisible:NO];
@@ -7464,17 +10140,186 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     if (jobs) [self setJobsVisible:YES focus:NO];
   }
   // Crop and Trim keys are the canvas's: keep the keyboard there.
-  if (open && (tab == edit_tab::crop || tab == edit_tab::trim)) [self.window makeFirstResponder:self.view];
-  const BOOL redock = _wsShown != open;
+  if (open && (tab == edit_tab::crop || tab == edit_tab::trim || !shown)) [self.window makeFirstResponder:self.view];
+  const BOOL redock = _wsShown != open || _wsFolded != !shown;
   _wsShown = open;
+  _wsFolded = !shown;
+  [self syncCanvasGuide];
   _wsSyncing = NO;
   ++_editGeneration;
-  // The canvas refits into the rect beside the docked pane (or back).
-  if (redock) [self.view syncSize];
+  // The canvas refits into the rect beside the docked pane (or back): the
+  // window did not change, so no drawable size (refit_seq).
+  if (redock) [self.view syncChrome];
 }
 
 - (CGFloat)dockedRightPoints {
-  return _ws.open ? kMetaPaneWidthPoints : 0.0;
+  return mv::shell::docked_right(static_cast<float>([self paneShownPoints]), _ws.open, [self inspectorFolded],
+                                 [self paneLimits]);
+}
+
+// docs/plans/edit-refresh.md S2: the docked workspace has the 44 pt rail beside
+// its inspector; the floating panes (the workspace closed) have none.
+- (mv::shell::pane_width_limits)paneLimits {
+  return _ws.open ? kRailLimits : kPaneLimits;
+}
+
+// The inspector is folded to the rail: by the rail's active icon, or because
+// the window is too narrow for any inspector beside the canvas.
+- (BOOL)inspectorFolded {
+  return _ws.open && (_ws.collapsed || [self paneShownPoints] <= 0.0);
+}
+
+// ---- The right column (docs/plans/edit-refresh.md §2.1, §2.3) ------------------------
+// One width for every right pane. The preference is the user's (the defaults'
+// MVRightPaneWidth, rounded to 4, saved on release); what is laid out is that
+// clamped to the window (shell/pane_width.h). Only the docked workspace takes
+// the width from the canvas, as before; the floating panes cover it.
+
+- (CGFloat)paneClientPoints {
+  NSView* container = self.window.contentView;
+  return container ? NSWidth(container.bounds) : 0.0;
+}
+
+- (CGFloat)paneShownPoints {
+  return mv::shell::shown_inspector(static_cast<float>(_panePref), static_cast<float>([self paneClientPoints]),
+                                    static_cast<float>(MVChromeHost.inspectorMinimumWidth), [self paneLimits]);
+}
+
+// Lays the column out at the preference, re-clamped. True when its width changed.
+- (BOOL)layoutPaneWidth {
+  if (!self.rightColumnWidth) return NO;
+  // Folded to the rail: the column has no width, so the canvas guide (and the
+  // transport centred on it) ends at the rail.
+  const CGFloat w = [self inspectorFolded] ? 0.0 : [self paneShownPoints];
+  if (self.rightColumnWidth.constant == w) return NO;
+  self.rightColumnWidth.constant = w;
+  [self layoutAIBadge];
+  return YES;
+}
+
+// -[MvMetalView setFrameSize:] (the window resized): it publishes itself. A
+// window too narrow for an inspector beside the canvas folds it to the rail
+// (and wide enough again, unfolds it).
+- (void)applyPaneWidth {
+  (void)[self layoutPaneWidth];
+  if (_ws.open && !_wsSyncing && _wsFolded != [self inspectorFolded]) [self syncWorkspace];
+}
+
+// A new preference from a step, a reset or a drag's release: laid out, kept,
+// and the docked canvas refitted with the spring.
+- (void)setPanePreference:(CGFloat)want persist:(BOOL)persist {
+  _panePref = std::clamp(want, static_cast<CGFloat>(kPaneLimits.min), static_cast<CGFloat>(kPaneLimits.max));
+  (void)[self layoutPaneWidth];
+  if (persist) {
+    [NSUserDefaults.standardUserDefaults setInteger:mv::shell::stored_width(static_cast<float>(_panePref))
+                                             forKey:kRightPaneWidthKey];
+  }
+  [self.view syncChrome];
+}
+
+- (void)paneStep:(int)direction {
+  [self setPanePreference:mv::shell::step_inspector(static_cast<float>([self paneShownPoints]), direction,
+                                                    kPaneLimits)
+                  persist:!_paneDragSoak];
+}
+
+- (void)paneEdgeReset {
+  [self setPanePreference:kInspectorDefaultPoints persist:!_paneDragSoak];
+}
+
+- (void)paneEdgeDown:(NSEvent*)event {
+  // A scripted drag (the self-test, --pane-drag-soak) has no event and grabs
+  // the edge itself.
+  _paneGrabDx = 0.0;
+  if (event) {
+    NSView* container = self.window.contentView;
+    const NSPoint at = [container convertPoint:event.locationInWindow fromView:nil];
+    const CGFloat edge = [self paneClientPoints] - [self paneLimits].rail - self.rightColumnWidth.constant;
+    _paneGrabDx = at.x - edge;
+  }
+  _paneDragging = YES;
+  [MVChromeHost setPaneLiveResize:YES];
+  _snap.chrome_live_resize = 1;
+  [self.view publish];
+}
+
+// The picture tracks the edge exactly: an immediate refit per step (AppKit
+// already coalesces drags to one per frame). Nothing is saved until release.
+// A pointer where the column already is leaves the preference alone (a click
+// on the edge in a narrow window keeps a wider wish; the Windows twin too).
+- (void)paneDragTo:(CGFloat)leading {
+  const CGFloat client = [self paneClientPoints];
+  const mv::shell::pane_width_limits limits = [self paneLimits];
+  const CGFloat shown = mv::shell::shown_inspector(static_cast<float>(client - limits.rail - leading),
+                                                   static_cast<float>(client),
+                                                   static_cast<float>(MVChromeHost.inspectorMinimumWidth),
+                                                   limits);
+  if (shown <= 0.0 || shown == self.rightColumnWidth.constant) return;
+  _panePref = shown;
+  if ([self layoutPaneWidth] && _ws.open) [self.view syncChrome];
+}
+
+// MVChromeThemeDidChange: the theme's minimum may have moved under the column.
+- (void)paneThemeChanged {
+  if ([self layoutPaneWidth] && _ws.open) [self.view syncChrome];
+  if (_ws.open && !_wsSyncing && _wsFolded != [self inspectorFolded]) [self syncWorkspace];
+}
+
+- (void)paneEdgeDragged:(NSEvent*)event {
+  if (!_paneDragging) return;
+  NSView* container = self.window.contentView;
+  const NSPoint at = [container convertPoint:event.locationInWindow fromView:nil];
+  [self paneDragTo:at.x - _paneGrabDx];
+}
+
+- (void)paneEdgeUp:(NSEvent*)event {
+  (void)event;
+  if (!_paneDragging) return;
+  _paneDragging = NO;
+  _snap.chrome_live_resize = 0;
+  [MVChromeHost setPaneLiveResize:NO];  // the Info pane asks its add-ons once
+  [self setPanePreference:mv::shell::snap_inspector(static_cast<float>(_panePref)) persist:!_paneDragSoak];
+}
+
+// The canvas guide follows what the canvas frames the picture in: right of the
+// page sidebar, left of the docked workspace (dockedRightPoints).
+// The right panes stop above the filmstrip, except docked: the Edit column
+// (strip, rail, its tab's pane) runs to the window's foot and the filmstrip
+// stops at the canvas's edge (owner 2026-11-05).
+- (void)syncColumnBottom {
+  const CGFloat bottom = (!self.filmstripHost.hidden && !_ws.open) ? -kFilmstripHeightPoints : 0.0;
+  if (self.metaBottom.constant != bottom) self.metaBottom.constant = bottom;
+  if (self.adjustBottom.constant != bottom) self.adjustBottom.constant = bottom;
+  if (self.jobsBottom.constant != bottom) self.jobsBottom.constant = bottom;
+}
+
+- (void)syncCanvasGuide {
+  [self syncColumnBottom];
+  if (!self.canvasGuide) return;
+  const CGFloat lead = _pageSidebarShown ? kPageSidebarWidthPoints : 0.0;
+  if (self.canvasLeading.constant != lead) self.canvasLeading.constant = lead;
+  const BOOL docked = _ws.open;
+  if (self.canvasTrailingDocked.active != docked) {
+    if (docked) {
+      self.canvasTrailingFull.active = NO;
+      self.canvasTrailingDocked.active = YES;
+    } else {
+      self.canvasTrailingDocked.active = NO;
+      self.canvasTrailingFull.active = YES;
+    }
+  }
+}
+
+// The edge shows while a right pane does and nothing covers it.
+- (void)syncPaneEdge {
+  if (!self.paneEdge) return;
+  const BOOL covered = _galleryVisible || _settingsVisible || _editorOpen;
+  const BOOL pane = !self.metaHost.hidden || !self.adjustHost.hidden || !self.jobsHost.hidden ||
+                    !self.editPaneHost.hidden || !self.editStripHost.hidden;
+  const BOOL want = pane && !covered;
+  if (self.paneEdge.hidden == !want) return;
+  self.paneEdge.hidden = !want;
+  [self.window invalidateCursorRectsForView:self.paneEdge];
 }
 
 // A pane's own close button (or its key) while it is the workspace's tab
@@ -7500,7 +10345,31 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   out->portrait = _edits.aspect_portrait() ? 1 : 0;
   out->straighten = _edits.crop_active() ? _edits.crop_angle() : _edits.export_geometry().straighten;
   out->edit_count = static_cast<int32_t>(_edits.edit_count());
-  out->show_original = _showOriginal ? 1 : 0;
+  out->show_original = _compareOn || _showOriginal ? 1 : 0;
+  out->compare = static_cast<int32_t>([self compareKind]);
+  out->enhance = mv::shell::find_addon_command("enhance", "open") != mv::shell::command_id::none ? 1 : 0;
+  const bool enhance_loaded = out->enhance != 0;
+  out->wand = (_tool.tool == mv::shell::canvas_tool::remove_brush ? mv::shell::kWandBrushOn : 0) | (_brush.empty() ? 0 : mv::shell::kWandBrushStrokes) |
+              (_brush.full() ? mv::shell::kWandBrushFull : 0) |
+              (mv::shell::find_addon_command("enhance", "restyle") != mv::shell::command_id::none
+                   ? mv::shell::kWandRestyle : 0) |
+              (_eyesRunning ? mv::shell::kWandEyesBusy : 0) |
+              // docs/plans/edit-refresh.md S2: the Enhance tab's cards and ✦ Auto.
+              // Extend is served by Enhance's Remove model (the add-on's photo
+              // choice); the faces need the AI pack (People).
+              (enhance_loaded ? mv::shell::kWandExtend | mv::shell::kWandDetail : 0) |
+              (mv::shell::addon_commands_available(mv::shell::addon_family::ai) ? mv::shell::kWandFacesReady : 0) |
+              (_adjust.auto_enhance_on(_edits.edit_count(), _edits.colour()) ? mv::shell::kWandAutoOn : 0) |
+              (_autoEnhanceToken != 0 || _autoEnhancePending ? mv::shell::kWandAutoBusy : 0) |
+              (mv::shell::find_addon_command("enhance", "faces") != mv::shell::command_id::none
+                   ? mv::shell::kWandRestoreFaces : 0);  // S10
+  out->collapsed = [self inspectorFolded] ? 1 : 0;
+  // The header's chip: a Photos-library item, or an iCloud original being fetched.
+  if (!_items.empty() && _index.current() < _items.size()) {
+    const std::string& path = _items[_index.current()].path_utf8;
+    if (mv::shell::photos::is_key(path)) out->chips |= 1;
+    if (!_photosFetchingKey.empty() && _photosFetchingKey == path) out->chips |= 2;
+  }
   if (subject == mv::shell::edit_subject::still && _edits.has_item()) {
     std::uint32_t w = 0, h = 0;
     if (_lab.still_size(_itemId, &w, &h)) {
@@ -7530,10 +10399,335 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   if (mv::shell::apply_step(_ws, {mv::shell::workspace_action::select, t})) [self syncWorkspace];
 }
 
+// docs/plans/edit-refresh.md S2: a click on the rail's icon for `tab` (another
+// tab selects it, the active one folds the inspector, a folded rail unfolds).
+- (void)editRailPick:(int32_t)tab {
+  if (tab < 0 || tab >= static_cast<int32_t>(mv::shell::edit_tab::count)) return;
+  const mv::shell::workspace_step step =
+      mv::shell::rail_pick(_ws, [self editSubject], static_cast<mv::shell::edit_tab>(tab));
+  if (mv::shell::apply_step(_ws, step)) [self syncWorkspace];
+}
+
+// The rail's and the Enhance tab's tools (EditRailView / EnhanceHubView):
+// 0 Remove (the brush, on the Enhance tab), 1 Red-eye (on Adjust), 2 Faces
+// (the Enhance tab), 3 Extend (the Enhance tab's card and Edit ▸ Extend Edges,
+// not the rail; S6: Extend's frame on the canvas, and with
+// Enhance its docked panel on Extend, S5, where Fill runs). S3: Remove and
+// Red-eye are canvas tools (shell/canvas_tool.h), S8 Faces too; a second
+// click on the armed one puts it down.
+- (void)editTool:(int32_t)tool {
+  if ([self editSubject] != mv::shell::edit_subject::still) {
+    NSBeep();
+    return;
+  }
+  using mv::shell::edit_tab;
+  switch (tool) {
+    case 0:
+    case 1:
+    case 2: {
+      // S8: Faces is a canvas tool too (a box per face, the Faces panel).
+      const mv::shell::canvas_tool t = tool == 0   ? mv::shell::canvas_tool::remove_brush
+                                       : tool == 1 ? mv::shell::canvas_tool::red_eye
+                                                   : mv::shell::canvas_tool::faces;
+      if (_tool.tool == t) [self toolDown];
+      else [self armTool:t];
+      break;
+    }
+    case 3:
+      // S6: Extend is a canvas tool: its frame is dragged past the photo's
+      // edges (a crop-only frame needs no add-on; Fill says when one is
+      // needed). With Enhance, its docked panel opens under the Extend card
+      // (S5): Fill runs there, on the frame.
+      if (_tool.tool == mv::shell::canvas_tool::extend) {
+        [self toolDown];
+      } else {
+        [self armTool:mv::shell::canvas_tool::extend];
+        if (_tool.tool == mv::shell::canvas_tool::extend &&
+            mv::shell::find_addon_command("enhance", "open") != mv::shell::command_id::none) {
+          [self enhanceTool:"extend" run:NO];
+        }
+      }
+      break;
+    default: break;
+  }
+}
+
+// docs/plans/edit-refresh.md S2 (auto_enhance, the header's ✦ Auto): tone, then
+// white balance, read on the pool from the working image and landed as one op.
+// Right after it landed (the stack still exactly that), a click undoes it.
+- (void)autoEnhance {
+  if (![self adjustStill]) {
+    NSBeep();
+    return;
+  }
+  if (_adjust.auto_enhance_on(_edits.edit_count(), _edits.colour())) {
+    (void)[self runEditCommand:mv::shell::command_id::undo_edit];  // one step: Auto's own
+    ++_editGeneration;
+    return;
+  }
+  if (_adjust.auto_busy()) return;
+  if (!_working) {
+    // The working image is not there yet (Adjust builds it): ask for it and
+    // run once it lands, on this photo only (-autoEnhanceSettle).
+    [self adjustBuildIf:_adjust.show(_adjust.visible(), true)];
+    if (_adjust.readiness() != mv::shell::adjust_readiness::preparing) {
+      NSBeep();  // it cannot be read: nothing will land
+      return;
+    }
+    _autoEnhancePending = YES;
+    _autoEnhanceItem = _adjust.item();
+    ++_editGeneration;  // the header's ✦ shows it is waiting
+    [self noticeShow:std::string("Preparing the photo for Auto…")];
+    return;
+  }
+  const std::optional<std::uint64_t> token = _adjust.request_auto(mv::edit::kAutoEnhanceSections);
+  if (!token) return;
+  _autoEnhanceToken = *token;
+  ++_editGeneration;  // the header's ✦ shows it is working
+  [self bumpAdjustView];
+  const std::shared_ptr<const mv::image::linear_image> working = _working;
+  const mv::edit::colour current = _edits.colour();
+  const std::uint64_t t = *token;
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation,
+                  [working, current, t, weakSelf](const mv::job_context& ctx) -> mv::status {
+                    auto r = mv::edit::compute_auto_sections(*working, current, mv::edit::kAutoEnhanceSections, &ctx);
+                    const bool ok = r.has_value();
+                    const mv::edit::colour value = ok ? r->value : current;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                      [weakSelf autoLanded:t ok:ok value:value];
+                    });
+                    return ok ? mv::status::ok : r.error();
+                  });
+}
+
+// ✦ Auto waiting for the working image: it runs once the image is ready for
+// the photo it was clicked on; when the build stopped instead (another photo,
+// the pane dropped the image, it failed), the wait ends and nothing runs.
+- (void)autoEnhanceSettle {
+  if (!_autoEnhancePending) return;
+  const bool same = _adjust.item() == _autoEnhanceItem;
+  const mv::shell::adjust_readiness r = _adjust.readiness();
+  if (same && r == mv::shell::adjust_readiness::preparing) return;
+  _autoEnhancePending = NO;
+  if (same && r == mv::shell::adjust_readiness::ready && _working) {
+    [self autoEnhance];
+  } else {
+    ++_editGeneration;  // the header's ✦ stops waiting
+  }
+}
+
 - (void)editClose {
   if (!_ws.open) return;
   _ws.open = false;
   [self syncWorkspace];
+}
+
+// docs/plans/edit-refresh.md S5 (owner call B): an Enhance tool inside the Edit
+// pane. Enhance's docked panel (place "edit") opens on the photo under the
+// tool's card on the Enhance tab and gets the workspace's enhance/tool
+// command; `run` starts it (Remove hands the brushed dabs over first, as the
+// sheet's Remove did). An Enhance without the panel opens its sheet instead.
+- (void)enhanceTool:(const std::string&)photo run:(BOOL)run {
+  [self enhanceTool:photo run:run faces:{}];
+}
+
+// `faces` (S8's Faces panel, Restore face): the chosen faces' boxes, x, y, w,
+// h quads 0..1 of the upright photo; Enhance restores only those. Empty: every face.
+- (void)enhanceTool:(const std::string&)photo run:(BOOL)run faces:(const std::vector<float>&)faces {
+  if ([self editSubject] != mv::shell::edit_subject::still || _items.empty() || _index.current() >= _items.size()) {
+    NSBeep();
+    return;
+  }
+  const std::string path = _items[_index.current()].path_utf8;
+  if (photo == "remove" && run) {
+    if (_brush.empty()) {
+      [self noticeShow:"Brush over what to remove first"];
+      return;
+    }
+    mv::addon::media::set_still_mask(path, _brush.handoff());
+  }
+  // A crop draft goes into the copy, as Enhance… applies it.
+  if (_edits.crop_active()) (void)[self runEditCommand:mv::shell::command_id::crop_commit];
+  mv::json::writer w;
+  w.begin_object().key("photo").string(photo);
+  if (run) w.key("run").boolean(true);
+  if (!faces.empty()) {
+    w.key("faces").begin_array();
+    for (const float v : faces) w.number(static_cast<double>(v));
+    w.end_array();
+  }
+  w.end_object();
+  // The panel's content width: the column less the pane's and the card's margins.
+  const CGFloat column = self.rightColumnWidth ? self.rightColumnWidth.constant : kInspectorDefaultPoints;
+  const CGFloat width = std::max<CGFloat>(200.0, column - 2 * 14.0 - 2 * 12.0);
+  const CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
+  const mv::status st = mv::addon::default_slots().screen_command("enhance", "tool", path, w.str(),
+                                                                  static_cast<float>(width), static_cast<float>(scale));
+  if (st == mv::status::ok) {
+    _enhanceDockPath = path;
+    const mv::shell::workspace_action a = _ws.open ? mv::shell::workspace_action::select : mv::shell::workspace_action::open;
+    if (mv::shell::apply_step(_ws, {a, mv::shell::edit_tab::enhance})) [self syncWorkspace];
+    ++_editGeneration;
+    return;
+  }
+  // One-click (owner 2026-11-05): never the sheet for a photo. An Enhance
+  // without the cards screen is one to update.
+  [self noticeShow:mv::shell::find_addon_command("enhance", "open") == mv::shell::command_id::none
+                       ? "This needs the Enhance add-on (Settings → Add-ons)."
+                       : "Update Enhance (Settings → Add-ons) to run its tools here."];
+}
+
+// One-click: the Enhance tab's cards (Enhance's "tool" screen) on the photo
+// on screen, opened while the tab shows. Its width is the cards' column.
+- (void)enhanceCardsSync {
+  if (!_ws.open || _ws.tab != mv::shell::edit_tab::enhance || [self editSubject] != mv::shell::edit_subject::still ||
+      _items.empty() || _index.current() >= _items.size()) {
+    return;
+  }
+  if (mv::shell::find_addon_command("enhance", "open") == mv::shell::command_id::none) return;
+  const std::string path = _items[_index.current()].path_utf8;
+  if (path == _enhanceDockPath) return;
+  mv::json::writer w;
+  w.begin_object().key("path").string(path).end_object();
+  const CGFloat column = self.rightColumnWidth ? self.rightColumnWidth.constant : kInspectorDefaultPoints;
+  const CGFloat width = std::max<CGFloat>(200.0, column - 2 * 14.0 - 2 * 12.0);
+  const CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
+  if (mv::addon::default_slots().screen_command("enhance", "tool", path, w.str(), static_cast<float>(width),
+                                                static_cast<float>(scale)) == mv::status::ok) {
+    _enhanceDockPath = path;
+  }
+}
+
+// Another photo: on the Enhance tab the cards follow it (Enhance stops a run
+// on the last one); elsewhere they close (a run stops the same way).
+- (void)enhanceCardsFollow:(const std::string&)path {
+  if (_enhanceDockPath.empty()) {
+    [self enhanceCardsSync];  // the tab showing with nothing open yet (no add-on then)
+    return;
+  }
+  if (_enhanceDockPath == path) return;
+  if (_enhanceRun.reset(mv::shell::steady_ms(), path)) {
+    [self syncToolBar];
+    [self brushPublish];
+  }
+  if (_ws.open && _ws.tab == mv::shell::edit_tab::enhance && [self editSubject] == mv::shell::edit_subject::still) {
+    [self enhanceCardsSync];
+  } else {
+    [self enhanceDockClose];
+  }
+}
+
+// The cards' run, as the chrome read it (EnhanceRun in EnhanceHubView.swift):
+// the glow over the photo while it works, the tool bar's band while it has a
+// line, and its result opened once, Edit staying on the Enhance tab.
+- (void)enhanceRunState:(int32_t)state run:(std::uint64_t)run result:(const std::string&)result {
+  if (state < 0 || state > static_cast<int32_t>(mv::shell::enhance_run_state::downloading)) return;
+  mv::shell::enhance_run_report r;
+  r.state = static_cast<mv::shell::enhance_run_state>(state);
+  r.id = run;
+  r.result = result;
+  if (r.state == mv::shell::enhance_run_state::running && _enhanceRun.glow_on_ms == 0) _enhanceRunPath = _enhanceDockPath;
+  if (r.state == mv::shell::enhance_run_state::downloading && run != _enhanceRun.seen_running) {
+    _enhanceRunPath = _enhanceDockPath;
+  }
+  const mv::shell::enhance_run_follow::step step = _enhanceRun.update(r, mv::shell::steady_ms());
+  if (step.changed) {
+    [self syncToolBar];
+    [self brushPublish];
+  }
+  if (!step.open.empty()) {
+    // docs/design/20 "Compare": the result compares with the photo it was made from.
+    if (!_enhanceRunPath.empty()) mv::shell::note_result(step.open, _enhanceRunPath);
+    // The payoff (docs/design/20 "Craft rules"): the new photo cross-fades in
+    // over this one as the glow fades, in the render thread (canvas/refinement.h).
+    _snap.result_fade_ms = mv::shell::steady_ms();
+    [self publish];
+    [self enhanceShowResult:step.open keep:YES];
+  }
+}
+
+// Enhance's palette rows, the context entry and the strip's Enhance… on the
+// photo on screen: the Edit pane opens on its Enhance tab (one click from
+// there). NO for anything else (a clip, an audio file, several files, another
+// file): Enhance's sheet takes those.
+- (BOOL)enhanceOpenTabFor:(const std::vector<std::string>&)paths {
+  if (_items.empty() || _index.current() >= _items.size()) return NO;
+  if ([self editSubject] != mv::shell::edit_subject::still) return NO;
+  const std::string& current = _items[_index.current()].path_utf8;
+  if (paths.size() > 1 || (paths.size() == 1 && paths.front() != current)) return NO;
+  const mv::shell::workspace_action a = _ws.open ? mv::shell::workspace_action::select : mv::shell::workspace_action::open;
+  if (mv::shell::apply_step(_ws, {a, mv::shell::edit_tab::enhance})) [self syncWorkspace];
+  else [self enhanceCardsSync];
+  return YES;
+}
+
+// The docked panel belongs to the photo it opened on: another photo, or Edit
+// closing, closes it (a run still going stops, as the sheet's does).
+- (void)enhanceDockClose {
+  if (_enhanceDockPath.empty()) return;
+  _enhanceDockPath.clear();
+  (void)mv::addon::default_slots().close_screen("enhance", "tool");
+}
+
+// The result row: Show leaves Edit and shows the new file (or library photo);
+// Keep editing shows it with Edit still open on the Enhance tab. One not
+// listed yet is selected by the relist that lists it (`_wantSelectedPath`):
+// a new library photo is inserted beside its source once PhotoKit describes
+// it (-photosAdded:source:), a file beside the original arrives with the
+// folder's relist, asked for here in case the watch is slow.
+- (void)enhanceShowResult:(const std::string&)path keep:(BOOL)keep {
+  if (!keep) [self editClose];
+  // Kept editing, the cards follow the new photo when it shows (its notice
+  // stays: "Saved as …").
+  if (!keep) [self enhanceDockClose];
+  [self selectResult:path];
+  if (keep) {
+    const mv::shell::workspace_action a = _ws.open ? mv::shell::workspace_action::select : mv::shell::workspace_action::open;
+    if (mv::shell::apply_step(_ws, {a, mv::shell::edit_tab::enhance})) [self syncWorkspace];
+  }
+}
+
+// A result on screen: selected where it is listed, else once the relist (or
+// the library's insert) lists it. Edit, its tab and an armed tool stay as
+// they are (they follow the item).
+- (void)selectResult:(const std::string&)path {
+  const bool library = mv::shell::photos::is_key(path);
+  bool found = false;
+  for (std::size_t i = 0; i < _items.size(); ++i) {
+    if (_items[i].path_utf8 != path) continue;
+    if (i != _index.current()) [self selectIndex:i];
+    found = true;
+    break;
+  }
+  if (!found) {
+    const std::size_t slash = path.find_last_of('/');
+    const std::string dir = slash == std::string::npos ? std::string() : path.substr(0, slash);
+    if (library) {
+      if (_listOpen) _wantSelectedPath = path;  // the insert's relist selects it
+      [self noticeShow:std::string(mv::shell::photos::kAddedBesideNotice)];
+    } else if (!_listOpen && !dir.empty() && dir == _currentDir) {
+      _wantSelectedPath = path;
+      _folder.relist();
+    } else if (!dir.empty()) {
+      [self openDir:dir select:path navigation:YES];
+    }
+  }
+}
+
+// A face fix's new file (the Faces tool's or the wand's): it opens at once,
+// Edit, its tab and the Faces tool kept as they are, the same faces chosen
+// (`boxes`, the run's), Compare against the photo it was made from, and the
+// result cross-fading in (docs/design/20 "Craft rules": open the result).
+- (void)facesResultOpen:(const std::string&)written from:(const std::string&)source boxes:(std::vector<float>)boxes {
+  if (written.empty()) return;
+  mv::shell::note_result(written, source);
+  // Walked away while it ran: the notice says where it went; no jump back.
+  if (_items.empty() || _index.current() >= _items.size() || _items[_index.current()].path_utf8 != source) return;
+  _faces.carry = std::move(boxes);
+  _snap.result_fade_ms = mv::shell::steady_ms();
+  [self publish];
+  [self selectResult:written];
 }
 
 // The Crop pane's buttons and slider: stills only, once the pixels are known.
@@ -7568,11 +10762,222 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   [self pokeSnapshot];
 }
 
+// Y held (and MV_EDIT_SELFTEST): the before alone while held.
 - (void)editShowOriginal:(BOOL)on {
+  if (on && !mv::shell::can_compare([self compareKind])) {
+    // Nothing to compare: say why instead of showing the same picture.
+    if (!_showOriginal) [self noticeShow:mv::shell::compare_unavailable_reason([self compareKind])];
+    return;
+  }
   if (_showOriginal == on) return;
   _showOriginal = on;
+  ++_editGeneration;
   [self publishEdit];
   [self pokeSnapshot];
+}
+
+// ---- Compare (docs/design/20 "Compare", shell/compare_source.h) -------------
+
+// What the photo on screen compares with: an Enhance result's source, else its
+// edits, else why not.
+- (mv::shell::compare_kind)compareKind {
+  using mv::shell::compare_kind;
+  if ([self editSubject] != mv::shell::edit_subject::still) return compare_kind::none;
+  if (_compareResult != compare_kind::source && !_items.empty() && _index.current() < _items.size()) {
+    // note_result may come after the open (the one-click flow): a few strings.
+    mv::shell::compare_rect where;
+    std::string noted = mv::shell::noted_source(_items[_index.current()].path_utf8, &where);
+    if (!noted.empty()) [self compareFound:std::move(noted) rect:where];
+  }
+  if (_compareResult == compare_kind::source) return compare_kind::source;
+  if (_edits.has_item() && _edits.edit_count() > 0) return compare_kind::edits;
+  return _compareResult;
+}
+
+- (void)compareFound:(std::string)key rect:(mv::shell::compare_rect)where {
+  _compareResult = mv::shell::compare_kind::source;
+  _compareSourceKey = std::move(key);
+  _compareSourcePath = mv::shell::photos::is_key(_compareSourceKey) ? std::string() : _compareSourceKey;
+  if (_compareSourcePath.empty()) {
+    const auto hit = _photosResolved.find(_compareSourceKey);
+    if (hit != _photosResolved.end() && !hit->second.preview) _compareSourcePath = hit->second.path;
+  }
+  _compareRect = where;
+  _compareToken = 0;
+  ++_editGeneration;
+}
+
+// A new photo: the split goes down, and an Enhance result's source is looked
+// for: the noted one, else the folder listing (no I/O: a result sorts beside
+// its photo), else a stat of each candidate on a worker (a result list).
+- (void)compareItemChanged:(const std::string&)path {
+  using mv::shell::compare_kind;
+  _compareOn = NO;
+  _compareDragging = NO;
+  _snap.before_split = 0.5f;
+  _snap.before_hot = false;
+  _snap.before_layout = static_cast<std::uint8_t>(mv::shell::result_layout(path));
+  const std::uint64_t seq = ++_compareSeq;
+  _compareResult = compare_kind::none;
+  _compareSourceKey.clear();
+  _compareSourcePath.clear();
+  _compareRect = {};
+  _compareToken = 0;
+  mv::shell::compare_rect where;
+  std::string noted = mv::shell::noted_source(path, &where);
+  if (!noted.empty()) {
+    [self compareFound:std::move(noted) rect:where];
+    return;
+  }
+  if (!mv::shell::looks_like_result(path)) return;
+  const std::size_t n = _items.size();
+  const std::size_t at = _index.current();
+  for (std::size_t d = 1; d < n; ++d) {
+    // Outward from the result, so its neighbour is found first.
+    const std::size_t picks[2] = {at >= d ? at - d : n, at + d};
+    for (const std::size_t i : picks) {
+      if (i >= n || !mv::shell::is_source_name(path, _items[i].path_utf8)) continue;
+      [self compareFound:_items[i].path_utf8 rect:mv::shell::compare_rect{}];
+      return;
+    }
+    if (at < d && at + d >= n) break;
+  }
+  _compareResult = compare_kind::looking;
+  __weak MvLabApp* weakSelf = self;
+  const std::string result = path;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    std::string found = mv::shell::source_of(result, [](const std::string& p) {
+      struct stat st{};
+      return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* strongSelf = weakSelf;
+      if (!strongSelf || seq != strongSelf->_compareSeq) return;  // the user has moved on
+      if (found.empty()) {
+        strongSelf->_compareResult = compare_kind::source_missing;
+        ++strongSelf->_editGeneration;
+      } else {
+        [strongSelf compareFound:found rect:mv::shell::compare_rect{}];
+      }
+      [strongSelf comparePublish];
+      [strongSelf pokeSnapshot];
+    });
+  });
+}
+
+// The side still for the split's before: decoded on the lab's pool (a
+// Photos-library source is resolved to its file on a worker first).
+- (void)compareLoadSource {
+  if (_compareToken != 0 || _compareSourceKey.empty()) return;
+  if (!_compareSourcePath.empty()) {
+    _compareToken = _lab.load_side_still(_compareSourcePath);
+    return;
+  }
+  if (!mv::shell::photos::is_key(_compareSourceKey)) return;
+  _compareToken = ~0ull;  // asked; the resolve answers
+  __weak MvLabApp* weakSelf = self;
+  const std::string key = _compareSourceKey;
+  const std::uint64_t seq = _compareSeq;
+  _jobs.submit_at(mv::background_generation, [weakSelf, key, seq](const mv::job_context&) -> mv::status {
+    auto got = mv::shell::photos::resolve(key, false);
+    auto resolved = std::make_shared<std::optional<mv::shell::photos::resolved>>();
+    if (got) *resolved = std::move(got).value();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* strongSelf = weakSelf;
+      if (!strongSelf) return;
+      if (*resolved) strongSelf->_photosResolved[key] = **resolved;
+      if (seq != strongSelf->_compareSeq || strongSelf->_compareSourceKey != key) return;
+      strongSelf->_compareToken = 0;
+      if (!*resolved) {
+        strongSelf->_compareResult = mv::shell::compare_kind::source_missing;
+        strongSelf->_compareSourceKey.clear();
+        strongSelf->_compareOn = NO;
+        strongSelf->_showOriginal = NO;
+        ++strongSelf->_editGeneration;
+        [strongSelf noticeShow:"Compare: the original photo could not be read from Photos"];
+      } else {
+        strongSelf->_compareSourcePath = (*resolved)->path;
+      }
+      [strongSelf comparePublish];
+      [strongSelf pokeSnapshot];
+    });
+    return mv::status::ok;
+  });
+}
+
+// The split as the snapshot says it: the before's kind, Y held, the divider.
+- (void)comparePublish {
+  const mv::shell::compare_kind kind = [self compareKind];
+  if (!mv::shell::can_compare(kind) || !_ws.open) _compareOn = NO;
+  if (!mv::shell::can_compare(kind)) _showOriginal = NO;
+  const bool show = (_compareOn || _showOriginal) && !_edits.crop_active();
+  const bool by_source = kind == mv::shell::compare_kind::source;
+  if (show && by_source) [self compareLoadSource];
+  _snap.before_after = show ? (by_source ? 2 : 1) : 0;
+  _snap.before_whole = _showOriginal;
+  _snap.before_token = _compareToken;
+  _snap.before_rect[0] = _compareRect.x;
+  _snap.before_rect[1] = _compareRect.y;
+  _snap.before_rect[2] = _compareRect.w;
+  _snap.before_rect[3] = _compareRect.h;
+  if (!show || _showOriginal) {
+    _snap.before_hot = false;
+    _compareDragging = NO;
+  }
+}
+
+// The header's and the rail's Compare: the split on or off.
+- (void)compareSet:(BOOL)on {
+  if (on && !mv::shell::can_compare([self compareKind])) {
+    [self noticeShow:mv::shell::compare_unavailable_reason([self compareKind])];
+    return;
+  }
+  if (_compareOn == on) return;
+  _compareOn = on;
+  if (on) _snap.before_split = 0.5f;
+  ++_editGeneration;
+  [self comparePublish];
+  [self pokeSnapshot];
+}
+
+- (BOOL)compareGrabX:(float)x y:(float)y {
+  if (_snap.before_after == 0 || _snap.before_whole) return NO;
+  if (!mv::shell::divider_hit(_lab.compare_frame_now(), x, y, _snap.dpi_scale)) return NO;
+  _compareDragging = YES;
+  _snap.before_hot = true;
+  [self pokeSnapshot];
+  return YES;
+}
+
+- (void)compareDragX:(float)x {
+  if (!_compareDragging) return;
+  const mv::shell::compare_frame f = _lab.compare_frame_now();
+  if (!f.valid) return;
+  const float split = mv::shell::split_at(f, x);
+  if (split == _snap.before_split) return;
+  _snap.before_split = split;
+  [self pokeSnapshot];
+}
+
+- (void)compareReleaseX:(float)x y:(float)y {
+  _compareDragging = NO;
+  const bool over = _snap.before_after != 0 &&
+                    mv::shell::divider_hit(_lab.compare_frame_now(), x, y, _snap.dpi_scale);
+  if (_snap.before_hot != over) {
+    _snap.before_hot = over;
+    [self pokeSnapshot];
+  }
+}
+
+- (BOOL)compareHoverX:(float)x y:(float)y {
+  if (_compareDragging) return YES;
+  const bool over = _snap.before_after != 0 && !_snap.before_whole &&
+                    mv::shell::divider_hit(_lab.compare_frame_now(), x, y, _snap.dpi_scale);
+  if (_snap.before_hot != over) {
+    _snap.before_hot = over;
+    [self pokeSnapshot];
+  }
+  return over ? YES : NO;
 }
 
 - (void)editSaveCopy {
@@ -7806,6 +11211,9 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     q.range_count = static_cast<std::uint32_t>(r.ranges.size());
     q.option = r.ranges_exact ? 2u : 1u;
   }
+  // ABI 0.36: the Video Editor's look (its pieces' export, Save frame).
+  const mv_clip_look look = mv::shell::abi_look(r.look);
+  if (!r.look.identity()) q.look = &look;
   std::uint64_t job = 0;
   if (_clipJobs->submit(r.source, q, job) != mv::status::ok) {
     NSBeep();
@@ -7984,17 +11392,79 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
 - (void)exportCurrentItem:(const mv::edit::export_options&)options {
   if (_items.empty() || _index.current() >= _items.size()) return;
   const std::string path = _items[_index.current()].path_utf8;
-  if ([self refuseWriteTo:path]) return;  // it would save beside a Photos library file
+  // A library item: its file, exported into our staging folder, then added to
+  // the library as a new photo (owner 2026-11-04). Anything else protected is
+  // still refused (it would save beside a library file).
+  const bool library = mv::shell::photos::is_key(path);
+  if (!library && [self refuseWriteTo:path]) return;
+  // S0: adding needs Photos access (read-write or add-only); asked here, on
+  // the click, when it was never asked.
+  if (library && !mv::shell::photos::can_add()) {
+    __weak MvLabApp* weakAsk = self;
+    const mv::edit::export_options again = options;
+    mv::shell::photos::request_add_access([weakAsk, again, path](bool granted) {
+      MvLabApp* strong = weakAsk;
+      if (!strong) return;
+      if (granted) {
+        // Only the photo the click was for: the prompt may have been
+        // answered after a move to another item.
+        const bool same = !strong->_items.empty() && strong->_index.current() < strong->_items.size() &&
+                          strong->_items[strong->_index.current()].path_utf8 == path;
+        if (same) [strong exportCurrentItem:again];
+      } else {
+        [strong noticeShow:std::string(mv::shell::photos::kAddRefusedNotice)];
+      }
+    });
+    return;
+  }
   const mv::edit::geometry g = _edits.export_geometry();
   const mv::edit::colour c = _edits.colour();
   const mv::edit::export_options opt = options;
-  _jobs.submit_at(mv::background_generation, [path, g, c, opt](const mv::job_context&) -> mv::status {
-    const mv::result<std::string> out = mv::shell::run_export(path, g, opt, c);
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [path, library, g, c, opt,
+                                              weakSelf](const mv::job_context& ctx) -> mv::status {
+    mv::result<std::string> out = mv::err(mv::status::io);
+    if (library) {
+      // Read through the media hook (an iCloud original shows its progress),
+      // written to the staging folder, added, and the staged file removed.
+      out = mv::addon::media::save_copy_to_library(
+          path,
+          [&](const std::string& file, const std::string& dir) { return mv::shell::run_export(file, g, opt, c, dir); },
+          &ctx);
+    } else {
+      // A cloud placeholder (iCloud Drive) comes down with this read: say so.
+      const auto st = mv::io::stat_path(path);
+      const bool fetching = st && st->cloud_placeholder;
+      if (fetching) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [weakSelf noticeShowUntilCleared:std::string(mv::shell::kCloudFetchNotice)];
+        });
+      }
+      out = mv::shell::run_export(path, g, opt, c);
+      if (fetching) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          MvLabApp* strong = weakSelf;
+          if (strong && [strong noticeText] == mv::shell::kCloudFetchNotice) [strong noticeClear];
+        });
+      }
+    }
     const bool ok = static_cast<bool>(out);
+    const mv::status why = ok ? mv::status::ok : out.error();
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (!ok) NSBeep();
+      if (!ok && library && why == mv::status::permission_denied) {
+        [weakSelf noticeShow:std::string(mv::shell::photos::kAddRefusedNotice)];
+      } else if (!ok) {
+        NSBeep();
+      }
+      // Where it went (S0): -photosAdded:source: lists it beside this photo
+      // and says so when this list holds it; otherwise this is the word. Its
+      // describe job can land first: never overwrite the more exact notice.
+      MvLabApp* strong = weakSelf;
+      if (ok && library && strong && [strong noticeText] != mv::shell::photos::kAddedBesideNotice) {
+        [strong noticeShow:std::string(mv::shell::photos::kAddedNotice)];
+      }
     });
-    return ok ? mv::status::ok : out.error();
+    return why;
   });
 }
 
@@ -8081,6 +11551,19 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   out->mark_in_ns = _timeline.marked_in();
   out->mark_out_ns = _timeline.marked_out();
   out->frame_rate = _editorFps;
+  const mv::edit::clip::look& lk = _timeline.look();
+  out->look_turns = lk.turns;
+  out->look_mirror = (lk.flip_h ? 1 : 0) | (lk.flip_v ? 2 : 0);
+  out->look_crop = static_cast<int32_t>(lk.crop);
+  out->look_copyable = lk.copyable() ? 1 : 0;
+  // PR 11's five sliders only (kLookLightParams): light.v is every photo
+  // parameter now (edit-adjust), and look_light holds five.
+  for (std::size_t i = 0; i < mv::edit::clip::kLookLightParams; ++i) out->look_light[i] = lk.light.v[i];
+  out->look_mute = lk.mute ? 1 : 0;
+  out->look_volume = lk.volume;
+  out->look_fade_in_ms = lk.fade_in_ms;
+  out->look_fade_out_ms = lk.fade_out_ms;
+  out->look_speed = lk.speed;
 }
 
 - (void)setEditorOpen:(BOOL)open {
@@ -8121,6 +11604,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   } else {
     [self.editorWindow close];  // windowWillClose -> editorWindowClosed
   }
+  [self editorPublishLook];
   ++_editorGeneration;
 }
 
@@ -8129,6 +11613,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   [self editorSetRate:1.0];  // the viewer gets its clip back at the speed it had
   _timeline.end_trim();
   _editorOpen = NO;
+  [self editorPublishLook];  // the viewer shows the clip as it is
   ++_editorToken;
   [self layoutAIBadge];  // #345
   [_editorTick invalidate];
@@ -8338,7 +11823,7 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
 - (void)editorTogglePlay {
   if (!_timeline.loaded()) return;
   _shuttle.stop();
-  [self editorSetRate:1.0];
+  [self editorPlayRate:1.0];
   const auto st = _lab.video_status_snapshot();
   // At the end, Play starts the program again.
   if (!st.playing && _timeline.next_play_start(st.position_ns, 20'000'000) < 0) {
@@ -8351,9 +11836,94 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
   mv_chrome_video_step(frames);
 }
 
+// The look's geometry on the canvas (docs/plans/video-editor-look.md); none
+// once the editor closes.
+- (void)editorPublishLook {
+  const mv::edit::clip::look& l = _timeline.look();
+  const bool on = _editorOpen && _timeline.loaded();
+  _snap.video_look_turns = on ? l.turns : 0;
+  _snap.video_look_mirror = on ? static_cast<std::uint8_t>((l.flip_h ? 1 : 0) | (l.flip_v ? 2 : 0)) : 0;
+  _snap.video_look_crop = on ? static_cast<std::uint8_t>(l.crop) : 0;
+  _snap.video_look_light = on ? l.light.v : decltype(l.light.v){};
+  [self publish];
+  // Its sound, in playback: the pieces place the fades (core/sound_envelope.h).
+  mv::sound_envelope e;
+  if (on && _timeline.sound_shaped()) {
+    const std::vector<std::int64_t> flat = _timeline.flat_pieces();
+    (void)e.set(flat, l.mute ? 0.0f : l.volume, static_cast<std::int64_t>(l.fade_in_ms) * 1'000'000,
+                static_cast<std::int64_t>(l.fade_out_ms) * 1'000'000);
+  }
+  _lab.set_sound_envelope(e);
+}
+
+// A light and colour slider (param: edit::adjust_param); a drag is one undo step.
+- (void)editorSetLight:(int32_t)param value:(float)value phase:(int32_t)phase {
+  if (!_timeline.loaded() || param < 0 || param >= mv::edit::kAdjustParamCount) return;
+  if (phase == 0) _timeline.begin_look_drag();
+  mv::edit::clip::look l = _timeline.look();
+  l.light.v[static_cast<std::size_t>(param)] = value;
+  if (_timeline.set_look(l)) [self editorPublishLook];
+  if (phase == 2) _timeline.end_look_drag();
+  ++_editorGeneration;
+}
+
+// The sound: param 0 volume (0..2), 1 fade in, 2 fade out (seconds); a drag
+// is one undo step.
+- (void)editorSetSound:(int32_t)param value:(float)value phase:(int32_t)phase {
+  if (!_timeline.loaded() || param < 0 || param > 2) return;
+  if (phase == 0) _timeline.begin_look_drag();
+  mv::edit::clip::look l = _timeline.look();
+  if (param == 0) l.volume = value;
+  if (param == 1) l.fade_in_ms = static_cast<std::int32_t>(std::lround(value * 1000.0f));
+  if (param == 2) l.fade_out_ms = static_cast<std::int32_t>(std::lround(value * 1000.0f));
+  if (_timeline.set_look(l)) [self editorPublishLook];
+  if (phase == 2) _timeline.end_look_drag();
+  ++_editorGeneration;
+}
+
+// Auto: auto tone (#289) on the frame at the playhead, read on a worker.
+- (void)editorAutoLight {
+  if (!_timeline.loaded() || _editorPath.empty()) return;
+  const std::string path = _editorPath;
+  const std::uint64_t token = _editorToken;
+  const std::int64_t at_ms = _timeline.to_source([self editorTimelinePosition]) / 1'000'000;
+  const mv::edit::colour current = _timeline.look().light;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    auto frame = mv::edit::clip::frame_rgb_at(path, at_ms, 512);
+    bool changed = false;
+    const mv::edit::colour light = frame ? mv::edit::clip::auto_light(frame->rgb, current, changed) : current;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (token != self->_editorToken || !self->_editorOpen) return;  // another clip, or closed
+      mv::edit::clip::look l = self->_timeline.look();
+      l.light = light;
+      if (!changed || !self->_timeline.set_look(l)) {
+        NSBeep();  // a flat frame, or one that already fills the range
+        return;
+      }
+      [self editorPublishLook];
+      ++self->_editorGeneration;
+    });
+  });
+}
+
+// The frame at the playhead as a JPEG beside the clip, with the look's turn,
+// mirror and crop (op::frame in the helper; the Jobs pane shows it).
+- (void)editorSaveFrame {
+  if (!_timeline.loaded() || _editorPath.empty()) return;
+  mv::edit::clip::request r;
+  r.kind = mv::edit::clip::op::frame;
+  r.source = _editorPath;
+  r.in_ns = _timeline.to_source([self editorTimelinePosition]);
+  r.frame = mv::edit::clip::frame_format::jpeg;
+  r.look = _timeline.look();
+  (void)[self submitClipJob:r];
+}
+
 // what: 1 split at the playhead, 2 delete (the marked range, else the
 // selected piece), 3 set in, 4 set out, 5 undo, 6 redo, 14 mark in, 15 mark
-// out, 16 clear the marks. The numbers are Windows' chrome_editor_action.
+// out, 16 clear the marks; the look: 17 turn left, 18 turn right, 19 mirror
+// left-right, 20 mirror upside down, 21-26 crop original / 16:9 / 9:16 / 1:1 /
+// 4:3 / 4:5, 27 save the frame. The numbers are Windows' chrome_editor_action.
 - (void)editorEdit:(int32_t)what {
   if (!_timeline.loaded()) return;
   const std::int64_t at = [self editorTimelinePosition];
@@ -8386,8 +11956,52 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
       _timeline.clear_marks();
       ++_editorGeneration;
       return;
+    case 17:
+    case 18:
+    case 19:
+    case 20:
+    case 21:
+    case 22:
+    case 23:
+    case 24:
+    case 25:
+    case 26: {
+      mv::edit::clip::look l = _timeline.look();
+      if (what == 17) l.turns = static_cast<std::uint8_t>((l.turns + 3) & 3);
+      if (what == 18) l.turns = static_cast<std::uint8_t>((l.turns + 1) & 3);
+      if (what == 19) l.flip_h = !l.flip_h;
+      if (what == 20) l.flip_v = !l.flip_v;
+      if (what >= 21) l.crop = static_cast<mv::edit::clip::crop_ratio>(what - 21);
+      changed = _timeline.set_look(l);
+      break;
+    }
+    case 27: [self editorSaveFrame]; return;
+    case 28: [self editorAutoLight]; return;
+    case 30: {
+      mv::edit::clip::look l = _timeline.look();
+      l.mute = !l.mute;
+      changed = _timeline.set_look(l);
+      break;
+    }
+    case 31:
+    case 32:
+    case 33: {
+      // The speed: 0.5x, 1x, 2x. Playback follows at once.
+      mv::edit::clip::look l = _timeline.look();
+      l.speed = what == 31 ? 0.5f : what == 32 ? 1.0f : 2.0f;
+      changed = _timeline.set_look(l);
+      if (changed) [self editorPlayRate:_shuttle.rate()];
+      break;
+    }
+    case 29: {
+      mv::edit::clip::look l = _timeline.look();
+      l.light = {};
+      changed = _timeline.set_look(l);
+      break;
+    }
     default: break;
   }
+  [self editorPublishLook];
   if (!changed) NSBeep();
   if (_editorSelected >= static_cast<int32_t>(_timeline.pieces().size())) _editorSelected = -1;
   ++_editorGeneration;
@@ -8439,11 +12053,18 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
     const auto& p = pieces[static_cast<std::size_t>(_editorTrimIndex)];
     [self editorSeekSource:[self editorEdgeFrame:_editorTrimEdge == 0 ? p.in_ns : p.out_ns]];
   }
+  [self editorPublishLook];  // the fades follow the program's new ends
   ++_editorGeneration;
 }
 
 // The speed ladder is the viewer's (present_lab_mac.mm kLadder); the editor
 // moves along it by rungs, as the viewer's speed keys do.
+// The editor's playback at the edit's speed (the look, slice 4): Space and
+// J K L ask for 1x, 2x, 4x of it. Leaving the editor uses editorSetRate.
+- (void)editorPlayRate:(double)rate {
+  [self editorSetRate:rate * static_cast<double>(_timeline.look().speed)];
+}
+
 - (void)editorSetRate:(double)rate {
   static constexpr int kRates[] = {25, 50, 100, 150, 200, 400};
   auto rung = [](int x100) {
@@ -8474,7 +12095,7 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
         return;
       }
       if (st.playing) mv_chrome_video_toggle();
-      [self editorSetRate:1.0];
+      [self editorPlayRate:1.0];
       const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now().time_since_epoch()).count();
       const std::int64_t to = _shuttle.back([self editorTimelinePosition], now, phase == 1);
@@ -8494,12 +12115,12 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
       if (phase != 0) return;
       _shuttle.stop();
       if (st.playing) mv_chrome_video_toggle();
-      [self editorSetRate:1.0];
+      [self editorPlayRate:1.0];
       return;
     case 2: {  // L: play, faster on each press
       if (phase != 0) return;
       const double rate = _shuttle.forward();
-      [self editorSetRate:rate];
+      [self editorPlayRate:rate];
       if (!st.playing) {
         if (_timeline.next_play_start(st.position_ns, 20'000'000) < 0) {
           [self editorSeekSource:_timeline.pieces().front().in_ns];
@@ -8577,19 +12198,12 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
 // with no window left the app leaves the Dock (accessory). The add-on's own
 // threads are all that run; the canvas presents nothing.
 
+// ⌘Q (owner, 2026-10-29): Quit quits, background or not. Only closing the
+// viewer window leaves the process receiving in the menu bar; a Quit that hid
+// the app kept an old version running past updates and was not a quit.
 - (void)quitFromMenu:(id)sender {
   (void)sender;
-  if (!_quitForReal && mv::addon::default_slots().keeping_alive()) {
-    // Every window goes: add-on windows close (their add-on hears it), Settings closes.
-    for (NSWindow* w in [NSApp.windows copy]) {
-      if (w == self.window || !w.isVisible || w.sheetParent != nil) continue;
-      if (w == self.editorWindow) continue;  // windowShouldClose: of the viewer handles it
-      if ([w isKindOfClass:NSClassFromString(@"NSStatusBarWindow")]) continue;  // the menu-bar item stays
-      [w close];
-    }
-    if ([self windowShouldClose:self.window]) [self.window close];
-    return;
-  }
+  _quitForReal = true;
   [NSApp terminate:nil];
 }
 
@@ -8738,7 +12352,9 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
 - (void)backgroundChanged {
   const bool kept = mv::addon::default_slots().keeping_alive();
   if (kept) _backgroundStart = false;
-  [self syncLoginItem:kept];
+  // docs/plans/self-hosted.md "Tray": also while the host starts at login,
+  // so the app is there to show its icon when it does.
+  [self syncLoginItem:mv::addon::default_slots().wants_login_item()];
   if (_inBackground) [self backgroundSettle];
 }
 
@@ -8764,6 +12380,12 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
   if (!_backgroundStart || !_inBackground) return;
   _backgroundStart = false;
   if (mv::addon::default_slots().keeping_alive()) return;
+  // The host starts at login but is not running (quit, or not yet installed
+  // again): quit, keeping the login item for the next login ("Tray").
+  if (mv::addon::default_slots().wants_login_item()) {
+    [self quitFromBackground];
+    return;
+  }
 #if MV_APP_BUNDLE
   // An XPC call off the main thread; quit once it has answered.
   __weak MvLabApp* weakSelf = self;
@@ -8820,7 +12442,13 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
   if (!_timeline.loaded() || _editorPath.empty()) return;
   if (!_timeline.edited()) {
     NSBeep();
-    [self noticeShow:std::string("Nothing has been cut yet")];
+    [self noticeShow:std::string("Nothing has been changed yet")];
+    return;
+  }
+  if (!exact && !_timeline.look().copyable()) {
+    // Packet copy carries a turn and mute only (docs/plans/video-editor-look.md).
+    NSBeep();
+    [self noticeShow:std::string("Crop, mirror, colour, sound and speed need Export exact")];
     return;
   }
   (void)[self submitClipJob:_timeline.export_request(_editorPath, exact)];
@@ -9243,6 +12871,24 @@ static std::string MvSelfTestPageSummary(const char* addon) {
   [self editSelfTestStep:0 dir:out];
 }
 
+// The colour sliders' values and the stack's length, one `adjust:` line.
+- (void)editSelfTestAdjustLine:(NSString*)name dir:(NSString*)dir {
+  const mv::edit::colour c = _edits.colour();
+  NSMutableString* line = [NSMutableString stringWithFormat:@"    adjust %@: edits=%d auto=%d", name,
+                                                            static_cast<int>(_edits.edit_count()),
+                                                            _adjust.auto_running() ? 1 : 0];
+  for (int i = 0; i < mv::edit::kAdjustParamCount; ++i) {
+    const auto p = static_cast<mv::edit::adjust_param>(i);
+    if (c.get(p) != 0.0f) [line appendFormat:@" %s=%g", mv::edit::range_of(p).name, c.get(p)];
+  }
+  for (int ch = 0; ch < mv::edit::kCurveChannels; ++ch) {
+    if (c.curves[static_cast<std::size_t>(ch)].n > 0) [line appendFormat:@" curve%d=%d", ch, c.curves[static_cast<std::size_t>(ch)].n];
+  }
+  if (c.spot_count > 0) [line appendFormat:@" red_eye=%d", c.spot_count];
+  [line appendString:@"\n"];
+  [self editSelfTestLine:line dir:dir];
+}
+
 - (void)editSelfTestSnap:(NSString*)name dir:(NSString*)dir {
   NSView* v = self.window.contentView;
   [v layoutSubtreeIfNeeded];
@@ -9283,11 +12929,13 @@ static std::string MvSelfTestPageSummary(const char* addon) {
   [self editViewInto:&e];
   __block NSString* line = [NSString
       stringWithFormat:@"%@ open=%d tab=%d subject=%d crop=%d aspect=%d portrait=%d crop_px=%dx%d edits=%d "
-                       @"original=%d strip=%d pane=%d adjust=%d meta=%d jobs=%d trim=%d export=%d\n",
+                       @"original=%d strip=%d pane=%d adjust=%d meta=%d jobs=%d trim=%d export=%d "
+                       @"pane_pt=%d right_px=%u\n",
                        name, e.open, e.tab, e.subject, e.crop_active, e.aspect, e.portrait, e.crop_width,
                        e.crop_height, e.edit_count, e.show_original, self.editStripHost.hidden ? 0 : 1,
                        self.editPaneHost.hidden ? 0 : 1, _adjust.visible() ? 1 : 0, _metaPaneVisible ? 1 : 0,
-                       _jobsVisible ? 1 : 0, _trim.armed() ? 1 : 0, self.exportHost != nil ? 1 : 0];
+                       _jobsVisible ? 1 : 0, _trim.armed() ? 1 : 0, self.exportHost != nil ? 1 : 0,
+                       static_cast<int>(self.rightColumnWidth.constant), _snap.chrome_right_px];
   if (_editorOpen || _timeline.loaded()) {
     line = [line stringByAppendingFormat:@"    editor: open=%d pieces=%zu length_ms=%lld edited=%d strip=%zu peaks=%zu\n",
                                          _editorOpen ? 1 : 0, _timeline.pieces().size(),
@@ -9405,20 +13053,102 @@ static std::string MvSelfTestPageSummary(const char* addon) {
       case 1: [self editSelfTestSnap:@"s0-viewer" dir:dir]; [self runCommand:edit_workspace back:kNoBack]; break;
       case 2: [self editSelfTestSnap:@"s1-workspace" dir:dir]; [self editSetAspect:2 portrait:NO]; break;
       case 3: [self editSelfTestSnap:@"s2-crop-1x1" dir:dir]; [self runCommand:crop_commit back:kNoBack]; break;
-      case 4: [self editSelfTestSnap:@"s3-applied" dir:dir]; [self editSelectTab:1]; break;
-      case 5: [self editSelfTestSnap:@"s4-colour" dir:dir]; [self editSelectTab:2]; break;
-      case 6: [self editSelfTestSnap:@"s5-info" dir:dir];
+      case 4:
+        [self editSelfTestSnap:@"s3-applied" dir:dir];
+        [self editSelectTab:1];
+        // docs/plans/edit-refresh.md S1: the column's edge dragged to 600 through
+        // the drag's own code (s4-colour shows pane_pt=600); never saved here.
+        [self paneEdgeDown:nil];
+        [self paneDragTo:[self paneClientPoints] - [self paneLimits].rail - 600.0];
+        [self paneEdgeUp:nil];
+        break;
+      case 5: {
+        // docs/plans/edit-adjust.md slice 1: the new sliders, then Colour's Auto.
+        [self editSelfTestSnap:@"s4-colour" dir:dir];
+        using mv::edit::adjust_param;
+        [self adjustSet:static_cast<int32_t>(adjust_param::highlights) value:-40.0f];
+        [self adjustSet:static_cast<int32_t>(adjust_param::shadows) value:40.0f];
+        [self adjustSet:static_cast<int32_t>(adjust_param::vignette) value:60.0f];
+        [self adjustSet:static_cast<int32_t>(adjust_param::mono) value:100.0f];
+        [self adjustAuto:static_cast<int32_t>(mv::edit::adjust_section::colour)];
+        break;
+      }
+      case 6:
+        [self editSelfTestSnap:@"s4b-adjusted" dir:dir];
+        [self editSelfTestAdjustLine:@"adjusted" dir:dir];
+        [self adjustResetSection:static_cast<int32_t>(mv::edit::adjust_section::mono)];
+        {
+          // Slice 2: an S curve on the image, then Levels' Auto.
+          mv::edit::curve s;
+          s.n = 4;
+          const float xs[] = {0.0f, 0.25f, 0.75f, 1.0f}, ys[] = {0.0f, 0.2f, 0.8f, 1.0f};
+          for (int i = 0; i < 4; ++i) {
+            s.x[i] = xs[i];
+            s.y[i] = ys[i];
+          }
+          [self adjustCurve:0 curve:s];
+          [self adjustAuto:static_cast<int32_t>(mv::edit::adjust_section::levels)];
+        }
+        break;
+      case 7: {
+        [self editSelfTestAdjustLine:@"mono-reset" dir:dir];
+        // Slice 3: the white-balance picker and the red-eye tool clicked in
+        // the middle of the view, and a selective colour band.
+        const mv::shell::canvas_map map = _lab.still_map();
+        [self adjustPick:1 size:0];
+        [self adjustPickAtX:map.centre_x y:map.centre_y];
+        [self adjustPick:2 size:0];
+        [self adjustPickAtX:map.centre_x y:map.centre_y];
+        [self adjustPick:0 size:0];
+        [self adjustSet:static_cast<int32_t>(mv::edit::adjust_param::sel_blue_sat) value:-50.0f];
+        [self adjustSet:static_cast<int32_t>(mv::edit::adjust_param::sharpen) value:40.0f];
+        [self adjustSet:static_cast<int32_t>(mv::edit::adjust_param::noise) value:30.0f];
+        // docs/plans/edit-refresh.md §7 S2: "a bit warmer" moves the
+        // temperature one step (the prompt parser's small step).
+        const float warm_before = _edits.colour().get(mv::edit::adjust_param::temperature);
+        [self adjustPrompt:"a bit warmer and less noisy, more contrast"];
+        const float warm_after = _edits.colour().get(mv::edit::adjust_param::temperature);
+        [self editSelfTestLine:[NSString stringWithFormat:@"    prompt: %s\n", _adjust.view(_edits.colour()).prompt_note]
+                          dir:dir];
+        [self editSelfTestLine:[NSString stringWithFormat:@"    prompt_temperature: before=%g after=%g rose=%d\n",
+                                                          warm_before, warm_after, warm_after > warm_before ? 1 : 0]
+                          dir:dir];
+        [self editSelfTestAdjustLine:@"picked" dir:dir];
+        [self editSelfTestSnap:@"s4c-picked" dir:dir];
+        [self adjustOpenEyes];  // slice 6: its note lands on the pool's answer
+        break;
+      }
+      case 8:
+        [self editSelfTestLine:[NSString stringWithFormat:@"    eyes: %s\n", _adjust.view(_edits.colour()).prompt_note]
+                          dir:dir];
+        // docs/plans/edit-refresh.md S2: the Enhance tab, and ✦ Auto (one op).
+        [self editSelectTab:static_cast<int32_t>(mv::shell::edit_tab::enhance)];
+        _selfTestEditsBeforeAuto = static_cast<int>(_edits.edit_count());
+        [self autoEnhance];
+        break;
+      case 9: {
+        [self editSelfTestSnap:@"s4d-enhance" dir:dir];
+        const int after = static_cast<int>(_edits.edit_count());
+        const BOOL on = _adjust.auto_enhance_on(_edits.edit_count(), _edits.colour());
+        [self autoEnhance];  // a second press takes it back
+        [self editSelfTestLine:[NSString stringWithFormat:@"    auto_enhance: edits_before=%d after=%d on=%d "
+                                                          @"after_second_press=%d\n",
+                                                          _selfTestEditsBeforeAuto, after, on ? 1 : 0,
+                                                          static_cast<int>(_edits.edit_count())]
+                          dir:dir];
+        [self editSelectTab:2];
         // PR 29: any tag, and the date, from the Info tab.
         [self metaSetTag:"Exif.Image.Artist" value:"MV self-test"];
         [self metaSetDate:"2020-02-02 10:00:00"];
         break;
-      case 7: [self editSelfTestSnap:@"s5b-info-edited" dir:dir]; [self editSelectTab:0]; [self editShowOriginal:YES]; break;
-      case 8: [self editSelfTestSnap:@"s6-original" dir:dir]; [self editShowOriginal:NO]; [self editSaveCopy]; break;
-      case 9: [self editSelfTestSnap:@"s7-save-copy" dir:dir];
+      }
+      case 10: [self editSelfTestSnap:@"s5b-info-edited" dir:dir]; [self editSelectTab:0]; [self editShowOriginal:YES]; break;
+      case 11: [self editSelfTestSnap:@"s6-original" dir:dir]; [self editShowOriginal:NO]; [self editSaveCopy]; break;
+      case 12: [self editSelfTestSnap:@"s7-save-copy" dir:dir];
         [self confirmExport:mv::shell::pack_export(mv::edit::export_options{})];
         break;
-      case 10: [self runCommand:back back:mv::shell::back_target::pane]; [self metaRevert]; break;
-      case 11: [self editSelfTestSnap:@"s8-closed-reverted" dir:dir]; done = YES; break;
+      case 13: [self runCommand:back back:mv::shell::back_target::pane]; [self metaRevert]; break;
+      case 14: [self editSelfTestSnap:@"s8-closed-reverted" dir:dir]; done = YES; break;
     }
   }
   if (done) {
@@ -9560,7 +13290,14 @@ static double mv_wall_seconds() {
 
 - (BOOL)adjustVisible { return _adjust.visible() ? YES : NO; }
 - (uint64_t)adjustGeneration { return _adjustViewGeneration; }
-- (mv::shell::adjust_view)adjustView { return _adjust.view(_edits.colour()); }
+- (mv::shell::adjust_view)adjustView {
+  mv::shell::adjust_view v = _adjust.view(_edits.colour());
+  // S3: the armed canvas tool is what a click on the photo does.
+  v.picking = static_cast<std::int32_t>(mv::shell::pick_of_tool(_tool.tool));
+  v.brush_strokes = static_cast<std::int32_t>(_brush.strokes());
+  v.brush_full = _brush.full() ? 1 : 0;
+  return v;
+}
 - (void)bumpAdjustView { ++_adjustViewGeneration; }
 
 // Read, develop (a RAW: LibRaw's linear 16-bit develop — docs/design/07 waits for it,
@@ -9569,9 +13306,26 @@ static double mv_wall_seconds() {
 // lab's decode uses, so it is drained before the Metal device goes away.
 - (void)startWorkingBuild:(std::uint64_t)token {
   _working.reset();
+  _workingBase.reset();
+  _detailShown = {};
+  ++_detailToken;  // a pass for the item left is dropped when it lands
   _lab.drop_working();
+  _adjustAwaitingOriginal = 0;
   if (_items.empty() || _index.current() >= _items.size()) return;
-  const std::string path = _items[_index.current()].path_utf8;
+  std::string path = _items[_index.current()].path_utf8;
+  if (mv::shell::photos::is_key(path)) {
+    // docs/design/26 + S0: a library item's file. docs/design/07 waits for the
+    // real data, as for a RAW: while only a preview is here the sliders say
+    // Preparing, the original comes from iCloud (its progress in the notice),
+    // and its arrival reopens the item, which builds again.
+    const mv::io::dir_entry& entry = _items[_index.current()];
+    path = [self fileForEntry:entry];
+    if (path.empty()) {
+      _adjustAwaitingOriginal = token;
+      if (!_photosFetchTimer) [self fetchPhotosOriginal:entry.path_utf8];
+      return;
+    }
+  }
   const std::uint64_t item = _itemId;
   const mv::generation gen = _adjustGen.load(std::memory_order_relaxed);
   std::atomic<mv::generation>* current = &_adjustGen;
@@ -9584,7 +13338,21 @@ static double mv_wall_seconds() {
     bool ok = false;
     bool from_raw = false;
     mv::status st = mv::status::ok;
+    // S0: an evicted iCloud Drive file comes down with this read; say so.
+    const auto stamp = mv::io::stat_path(path);
+    const bool fetching = stamp && stamp->cloud_placeholder;
+    if (fetching) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf noticeShowUntilCleared:std::string(mv::shell::kCloudFetchNotice)];
+      });
+    }
     auto bytes = mv::io::read_all(path);
+    if (fetching) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        MvLabApp* strong = weakSelf;
+        if (strong && [strong noticeText] == mv::shell::kCloudFetchNotice) [strong noticeClear];
+      });
+    }
     if (!bytes) {
       st = bytes.error();
     } else if (auto full = mv::image::decode_linear(*bytes, &ctx); !full) {
@@ -9613,9 +13381,71 @@ static double mv_wall_seconds() {
               working:(std::shared_ptr<const mv::image::linear_image>)working {
   if (_adjust.working_landed(token, ok, fromRaw)) {
     _working = std::move(working);
+    _workingBase = _working;
+    _detailShown = {};
     [self scheduleHistogram];
+    [self scheduleDetail];
   }
+  [self autoEnhanceSettle];  // ✦ Auto clicked before the photo was ready
   [self bumpAdjustView];
+}
+
+// Slice 4 (edit/detail.h): when the detail sliders differ from the pass on
+// the canvas, run it again on the pool once they settle, from the working
+// image as built, and upload the result as the working texture. The canvas
+// shows the last finished pass meanwhile.
+- (void)scheduleDetail {
+  if (!_workingBase) return;
+  if (mv::edit::detail_of(_edits.colour()) == _detailShown) return;
+  [_detailDebounce invalidate];
+  __weak MvLabApp* weakSelf = self;
+  _detailDebounce = [NSTimer scheduledTimerWithTimeInterval:0.15
+                                                    repeats:NO
+                                                      block:^(NSTimer* timer) {
+                                                        (void)timer;
+                                                        [weakSelf startDetail];
+                                                      }];
+}
+
+- (void)startDetail {
+  _detailDebounce = nil;
+  if (!_workingBase) return;
+  const mv::edit::detail_params d = mv::edit::detail_of(_edits.colour());
+  if (d == _detailShown) return;
+  const std::uint64_t token = ++_detailToken;
+  const std::shared_ptr<const mv::image::linear_image> base = _workingBase;
+  const std::uint64_t item = _itemId;
+  const mv::generation gen = _adjustGen.load(std::memory_order_relaxed);
+  std::atomic<mv::generation>* current = &_adjustGen;
+  mv::shell::present_lab_mac* lab = &_lab;
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [base, d, item, gen, current, lab, token,
+                                              weakSelf](const mv::job_context&) -> mv::status {
+    const mv::job_context ctx(0, gen, current, 0);
+    std::shared_ptr<const mv::image::linear_image> shown = base;
+    if (!d.identity()) {
+      auto out = mv::edit::apply_detail(*base, d, &ctx);
+      if (!out) return out.error();
+      shown = std::make_shared<const mv::image::linear_image>(std::move(out).value());
+    }
+    if (ctx.cancelled()) return mv::status::cancelled;
+    if (!lab->upload_working(*shown, item)) return mv::status::internal;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf detailLanded:token params:d working:shown];
+    });
+    return mv::status::ok;
+  });
+}
+
+- (void)detailLanded:(std::uint64_t)token
+              params:(mv::edit::detail_params)d
+             working:(std::shared_ptr<const mv::image::linear_image>)working {
+  if (token != _detailToken || !_workingBase) return;
+  _working = std::move(working);
+  _detailShown = d;
+  [self pokeSnapshot];
+  [self scheduleHistogram];
+  [self scheduleDetail];  // a slider that moved while this ran
 }
 
 - (void)adjustBuildIf:(std::optional<std::uint64_t>)token {
@@ -9633,9 +13463,12 @@ static double mv_wall_seconds() {
       before != mv::shell::adjust_readiness::none) {
     _adjustGen.fetch_add(1, std::memory_order_relaxed);
     _working.reset();
+    _workingBase.reset();
+    ++_detailToken;
     _lab.drop_working();
   }
   [self adjustBuildIf:token];
+  [self autoEnhanceSettle];  // a ✦ Auto waiting for another photo ends
   [self bumpAdjustView];
 }
 
@@ -9643,6 +13476,7 @@ static double mv_wall_seconds() {
   const bool has_colour = _edits.has_item() && !_edits.colour().identity();
   [self adjustBuildIf:_adjust.colour_changed(has_colour)];
   [self scheduleHistogram];
+  [self scheduleDetail];
   [self bumpAdjustView];
 }
 
@@ -9664,7 +13498,7 @@ static double mv_wall_seconds() {
   const std::optional<std::uint64_t> token = _adjust.take_histogram_request();
   if (!token) return;
   const std::shared_ptr<const mv::image::linear_image> working = _working;
-  const mv::edit::adjust_uniforms u = mv::edit::uniforms_of(_edits.colour());
+  const mv::edit::colour u = _edits.colour();
   const std::uint64_t t = *token;
   __weak MvLabApp* weakSelf = self;
   _jobs.submit_at(mv::background_generation, [working, u, t, weakSelf](const mv::job_context&) -> mv::status {
@@ -9695,12 +13529,16 @@ static double mv_wall_seconds() {
   if (visible && _jobsVisible) [self setJobsVisible:NO];
   const bool has_colour = _edits.has_item() && !_edits.colour().identity();
   [self adjustBuildIf:_adjust.show(visible, has_colour)];
+  [self brushPublish];  // slice 7: the strokes show only with the pane's brush on
   if (!visible && !has_colour) {
     // Nothing on the canvas needs the working image now; a reopen rebuilds it.
     _adjustGen.fetch_add(1, std::memory_order_relaxed);
     _working.reset();
+    _workingBase.reset();
+    ++_detailToken;
     _lab.drop_working();
     _adjust.working_dropped();
+    [self autoEnhanceSettle];  // its build went with it
   }
   self.adjustHost.hidden = !visible;
   [self layoutAIBadge];  // #345
@@ -9729,6 +13567,7 @@ static double mv_wall_seconds() {
   const bool has_colour = !_edits.colour().identity();
   [self adjustBuildIf:_adjust.colour_changed(has_colour)];
   [self scheduleHistogram];
+  [self scheduleDetail];
 }
 
 - (void)adjustReset {
@@ -9737,6 +13576,1335 @@ static double mv_wall_seconds() {
   [self publishEdit];
   [self pokeSnapshot];
   [self adjustColourChanged];
+}
+
+// Slice 2: a curve from the pane. A drag of a point is one op; no echo back
+// (the pane already shows it), the histogram follows when it settles.
+- (void)adjustCurve:(int32_t)channel curve:(const mv::edit::curve&)k {
+  if (channel < 0 || channel >= mv::edit::kCurveChannels) return;
+  if (!_adjust.working_ready() || ![self adjustStill]) return;
+  if (_edits.set_curve(static_cast<mv::edit::curve_channel>(channel), k) != mv::shell::edit_effect::redraw) {
+    return;
+  }
+  [self publishEdit];
+  [self pokeSnapshot];
+  const bool has_colour = !_edits.colour().identity();
+  [self adjustBuildIf:_adjust.colour_changed(has_colour)];
+  [self scheduleHistogram];
+  [self scheduleDetail];
+}
+
+// Slice 5b (edit/prompt.h): a typed request. Its slider moves land as one
+// op; the Autos it asked for run one after another (autoLanded starts the next).
+// adjust_pane::prompt decides, as on Windows: a request it cannot run now
+// (no still, the working image still building) is said in the note, never
+// dropped without a word (owner 2026-11-05).
+- (void)adjustPrompt:(const std::string&)text {
+  const std::optional<mv::edit::prompt_result> r = _adjust.prompt(text, _edits.colour(), [self adjustStill]);
+  if (!r) {
+    [self bumpAdjustView];  // the note
+    return;
+  }
+  if (r->changed(_edits.colour()) && _edits.set_colour(r->value) == mv::shell::edit_effect::redraw) {
+    [self publishEdit];
+    [self pokeSnapshot];
+  }
+  _pendingAutos.assign(r->autos.begin(), r->autos.end());
+  [self adjustColourChanged];
+  [self nextPendingAuto];
+}
+
+- (void)nextPendingAuto {
+  if (_pendingAutos.empty() || _adjust.auto_running()) return;
+  const mv::edit::adjust_section s = _pendingAutos.front();
+  _pendingAutos.erase(_pendingAutos.begin());
+  [self adjustAuto:static_cast<int32_t>(s)];
+}
+
+// Slice 6: Open closed eyes. On the pool: the frames of the same moment, the
+// pack's faces and same-person donors (People data, owner 2026-11-02), then
+// the transfer and a new file beside the photo. The note says what happened.
+- (void)adjustOpenEyes { [self adjustFaces:0]; }
+
+// The wand menu's faces: 0 Open closed eyes, 1 Improve faces from your photos.
+// The same pack answer (the moment, then the person's other photos in People).
+- (void)adjustFaces:(int32_t)mode {
+  if (_eyesRunning || ![self adjustStill] || _items.empty() || _index.current() >= _items.size()) return;
+  _eyesRunning = YES;
+  ++_editGeneration;  // the wand menu: busy
+  _adjust.set_prompt_note(mode == 1 ? "Looking through this person's photos for a better face…"
+                                    : "Looking for open eyes in this person's photos…");
+  [self bumpAdjustView];
+  const std::string path = _items[_index.current()].path_utf8;
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [path, mode, weakSelf](const mv::job_context& ctx) -> mv::status {
+    std::string candidates;
+    for (const std::string& c : mv::addon::media::burst_neighbours(path)) candidates += c + "\n";
+    auto pack = mv::addon::media::eyes_answer(path, candidates, {}, &mv::addon::ai_eyes_json);
+    mv::result<mv::addon::media::eyes_outcome> r = mv::err(pack ? mv::status::ok : pack.error());
+    if (pack) {
+      r = mode == 1 ? mv::addon::media::improve_faces(path, *pack, &ctx)
+                    : mv::addon::media::open_closed_eyes(path, *pack, &ctx);
+    }
+    const mv::status ps = pack ? mv::status::ok : pack.error();
+    const std::string note =
+        mode == 1 ? mv::addon::media::faces_note(ps, r) : mv::addon::media::eyes_note(ps, r);
+    const std::string written = r ? r->written : std::string();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* app = weakSelf;
+      if (!app) return;
+      [app eyesLanded:note];
+      [app facesResultOpen:written from:path boxes:{}];
+    });
+    return mv::status::ok;
+  });
+}
+
+- (void)eyesLanded:(const std::string&)note {
+  _eyesRunning = NO;
+  ++_editGeneration;
+  _adjust.set_prompt_note(note);
+  [self bumpAdjustView];
+  [self noticeShow:note];  // seen on any tab (the wand menu ran it)
+}
+
+// Slice 3: what the next click on the photo does (shell::adjust_pick), from the
+// Adjust pane and the wand. docs/plans/edit-refresh.md S3: the pick is a canvas
+// tool now (shell/canvas_tool.h); the size travels apart (the bar, `[` `]`), so
+// `size` is ignored. None puts the tool down.
+- (void)adjustPick:(int32_t)mode size:(float)size {
+  (void)size;
+  if (mode < 0 || mode > static_cast<int32_t>(mv::shell::adjust_pick::remove)) return;
+  const mv::shell::canvas_tool t = mv::shell::tool_of_pick(static_cast<mv::shell::adjust_pick>(mode));
+  if (t == mv::shell::canvas_tool::none) [self toolDown];
+  else [self armTool:t];
+}
+
+// ---- docs/plans/edit-refresh.md S3: canvas tools ---------------------------------
+
+// The tool a press on the photo uses now: armed, on a still, not cropping.
+- (mv::shell::canvas_tool)activeTool {
+  if (_tool.tool == mv::shell::canvas_tool::none || ![self adjustStill] || _edits.crop_active()) {
+    return mv::shell::canvas_tool::none;
+  }
+  return _tool.tool;
+}
+- (BOOL)toolArmed { return [self activeTool] != mv::shell::canvas_tool::none ? YES : NO; }
+- (BOOL)toolPanHeld { return _tool.pan_held ? YES : NO; }
+// Strokes not yet applied: A / D, Space and the walks are refused (owner call G).
+- (BOOL)toolPending {
+  const mv::shell::canvas_tool t = [self activeTool];
+  if (t == mv::shell::canvas_tool::extend) return mv::shell::extend_empty(_extend) ? NO : YES;  // S6: a frame not filled
+  return t == mv::shell::canvas_tool::remove_brush && !_brush.empty() ? YES : NO;
+}
+
+// Arms `t`: the workspace opens on its home tab (Remove on Enhance, red-eye on
+// Adjust), a crop draft is applied first (a tool and crop are exclusive), the
+// context bar takes the band below the photo, and the OS cursor gives way to
+// the ring over the canvas.
+- (void)armTool:(mv::shell::canvas_tool)t {
+  if (t == mv::shell::canvas_tool::none) {
+    [self toolDown];
+    return;
+  }
+  if (![self adjustStill]) {
+    NSBeep();
+    return;
+  }
+  if (_edits.crop_active()) [self runEditCommand:mv::shell::command_id::crop_commit];
+  const BOOL wasExtend = _tool.tool == mv::shell::canvas_tool::extend ? YES : NO;
+  const BOOL changed = mv::shell::arm_tool(_tool, _ws, t) ? YES : NO;
+  _toolHoverPlus1 = 0;
+  _toolSnap[2] = 0.0f;
+  if (changed) [self syncWorkspace];
+  if (t == mv::shell::canvas_tool::red_eye) [self toolFetchEyes];
+  if (t == mv::shell::canvas_tool::faces) [self facesFetch];
+  // S6: a new frame, the camera framing room past the edges; another tool
+  // taking over from Extend drops its frame and the room with it.
+  if (t == mv::shell::canvas_tool::extend || wasExtend) [self extendReset];
+  if (t == mv::shell::canvas_tool::extend) {
+    // Zoomed in, the room past the edges would be off screen: Fit (0) at once.
+    ++_snap.fit_seq;
+    [self pokeSnapshot];
+  }
+  [self toolChanged];
+}
+
+// Esc, Done, a second click on the armed tool: the tool goes down; the
+// brush's strokes stay, dimmed, for Remove later (or a walk away clears them).
+- (void)toolDown {
+  if (_tool.tool == mv::shell::canvas_tool::none) return;
+  const BOOL extending = _tool.tool == mv::shell::canvas_tool::extend;
+  (void)mv::shell::arm_tool(_tool, _ws, mv::shell::canvas_tool::none);
+  // S6: Extend's Cancel (Esc, Done): the frame goes and the camera frames the photo again.
+  if (extending) [self extendReset];
+  _toolHoverPlus1 = 0;
+  _toolSnap[2] = 0.0f;
+  [self toolChanged];
+}
+
+// After any change of the armed tool: the pane's picker state, the bar, the
+// band (a refit, never a swapchain resize), the overlay and the cursor.
+- (void)toolChanged {
+  _brushCursor[0] = -1.0f;
+  [self syncToolBar];
+  [self brushPublish];
+  [self bumpAdjustView];
+  ++_editGeneration;
+  [self toolCursor];
+  // The ring shows at once where the pointer already is.
+  if ([self toolArmed]) [self brushHoverX:_snap.mouse_x y:_snap.mouse_y];
+}
+
+// The bar shows and the band is reserved while a tool is armed on a still.
+- (BOOL)toolBandShown { return _toolBand; }
+- (void)syncToolBar {
+  // One-click Enhance: the bar also shows a run's line ("Enhancing… 40 %").
+  const BOOL want = ([self toolArmed] || _enhanceRun.band) && !_galleryVisible && !_settingsVisible && !_editorOpen;
+  if (self.toolBarHost) self.toolBarHost.hidden = !want;
+  if (want == _toolBand) return;
+  _toolBand = want;
+  [self.view syncChrome];  // chrome_bottom_px gains the band: the picture refits above the bar
+}
+
+// The ring under the pointer replaces the OS cursor over the canvas; an open
+// hand while Space is held.
+- (void)toolCursor {
+  if (![self toolArmed] || ![self pointerOverCanvas]) {
+    [self toolCursorRestore];
+    return;
+  }
+  _toolCursorSet = YES;
+  if (_tool.pan_held) {
+    [NSCursor.openHandCursor set];
+    return;
+  }
+  if ([self activeTool] == mv::shell::canvas_tool::faces) {
+    // S8: a hand over a face's box (a click chooses it), the arrow elsewhere.
+    [(_faces.hover >= 0 ? NSCursor.pointingHandCursor : NSCursor.arrowCursor) set];
+    return;
+  }
+  if ([self activeTool] == mv::shell::canvas_tool::extend) {
+    // S6: the edge under the pointer says which way it drags.
+    NSCursor* c = NSCursor.crosshairCursor;
+    switch (mv::shell::extend_cursor_of(_extendGrab != 0 ? _extendGrab : _extendHover)) {
+      case mv::shell::extend_cursor::left_right: c = NSCursor.resizeLeftRightCursor; break;
+      case mv::shell::extend_cursor::up_down: c = NSCursor.resizeUpDownCursor; break;
+      case mv::shell::extend_cursor::nw_se:
+      case mv::shell::extend_cursor::ne_sw:
+        // AppKit has no public diagonal resize cursor before macOS 15; the
+        // open hand reads as "drag the corner".
+        c = NSCursor.openHandCursor;
+        break;
+      case mv::shell::extend_cursor::move: c = NSCursor.openHandCursor; break;
+      case mv::shell::extend_cursor::cross: break;
+    }
+    [c set];
+    return;
+  }
+  if (!mv::shell::sized([self activeTool])) {
+    [NSCursor.crosshairCursor set];
+    return;
+  }
+  if (!_blankCursor) {
+    NSImage* blank = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
+    _blankCursor = [[NSCursor alloc] initWithImage:blank hotSpot:NSZeroPoint];
+  }
+  [_blankCursor set];
+}
+// The pointer left the canvas (onto a pane, the bar, out of the window) or the
+// tool went down: the arrow again, once (a pane's own cursors are its own),
+// and the ring goes.
+- (void)toolCursorRestore {
+  if (_brushCursor[0] > -1.0f && _snap.edit[0].tool_ring_px > 0.0f) {
+    _brushCursor[0] = -1.0f;
+    [self brushPublish];
+  }
+  if (!_toolCursorSet) return;
+  _toolCursorSet = NO;
+  [NSCursor.arrowCursor set];
+}
+// The pointer is over the picture's rect: not the bar, the filmstrip, the
+// tool bar's band, a docked pane or the page sidebar.
+- (BOOL)pointerOverCanvas {
+  const float x = _snap.mouse_x, y = _snap.mouse_y;
+  return _snap.mouse_in_client && x >= static_cast<float>(_snap.chrome_left_px) &&
+                 x < static_cast<float>(_snap.width) - static_cast<float>(_snap.chrome_right_px) &&
+                 y >= static_cast<float>(_snap.chrome_height_px) &&
+                 y < static_cast<float>(_snap.height) - static_cast<float>(_snap.chrome_bottom_px)
+             ? YES
+             : NO;
+}
+
+- (BOOL)brushActive {
+  return [self activeTool] == mv::shell::canvas_tool::remove_brush ? YES : NO;
+}
+- (BOOL)redEyeRing {
+  return [self activeTool] == mv::shell::canvas_tool::red_eye ? YES : NO;
+}
+
+// The ring's radius in physical pixels (half the size, at the backing scale).
+- (float)toolRingPx {
+  return mv::shell::ring_radius_px(mv::shell::tool_px(_tool), _snap.dpi_scale);
+}
+
+// Screen → the shown (edited) image's uv; false off the canvas.
+- (BOOL)brushUV:(float)x y:(float)y u:(float*)u v:(float*)v {
+  return _lab.still_map().to_uv(x, y, *u, *v) ? YES : NO;
+}
+
+// The strokes, the ring, the red-eye fixes and the pulse onto the canvas's
+// edit view (a redraw, no decode).
+- (void)brushPublish {
+  if (_snap.edit[0].item != _itemId) return;
+  ++_brushRev;
+  const mv::shell::canvas_tool active = [self activeTool];
+  [self brushMaskSync];
+  mv::shell::apply_brush(_snap.edit[0], _brush, _brushMask, active == mv::shell::canvas_tool::remove_brush, _brushRev,
+                         _brushCursor);
+  [self toolApplyView];
+  [self pokeSnapshot];
+}
+
+// S4a: the committed strokes onto the canvas's tint texture
+// (shell/brush_mask.h). Nothing brushed drops it; otherwise the build the
+// sync asks for starts on the pool (one at a time): the worker rasterises the
+// dabs at 1024 on the long side and the lab creates one immutable texture
+// from them, then -brushMaskLanded: shrinks the live tail to what it lacks.
+- (void)brushMaskSync {
+  if (_brush.empty()) {
+    if (_brushMaskHeld) {
+      _brushMaskHeld = NO;
+      _lab.drop_brush_mask();
+      _brushMask.dropped();
+    }
+    return;
+  }
+  const mv::edit::placement p = _edits.preview_placement();
+  std::optional<mv::shell::brush_mask_job> job =
+      _brushMask.next(_brush, _itemId, p.cropped.w, p.cropped.h, _snap.home.accent);
+  if (!job) return;
+  if (!_brushMaskBuilder) _brushMaskBuilder = std::make_shared<mv::shell::brush_mask_builder>();
+  _brushMaskHeld = YES;
+  const std::shared_ptr<mv::shell::brush_mask_builder> builder = _brushMaskBuilder;
+  const auto shared_job = std::make_shared<const mv::shell::brush_mask_job>(std::move(*job));
+  mv::shell::present_lab_mac* lab = &_lab;
+  __weak MvLabApp* weakSelf = self;
+  const mv::shell::brush_mask_tag started = shared_job->tag;
+  const mv::job_id id = _jobs.submit_at(mv::background_generation, [builder, shared_job, lab,
+                                                                     weakSelf](const mv::job_context&) -> mv::status {
+    mv::shell::brush_mask_pixels px;
+    bool ok = false;
+    if (builder->build(*shared_job, px)) {
+      ok = lab->upload_brush_mask(px.rgba.data(), px.width, px.height, shared_job->tag.item, shared_job->tag.epoch);
+    }
+    const mv::shell::brush_mask_tag tag = shared_job->tag;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* app = weakSelf;
+      if (app) [app brushMaskLanded:tag ok:ok ? YES : NO];
+    });
+    return ok ? mv::status::ok : mv::status::internal;
+  });
+  if (id == mv::invalid_job) _brushMask.landed(started, false);  // the pool is not running
+}
+
+- (void)brushMaskLanded:(mv::shell::brush_mask_tag)tag ok:(BOOL)ok {
+  _brushMask.landed(tag, ok == YES);
+  if (ok) _brushMaskHeld = YES;  // even a stale one: the next empty sync drops it
+  [self brushPublish];          // the live tail shrinks; the next build, if one is owed, starts
+}
+
+// The armed tool onto the canvas's edit view (shell/canvas_tool.h apply_tool):
+// the ring in screen pixels, the red-eye fixes, the one under the pointer, the
+// pulse and the size label's deadline.
+- (void)toolApplyView {
+  const mv::shell::canvas_tool active = [self activeTool];
+  mv::shell::tool_view_in in;
+  in.tool = active;
+  in.erase = active == mv::shell::canvas_tool::remove_brush && mv::shell::erasing(_tool);
+  in.dim = active != mv::shell::canvas_tool::remove_brush && !_brush.empty();
+  if (_brushCursor[0] > -1.0f && mv::shell::sized(active) && !_tool.pan_held) {
+    in.ring_px = [self toolRingPx];
+    if (active == mv::shell::canvas_tool::red_eye && _toolSnap[2] > 0.0f) {
+      in.ring_px = _toolSnap[2] * _lab.still_map().screen_long_px();
+    }
+  }
+  in.label_px = mv::shell::tool_px(_tool);
+  in.label_until_ms = _tool.hud_until_ms;
+  in.hover_spot = _toolHoverPlus1 - 1;
+  in.pulse = {_toolPulse[0], _toolPulse[1], _toolPulse[2]};
+  in.pulse_until_ms = _toolPulseUntil;
+  in.extend = _extend;
+  in.extend_handle = _extendGrab != 0 ? _extendGrab : _extendHover;
+  // One-click Enhance: the working glow, on the photo the run works on only.
+  if (!_enhanceRunPath.empty() && !_items.empty() && _index.current() < _items.size() &&
+      _items[_index.current()].path_utf8 == _enhanceRunPath) {
+    in.work_glow_on_ms = _enhanceRun.glow_on_ms;
+    in.work_glow_off_ms = _enhanceRun.glow_off_ms;
+  }
+  if (g_work_glow && g_work_glow_on_ms != 0) {
+    in.work_glow_on_ms = g_work_glow_on_ms;
+    in.work_glow_off_ms = 0;
+  }
+  const mv::edit::placement p = _edits.preview_placement();
+  mv::shell::apply_tool(_snap.edit[0], in, p, _edits.colour());
+  // S8: the faces' boxes (only for the photo they were read from).
+  if (_faces.item == _itemId) mv::shell::apply_faces(_snap.edit[0], _faces, p);
+  else mv::shell::apply_faces(_snap.edit[0], mv::shell::faces_tool{}, p);
+}
+
+- (BOOL)brushPressX:(float)x y:(float)y {
+  float u = 0, v = 0;
+  if (![self brushUV:x y:y u:&u v:&v] || u < 0 || u > 1 || v < 0 || v > 1) return NO;
+  const mv::edit::placement p = _edits.preview_placement();
+  _brush.set_frame(p.cropped.w, p.cropped.h);
+  const float r = mv::shell::radius_over_long([self toolRingPx], _lab.still_map());
+  if (_brush.full()) {
+    // Say why instead of beeping (docs/plans/edit-refresh.md §4.2).
+    [self noticeShow:"Brush full: Remove, then brush more"];
+    return NO;
+  }
+  if (!_brush.begin(u, v, r, mv::shell::erasing(_tool))) return NO;
+  _brushCursor[0] = u;
+  _brushCursor[1] = v;
+  _brushCursor[2] = r;
+  [self brushPublish];
+  [self bumpAdjustView];
+  return YES;
+}
+
+- (void)brushDragX:(float)x y:(float)y {
+  if (_extendGrab != 0) {
+    [self extendDragX:x y:y];
+    return;
+  }
+  float u = 0, v = 0;
+  if (![self brushUV:x y:y u:&u v:&v]) return;
+  (void)_brush.drag(u, v);
+  _brushCursor[0] = u;
+  _brushCursor[1] = v;
+  [self brushPublish];
+}
+
+// The ring follows the pointer over the canvas (it is the cursor there). The
+// red-eye ring snaps to an eye the pack found, and a fix under it shows the
+// cross a click acts on.
+- (void)brushHoverX:(float)x y:(float)y {
+  if ([self extendActive]) {
+    [self extendHoverX:x y:y];
+    return;
+  }
+  float u = 0, v = 0;
+  const BOOL on = [self brushUV:x y:y u:&u v:&v] && [self pointerOverCanvas];
+  if (!on && _brushCursor[0] <= -1.0f) return;
+  _brushCursor[0] = on ? u : -1.0f;
+  _brushCursor[1] = v;
+  if ([self activeTool] == mv::shell::canvas_tool::faces) {
+    // S8: the box under the pointer lights up (a redraw only when it changes).
+    const int face = on && _faces.item == _itemId ? mv::shell::face_at(_faces, _edits.preview_placement(), u, v) : -1;
+    if (_faces.set_hover(face)) [self brushPublish];
+    return;
+  }
+  if ([self activeTool] == mv::shell::canvas_tool::red_eye && on) {
+    const mv::edit::placement p = _edits.preview_placement();
+    const float ring = mv::shell::radius_over_long([self toolRingPx], _lab.still_map());
+    _toolHoverPlus1 = mv::shell::spot_at(p, _edits.colour(), u, v, ring * 0.5f) + 1;
+    _toolSnap[2] = 0.0f;
+    if (_toolHoverPlus1 == 0 && !_eyes.empty() && _eyesItem == _itemId) {
+      std::vector<std::array<float, 3>> shown;
+      shown.reserve(_eyes.size());
+      for (const mv::shell::eye_point& e : _eyes) shown.push_back(mv::shell::spot_to_shown(p, {e.x, e.y, e.r}));
+      const float aspect = p.cropped.h > 0 ? static_cast<float>(p.cropped.w) / static_cast<float>(p.cropped.h) : 1.0f;
+      if (auto snapped = mv::shell::snap_eye(shown, u, v, ring, aspect)) {
+        _brushCursor[0] = (*snapped)[0];
+        _brushCursor[1] = (*snapped)[1];
+        _toolSnap[0] = (*snapped)[0];
+        _toolSnap[1] = (*snapped)[1];
+        _toolSnap[2] = (*snapped)[2];
+      }
+    }
+  }
+  [self brushPublish];
+}
+
+- (void)brushRelease {
+  if (_extendGrab != 0) {
+    [self extendRelease];
+    return;
+  }
+  _brush.end();
+  [self brushPublish];  // S4a: the stroke goes to the tint texture's next build
+  [self bumpAdjustView];
+  ++_editGeneration;  // the bar's stroke count, Undo / Remove enabled
+}
+
+// 0 the last stroke off, 1 all of them, 2 Remove: Enhance's sheet takes it.
+- (void)adjustBrush:(int32_t)action {
+  if (action == 0) {
+    (void)_brush.undo_stroke();
+  } else if (action == 1) {
+    _brush.clear();
+  } else if (action == 2) {
+    if (_brush.empty() || _items.empty() || _index.current() >= _items.size()) {
+      [self noticeShow:"Brush over what to remove first"];
+      return;
+    }
+    // S5: the docked panel runs it (the sheet when there is none).
+    [self enhanceTool:"remove" run:YES];
+  }
+  [self brushPublish];
+  [self bumpAdjustView];
+  ++_editGeneration;  // the wand menu
+}
+
+- (BOOL)adjustPicking {
+  return [self toolArmed] && [self activeTool] != mv::shell::canvas_tool::remove_brush ? YES : NO;
+}
+
+// A click on the photo with a tool that clicks: the white-balance picker (one
+// click: screen → the shown image's uv → the source's uv through the edit's
+// map → the working image), or red-eye: a click on a fix takes it off, else a
+// fix lands there (at the ring, or snapped to the eye) with a short pulse.
+// Each is one undo step.
+- (void)adjustPickAtX:(float)x y:(float)y {
+  float u = 0, v = 0;
+  if (!_lab.still_map().to_uv(x, y, u, v) || u < 0 || u > 1 || v < 0 || v > 1) return;
+  const mv::edit::placement p = _edits.preview_placement();
+  mv::shell::edit_effect e = mv::shell::edit_effect::none;
+  const mv::shell::canvas_tool tool = [self activeTool];
+  if (tool == mv::shell::canvas_tool::wb_pick) {
+    if (!_working) {
+      [self noticeShow:"Preparing the photo — click again in a moment"];
+      return;
+    }
+    const float* m = p.map.m;
+    const float su = m[0] * u + m[1] * v + m[2], sv = m[3] * u + m[4] * v + m[5];
+    const auto mean = mv::edit::sample_mean(*_working, su, sv);
+    if (!mean) return;
+    const std::array<float, 2> wb = mv::edit::neutral_balance(*mean);
+    mv::edit::colour c = _edits.colour();
+    c.v[static_cast<std::size_t>(mv::edit::adjust_param::temperature)] = wb[0];
+    c.v[static_cast<std::size_t>(mv::edit::adjust_param::tint)] = wb[1];
+    e = _edits.set_colour(c);
+    [self toolDown];  // one click
+  } else if (tool == mv::shell::canvas_tool::faces) {
+    // S8: a click on a box chooses that face or leaves it out.
+    if (_faces.item != _itemId) return;
+    const int face = mv::shell::face_at(_faces, p, u, v);
+    if (face < 0 || _faces.running) return;
+    (void)_faces.toggle(face);
+    [self brushPublish];
+    ++_editGeneration;  // the bar's "2 chosen", the panel's checks
+    return;
+  } else if (tool == mv::shell::canvas_tool::red_eye) {
+    const float ring = mv::shell::radius_over_long([self toolRingPx], _lab.still_map());
+    const int hit = mv::shell::spot_at(p, _edits.colour(), u, v, ring * 0.5f);
+    if (hit >= 0) {
+      e = _edits.remove_red_eye(hit);
+      _toolHoverPlus1 = 0;
+    } else {
+      float cu = u, cv = v, r = ring;
+      if (_toolSnap[2] > 0.0f) {
+        cu = _toolSnap[0];
+        cv = _toolSnap[1];
+        r = _toolSnap[2];
+      }
+      mv::edit::red_eye_spot spot;
+      if (!mv::shell::shown_to_spot(p, cu, cv, r, spot)) return;
+      e = _edits.add_red_eye(spot);
+      if (e == mv::shell::edit_effect::refused) {
+        [self noticeShow:"Eight fixes is the most a photo holds"];
+        return;
+      }
+      _toolPulse[0] = cu;
+      _toolPulse[1] = cv;
+      _toolPulse[2] = r;
+      _toolPulseUntil = mv::shell::steady_ms() + mv::shell::kToolPulseMs;
+    }
+  } else {
+    return;
+  }
+  if (e == mv::shell::edit_effect::redraw) {
+    [self publishEdit];
+    [self pokeSnapshot];
+  }
+  [self adjustColourChanged];
+  [self brushPublish];
+}
+
+// The eyes of the photo on screen, once per item, on the pool: the ring snaps
+// to them and Find eyes reads them. Nothing without the AI pack or with
+// People off (the pack says so; the ring then stays where the pointer is).
+- (void)toolFetchEyes {
+  if (_eyesItem == _itemId || _eyesFetching || _items.empty() || _index.current() >= _items.size()) return;
+  _eyesFetching = YES;
+  const std::string path = _items[_index.current()].path_utf8;
+  const std::uint64_t item = _itemId;
+  float w = 0, h = 0;
+  if (_working) {
+    w = static_cast<float>(_working->width);
+    h = static_cast<float>(_working->height);
+  } else {
+    const mv::edit::placement p = _edits.preview_placement();
+    w = static_cast<float>(p.oriented.w);
+    h = static_cast<float>(p.oriented.h);
+  }
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [path, item, w, h, weakSelf](const mv::job_context& ctx) -> mv::status {
+    if (ctx.cancelled()) return mv::status::cancelled;
+    const std::string readable = mv::addon::media::readable_path(path, &ctx).value_or(path);
+    auto json = mv::addon::ai_eyes_json(readable, "");
+    std::vector<mv::shell::eye_point> eyes;
+    if (json) eyes = mv::shell::parse_eyes(*json, w, h);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* app = weakSelf;
+      if (app) [app toolEyesLanded:item eyes:eyes];
+    });
+    return mv::status::ok;
+  });
+}
+
+- (void)toolEyesLanded:(std::uint64_t)item eyes:(const std::vector<mv::shell::eye_point>&)eyes {
+  _eyesFetching = NO;
+  if (item != _itemId) {
+    // The photo changed while these were read (its own fetch was skipped as one
+    // was in flight): read the one on screen now.
+    if (_tool.tool == mv::shell::canvas_tool::red_eye) [self toolFetchEyes];
+    return;
+  }
+  _eyesItem = item;
+  _eyes = eyes;
+  ++_editGeneration;  // the bar: "2 eyes found", Find eyes enabled
+}
+
+// Find eyes: every detected eye red enough is fixed, as one undo step.
+- (void)toolFindEyes {
+  if ([self activeTool] != mv::shell::canvas_tool::red_eye || _findEyesBusy) return;
+  if (_eyesItem != _itemId || _eyes.empty()) {
+    [self noticeShow:_eyesFetching ? "Looking for eyes…"
+                                   : "Find eyes needs People in Local search (Settings → Add-ons)"];
+    return;
+  }
+  if (!_working) {
+    [self noticeShow:"Preparing the photo — try again in a moment"];
+    return;
+  }
+  _findEyesBusy = YES;
+  ++_editGeneration;
+  const std::shared_ptr<const mv::image::linear_image> working = _working;
+  const std::vector<mv::shell::eye_point> eyes = _eyes;
+  const std::uint64_t item = _itemId;
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [working, eyes, item, weakSelf](const mv::job_context& ctx) -> mv::status {
+    if (ctx.cancelled()) return mv::status::cancelled;
+    std::vector<mv::edit::red_eye_spot> spots = mv::shell::find_red_eyes(*working, eyes);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* app = weakSelf;
+      if (app) [app toolFoundEyes:item spots:spots];
+    });
+    return mv::status::ok;
+  });
+}
+
+- (void)toolFoundEyes:(std::uint64_t)item spots:(const std::vector<mv::edit::red_eye_spot>&)spots {
+  _findEyesBusy = NO;
+  ++_editGeneration;
+  if (item != _itemId) return;
+  if (spots.empty()) {
+    [self noticeShow:"No red eyes found"];
+    return;
+  }
+  const mv::edit::colour now = _edits.colour();
+  const mv::edit::colour with = mv::shell::with_spots(now, spots);
+  const int added = static_cast<int>(with.spot_count) - static_cast<int>(now.spot_count);
+  if (added <= 0 || _edits.set_colour(with) != mv::shell::edit_effect::redraw) {
+    [self noticeShow:"Those eyes are already fixed"];
+    return;
+  }
+  [self publishEdit];
+  [self pokeSnapshot];
+  [self adjustColourChanged];
+  [self brushPublish];
+  [self noticeShow:added == 1 ? "Fixed 1 red eye" : "Fixed " + std::to_string(added) + " red eyes"];
+}
+
+// The tool keys (docs/design/16, shell/canvas_tool.h), routed in tool mode.
+- (BOOL)runToolCommand:(mv::shell::command_id)command {
+  using enum mv::shell::command_id;
+  using mv::shell::canvas_tool;
+  switch (command) {
+    case tool_brush:
+      if (![self adjustStill]) return NO;
+      if (_tool.tool != canvas_tool::remove_brush) [self armTool:canvas_tool::remove_brush];
+      return YES;
+    case tool_red_eye:
+      if (![self adjustStill]) return NO;
+      if (_tool.tool == canvas_tool::red_eye) [self toolDown];
+      else [self armTool:canvas_tool::red_eye];
+      return YES;
+    case tool_faces: [self editTool:2]; return YES;
+    case tool_extend:
+      if (![self adjustStill]) return NO;
+      [self editTool:3];
+      return YES;
+    default: break;
+  }
+  const canvas_tool active = [self activeTool];
+  if (active == canvas_tool::none) return NO;
+  switch (command) {
+    case tool_smaller: case tool_bigger:
+      if (!mv::shell::sized(active)) return NO;
+      (void)mv::shell::set_tool_px(_tool, mv::shell::step_tool_px(mv::shell::tool_px(_tool),
+                                                                  command == tool_bigger ? 1 : -1),
+                                   mv::shell::steady_ms());
+      [self brushPublish];
+      ++_editGeneration;  // the bar's slider
+      return YES;
+    case tool_undo:
+      if (active == canvas_tool::remove_brush) {
+        // No stroke left: ⌘Z is the edit's own undo again (the last Auto, a
+        // slider), so an armed brush never makes it dead.
+        if (!_brush.undo_stroke()) return [self runEditCommand:undo_edit];
+        [self brushPublish];
+        [self bumpAdjustView];
+        ++_editGeneration;
+        return YES;
+      }
+      // A red-eye fix (or its removal) is one op on the stack.
+      return [self runEditCommand:undo_edit];
+    case tool_redo:
+      if (active != canvas_tool::remove_brush || !_brush.redo_stroke()) return NO;
+      [self brushPublish];
+      [self bumpAdjustView];
+      ++_editGeneration;
+      return YES;
+    case tool_clear:
+      if (active == canvas_tool::remove_brush) {
+        if (_brush.empty()) return YES;
+        _brush.clear();
+        mv::addon::media::set_still_mask({}, {});
+        [self brushPublish];
+        [self bumpAdjustView];
+        ++_editGeneration;
+        return YES;
+      }
+      if (active == canvas_tool::red_eye && _edits.colour().spot_count > 0) {
+        // Every fix off, one op (r 0 clears them all).
+        if (_edits.add_red_eye({0.0f, 0.0f, 0.0f}) == mv::shell::edit_effect::redraw) {
+          [self publishEdit];
+          [self pokeSnapshot];
+          [self adjustColourChanged];
+          [self brushPublish];
+        }
+      }
+      if (active == canvas_tool::extend) [self extendPreset:0];  // S6: back to the photo's own frame
+      return YES;
+    case tool_apply:
+      if (active == canvas_tool::remove_brush) [self adjustBrush:2];
+      else if (active == canvas_tool::extend) [self extendFill];  // S6: Fill ↵
+      else [self toolDown];
+      return YES;
+    case tool_pan: case tool_pan_release:
+      _tool.pan_held = command == tool_pan;
+      [self brushPublish];  // the ring hides while panning
+      [self toolCursor];
+      return YES;
+    default: return NO;
+  }
+}
+
+// The bar's buttons (ToolBarView, mv_chrome_tool_action).
+- (void)toolBarAction:(int32_t)action {
+  using mv::shell::tool_bar_action;
+  using enum mv::shell::command_id;
+  if (const int preset = mv::shell::extend_preset_of_action(action); preset >= 0) {
+    [self extendPreset:preset];  // S6: a chip on Extend's bar
+    return;
+  }
+  if (const int aspect = mv::shell::extend_aspect_of_action(action); aspect >= 0) {
+    [self extendAspect:aspect turn:NO];  // the Ratio menu
+    return;
+  }
+  switch (static_cast<tool_bar_action>(action)) {
+    case tool_bar_action::done: [self toolDown]; break;
+    case tool_bar_action::undo: (void)[self runToolCommand:tool_undo]; break;
+    case tool_bar_action::redo: (void)[self runToolCommand:tool_redo]; break;
+    case tool_bar_action::clear: (void)[self runToolCommand:tool_clear]; break;
+    case tool_bar_action::apply: (void)[self runToolCommand:tool_apply]; break;
+    case tool_bar_action::find_eyes: [self toolFindEyes]; break;
+    case tool_bar_action::faces_open_eyes:
+      [self facesRun:-1 action:static_cast<int>(mv::shell::face_action::open_eyes)];
+      break;
+    case tool_bar_action::faces_improve:
+      [self facesRun:-1 action:static_cast<int>(mv::shell::face_action::improve)];
+      break;
+    case tool_bar_action::faces_do_all: [self facesRun:-1 action:mv::shell::kFaceDoAll]; break;
+    case tool_bar_action::extend_aspect_swap: [self extendAspect:0 turn:YES]; break;
+    case tool_bar_action::extend_preset: break;  // handled above
+    case tool_bar_action::extend_aspect: break;
+  }
+}
+- (void)toolSetSize:(float)px {
+  if (!mv::shell::set_tool_px(_tool, px, mv::shell::steady_ms())) return;
+  [self brushPublish];
+  ++_editGeneration;
+}
+- (void)toolSetErase:(BOOL)on {
+  _tool.erase = on;
+  [self brushPublish];
+  ++_editGeneration;
+}
+// ⌥ + wheel: the ring ×1.2 per wheel notch (ten points of a trackpad's
+// scroll), with the size label. False when no sized tool is armed.
+- (BOOL)toolWheel:(CGFloat)dy precise:(BOOL)precise {
+  if (![self toolArmed] || !mv::shell::sized([self activeTool])) return NO;
+  const float units = static_cast<float>(precise ? dy / 10.0 : dy);
+  if (units == 0.0f) return YES;
+  const float px = mv::shell::tool_px(_tool) * std::pow(mv::shell::kToolStep, units);
+  if (mv::shell::set_tool_px(_tool, px, mv::shell::steady_ms())) ++_editGeneration;
+  [self brushPublish];
+  return YES;
+}
+// Option held: the brush erases while it is down (the ring dashes).
+- (void)toolModifiers:(BOOL)option {
+  if (_tool.erase_held == static_cast<bool>(option)) return;
+  _tool.erase_held = option;
+  if ([self brushActive]) [self brushPublish];
+}
+
+- (mv::shell::tool_bar)toolBar {
+  mv::shell::tool_bar b;
+  const mv::shell::canvas_tool active = [self activeTool];
+  b.visible = active != mv::shell::canvas_tool::none ? 1 : 0;
+  b.tool = static_cast<std::int32_t>(active);
+  b.size_px = mv::shell::tool_px(_tool);
+  b.erase = _tool.erase ? 1 : 0;
+  b.strokes = static_cast<std::int32_t>(_brush.strokes());
+  b.spots = _edits.has_item() ? _edits.colour().spot_count : 0;
+  b.full = _brush.full() ? 1 : 0;
+  b.can_redo = _brush.can_redo() ? 1 : 0;
+  b.can_undo = _brush.can_undo() ? 1 : 0;
+  b.busy = _findEyesBusy ? 1 : 0;
+  b.eyes = _eyesItem == _itemId ? static_cast<std::int32_t>(_eyes.size()) : 0;
+  b.can_apply = active == mv::shell::canvas_tool::remove_brush
+                    ? (!_brush.empty() && mv::shell::find_addon_command("enhance", "open") != mv::shell::command_id::none)
+                    : active == mv::shell::canvas_tool::red_eye ? b.eyes > 0 && !_findEyesBusy : 0;
+  if (active == mv::shell::canvas_tool::faces) {
+    // S8: `eyes` the faces found, `spots` the chosen, `busy` a read or a fix
+    // on the pool (shell/canvas_tool.h tool_bar).
+    const bool mine = _faces.item == _itemId;
+    b.eyes = mine ? _faces.count() : 0;
+    b.spots = mine ? _faces.chosen_count() : 0;
+    b.busy = mine && (_faces.running_here() || _faces.status == mv::shell::faces_status::looking) ? 1 : 0;
+    b.can_apply = mine && _faces.status == mv::shell::faces_status::ready && b.spots > 0 && !_faces.running &&
+                          !_eyesRunning
+                      ? 1
+                      : 0;
+  }
+  if (active == mv::shell::canvas_tool::extend) {
+    // S6: the readout, the chip, and Fill: any frame; past the edges only with Enhance.
+    mv::shell::apply_extend_bar(b, _extend, _edits.preview_placement(), _extendLock);
+    b.can_apply = !mv::shell::extend_empty(_extend) &&
+                  (!mv::shell::extend_overhangs(_extend) ||
+                   mv::shell::find_addon_command("enhance", "open") != mv::shell::command_id::none);
+  }
+  return b;
+}
+
+// ---- docs/plans/edit-refresh.md S8: the Faces tool ----------------------------------
+
+- (const mv::shell::faces_tool&)facesTool {
+  static const mv::shell::faces_tool none;
+  return _faces.item == _itemId ? _faces : none;
+}
+- (BOOL)facesArmed { return [self activeTool] == mv::shell::canvas_tool::faces ? YES : NO; }
+
+// The faces of the photo on screen, once per item, on the pool: the pack's
+// answer (People's names and counts with it), then the still for each face's
+// thumbnail and whether its eyes look shut. Without the pack, or with People
+// off, the panel says so (and offers to turn People on).
+- (void)facesFetch {
+  if (_items.empty() || _index.current() >= _items.size()) return;
+  // Read (or reading) already; a failure or a refusal (People off) reads again.
+  if (!_faces.needs_read(_itemId)) return;
+  const std::uint64_t item = _itemId;
+  _faces.looking(item);
+  ++_editGeneration;
+  // Local search waits on demand until something needs it (issue #292): Faces
+  // does, so it starts it here, as Settings' Start now would, and its read
+  // waits for it instead of saying "Needs Local search".
+  if (!_facesWokeAi && MvAddonsWakeAi()) {
+    _facesWokeAi = true;
+    _facesAwaitAi = true;
+  }
+  const std::string path = _items[_index.current()].path_utf8;
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [path, item, weakSelf](const mv::job_context& ctx) -> mv::status {
+    // Always lands (a cancelled read as failed, so "Try again" can read it
+    // again): the panel never waits on a read that is not coming.
+    auto scan = std::make_shared<mv::shell::faces_scan>();
+    if (!ctx.cancelled()) {
+      try {
+        const std::string readable = mv::addon::media::readable_path(path, &ctx).value_or(path);
+        auto json = mv::addon::ai_eyes_json(readable, "");
+        std::optional<mv::image::linear_image> still;
+        if (json && json->find("\"lm\"") != std::string::npos && !ctx.cancelled()) {
+          if (auto bytes = mv::io::read_all(readable)) {
+            if (auto img = mv::image::decode_linear(*bytes, &ctx)) still = std::move(*img);
+          }
+        }
+        // Each face's points read again upright and its eyes read: the
+        // "Eyes closed" badge (media::with_eyes_read).
+        const std::string read =
+            json && still ? mv::addon::media::with_eyes_read(*json, *still) : (json ? *json : std::string());
+        *scan = mv::shell::read_faces(json ? mv::status::ok : json.error(), read, still ? &*still : nullptr);
+      } catch (...) {
+        *scan = {};  // out of memory: failed
+      }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* app = weakSelf;
+      if (app) [app facesLanded:item scan:scan];
+    });
+    return mv::status::ok;
+  });
+}
+
+- (void)facesLanded:(std::uint64_t)item scan:(std::shared_ptr<mv::shell::faces_scan>)scan {
+  // Read before the pack it started attached: stay "Looking for faces…" and
+  // read again when the load settles (facesAiSettled).
+  if (_facesAwaitAi && scan->status == mv::shell::faces_status::no_pack && _faces.item == item) return;
+  // The pack Faces started has attached, but People's model loads after it
+  // (seconds): "Needs People" would be wrong. Read again shortly, a few times.
+  if (_facesPeopleRetries > 0 && scan->status == mv::shell::faces_status::people_off && _faces.item == item) {
+    --_facesPeopleRetries;
+    __weak MvLabApp* weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      [weakSelf facesReadAgain:item];
+    });
+    return;
+  }
+  if (!_faces.landed(item, std::move(*scan))) return;  // another photo's
+  [self brushPublish];
+  ++_editGeneration;  // the panel, the bar
+}
+
+// The Local search load Faces started settled: read this photo's faces again
+// (attached, they come; not, the panel says why).
+- (void)facesAiSettled {
+  if (!_facesAwaitAi) return;
+  _facesAwaitAi = false;
+  _facesPeopleRetries = 10;
+  [self facesReadAgain:_faces.item];
+}
+
+// A read that waited (facesLanded) goes again, if the tool is still on that photo.
+- (void)facesReadAgain:(std::uint64_t)item {
+  if (item != _itemId || _faces.item != item || _faces.status != mv::shell::faces_status::looking) return;
+  _faces.status = mv::shell::faces_status::idle;  // so the read goes again
+  if ([self facesArmed] && [self adjustStill]) [self facesFetch];
+}
+
+// A fix from the panel or the bar: `action` (shell::face_action, or
+// kFaceDoAll) on `face`, or on the chosen faces for -1. On the pool: the same
+// moment's frames and the pack's donors (People), matched to the boxes the
+// canvas chose (media::faces_mask_of), then a new file beside the photo.
+- (void)facesRun:(int)face action:(int)action {
+  if (_eyesRunning || _faces.running || _faces.item != _itemId || ![self adjustStill] || _items.empty() ||
+      _index.current() >= _items.size()) {
+    return;
+  }
+  if (action < mv::shell::kFaceDoAll || action >= mv::shell::kFaceActionCount) return;
+  std::vector<float> boxes = _faces.run_boxes(face);
+  if (boxes.empty()) {
+    [self noticeShow:"Choose a face first: click its box on the photo"];
+    return;
+  }
+  if (action == static_cast<int>(mv::shell::face_action::restore)) {
+    // S10's model through Enhance's docked panel (its progress and result
+    // row), on these faces only; the host's own fixes stay free meanwhile.
+    [self enhanceTool:"faces" run:YES faces:boxes];
+    return;
+  }
+  _faces.start_run(face, action);
+  _eyesRunning = YES;
+  ++_editGeneration;
+  [self brushPublish];
+  const std::string path = _items[_index.current()].path_utf8;
+  const auto fix = static_cast<mv::addon::media::face_fix>(action);
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [path, fix, boxes, weakSelf](const mv::job_context& ctx) -> mv::status {
+    std::string candidates;
+    for (const std::string& c : mv::addon::media::burst_neighbours(path)) candidates += c + "\n";
+    auto pack = mv::addon::media::eyes_answer(path, candidates, boxes, &mv::addon::ai_eyes_json);
+    mv::result<mv::addon::media::eyes_outcome> r = mv::err(pack ? mv::status::ok : pack.error());
+    if (pack) r = mv::addon::media::fix_faces(path, *pack, fix, mv::addon::media::faces_mask_of(*pack, boxes), &ctx);
+    const std::string note = mv::addon::media::fix_note(fix, pack ? mv::status::ok : pack.error(), r);
+    const std::string written = r ? r->written : std::string();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* app = weakSelf;
+      if (!app) return;
+      [app facesRunLanded:note];
+      [app facesResultOpen:written from:path boxes:boxes];
+    });
+    return mv::status::ok;
+  });
+}
+
+- (void)facesRunLanded:(const std::string&)note {
+  _faces.run_done();
+  [self brushPublish];
+  [self eyesLanded:note];  // the wand's busy flag, the note, the notice
+}
+
+// The panel's and the bar's controls (mv_chrome_faces_op, shell::pack_faces_op).
+- (void)facesOp:(int32_t)packed {
+  const std::optional<mv::shell::faces_op_args> a = mv::shell::unpack_faces_op(packed);
+  if (!a) return;
+  switch (a->op) {
+    case mv::shell::faces_op::run: [self facesRun:a->face action:a->action]; return;
+    case mv::shell::faces_op::toggle:
+      if (_faces.running || !_faces.toggle(a->face)) return;
+      break;
+    case mv::shell::faces_op::choose_all:
+      if (_faces.running) return;
+      _faces.choose_all();
+      break;
+    case mv::shell::faces_op::choose_none:
+      if (_faces.running) return;
+      _faces.choose_none();
+      break;
+    case mv::shell::faces_op::people:
+      // The chrome opens People's settings (AddonNav). The panel keeps
+      // saying People is off until a read says otherwise: the next arm, a
+      // walk, or Check again (retry) reads again.
+      return;
+    case mv::shell::faces_op::retry:
+      if ([self facesArmed] && [self adjustStill]) [self facesFetch];
+      return;
+    case mv::shell::faces_op::hover:
+      // The panel's row under the pointer lights its box on the photo.
+      if (_faces.item != _itemId || !_faces.set_hover(a->face)) return;
+      [self brushPublish];
+      return;
+  }
+  [self brushPublish];
+  ++_editGeneration;
+}
+
+// What tool mode refused: say why (docs/plans/edit-refresh.md §4.1).
+- (void)toolBlocked {
+  if ([self activeTool] == mv::shell::canvas_tool::extend && [self toolPending]) {
+    [self noticeShow:"Fill or cancel the new frame first"];  // S6
+    return;
+  }
+  [self noticeShow:[self toolPending] ? "Remove or clear the strokes first"
+                                      : "Put the tool down first (Esc)"];
+}
+
+// ---- docs/plans/edit-refresh.md S6: Extend on the canvas --------------------------
+//
+// The frame is shell state (shell/edit_workspace.h extend_draft), never an
+// edit: dragged past the photo's edges it is new picture Enhance fills,
+// inside them a crop. The camera frames the photo and the frame with room
+// around them (input_snapshot::fit_rect_uv, refit_seq) once a drag ends, so
+// the edge under the pointer does not run away while it is held.
+
+- (BOOL)extendActive {
+  return [self activeTool] == mv::shell::canvas_tool::extend ? YES : NO;
+}
+
+// A new frame (none), nothing held, and the camera framing it.
+- (void)extendReset {
+  _extend = {};
+  _extend.on = _tool.tool == mv::shell::canvas_tool::extend;
+  _extendGrab = 0;
+  _extendHover = 0;
+  _extendLock.aspect = mv::shell::crop_aspect::free;  // each frame starts free; the turn is kept
+  mv::addon::media::set_still_extend({}, {});  // a frame not filled is not Enhance's
+  [self extendRefit];
+  ++_editGeneration;  // the bar's readout
+}
+
+// The camera frames the photo and the frame (a refit, never a resize).
+- (void)extendRefit {
+  // Only while Extend is active on a still: a clip under an armed tool fits as itself.
+  std::array<float, 4> f{0.0f, 0.0f, 1.0f, 1.0f};
+  if ([self extendActive]) f = mv::shell::extend_fit(_extend);
+  if (std::equal(f.begin(), f.end(), _snap.fit_rect_uv)) return;
+  std::copy(f.begin(), f.end(), _snap.fit_rect_uv);
+  ++_snap.refit_seq;
+  [self pokeSnapshot];
+}
+
+// The grab distance in the shown picture's uv, from screen pixels.
+- (void)extendReachU:(float*)ru v:(float*)rv {
+  const auto map = _lab.still_map();
+  const float px = mv::shell::kExtendGrabPx * (_snap.dpi_scale > 0.0f ? _snap.dpi_scale : 1.0f);
+  *ru = map.zoom > 0.0f && map.width > 0.0f ? px / (map.width * map.zoom) : 0.0f;
+  *rv = map.zoom > 0.0f && map.height > 0.0f ? px / (map.height * map.zoom) : 0.0f;
+}
+
+- (BOOL)extendPressX:(float)x y:(float)y {
+  float u = 0, v = 0, ru = 0, rv = 0;
+  if (![self brushUV:x y:y u:&u v:&v]) return NO;
+  [self extendReachU:&ru v:&rv];
+  const std::uint8_t grab = mv::shell::extend_hit(_extend, u, v, ru, rv);
+  if (grab == mv::shell::extend_none) return NO;
+  _extendGrab = grab;
+  _extendStart = _extend;
+  _extendPress[0] = u;
+  _extendPress[1] = v;
+  [self brushPublish];
+  [self toolCursor];
+  return YES;
+}
+
+- (void)extendDragX:(float)x y:(float)y {
+  float u = 0, v = 0;
+  if (![self brushUV:x y:y u:&u v:&v]) return;
+  // A ratio held keeps the frame at it (Free: the free drag).
+  const mv::edit::placement p = _edits.preview_placement();
+  const mv::shell::extend_draft d = mv::shell::extend_drag_aspect(
+      _extendStart, _extendGrab, u - _extendPress[0], v - _extendPress[1], p.cropped.w, p.cropped.h,
+      mv::shell::extend_lock_ratio(_extendLock, p.cropped.w, p.cropped.h));
+  if (d.l == _extend.l && d.t == _extend.t && d.r == _extend.r && d.b == _extend.b) return;
+  _extend = d;
+  _extend.on = YES;
+  [self brushPublish];
+  ++_editGeneration;  // the bar's readout follows the drag
+}
+
+- (void)extendRelease {
+  _extendGrab = 0;
+  [self extendRefit];
+  [self brushPublish];
+  [self toolCursor];
+  ++_editGeneration;
+}
+
+- (void)extendHoverX:(float)x y:(float)y {
+  float u = 0, v = 0, ru = 0, rv = 0;
+  std::uint8_t hover = 0;
+  if ([self brushUV:x y:y u:&u v:&v] && [self pointerOverCanvas]) {
+    [self extendReachU:&ru v:&rv];
+    hover = mv::shell::extend_hit(_extend, u, v, ru, rv);
+  }
+  if (hover == _extendHover) return;
+  _extendHover = hover;
+  [self brushPublish];  // the edge lights under the pointer
+}
+
+// ---- docs/design/20 Behaviour 4: crop mode's handles on the canvas ---------------
+//
+// A press on the draft's edge or corner (shell/crop_drag.h crop_hit, Extend's
+// grab distance) resizes it, one inside moves it; edit_session::drag_crop keeps
+// a locked ratio and the straightened source's covered area. Crop mode shows
+// the whole frame, so the shown picture's uv is the draft's. The Windows twin
+// is main.cpp crop_press / crop_drag_to / crop_hover_at / crop_release.
+
+// Crop mode on a still on screen: the handles take presses.
+- (BOOL)cropHandles {
+  return _edits.crop_active() && !_showOriginal && [self editSubject] == mv::shell::edit_subject::still ? YES : NO;
+}
+
+// The edges a press grabs: resize arrows for one edge, the open hand for a
+// corner (AppKit has no public diagonal resize cursor before macOS 15) or a move.
+- (void)cropCursor:(std::uint8_t)handle {
+  NSCursor* c = nil;
+  switch (mv::shell::extend_cursor_of(handle)) {
+    case mv::shell::extend_cursor::left_right: c = NSCursor.resizeLeftRightCursor; break;
+    case mv::shell::extend_cursor::up_down: c = NSCursor.resizeUpDownCursor; break;
+    case mv::shell::extend_cursor::nw_se:
+    case mv::shell::extend_cursor::ne_sw:
+    case mv::shell::extend_cursor::move: c = NSCursor.openHandCursor; break;
+    case mv::shell::extend_cursor::cross: break;
+  }
+  if (c) {
+    [c set];
+    _cropCursorSet = YES;
+  } else if (_cropCursorSet) {
+    _cropCursorSet = NO;
+    [NSCursor.arrowCursor set];
+  }
+}
+
+- (std::uint8_t)cropHitX:(float)x y:(float)y {
+  float u = 0, v = 0, ru = 0, rv = 0;
+  if (![self cropHandles] || ![self pointerOverCanvas] || ![self brushUV:x y:y u:&u v:&v]) return 0;
+  [self extendReachU:&ru v:&rv];
+  return mv::shell::crop_hit(_edits.crop_overlay(), u, v, ru, rv);
+}
+
+- (BOOL)cropPressX:(float)x y:(float)y {
+  const std::uint8_t grab = [self cropHitX:x y:y];
+  if (grab == mv::shell::extend_none) return NO;
+  float u = 0, v = 0;
+  (void)[self brushUV:x y:y u:&u v:&v];
+  std::uint32_t w = 0, h = 0;
+  if (_lab.still_size(_itemId, &w, &h)) _edits.set_size(w, h);
+  _cropGrab = grab;
+  _cropStart = _edits.crop_overlay();
+  _cropPress[0] = u;
+  _cropPress[1] = v;
+  [self cropCursor:grab];
+  return YES;
+}
+
+- (void)cropDragX:(float)x y:(float)y {
+  float u = 0, v = 0;
+  if (_cropGrab == 0 || ![self brushUV:x y:y u:&u v:&v]) return;
+  // Only the draft moves: the overlay redraws, the Crop pane's size follows.
+  if (_edits.drag_crop(_cropStart, _cropGrab, u - _cropPress[0], v - _cropPress[1]) ==
+      mv::shell::edit_effect::redraw) {
+    [self publishEdit];
+    [self pokeSnapshot];
+  }
+}
+
+- (void)cropRelease {
+  _cropGrab = 0;
+  _cropHover = 0xff;  // the next move picks the cursor again
+  [self cropHoverX:_snap.mouse_x y:_snap.mouse_y];
+}
+
+- (void)cropHoverX:(float)x y:(float)y {
+  const std::uint8_t hover = [self cropHitX:x y:y];
+  if (hover == _cropHover && (hover == 0 || _cropCursorSet)) return;
+  _cropHover = hover;
+  [self cropCursor:hover];
+}
+
+// A chip on the bar: the add-on's preset as a frame (0 Original: none), and
+// the ratio it holds (Free for Original, Wider, Taller and All round).
+- (void)extendPreset:(int)i {
+  if ([self activeTool] != mv::shell::canvas_tool::extend) return;
+  const mv::edit::placement p = _edits.preview_placement();
+  _extend.on = YES;
+  mv::shell::extend_choose_preset(_extendLock, _extend, i, p.cropped.w, p.cropped.h);
+  _extendGrab = 0;
+  [self extendRefit];
+  [self brushPublish];
+  ++_editGeneration;
+}
+
+// The bar's Ratio menu: Crop's ratios (Free lets drags go free), the frame
+// grown to the one chosen; `turn` is its Landscape / Portrait swap. Out of
+// reach past the 50 % stop, the bar says so (tool_bar::extend_short).
+- (void)extendAspect:(int)a turn:(BOOL)turn {
+  if ([self activeTool] != mv::shell::canvas_tool::extend) return;
+  const mv::edit::placement p = _edits.preview_placement();
+  _extend.on = YES;
+  if (turn) {
+    if (!mv::shell::extend_turn_aspect(_extendLock, _extend, p.cropped.w, p.cropped.h)) return;
+  } else {
+    if (a < 0 || a >= mv::shell::kCropAspectCount) return;
+    (void)mv::shell::extend_choose_aspect(_extendLock, _extend, static_cast<mv::shell::crop_aspect>(a),
+                                          _extendLock.portrait, p.cropped.w, p.cropped.h);
+  }
+  _extendGrab = 0;
+  [self extendRefit];
+  [self brushPublish];
+  ++_editGeneration;
+}
+
+// Fill ↵: the part of the frame over the photo lands as an ordinary crop (one
+// undo step); the rest is margins Enhance fills, from the edited picture
+// (still_extend), in its docked panel on the Enhance tab (S5), or in its
+// sheet, which opens on Extend, with an Enhance that has no panel.
+- (void)extendFill {
+  if ([self activeTool] != mv::shell::canvas_tool::extend) return;
+  if (mv::shell::extend_empty(_extend)) {
+    [self noticeShow:"Drag the frame's edges past the photo first"];
+    return;
+  }
+  const BOOL over = mv::shell::extend_overhangs(_extend) ? YES : NO;
+  const mv::shell::command_id enhance = mv::shell::find_addon_command("enhance", "open");
+  if (over && enhance == mv::shell::command_id::none) {
+    [self noticeShow:"Extending past the edges needs the Enhance add-on (Settings → Add-ons)."];
+    return;
+  }
+  if (_items.empty() || _index.current() >= _items.size()) return;
+  const std::string path = _items[_index.current()].path_utf8;
+  const mv::shell::extend_draft d = _extend;
+  if (mv::shell::extend_crops(d)) {
+    const std::array<float, 4> c = mv::shell::extend_crop(d);
+    std::uint32_t w = 0, h = 0;
+    if (_lab.still_size(_itemId, &w, &h)) _edits.set_size(w, h);
+    // One crop op; publishEdit hands Enhance's copy the crop (set_still_edit).
+    [self applyEditEffect:_edits.crop_inside({c[0], c[1], c[2], c[3]})];
+  }
+  [self toolDown];  // the frame goes; the camera frames the picture again
+  if (!over) return;
+  mv::addon::media::set_still_extend(path, mv::shell::extend_overhang(d));
+  // Enhance's docked panel under the Extend card runs it on the frame (S5's
+  // enhance/tool); an Enhance without the panel opens its sheet on Extend.
+  [self enhanceTool:"extend" run:YES];
+}
+
+// A section's Reset: its sliders back to 0, one undo step.
+- (void)adjustResetSection:(int32_t)section {
+  if (section < 0 || section >= mv::edit::kAdjustSectionCount) return;
+  if (!_adjust.working_ready() || ![self adjustStill]) return;
+  const mv::edit::colour c =
+      mv::edit::without_section(_edits.colour(), static_cast<mv::edit::adjust_section>(section));
+  if (_edits.set_colour(c) != mv::shell::edit_effect::redraw) return;
+  [self publishEdit];
+  [self pokeSnapshot];
+  [self adjustColourChanged];
+}
+
+// A section's Auto (edit/auto_adjust.h): read on the pool from the working
+// image, landed on the main thread as one op if nothing moved meanwhile.
+- (void)adjustAuto:(int32_t)section {
+  if (section < 0 || section >= mv::edit::kAdjustSectionCount ||
+      !mv::edit::has_auto(static_cast<mv::edit::adjust_section>(section))) {
+    return;
+  }
+  if (!_working || ![self adjustStill]) return;
+  const auto sec = static_cast<mv::edit::adjust_section>(section);
+  const std::optional<std::uint64_t> token = _adjust.request_auto_tone(sec);
+  if (!token) return;
+  [self bumpAdjustView];
+  const std::shared_ptr<const mv::image::linear_image> working = _working;
+  const mv::edit::colour current = _edits.colour();
+  const std::uint64_t t = *token;
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation,
+                  [working, current, sec, t, weakSelf](const mv::job_context& ctx) -> mv::status {
+                    auto r = mv::edit::compute_auto(*working, current, sec, &ctx);
+                    const bool ok = r.has_value();
+                    const mv::edit::colour value = ok ? r->value : current;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                      [weakSelf autoLanded:t ok:ok value:value];
+                    });
+                    return ok ? mv::status::ok : r.error();
+                  });
+}
+
+- (void)autoLanded:(std::uint64_t)token ok:(bool)ok value:(const mv::edit::colour&)value {
+  const BOOL enhance = token != 0 && token == _autoEnhanceToken;
+  if (enhance) {
+    _autoEnhanceToken = 0;
+    ++_editGeneration;  // the header's ✦ stops
+  }
+  if (!_adjust.auto_tone_landed(token)) {
+    _pendingAutos.clear();  // the colour moved meanwhile: the rest of a typed request's Autos too
+    return;
+  }
+  if (ok && [self adjustStill] && _edits.set_colour(value) == mv::shell::edit_effect::redraw) {
+    [self publishEdit];
+    [self pokeSnapshot];
+    [self adjustColourChanged];
+    // ✦ Auto is one undo step; a second click right after takes it back.
+    if (enhance) _adjust.auto_enhance_landed(_edits.edit_count(), _edits.colour());
+  } else if (enhance && ok) {
+    [self noticeShow:std::string("Auto found nothing to change in this photo")];
+    [self bumpAdjustView];
+  } else {
+    [self bumpAdjustView];  // the spinner stops; nothing changed
+  }
+  [self nextPendingAuto];
 }
 
 - (void)adjustBlur {
@@ -9947,6 +15115,9 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 // Bottom-right of the canvas: above the filmstrip, above a clip's transport,
 // left of a right-hand pane; gone under the gallery, Settings or the Video Editor.
 - (void)layoutAIBadge {
+  // Every right pane's show and hide comes through here (#345), and so does
+  // the gallery, Settings and the Video Editor: the column's edge follows.
+  [self syncPaneEdge];
   NSView* host = self.aiBadgeHost;
   if (!host) return;
   const BOOL covered = _galleryVisible || _settingsVisible || _editorOpen;
@@ -9954,7 +15125,8 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   if (want) {
     const BOOL rightPane = !self.metaHost.hidden || !self.adjustHost.hidden || !self.jobsHost.hidden ||
                            !self.editPaneHost.hidden || !self.editStripHost.hidden;
-    const CGFloat trailing = -(16.0 + (rightPane ? kMetaPaneWidthPoints : 0.0));
+    const CGFloat rail = self.railHost.hidden ? 0.0 : [self paneLimits].rail;
+    const CGFloat trailing = -(16.0 + rail + (rightPane ? self.rightColumnWidth.constant : 0.0));
     CGFloat bottom = -(([self filmstripVisible] ? kFilmstripHeightPoints : 0.0) + 10.0);
     if (_transportClip) bottom -= 44.0 + 8.0;  // the strip's height and a gap
     if (self.aiBadgeTrailing.constant != trailing) self.aiBadgeTrailing.constant = trailing;
@@ -10327,6 +15499,8 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   if (visible == _treeVisible) return;
   _treeVisible = visible;
   self.treeHost.hidden = !visible;
+  // The grid makes room beside the pane at once (no slide: its columns reflow once).
+  self.galleryLeading.constant = visible ? kTreeWidthPoints : 0;
   [self.window makeFirstResponder:visible ? self.treeHost : self.view];
 }
 - (void)treeBlur { [self.window makeFirstResponder:self.view]; }
@@ -10334,6 +15508,10 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   return [NSString stringWithUTF8String:_currentDir.c_str()];
 }
 - (void)openFolderPath:(const char*)utf8_path {
+  if (utf8_path && mv::remote::is_key(utf8_path)) {
+    [self openRemoteFolder:utf8_path];
+    return;
+  }
   // A tree click stays on the trail (visit), so the root the user started from
   // remains the root. Open Folder from the menu still resets it.
   if (!utf8_path || ![self openPath:utf8_path navigation:YES]) NSBeep();
@@ -10377,6 +15555,20 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   if (_tagScanPending && !_listOpen && !_items.empty()) return;
   [_tagScanTimer invalidate];
   _tagScanTimer = nil;
+}
+
+// #612 (docs/design/04 "Thumbnail cache upkeep"): the cache's sweep, once a
+// launch, when a still is on screen: never ahead of the view (CLAUDE.md). A
+// background job that waits while the viewer pans or plays.
+- (void)startThumbSweepIfDue {
+  if (_thumbSweepStarted || !_lab.showing_still()) return;
+  _thumbSweepStarted = YES;
+  [self startThumbSweep];
+}
+
+- (void)startThumbSweep {
+  _folder.start_thumb_sweep(_jobs, g_thumb_cache_cap.load(std::memory_order_relaxed),
+                            [] { return mv::shell::g_present_busy.load(std::memory_order_relaxed); });
 }
 
 - (void)startTagScanIfDue {
@@ -10549,7 +15741,15 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
                entries:(std::vector<mv::shell::folder_model::list_entry>)entries
                 select:(std::size_t)select
                gallery:(BOOL)gallery {
-  if (entries.empty()) return NO;
+  return [self openListTitled:title entries:std::move(entries) subfolders:{} select:select gallery:gallery];
+}
+
+- (BOOL)openListTitled:(const std::string&)title
+               entries:(std::vector<mv::shell::folder_model::list_entry>)entries
+            subfolders:(std::vector<mv::io::subdir_entry>)subfolders
+                select:(std::size_t)select
+               gallery:(BOOL)gallery {
+  if (entries.empty() && subfolders.empty()) return NO;
   [self photosListEnding];
   if (!_listOpen) _listReturnDir = _currentDir;
   _listOpen = YES;
@@ -10585,8 +15785,8 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   std::atomic<std::uint64_t>* open_generation = &_openGeneration;
   std::mutex* open_mutex = &_folderOpenMutex;
   _jobs.submit_at(mv::background_generation,
-                  [folder, jobs, title, entries = std::move(entries), my_generation,
-                   open_generation, open_mutex](const mv::job_context&) mutable -> mv::status {
+                  [folder, jobs, title, entries = std::move(entries), subfolders = std::move(subfolders),
+                   my_generation, open_generation, open_mutex](const mv::job_context&) mutable -> mv::status {
                     std::lock_guard<std::mutex> lock(*open_mutex);
                     if (open_generation->load(std::memory_order_acquire) != my_generation) {
                       return mv::status::cancelled;
@@ -10629,7 +15829,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
                         return mv::status::not_found;
                       }
                     }
-                    auto opened = folder->open_list(title, std::move(entries), *jobs);
+                    auto opened = folder->open_list(title, std::move(entries), *jobs, std::move(subfolders));
                     if (!opened) {
                       dispatch_async(dispatch_get_main_queue(), ^{
                         NSBeep();
@@ -10713,9 +15913,35 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   [self selectIndex:0];
   [self updateChromeBarHeight];
   [self refreshWelcomeRecents];
+  // No folder is open now: Local search's People shows everyone again, not
+  // the last folder's people (its scope follows the open folder).
+  MvAddonsFolderOpened("");
 }
 
 - (BOOL)listOpen { return _listOpen; }
+
+// The bar's Home (owner 2026-11-18): whatever is open closes -- the Edit
+// workspace, a slideshow, Settings, the folder or list -- and the welcome card
+// lists the pinned and recent folders again. Nothing on disk changes. Work not
+// saved is never dropped here: the Video Editor asks first (an edit not yet
+// exported) and Home waits for the next press; an Edit workspace that will not
+// close (a crop draft) keeps the view as it is.
+- (void)goHome {
+  if (_editorOpen) {
+    [self editorRequestClose];
+    if (_editorOpen) return;
+  }
+  if ([self isSlideshowActive]) [self leaveSlideshow];
+  if (_ws.open) {
+    (void)[self runCommand:mv::shell::command_id::edit_workspace back:mv::shell::back_target::none];
+    if (_ws.open) return;
+  }
+  if (_settingsVisible) [self setSettingsVisible:NO];
+  if (_listOpen) [self remoteListEnding];
+  [self returnToWelcome];
+  _shownPath.clear();  // the card lists folders only with nothing shown
+  [self refreshWelcomeRecents];
+}
 
 // ---- docs/design/26: the Photos library as a folder -----------------------------------
 
@@ -10791,6 +16017,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 // downloads go ("cleared after", owner 2026-09-28) and so does what the keys
 // resolved to. Previews stay until the next launch; they are tiny.
 - (void)photosListEnding {
+  [self remoteListEnding];
   [_photosFetchTimer invalidate];
   _photosFetchTimer = nil;
   if (_photosFetchCancel) _photosFetchCancel->store(true, std::memory_order_release);
@@ -10805,6 +16032,10 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 }
 
 - (std::string)fileForEntry:(const mv::io::dir_entry&)entry {
+  if (mv::remote::is_key(entry.path_utf8)) {
+    const auto hit = _remoteResolved.find(entry.path_utf8);
+    return hit == _remoteResolved.end() ? std::string() : hit->second;
+  }
   if (!mv::shell::photos::is_key(entry.path_utf8)) return entry.path_utf8;
   const auto hit = _photosResolved.find(entry.path_utf8);
   if (hit == _photosResolved.end() || hit->second.preview) return {};
@@ -10913,24 +16144,597 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 - (void)fetchPhotosOriginal:(const std::string&)key {
   _photosFetchTimer = nil;
   if (_items.empty() || _index.current() >= _items.size() || _items[_index.current()].path_utf8 != key) return;
+  // Already coming (the Edit pane asked too), and not stopped by a navigation.
+  if (_photosFetchingKey == key && _photosFetchCancel && !_photosFetchCancel->load(std::memory_order_acquire)) return;
   if (_photosFetchCancel) _photosFetchCancel->store(true, std::memory_order_release);
   auto cancel = std::make_shared<std::atomic<bool>>(false);
   _photosFetchCancel = cancel;
+  _photosFetchingKey = key;
   MvLabApp* __weak weakSelf = self;
   // Background generation: the download outlives a navigation; the cancel
   // flag, not the generation, is what stops it (and removes the part file).
+  // S0: its progress shows in the notice ("Downloading from iCloud… 40 %").
   _jobs.submit_at(mv::background_generation, [weakSelf, key, cancel](const mv::job_context&) -> mv::status {
-    auto got = mv::shell::photos::resolve(key, true, cancel.get());
-    if (!got) return got.error();
-    auto resolved = std::make_shared<mv::shell::photos::resolved>(std::move(got).value());
+    auto reported = std::make_shared<std::atomic<bool>>(false);
+    const mv::shell::photos::fetch_progress progress = [weakSelf, cancel, reported](double fraction) {
+      reported->store(true, std::memory_order_release);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!cancel->load(std::memory_order_acquire)) [weakSelf photosFetchProgress:fraction];
+      });
+      return true;  // `cancel` stops it
+    };
+    auto got = mv::shell::photos::resolve(key, true, cancel.get(), progress);
+    const mv::status st = got ? mv::status::ok : got.error();
+    auto resolved = std::make_shared<std::optional<mv::shell::photos::resolved>>();
+    if (got) *resolved = std::move(got).value();
+    const bool fetched = reported->load(std::memory_order_acquire);
     dispatch_async(dispatch_get_main_queue(), ^{
       MvLabApp* strongSelf = weakSelf;
-      if (!strongSelf || cancel->load(std::memory_order_acquire)) return;
-      strongSelf->_photosResolved[key] = *resolved;
-      if (strongSelf->_items.empty() || strongSelf->_index.current() >= strongSelf->_items.size()) return;
-      if (strongSelf->_items[strongSelf->_index.current()].path_utf8 != key) return;
+      if (!strongSelf) return;
+      // Only this fetch's own mark: a cancelled fetch of the same key landing
+      // after a new one started must not make the new one look idle.
+      if (strongSelf->_photosFetchCancel == cancel) strongSelf->_photosFetchingKey.clear();
+      if (fetched) [strongSelf photosFetchEnded];
+      if (cancel->load(std::memory_order_acquire)) return;
+      const bool here = !strongSelf->_items.empty() && strongSelf->_index.current() < strongSelf->_items.size() &&
+                        strongSelf->_items[strongSelf->_index.current()].path_utf8 == key;
+      if (!*resolved) {
+        // Offline, or iCloud refused: the preview stays; the sliders, which
+        // wait for the original, say they could not get it.
+        if (!here) return;
+        [strongSelf noticeShow:"The original could not be downloaded from iCloud. The picture shown is a preview."];
+        if (const std::uint64_t token = strongSelf->_adjustAwaitingOriginal; token != 0) {
+          strongSelf->_adjustAwaitingOriginal = 0;
+          [strongSelf workingLanded:token ok:false fromRaw:false working:nullptr];
+        }
+        return;
+      }
+      strongSelf->_photosResolved[key] = **resolved;
+      if (!here) return;
       strongSelf->_shownItem = 0;  // the bytes changed: reopen on the original
       [strongSelf selectIndex:strongSelf->_index.current()];
+    });
+    return st;
+  });
+}
+
+- (void)photosFetchProgress:(double)fraction {
+  const int pct = static_cast<int>(std::clamp(fraction, 0.0, 1.0) * 100.0);
+  const bool showing = [self noticeText].rfind(mv::shell::photos::kFetchNoticePrefix, 0) == 0;
+  if (showing && pct == _photosFetchPercent) return;
+  _photosFetchPercent = pct;
+  [self noticeShowUntilCleared:mv::shell::photos::fetch_notice(fraction)];
+}
+
+- (void)photosFetchEnded {
+  _photosFetchPercent = -1;
+  if ([self noticeText].rfind(mv::shell::photos::kFetchNoticePrefix, 0) == 0) [self noticeClear];
+}
+
+// ---- docs/plans/desktop-client.md: another computer's folders ----------------------------
+
+namespace {
+constexpr const char* kRemoteFetchPrefix = "Downloading from ";
+// A neighbour the viewer fetches ahead (±2) only up to this size: a clip of
+// gigabytes waits for the person to land on it.
+constexpr std::uint64_t kRemotePrefetchMax = 256ull << 20;
+
+class remote_clip_source final : public mv::player::byte_source {
+ public:
+  explicit remote_clip_source(mv::remote::range_reader& r) : r_(r) {}
+  mv::result<std::size_t> read_at(std::uint64_t offset, std::span<std::uint8_t> out) noexcept override {
+    return r_.read_at(offset, out);
+  }
+  std::uint64_t size() const noexcept override { return r_.size(); }
+
+ private:
+  mv::remote::range_reader& r_;
+};
+}  // namespace
+
+// The library and its keys load on a worker (servers.json, the Keychain, the
+// computer's name); the folder tree's rows appear when it is in.
+- (void)startRemoteFolders {
+  _remoteResolveSeq = 0;
+  _remoteOpenSeq = 0;
+  _remoteFetchPercent = -1;
+  NSString* support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+  NSString* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+  if (!support || !caches) return;
+  std::string data_dir = std::string(support.UTF8String) + "/MediaViewer/Remote Folders";
+  std::string cache_dir = std::string(caches.UTF8String) + "/MediaViewer/Remote";
+  // A dev build tried against a throwaway server (as MV_DEV_THUMBS_DIR): its servers, cache and
+  // keys in that folder, never the installed app's list or the Keychain.
+  std::string dev_keys_dir;
+  if (const char* dev = std::getenv("MV_DEV_REMOTE_DIR"); dev && *dev) {
+    data_dir = std::string(dev) + "/data";
+    cache_dir = std::string(dev) + "/cache";
+    dev_keys_dir = std::string(dev) + "/keys";
+  }
+  // Its originals are another computer's files: read-only here (owner call 1).
+  mv::shell::set_remote_cache_prefix(cache_dir);
+  // Plan §6: a device the server lets change files adds, moves, renames and deletes there.
+  mv::shell::set_remote_writable([](std::string_view key) {
+    mv::remote::library* lib = mv::remote::library::shared();
+    return lib && lib->can_write(key);
+  });
+  _folder.set_virtual_items(std::string(mv::remote::kKeyPrefix), [](const std::string& key) -> mv::result<std::vector<std::uint8_t>> {
+    mv::remote::library* lib = mv::remote::library::shared();
+    if (!lib) return mv::err(mv::status::unsupported_format);
+    return lib->tile(key, nullptr);
+  });
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [weakSelf, data_dir, cache_dir, dev_keys_dir](const mv::job_context&) -> mv::status {
+    mv::remote::config c;
+    c.data_dir = data_dir;
+    c.cache_dir = cache_dir;
+    c.dev_keys_dir = dev_keys_dir;  // empty: the Keychain
+    NSString* computer = [[NSHost currentHost] localizedName];
+    if (computer.length > 0) c.device_name = computer.UTF8String;
+    c.still_tile = [](std::span<const std::uint8_t> bytes, const mv::job_context* ctx) {
+      return mv::image::make_thumb_jpeg(bytes, ctx);
+    };
+    c.clip_tile = [](mv::remote::range_reader& r, const mv::job_context* ctx) -> mv::result<std::vector<std::uint8_t>> {
+      remote_clip_source src(r);
+      auto poster = mv::player::poster_frame(src, mv::image::kThumbLongEdge, ctx);
+      if (!poster) return mv::err(poster.error());
+      return mv::image::encode_thumb_rgba(poster->rgba, poster->width, poster->height);
+    };
+    // desktop-client.md §6a: a server that answers mounts its shares in the Finder, when at home and on in Settings.
+    c.on_online = [weakSelf](const std::string& server_id) {
+      const std::string sid = server_id;  // the block keeps its own copy
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf lanShareMountServer:sid asked:NO];
+      });
+    };
+    auto lib = std::make_unique<mv::remote::library>(std::move(c));
+    (void)lib->load();  // a damaged servers.json lists nothing; pairing again rewrites it
+    mv::remote::library::install(std::move(lib));
+    // A server's pin on the welcome card was drawn before its name was known.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf refreshWelcomeRecents];
+    });
+    return mv::status::ok;
+  });
+}
+
+- (std::string)remoteOpenKey {
+  return _listOpen ? _remoteFolderKey : std::string();
+}
+
+- (void)remoteListEnding {
+  if (_remoteFetchCancel) _remoteFetchCancel->stop.store(true);
+  _remoteFetchCancel.reset();
+  ++_remoteResolveSeq;
+  _remoteFolderKey.clear();
+  _remoteResolved.clear();
+  if (_remoteFetchPercent >= 0 && [self noticeText].rfind(kRemoteFetchPrefix, 0) == 0) [self noticeClear];
+  _remoteFetchPercent = -1;
+}
+
+// A folder of another computer, from the tree's pinned rows: listed on a
+// worker (the network), opened as a list of virtual items in the gallery.
+- (void)openRemoteFolder:(const std::string&)key {
+  mv::remote::library* lib = mv::remote::library::shared();
+  auto k = mv::remote::parse_key(key);
+  if (!lib || !k) {
+    NSBeep();
+    return;
+  }
+  // The folder tile it lands on: the one Back / Forward left it on, or, going up,
+  // the folder it comes from.
+  std::string reveal;
+  if (_historyMove) {
+    reveal = _historyReveal;
+  } else if (const std::string from = [self remoteShown]; !from.empty() && from != key) {
+    const auto chain = mv::remote::key_chain(from);
+    for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
+      if (chain[i] == key) reveal = chain[i + 1];
+    }
+  }
+  // Back / Forward: leaving the place on screen for this folder.
+  if (!_historyMove) {
+    const mv::shell::browse_place here = [self herePlace];
+    if (!here.dir.empty() && here.dir != key) _history.visit(here, key);
+    _remoteSelectWant.clear();
+  }
+  const std::string shown = lib->display_name(key);
+  const std::string opening = "Opening " + (shown.empty() ? std::string("the folder") : shown) + "…";
+  [self noticeShowUntilCleared:opening];
+  const std::uint64_t open_seq = ++_remoteOpenSeq;
+  const std::uint64_t listing_seq = _listingGeneration;
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [weakSelf, lib, key, server = k->server, opening, open_seq,
+                                              listing_seq, reveal](const mv::job_context&) -> mv::status {
+    auto listed = lib->list(key, /*person=*/true);
+    const auto srv = lib->server(server);
+    const std::string server_name = srv ? srv->name : std::string();
+    const mv::remote::reach state = srv ? srv->state : mv::remote::reach::unknown;
+    const mv::status st = listed ? mv::status::ok : listed.error();
+    auto out = std::make_shared<std::optional<mv::remote::listing>>();
+    if (listed) *out = std::move(listed).value();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* strongSelf = weakSelf;
+      if (!strongSelf) return;
+      if ([strongSelf noticeText] == opening) [strongSelf noticeClear];
+      // Another remote folder asked for since, or anything else opened since
+      // (a folder, a list): this listing is not what is wanted now.
+      if (open_seq != strongSelf->_remoteOpenSeq || listing_seq != strongSelf->_listingGeneration) return;
+      if (!*out) {
+        [strongSelf noticeShow:mv::remote::open_problem_words(st, state, server_name)];
+        return;
+      }
+      const mv::remote::listing& l = **out;
+      if (l.files.empty()) {
+        // A server's top (its pin on the welcome card) with one named folder
+        // is that folder: open it, rather than show one tile.
+        const auto top = mv::remote::parse_key(key);
+        if (!l.stale && top && top->root.empty() && l.folders.size() == 1 && !l.folders[0].offline) {
+          [strongSelf openRemoteFolder:l.folders[0].key];
+          return;
+        }
+      }
+      // docs/design/16 "Folder navigation": its folders are tiles ahead of its
+      // photos, as a folder here has; only a folder with neither says so.
+      if (l.files.empty() && l.folders.empty()) {
+        [strongSelf noticeShow:l.stale ? mv::remote::stale_words(server_name) : std::string("This folder is empty.")];
+        return;
+      }
+      std::vector<mv::shell::folder_model::list_entry> entries;
+      std::vector<mv::io::subdir_entry> folders;
+      std::size_t select = 0;
+      MvRemoteListParts(l, strongSelf->_remoteSelectWant, entries, folders, select);
+      const std::string title = l.title.empty() ? server_name : l.title;
+      strongSelf->_remoteSelectWant.clear();
+      if (![strongSelf openListTitled:title
+                              entries:std::move(entries)
+                           subfolders:std::move(folders)
+                               select:select
+                              gallery:YES]) {
+        return;
+      }
+      strongSelf->_remoteFolderKey = key;
+      strongSelf->_revealChild = reveal;
+      if (l.stale) [strongSelf noticeShow:mv::remote::stale_words(server_name)];
+    });
+    return mv::status::ok;
+  });
+}
+
+// An item of a remote folder (rule 3 over the network): its original when it
+// is here; else its tile at once, then the original fetched (progress in the
+// notice) and opened in its place. The ±2 fetch after, so an arrow lands on a
+// local file. Navigating away cancels the viewer's fetch.
+- (void)openRemoteEntry:(const mv::io::dir_entry&)entry moment:(std::int64_t)moment {
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib) return;
+  const std::string key = entry.path_utf8;
+  const std::uint64_t seq = ++_remoteResolveSeq;
+  if (const auto hit = _remoteResolved.find(key); hit != _remoteResolved.end()) {
+    _shownItem = _lab.open_item(hit->second, entry.mtime_unix, entry.size, moment);
+    [self editItemOpened:entry item:_shownItem];
+    [self metadataSelectionChanged];
+    [self remotePrefetchAround:seq];
+    return;
+  }
+  auto cancel = std::make_shared<mv::mobile::cancel_flag>();
+  _remoteFetchCancel = cancel;
+  auto k = mv::remote::parse_key(key);
+  const auto srv = k ? lib->server(k->server) : std::nullopt;
+  const std::string server_name = srv ? srv->name : std::string("the server");
+  MvLabApp* __weak weakSelf = self;
+  const auto here = [key, seq](MvLabApp* s) {
+    return s && seq == s->_remoteResolveSeq && !s->_items.empty() && s->_index.current() < s->_items.size() &&
+           s->_items[s->_index.current()].path_utf8 == key;
+  };
+  _jobs.submit([weakSelf, lib, key, cancel, here, server_name, moment, mtime = entry.mtime_unix,
+                size = entry.size](const mv::job_context&) -> mv::status {
+    auto local = lib->cached(key);
+    if (!local && !cancel->stopped()) {
+      // The first picture: the tile (a small still's makes its original come
+      // whole; a large one's reads its head; a clip's its poster).
+      auto tile = lib->cached_tile(key);
+      if (!tile) {
+        (void)lib->tile(key, nullptr, cancel.get());
+        tile = lib->cached_tile(key);
+        local = lib->cached(key);
+      }
+      if (!local && tile) {
+        const std::string preview = *tile;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          MvLabApp* s = weakSelf;
+          if (!here(s)) return;
+          s->_shownItem = s->_lab.open_item(preview, mv::shell::present_lab_mac::kNoStamp, 0, -1);
+        });
+      }
+    }
+    mv::status st = mv::status::ok;
+    if (!local && !cancel->stopped()) {
+      auto last_pct = std::make_shared<std::atomic<int>>(-1);
+      auto fetched = lib->fetch(key, cancel.get(), [weakSelf, cancel, last_pct, server_name](std::uint64_t done, std::uint64_t total) {
+        const int pct = total ? static_cast<int>(done * 100 / total) : 0;
+        if (pct == last_pct->exchange(pct)) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          MvLabApp* s = weakSelf;
+          if (!s || cancel->stopped()) return;
+          s->_remoteFetchPercent = pct;
+          [s noticeShowUntilCleared:std::string(kRemoteFetchPrefix) + server_name + "… " + std::to_string(pct) + " %"];
+        });
+      });
+      if (fetched) local = std::move(fetched).value();
+      else st = fetched.error();
+    }
+    auto got = std::make_shared<std::optional<std::string>>(local);
+    const auto srv_now = mv::remote::parse_key(key) ? lib->server(mv::remote::parse_key(key)->server) : std::nullopt;
+    const mv::remote::reach state = srv_now ? srv_now->state : mv::remote::reach::unknown;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* s = weakSelf;
+      if (!s) return;
+      if (s->_remoteFetchPercent >= 0 && [s noticeText].rfind(kRemoteFetchPrefix, 0) == 0) [s noticeClear];
+      s->_remoteFetchPercent = -1;
+      if (*got) s->_remoteResolved[key] = **got;
+      if (!here(s)) return;
+      if (!*got) {
+        if (st != mv::status::cancelled) [s noticeShow:mv::remote::open_problem_words(st, state, server_name)];
+        return;
+      }
+      s->_shownItem = s->_lab.open_item(**got, mtime, size, moment);
+      const mv::io::dir_entry& now = s->_items[s->_index.current()];
+      [s editItemOpened:now item:s->_shownItem];
+      [s metadataSelectionChanged];
+      [s remotePrefetchAround:s->_remoteResolveSeq];
+    });
+    return st;
+  });
+}
+
+// The ±2 neighbours of the item on screen, fetched behind it (background lane,
+// shared with a fetch already running for the same file), then decoded ahead
+// like a local folder's. A clip over kRemotePrefetchMax waits to be landed on.
+- (void)remotePrefetchAround:(std::uint64_t)seq {
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib || _items.empty()) return;
+  std::vector<std::pair<std::string, std::uint64_t>> near;
+  const std::size_t cur = _index.current();
+  for (const int off : {1, -1, 2, -2}) {
+    const auto i = static_cast<std::ptrdiff_t>(cur) + off;
+    if (i < 0 || static_cast<std::size_t>(i) >= _items.size()) continue;
+    const auto& e = _items[static_cast<std::size_t>(i)];
+    if (!mv::remote::is_key(e.path_utf8) || _remoteResolved.count(e.path_utf8)) continue;
+    if (e.size > kRemotePrefetchMax) continue;
+    near.emplace_back(e.path_utf8, e.size);
+  }
+  if (near.empty()) return;
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [weakSelf, lib, near, seq](const mv::job_context&) -> mv::status {
+    auto got = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
+    for (const auto& [k, sz] : near) {
+      (void)sz;
+      if (auto p = lib->fetch(k)) got->emplace_back(k, std::move(p).value());
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* s = weakSelf;
+      if (!s) return;
+      std::vector<std::string> stills;
+      for (auto& [k, p] : *got) {
+        s->_remoteResolved[k] = p;
+        if (!mv::shell::is_video_name(p)) stills.push_back(p);
+      }
+      if (seq == s->_remoteResolveSeq && !stills.empty()) s->_lab.prefetch(stills);
+    });
+    return mv::status::ok;
+  });
+}
+
+- (void)connectToServerFromMenu:(id)sender {
+  (void)sender;
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.messageText = @"Connect to a Server";
+  alert.informativeText = @"Paste the code from the other computer: its Phone access card, or `driftwire host pair` "
+                          @"on it. Its folders then appear in the folder list, read-only.";
+  NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 360, 24)];
+  field.placeholderString = @"mediaviewer://pair#…";
+  alert.accessoryView = field;
+  [alert addButtonWithTitle:@"Connect"];
+  [alert addButtonWithTitle:@"Cancel"];
+  alert.window.initialFirstResponder = field;
+  if ([alert runModal] != NSAlertFirstButtonReturn) return;
+  NSString* text = field.stringValue ?: @"";
+  [self connectToServerCode:std::string(text.UTF8String)];
+}
+
+// ---- docs/plans/desktop-client.md §6a: a paired server's shares in the Finder ----------
+
+// `asked`: the person chose File > Mount Server Shares in Finder, so the OS's sign-in may show and
+// every outcome is said. Otherwise (a connect) it is silent unless something was mounted or failed.
+- (void)lanShareMountServer:(const std::string&)serverId asked:(BOOL)asked {
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib || serverId.empty()) return;
+  if (!asked && !MvLanShareAuto()) return;
+  if (!_lanShareBusy.insert(serverId).second) return;
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [weakSelf, lib, serverId, asked](const mv::job_context&) -> mv::status {
+    namespace ls = mv::remote::lan_share;
+    auto info = lib->server(serverId);
+    const std::string name = info ? info->name : std::string();
+    // The named folders, from the server itself (a connect, if there is no live link).
+    auto listed = lib->list(mv::remote::server_key(serverId), /*person=*/asked == YES);
+    std::string problem;
+    ls::plan plan;
+    if (!listed) {
+      problem = mv::remote::open_problem_words(listed.error(), info ? info->state : mv::remote::reach::unknown, name);
+    } else if (listed->stale) {
+      problem = mv::remote::open_problem_words(mv::status::io, mv::remote::reach::unreachable, name);
+    } else {
+      ls::input in;
+      for (const auto& f : listed->folders) {
+        if (!f.offline) in.labels.push_back(f.name);
+      }
+      if (auto route = lib->last_route(serverId)) {
+        in.address = route->address;
+        in.over_internet = route->over_internet;
+        in.relayed = route->relayed;
+      }
+      in.already = mv::shell::lan_share_mac::mounted_now();
+      plan = ls::plan_mounts(in);
+    }
+    // This Mac's own account on the server (self-host-users-smb.md §12), when it gave one at home:
+    // no sign-in at all. Otherwise the Keychain's, or (asked) macOS's own dialog.
+    auto login = std::make_shared<std::pair<std::string, std::string>>();
+    if (!plan.urls.empty()) (void)lib->share_login(serverId, login->first, login->second);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* s = weakSelf;
+      if (!s) return;
+      if (plan.urls.empty()) {
+        s->_lanShareBusy.erase(serverId);
+        const std::string words = !problem.empty() ? problem : ls::skip_words(name, plan.why);
+        if (asked && !words.empty()) [s noticeShow:words];
+        return;
+      }
+      std::string user = std::move(login->first);
+      std::string password = std::move(login->second);
+      mv::shell::lan_share_mac::mount(plan.urls, asked == YES, std::move(user), std::move(password),
+                                      [weakSelf, serverId, name](ls::outcome o) {
+        MvLabApp* t = weakSelf;
+        if (!t) return;
+        t->_lanShareBusy.erase(serverId);
+        if (std::string words = ls::notice_words(name, o); !words.empty()) [t noticeShow:words];
+      });
+    });
+    return mv::status::ok;
+  });
+}
+
+- (void)mountServerSharesFromMenu:(id)sender {
+  (void)sender;
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib) return;
+  for (const auto& s : lib->servers()) [self lanShareMountServer:s.id asked:YES];
+}
+
+- (void)unmountServerSharesFromMenu:(id)sender {
+  (void)sender;
+  [self unmountServerShares];
+}
+
+// Every SMB volume of each paired server's LAN host: the one it was reached at this run and
+// the one it keeps (they differ after its address changed). Other volumes are never touched.
+- (void)unmountServerShares {
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib) return;
+  std::set<std::string> hosts;
+  for (const auto& s : lib->servers()) {
+    if (auto route = lib->last_route(s.id)) {
+      if (auto h = mv::remote::lan_share::lan_host(route->address); !h.empty()) hosts.insert(h);
+    }
+    if (auto h = mv::remote::lan_share::lan_host(s.local); !h.empty()) hosts.insert(h);
+  }
+  if (hosts.empty()) {
+    [self noticeShow:"No server shares are mounted."];
+    return;
+  }
+  auto tally = std::make_shared<std::pair<int, int>>(0, 0);
+  auto left = std::make_shared<std::size_t>(hosts.size());
+  MvLabApp* __weak weakSelf = self;
+  for (const auto& host : hosts) {
+    mv::shell::lan_share_mac::unmount(host, [weakSelf, tally, left](int ok, int failed) {
+      tally->first += ok;
+      tally->second += failed;
+      if (--*left != 0) return;
+      MvLabApp* s = weakSelf;
+      if (!s) return;
+      if (tally->second > 0) {
+        [s noticeShow:"A server share is still in use, so it stayed mounted. Close what is open on it and try again."];
+      } else if (tally->first == 0) {
+        [s noticeShow:"No server shares are mounted."];
+      } else {
+        [s noticeShow:tally->first == 1 ? "Unmounted the server's share." : "Unmounted the server's shares."];
+      }
+    });
+  }
+}
+
+// Pairing is the code alone (owner call 2): no password. The fingerprint is
+// shown to compare with the other computer's card before anything is sent.
+- (void)connectToServerCode:(const std::string&)code {
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib) {
+    NSBeep();
+    return;
+  }
+  const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+  auto preview = lib->preview(code, now);
+  if (!preview) {
+    [self noticeShow:mv::remote::pair_problem_words(preview.error(), {})];
+    return;
+  }
+  NSAlert* confirm = [[NSAlert alloc] init];
+  confirm.messageText = [NSString stringWithFormat:@"Connect to %s?", preview->name.c_str()];
+  confirm.informativeText = [NSString
+      stringWithFormat:@"Check that %s shows the same check: %s\n\nThis computer will see its folders, read-only. "
+                       @"Its owner can remove this computer there at any time.",
+                       preview->name.c_str(), preview->fingerprint.c_str()];
+  [confirm addButtonWithTitle:@"Connect"];
+  [confirm addButtonWithTitle:@"Cancel"];
+  if ([confirm runModal] != NSAlertFirstButtonReturn) return;
+  const std::string name = preview->name;
+  const std::string connecting = "Connecting to " + name + "…";
+  [self noticeShowUntilCleared:connecting];
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [weakSelf, lib, code, now, name, connecting](const mv::job_context&) -> mv::status {
+    auto paired = lib->pair(code, now);
+    const mv::status st = paired ? mv::status::ok : paired.error();
+    const std::string top = paired ? mv::remote::server_key(*paired) : std::string();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* s = weakSelf;
+      if (!s) return;
+      if ([s noticeText] == connecting) [s noticeClear];
+      if (st == mv::status::ok) {
+        // Where it is, shown rather than described: a pin on the welcome card
+        // (and the Dock menu, File > Open Recent), and its row in the Folders pane.
+        const bool pinned = [s pinRemoteServer:top];
+        // Only over the welcome card: the pairing took a network round trip,
+        // and the pane takes the keyboard from whatever was opened meanwhile.
+        if ([s welcomeListsRecents]) [s setTreeVisible:YES];
+        [s noticeShow:"Connected to " + name + (pinned ? ". It is pinned with your folders, and in the Folders pane."
+                                                       : ". Its folders are in the Folders pane.")];
+      } else if (std::string words = mv::remote::pair_problem_words(st, name); !words.empty()) {
+        [s noticeShow:words];
+      }
+    });
+    return st;
+  });
+}
+
+// S0: a saved edit of a library item is a new photo (the media hook's add).
+// When the list on screen holds the photo it was made from, it is listed
+// right after it, so the arrow (or Show) reaches it, and the notice says so.
+// Its name and stamp come from PhotoKit on a worker.
+- (void)photosAdded:(const std::string&)key source:(const std::string&)source {
+  if (!_listOpen || key.empty()) return;
+  if (std::none_of(_items.begin(), _items.end(), [&](const mv::io::dir_entry& e) { return e.path_utf8 == source; })) {
+    return;
+  }
+  mv::shell::folder_model* folder = &_folder;
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [weakSelf, folder, key, source](const mv::job_context&) -> mv::status {
+    const std::string one[] = {key};
+    auto described = mv::shell::photos::describe(std::span<const std::string>(one));
+    if (!described) return described.error();
+    if (described->empty() || !(*described)[0]) return mv::status::not_found;
+    mv::shell::folder_model::list_entry e;
+    e.path_utf8 = key;
+    e.is_virtual = true;
+    e.name_utf8 = (*described)[0]->name;
+    e.mtime_unix = (*described)[0]->mtime;
+    e.size = (*described)[0]->size;
+    auto entry = std::make_shared<mv::shell::folder_model::list_entry>(std::move(e));
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* strongSelf = weakSelf;
+      if (!strongSelf || !strongSelf->_listOpen) return;
+      if (folder->insert_virtual(source, std::move(*entry))) {
+        [strongSelf noticeShow:std::string(mv::shell::photos::kAddedBesideNotice)];
+      }
     });
     return mv::status::ok;
   });
@@ -10941,6 +16745,14 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 static NSString* const kPhotosBackupDestinationDefault = @"mv.photosBackup.destination";
 static NSString* const kPhotosBackupLastDefault = @"mv.photosBackup.last";
 static NSString* const kPhotosBackupLayoutDefault = @"mv.photosBackup.layout";  // backup::layout
+static NSString* const kPhotosBackupScopeDefault = @"mv.photosBackup.scope";    // backup::library_scope
+
+// Import is about to unload (Remove, quit): a backup holding its table is
+// cancelled and stops calling it; true when no call is inside Import.
+static bool MvPhotosBackupBeforeImportUnload(double seconds) {
+  if (g_chrome_app) [g_chrome_app stopPhotosBackupForImportUnload];
+  return mv::shell::backup::close_import_library(seconds);
+}
 
 static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::progress& p) {
   *out = {};
@@ -10950,7 +16762,11 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   out->skipped = p.skipped;
   out->failed = p.failed;
   out->fetched = p.fetched;
+  out->found = p.found;
+  out->held = p.held;
+  out->left_deleted = p.left_deleted;
   out->bytes = p.bytes;
+  out->bytes_total = p.bytes_total;
   out->started_unix = p.started_unix;
   out->finished_unix = p.finished_unix;
   std::snprintf(out->current, sizeof(out->current), "%s", p.current.c_str());
@@ -10958,19 +16774,47 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
 }
 
 - (BOOL)startPhotosBackupTo:(const std::string&)destination {
+  return [self startPhotosRunTo:destination checkOnly:NO];
+}
+
+- (BOOL)startPhotosCheckTo:(const std::string&)destination {
+  return [self startPhotosRunTo:destination checkOnly:YES];
+}
+
+- (BOOL)startPhotosRunTo:(const std::string&)destination checkOnly:(BOOL)checkOnly {
   if (destination.empty() || ![self photosLibraryAvailable]) return NO;
+  // A choice still being written to the manifest goes first (a moment).
+  if (g_photos_decide_pending.load() > 0) return NO;
   if (_photosBackup && _photosBackup->running()) return NO;
   if (!_photosBackup) _photosBackup = std::make_unique<mv::shell::backup::engine>();
   mv::shell::backup::options opts;
   opts.destination = destination;
   opts.folders = static_cast<mv::shell::backup::layout>([self photosBackupLayout]);
+  if (mv::remote::is_key(destination)) {
+    // A server's folder (docs/design/26 "Backup to a server"): the originals are sent there,
+    // the manifest stays on this Mac. No Check library: Import's index knows local folders.
+    mv::remote::library* lib = mv::remote::library::shared();
+    if (!lib || checkOnly) return NO;
+    opts.server = mv::shell::backup::make_server_folder(*lib, destination);
+    opts.destination = MvPhotosBackupHome(destination);
+    if (!opts.server || opts.destination.empty()) return NO;
+  }
+  // Check library: Import's index, when Import is loaded. A check needs it; a
+  // backup without it is as before.
+  if (!opts.server) opts.index = mv::shell::backup::make_import_library(MvAddonsImportTable());
+  opts.scope = static_cast<mv::shell::backup::library_scope>([self photosBackupScope]);
+  opts.check_only = checkOnly == YES;
+  if (opts.check_only && !opts.index) return NO;
+  _photosBackupUsesIndex = opts.index ? YES : NO;
+  MvAddonsSetImportUnloadHook(&MvPhotosBackupBeforeImportUnload);
   // Fetched originals wait here for their verified copy; emptied at the end.
   NSArray<NSString*>* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
   NSString* base = caches.firstObject ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches"];
   opts.scratch = std::string([[[base stringByAppendingPathComponent:@"MediaViewer"]
       stringByAppendingPathComponent:@"Photos Backup"] UTF8String]);
   if (!_photosBackup->start(mv::shell::backup::make_photos_source(), std::move(opts))) return NO;
-  _photosBackupRecorded = NO;
+  // A check is not a backup: the "last backup" line keeps the last real run.
+  _photosBackupRecorded = checkOnly;
   [[NSUserDefaults standardUserDefaults] setObject:[NSString stringWithUTF8String:destination.c_str()]
                                             forKey:kPhotosBackupDestinationDefault];
   return YES;
@@ -10998,6 +16842,8 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
       @"finished" : @(p.finished_unix),
       @"done" : @(p.done),
       @"skipped" : @(p.skipped),
+      @"found" : @(p.found),
+      @"held" : @(p.held),
       @"failed" : @(p.failed),
       @"state" : @(static_cast<int>(p.state)),
     }
@@ -11022,6 +16868,64 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   [[NSUserDefaults standardUserDefaults] setInteger:layout forKey:kPhotosBackupLayoutDefault];
 }
 
+// Absent is 0, this destination (Import's default scope).
+- (int32_t)photosBackupScope {
+  const NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:kPhotosBackupScopeDefault];
+  return v >= 0 && v < mv::shell::backup::kLibraryScopeCount ? static_cast<int32_t>(v) : 0;
+}
+
+- (void)setPhotosBackupScope:(int32_t)scope {
+  if (scope < 0 || scope >= mv::shell::backup::kLibraryScopeCount) return;
+  [[NSUserDefaults standardUserDefaults] setInteger:scope forKey:kPhotosBackupScopeDefault];
+}
+
+- (BOOL)photosLibraryIndexAvailable {
+  return mv::shell::backup::import_has_library_check(MvAddonsImportTable()) ? YES : NO;
+}
+
+- (std::string)photosCheckJson {
+  if (!_photosBackup) return {};
+  const mv::shell::backup::check_report r = _photosBackup->last_check();
+  if (r.originals == 0 && !r.index) return {};
+  return mv::shell::backup::check_report_json(r);
+}
+
+// Copy again / Leave deleted, from Check library's list. The manifest is in
+// the destination (often a share), so the write runs off the main thread, and
+// never beside a run, which has the manifest open.
+- (BOOL)decidePhotosDeleted:(const std::string&)json {
+  if (_photosBackup && _photosBackup->running()) return NO;
+  const std::string destination = [self photosBackupDestination];
+  if (destination.empty()) return NO;
+  const auto doc = mv::json::parse(json, 4);
+  if (!doc || doc->k != mv::json::kind::array) return NO;
+  std::vector<mv::shell::backup::deleted_choice> choices;
+  for (const mv::json::value& v : doc->a) {
+    const std::string* asset = v.str("asset");
+    const auto kind = v.integer("kind");
+    const auto again = v.boolean("copy_again");
+    if (!asset || !kind || *kind < 0 || *kind > 2 || !again) return NO;
+    choices.push_back({*asset, static_cast<mv::shell::backup::file_kind>(*kind), *again});
+  }
+  if (choices.empty()) return NO;
+  g_photos_decide_pending.fetch_add(1);
+  dispatch_async(MvPhotosDecideQueue(), ^{
+    const bool ok = static_cast<bool>(mv::shell::backup::decide_deleted(MvPhotosBackupHome(destination), choices));
+    if (!ok) MV_LOG_WARN("photos backup: a choice could not be written");
+    g_photos_decide_failed.store(!ok);
+    g_photos_decide_pending.fetch_sub(1);
+  });
+  return YES;
+}
+
+// [main] Cancel only: the main thread never joins the backup (rule 1). The
+// gate in photos_backup_library.cpp keeps it out of Import from now on.
+- (void)stopPhotosBackupForImportUnload {
+  if (!_photosBackup || !_photosBackupUsesIndex) return;
+  _photosBackup->cancel();
+  _photosBackupUsesIndex = NO;
+}
+
 - (BOOL)photosBackupLast:(mv_chrome_photos_backup*)out {
   if (!out) return NO;
   NSDictionary* last = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kPhotosBackupLastDefault];
@@ -11030,6 +16934,8 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   out->finished_unix = [last[@"finished"] longLongValue];
   out->done = static_cast<uint64_t>([last[@"done"] unsignedLongLongValue]);
   out->skipped = static_cast<uint64_t>([last[@"skipped"] unsignedLongLongValue]);
+  out->found = static_cast<uint64_t>([last[@"found"] unsignedLongLongValue]);
+  out->held = static_cast<uint64_t>([last[@"held"] unsignedLongLongValue]);
   out->failed = static_cast<uint64_t>([last[@"failed"] unsignedLongLongValue]);
   out->state = static_cast<uint32_t>([last[@"state"] intValue]);
   return out->finished_unix != 0;
@@ -11156,6 +17062,126 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   [self persistRecentFolders];
 }
 
+// Issue #617: what the card, the Dock menu and File > Open Recent list: the
+// pins first, then the recents that are not pinned (os_integration.h). Every
+// row index is into this list.
+- (std::vector<std::string>)shownFolders {
+  return mv::shell::pinned_then_recent(_pinnedFolders, _recentFolders);
+}
+
+- (void)persistPinnedFolders {
+  NSMutableArray<NSString*>* list = [NSMutableArray array];
+  for (const auto& p : _pinnedFolders) {
+    if (NSString* s = [NSString stringWithUTF8String:p.c_str()]) [list addObject:s];
+  }
+  [NSUserDefaults.standardUserDefaults setObject:list forKey:kDefaultsPinnedFolders];
+}
+
+// Pin / Unpin from a card row's menu. A soak or a --boot-report records nothing
+// (the PR 15 rule), and a full list beeps.
+- (void)setFolder:(const std::string&)dir pinned:(BOOL)pin {
+  if (_options.soak_seconds > 0.0 || !g_boot_report.empty() || dir.empty()) return;
+  std::vector<std::string> next = pin ? mv::shell::pin_folder(_pinnedFolders, dir)
+                                      : mv::shell::remove_folder(_pinnedFolders, dir);
+  if (next == _pinnedFolders) {
+    if (pin) NSBeep();
+    return;
+  }
+  _pinnedFolders = std::move(next);
+  [self persistPinnedFolders];
+  [self refreshWelcomeRecents];
+}
+
+// A server just paired (docs/plans/desktop-client.md): its top, `remote:<id>/`,
+// pinned like a folder, so the welcome card, the Dock menu and Open Recent
+// list it. Whether it is pinned now (false: a soak, or the pins are full).
+- (BOOL)pinRemoteServer:(const std::string&)top {
+  if (top.empty()) return NO;
+  // A full list is no pin, said by the notice: not setFolder's beep after a pairing that worked.
+  if (!mv::shell::is_pinned_folder(_pinnedFolders, top) && _pinnedFolders.size() < mv::shell::kMaxPinnedFolders) {
+    [self setFolder:top pinned:YES];
+  }
+  return mv::shell::is_pinned_folder(_pinnedFolders, top) ? YES : NO;
+}
+
+// What a shown entry is called on the card and in the menus: a server's pin
+// is its name (its key means nothing to a person); a folder keeps the label
+// the shared rule gave it. "" for a folder.
+- (std::string)remoteRowName:(const std::string&)dir {
+  if (!mv::remote::is_key(dir)) return {};
+  mv::remote::library* lib = mv::remote::library::shared();
+  std::string name = lib ? lib->display_name(mv::remote::server_key_of_pin(dir)) : std::string();
+  return name.empty() ? std::string("Paired server") : name;
+}
+
+- (void)nameRemoteWelcomeRows:(mv::shell::welcome_recents&)rows {
+  const std::vector<std::string> shown = [self shownFolders];
+  const int first = rows.icloud ? 1 : 0;
+  for (std::size_t k = 0; k < shown.size() && first + static_cast<int>(k) < rows.count; ++k) {
+    const std::string name = [self remoteRowName:shown[k]];
+    if (!name.empty()) mv::shell::set_welcome_row(rows, first + static_cast<int>(k), name, "Paired server");
+  }
+}
+
+// A folder leaves every list: the recents and, if it was pinned, the pins.
+- (void)forgetFolder:(const std::string&)dir {
+  _recentFolders = mv::shell::remove_folder(std::move(_recentFolders), dir);
+  [self persistRecentFolders];
+  if (mv::shell::is_pinned_folder(_pinnedFolders, dir)) {
+    _pinnedFolders = mv::shell::remove_folder(std::move(_pinnedFolders), dir);
+    [self persistPinnedFolders];
+  }
+  [self refreshWelcomeRecents];
+}
+
+// The shown folder a card row stands for ("" for the iCloud row or none).
+- (std::string)welcomeRowFolder:(int)row {
+  if (_snap.recents.icloud) {
+    if (row == 0) return {};
+    --row;
+  }
+  const std::vector<std::string> shown = [self shownFolders];
+  if (row < 0 || static_cast<std::size_t>(row) >= shown.size()) return {};
+  return shown[static_cast<std::size_t>(row)];
+}
+
+- (NSMenu*)welcomeRowMenu:(int)row {
+  const std::string dir = [self welcomeRowFolder:row];
+  NSString* path = dir.empty() ? nil : [NSString stringWithUTF8String:dir.c_str()];
+  if (!path) return nil;
+  const bool pinned = mv::shell::is_pinned_folder(_pinnedFolders, dir);
+  NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+  menu.autoenablesItems = NO;
+  NSMenuItem* open = [menu addItemWithTitle:@"Open" action:@selector(openRecentFolder:) keyEquivalent:@""];
+  open.target = self;
+  open.representedObject = path;
+  NSMenuItem* pin = [menu addItemWithTitle:pinned ? @"Unpin" : @"Pin to Top"
+                                    action:@selector(togglePinnedFolder:)
+                             keyEquivalent:@""];
+  pin.target = self;
+  pin.representedObject = path;
+  pin.enabled = pinned || _pinnedFolders.size() < mv::shell::kMaxPinnedFolders;
+  [menu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem* remove = [menu addItemWithTitle:@"Remove from List" action:@selector(forgetFolderFromMenu:)
+                                keyEquivalent:@""];
+  remove.target = self;
+  remove.representedObject = path;
+  return menu;
+}
+
+- (void)togglePinnedFolder:(NSMenuItem*)item {
+  NSString* path = item.representedObject;
+  if (![path isKindOfClass:[NSString class]]) return;
+  const std::string dir = path.UTF8String;
+  [self setFolder:dir pinned:mv::shell::is_pinned_folder(_pinnedFolders, dir) ? NO : YES];
+}
+
+- (void)forgetFolderFromMenu:(NSMenuItem*)item {
+  NSString* path = item.representedObject;
+  if (![path isKindOfClass:[NSString class]]) return;
+  [self forgetFolder:path.UTF8String];
+}
+
 // The welcome card lists recent folders only while nothing has been opened:
 // once a folder or file is chosen the card is a hint again, not a menu.
 - (BOOL)welcomeListsRecents {
@@ -11167,10 +17193,13 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   mv::shell::welcome_recents next;
   if ([self welcomeListsRecents]) {
     const char* home = NSHomeDirectory().fileSystemRepresentation;
-    mv::shell::fill_welcome_recents(_recentFolders, home ? home : "", next, [self photosLibraryAvailable] == YES);
+    mv::shell::fill_welcome_recents([self shownFolders], home ? home : "", next,
+                                    [self photosLibraryAvailable] == YES, _pinnedFolders.size());
+    [self nameRemoteWelcomeRows:next];
   }
   // A row index survives the refresh only if the rows did not move.
-  if (next.count == _snap.recents.count && next.icloud == _snap.recents.icloud) {
+  if (next.count == _snap.recents.count && next.icloud == _snap.recents.icloud &&
+      next.pinned == _snap.recents.pinned && next.servers == _snap.recents.servers) {
     next.hover = _snap.recents.hover;
     next.hover_remove = _snap.recents.hover_remove;
   }
@@ -11190,7 +17219,7 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   const mv::shell::welcome_geometry g =
       mv::shell::layout_welcome(static_cast<float>(_snap.width), static_cast<float>(_snap.height),
                                 static_cast<float>(_snap.chrome_height_px), scale, _snap.recents.count, 0.0f,
-                                _snap.recents.icloud);
+                                mv::shell::welcome_lead_rows(_snap.recents));
   const int row = mv::shell::welcome_row_at(g, _snap.mouse_x, _snap.mouse_y);
   // The iCloud row has no remove button.
   if (row >= 0 && onRemove && !(_snap.recents.icloud && row == 0)) {
@@ -11214,30 +17243,23 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
 // The x on a welcome card row: the folder leaves the card, the Dock menu and
 // File > Open Recent. The folder itself is not touched.
 - (void)removeWelcomeRow:(int)row {
-  if (_snap.recents.icloud) {
-    if (row == 0) return;  // the library leaves from Settings, not the card
-    --row;
-  }
-  if (row < 0 || static_cast<std::size_t>(row) >= _recentFolders.size()) return;
-  _recentFolders.erase(_recentFolders.begin() + row);
-  [self persistRecentFolders];
-  [self refreshWelcomeRecents];
+  // The library leaves from Settings, not the card (its row has no folder).
+  const std::string dir = [self welcomeRowFolder:row];
+  if (dir.empty()) return;
+  [self forgetFolder:dir];  // a pinned folder's x unpins it too
 }
 
 - (void)openWelcomeRow:(int)row {
-  if (_snap.recents.icloud) {
-    if (row == 0) {
-      // The library's settings (its backup), not the library itself: listing
-      // every asset is File > Open Photos Library and the folder tree's row.
-      [NSCursor.arrowCursor set];
-      [self setSettingsVisible:YES];
-      [MVChromeHost revealPhotosSettings];
-      return;
-    }
-    --row;
+  if (_snap.recents.icloud && row == 0) {
+    // The library's settings (its backup), not the library itself: listing
+    // every asset is File > Open Photos Library and the folder tree's row.
+    [NSCursor.arrowCursor set];
+    [self setSettingsVisible:YES];
+    [MVChromeHost revealPhotosSettings];
+    return;
   }
-  if (row < 0 || static_cast<std::size_t>(row) >= _recentFolders.size()) return;
-  NSString* path = [NSString stringWithUTF8String:_recentFolders[static_cast<std::size_t>(row)].c_str()];
+  const std::string dir = [self welcomeRowFolder:row];
+  NSString* path = dir.empty() ? nil : [NSString stringWithUTF8String:dir.c_str()];
   if (!path) return;
   [NSCursor.arrowCursor set];
   NSMenuItem* item = [[NSMenuItem alloc] init];
@@ -11259,10 +17281,9 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   NSMenuItem* newWindow = [menu addItemWithTitle:@"New Window" action:@selector(menuAction:) keyEquivalent:@""];
   newWindow.target = self;
   newWindow.tag = kMenuNewWindow;
-  if (_recentFolders.empty() && ![self photosLibraryAvailable]) return menu;
+  if (_recentFolders.empty() && _pinnedFolders.empty() && ![self photosLibraryAvailable]) return menu;
   [menu addItem:[NSMenuItem separatorItem]];
-  [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Recent Folders"]];
-  [self addRecentFolderItemsTo:menu];
+  [self addRecentFolderItemsTo:menu headers:YES];
   return menu;
 }
 
@@ -11271,27 +17292,39 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
 - (void)menuNeedsUpdate:(NSMenu*)menu {
   if (menu != _openRecentMenu) return;
   [menu removeAllItems];
-  [self addRecentFolderItemsTo:menu];
+  [self addRecentFolderItemsTo:menu headers:NO];
   if (menu.numberOfItems == 0) [menu addItemWithTitle:@"No Recent Folders" action:nil keyEquivalent:@""];
 }
 
-- (void)addRecentFolderItemsTo:(NSMenu*)menu {
+// Issue #617: the pins first (a pin glyph on each; under a "Pinned Folders"
+// header in the Dock menu), a separator, then the recents (under "Recent
+// Folders" there). Open Recent has no headers, as the system's own.
+- (void)addRecentFolderItemsTo:(NSMenu*)menu headers:(BOOL)headers {
+  const std::vector<std::string> shown = [self shownFolders];
+  const std::size_t pinned = std::min(_pinnedFolders.size(), shown.size());
   // docs/design/26: the iCloud Photos library first, while it is added in Settings.
   if ([self photosLibraryAvailable]) {
     NSMenuItem* icloud = [menu addItemWithTitle:@"iCloud Photos" action:@selector(openPhotosLibraryFromMenu:)
                                   keyEquivalent:@""];
     icloud.target = self;
     icloud.image = [NSImage imageWithSystemSymbolName:@"icloud" accessibilityDescription:@"iCloud"];
-    if (!_recentFolders.empty()) [menu addItem:[NSMenuItem separatorItem]];
+    if (!shown.empty()) [menu addItem:[NSMenuItem separatorItem]];
   }
-  const std::vector<std::string> labels = mv::shell::recent_folder_labels(_recentFolders);
-  for (std::size_t i = 0; i < _recentFolders.size(); ++i) {
-    NSString* path = [NSString stringWithUTF8String:_recentFolders[i].c_str()];
+  std::vector<std::string> labels = mv::shell::recent_folder_labels(shown);
+  for (std::size_t i = 0; i < shown.size() && i < labels.size(); ++i) {
+    if (std::string name = [self remoteRowName:shown[i]]; !name.empty()) labels[i] = std::move(name);
+  }
+  for (std::size_t i = 0; i < shown.size(); ++i) {
+    if (headers && i == 0 && pinned > 0) [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Pinned Folders"]];
+    if (i == pinned && pinned > 0) [menu addItem:[NSMenuItem separatorItem]];
+    if (headers && i == pinned) [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Recent Folders"]];
+    NSString* path = [NSString stringWithUTF8String:shown[i].c_str()];
     NSString* title = [NSString stringWithUTF8String:labels[i].c_str()];
     if (!path || !title) continue;
     NSMenuItem* item = [menu addItemWithTitle:title action:@selector(openRecentFolder:) keyEquivalent:@""];
     item.target = self;
     item.representedObject = path;
+    if (i < pinned) item.image = [NSImage imageWithSystemSymbolName:@"pin" accessibilityDescription:@"Pinned"];
   }
 }
 
@@ -11308,6 +17341,17 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   [NSApp activate];
   [self.window makeKeyAndOrderFront:nil];
   const std::string gone = path.UTF8String;
+  // A paired server's pin: its folders over the network, never a disk path (and
+  // never forgotten for being away: it says it cannot reach the server).
+  if (mv::remote::is_key(gone)) {
+    // Just after launch the paired servers are still loading (startRemoteFolders).
+    if (!mv::remote::library::shared()) {
+      [self noticeShow:"Paired servers are still loading. Try again in a moment."];
+      return;
+    }
+    [self openRemoteFolder:mv::remote::server_key_of_pin(gone)];
+    return;
+  }
   __weak MvLabApp* weakSelf = self;
   [self openEntryPaths:@[ path ]
                 failed:^{
@@ -11315,9 +17359,7 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
                   MvLabApp* app = weakSelf;
                   NSBeep();
                   if (!app) return;
-                  std::erase(app->_recentFolders, gone);
-                  [app persistRecentFolders];
-                  [app refreshWelcomeRecents];
+                  [app forgetFolder:gone];  // and its pin, if it had one
                 }];
 }
 
@@ -11354,6 +17396,136 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   return YES;
 }
 
+// ---- Issue #614: Print (⌘P; docs/design/16 "Print") --------------------------------
+
+// ⌘P / File ▸ Print…: two or more marks (or a gallery range) as a contact
+// sheet, else the still on screen with its edits baked. The bake runs on the
+// pool; the panel opens when it lands. NO beeps (nothing here prints).
+- (BOOL)printRequest {
+  if (_printBusy) {
+    [self noticeShow:"Still preparing the last print"];
+    return YES;
+  }
+  const std::vector<mv::io::dir_entry> entries = [self markedOrCurrentEntries];
+  const bool sheet = mv::shell::print_as_sheet(entries.size());
+  std::vector<mv::shell::print_source> sources;
+  const std::string current =
+      !_items.empty() && _index.current() < _items.size() ? _items[_index.current()].path_utf8 : std::string();
+  if (sheet) {
+    // The file on screen keeps its session edits; the other marks print as
+    // they are on disk.
+    for (const auto& entry : entries) {
+      mv::shell::print_source s{entry.path_utf8, {}, {}};
+      if (entry.path_utf8 == current) {
+        s.g = _edits.export_geometry();
+        s.c = _edits.colour();
+      }
+      sources.push_back(std::move(s));
+    }
+  } else {
+    // As ⌘⌥C: a clip or a playing animation has no still to bake.
+    if (current.empty() || [self currentItemIsVideo] || _lab.anim_active()) return NO;
+    sources.push_back(mv::shell::print_source{current, _edits.export_geometry(), _edits.colour()});
+  }
+
+  // Sized for the paper Page Setup holds, at kPrintDpi. Fit or fill is chosen
+  // in the panel, so a photo is baked to cover the page (fill's need, which
+  // also serves fit); a sheet's cells for the grid its marks ask for.
+  const mv::shell::print_rect area = mv::shell::print_area(MvPrintPage(NSPrintInfo.sharedPrintInfo));
+  const mv::shell::print_pixels px =
+      sheet ? mv::shell::pixels_for(mv::shell::contact_frame(
+                  area, mv::shell::contact_grid(sources.size(), _printOptions.grid), false))
+            : mv::shell::pixels_for(area);
+  const mv::edit::size2 box{px.w, px.h};
+  const bool cover = !sheet;
+
+  _printBusy = YES;
+  [self noticeShow:"Preparing to print…"];
+  MvLabApp* __weak weakSelf = self;
+  _jobs.submit_at(mv::background_generation,
+                  [sources, box, cover, sheet, weakSelf](const mv::job_context& ctx) -> mv::status {
+                    // A pool thread has no autorelease pool of its own.
+                    @autoreleasepool {
+                      NSMutableArray* images = [[NSMutableArray alloc] init];
+                      std::vector<std::string> names;
+                      mv::status st = mv::status::ok;
+                      auto keep = [&](const mv::codec::raster& pixels, const std::string& path) {
+                        CGImageRef cg = MvPrintImage(pixels);
+                        if (!cg) return;
+                        [images addObject:(__bridge_transfer id)cg];
+                        names.push_back(path);
+                      };
+                      if (sheet) {
+                        auto pics = mv::shell::render_contact_pictures(sources, box, &ctx);
+                        if (pics) {
+                          for (const auto& p : *pics) keep(p.pixels, p.path);
+                        } else {
+                          st = pics.error();
+                        }
+                      } else {
+                        const mv::shell::print_source& s = sources.front();
+                        auto pic = mv::shell::render_print_picture(s.path, s.g, s.c, box, cover, &ctx);
+                        if (pic) {
+                          keep(*pic, s.path);
+                        } else {
+                          st = pic.error();
+                        }
+                      }
+                      dispatch_async(dispatch_get_main_queue(), ^{
+                        MvLabApp* strongSelf = weakSelf;
+                        if (strongSelf) [strongSelf printPrepared:images names:names sheet:sheet];
+                      });
+                      return st;
+                    }
+                  });
+  return YES;
+}
+
+- (void)printPrepared:(NSArray*)images names:(const std::vector<std::string>&)names sheet:(bool)sheet {
+  _printBusy = NO;
+  if (images.count == 0 || !self.window) {
+    NSBeep();
+    [self noticeShow:"Could not prepare the print"];
+    return;
+  }
+  [self noticeClear];
+  MvPrintOptions* options = [[MvPrintOptions alloc] init];
+  options.sheet = sheet;
+  options.fill = _printOptions.fit == mv::shell::print_fit::fill;
+  options.captions = _printOptions.captions;
+  options.grid = _printOptions.grid;
+  MvPrintView* view = [[MvPrintView alloc] initWithImages:images names:names sheet:sheet options:options];
+  NSPrintInfo* info = [NSPrintInfo.sharedPrintInfo copy];
+  // print_layout keeps its own margins inside the device's imageable area.
+  info.topMargin = 0;
+  info.bottomMargin = 0;
+  info.leftMargin = 0;
+  info.rightMargin = 0;
+  info.horizontallyCentered = NO;
+  info.verticallyCentered = NO;
+  NSPrintOperation* op = [NSPrintOperation printOperationWithView:view printInfo:info];
+  op.jobTitle = sheet ? @"Contact sheet" : @(std::string(mv::shell::print_caption(names.front())).c_str());
+  op.showsPrintPanel = YES;
+  op.showsProgressPanel = YES;
+  op.canSpawnSeparateThread = YES;  // pages spool off the main thread
+  op.printPanel.options |= NSPrintPanelShowsPaperSize | NSPrintPanelShowsOrientation | NSPrintPanelShowsPreview;
+  [op.printPanel addAccessoryController:options];
+  _printOptionsPanel = options;
+  [op runOperationModalForWindow:self.window
+                        delegate:self
+                  didRunSelector:@selector(printOperationDidRun:success:contextInfo:)
+                     contextInfo:nullptr];
+}
+
+// Print kept the panel's choices for the next ⌘P (this run only); Cancel drops
+// them, and nothing was written.
+- (void)printOperationDidRun:(NSPrintOperation*)op success:(BOOL)success contextInfo:(void*)contextInfo {
+  (void)op;
+  (void)contextInfo;
+  if (success && _printOptionsPanel) _printOptions = [_printOptionsPanel chosenOptions];
+  _printOptionsPanel = nil;
+}
+
 // ---- Text in images (Live Text, docs/design/16 "Text in images") -------------------
 
 // What the words on screen would be read from: the still and its geometry, or
@@ -11362,7 +17534,7 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
 - (mv::shell::text_select::source)textSource {
   mv::shell::text_select::source src;
   if ([self editSubject] != mv::shell::edit_subject::still || _galleryVisible || _ws.open ||
-      _edits.crop_active() || _showOriginal) {
+      _edits.crop_active() || _showOriginal || _compareOn) {
     return src;
   }
   src.item = _itemId;
@@ -11465,8 +17637,8 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
 }
 
 // Issue #444 (docs/design/16 "Share"): the one share command. ⌘⇧S, the
-// gallery's share icon, the bar's share button and the right-click Share
-// submenu all run it. The files are the range, else the marks, else the
+// bar's share button and the right-click Share submenu all run it. The files
+// are the range, else the outlined folder tile, else the marks, else the
 // current one (markedOrCurrentEntries), or the right-clicked file when it is
 // not one of them. The Mac lists both halves of a pair as items and keeps no
 // pairing, so this is a walk of the in-memory listing with no syscall: no
@@ -11487,9 +17659,20 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
 }
 
 // {"files": [...], "media": [...]}: Driftwire's, and the system picker's
-// (media only, no sidecars).
+// (media only, no sidecars). The outlined folder tile (shell::share_takes_folder)
+// is one path and no media: Driftwire walks it once picked; the picker, which
+// takes files, gets none.
 - (std::string)shareFilesJSONForClicked:(NSInteger)clicked {
-  const std::vector<std::string> files = [self shareFilesForClicked:clicked];
+  // A Photos library album is no folder on disk (docs/design/26): not this case.
+  const bool folder =
+      mv::shell::share_takes_folder(_galleryVisible, static_cast<int>(_folderCursor),
+                                    static_cast<int>(_subdirs.size()), !_galleryRange.empty(),
+                                    static_cast<std::int32_t>(clicked)) &&
+      !mv::shell::photos::is_key(_subdirs[static_cast<std::size_t>(_folderCursor)].path_utf8) &&
+      !mv::remote::is_key(_subdirs[static_cast<std::size_t>(_folderCursor)].path_utf8);
+  const std::vector<std::string> files =
+      folder ? std::vector<std::string>{_subdirs[static_cast<std::size_t>(_folderCursor)].path_utf8}
+             : [self shareFilesForClicked:clicked];
   if (files.empty()) return {};
   mv::json::writer w;
   w.begin_object();
@@ -11497,7 +17680,9 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   for (const std::string& f : files) w.string(f);
   w.end_array();
   w.key("media").begin_array();
-  for (const std::string& f : mv::shell::share_system_files(files)) w.string(f);
+  if (!folder) {
+    for (const std::string& f : mv::shell::share_system_files(files)) w.string(f);
+  }
   w.end_array();
   w.end_object();
   return w.str();
@@ -11649,7 +17834,9 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
 // ---- Settings -----------------------------------------------------------------
 static NSString* const kDefaultsViewFlags = @"mv.viewFlags";
 static NSString* const kDefaultsKeys = @"mv.keys";
+static NSString* const kDefaultsAddonKeys = @"mv.addonKeys";
 static NSString* const kDefaultsRecentFolders = @"mv.recentFolders";
+static NSString* const kDefaultsPinnedFolders = @"mv.pinnedFolders";  // issue #617
 
 - (BOOL)settingsVisible { return _settingsVisible; }
 - (void)setSettingsVisible:(BOOL)visible {
@@ -11658,6 +17845,7 @@ static NSString* const kDefaultsRecentFolders = @"mv.recentFolders";
   _settingsVisible = visible;
   self.settingsHost.hidden = !visible;
   [self layoutAIBadge];  // #345
+  [self syncToolBar];  // S3
   if (visible) [self cancelKeyHolds];
   if (!visible) [self.window makeFirstResponder:self.view];
 }
@@ -11706,6 +17894,13 @@ static NSString* const kDefaultsRecentFolders = @"mv.recentFolders";
                                                 static_cast<int>(r.mods)]];
   }
   [[NSUserDefaults standardUserDefaults] setObject:rows forKey:kDefaultsKeys];
+  // Contributed add-on rows, by name: "k,mods,<add-on id>/<command id>".
+  NSMutableArray<NSString*>* addonRows = [NSMutableArray array];
+  for (const mv::shell::addon_key_remap& r : mv::shell::live_addon_key_remaps()) {
+    [addonRows addObject:[NSString stringWithFormat:@"%d,%d,%s", static_cast<int>(r.k), static_cast<int>(r.mods),
+                                                     r.command.c_str()]];
+  }
+  [[NSUserDefaults standardUserDefaults] setObject:addonRows forKey:kDefaultsAddonKeys];
 }
 
 - (void)loadSettings {
@@ -11727,6 +17922,19 @@ static NSString* const kDefaultsRecentFolders = @"mv.recentFolders";
     }
   }
   mv::shell::apply_key_remaps(remaps);  // resets the live table first
+  std::vector<mv::shell::addon_key_remap> addonRemaps;
+  for (NSString* row in [d arrayForKey:kDefaultsAddonKeys]) {
+    int k = 0, m = 0, used = 0;
+    if ([row isKindOfClass:[NSString class]] && sscanf(row.UTF8String, "%d,%d,%n", &k, &m, &used) == 2 &&
+        used > 0 && k >= 0 && k < mv::shell::kKeyCount && m >= 0 && m < mv::shell::kModCombos) {
+      std::string name(row.UTF8String + used);
+      if (!name.empty()) {
+        addonRemaps.push_back(
+            mv::shell::addon_key_remap{std::move(name), static_cast<mv::shell::key>(k), static_cast<std::uint8_t>(m)});
+      }
+    }
+  }
+  mv::shell::apply_addon_key_remaps(addonRemaps);
   [self rebuildKeys];
   _sort = mv::io::unpack_sort(static_cast<std::int32_t>([d integerForKey:@"mv.sort"]));
   _recentFolders.clear();
@@ -11736,11 +17944,18 @@ static NSString* const kDefaultsRecentFolders = @"mv.recentFolders";
       _recentFolders.emplace_back([entry UTF8String]);
     }
   }
+  _pinnedFolders.clear();
+  for (id entry in [d arrayForKey:kDefaultsPinnedFolders]) {
+    if ([entry isKindOfClass:[NSString class]] && [entry length] > 0) {
+      _pinnedFolders = mv::shell::pin_folder(std::move(_pinnedFolders), [entry UTF8String]);  // capped, no repeats
+    }
+  }
   // A launch with a path to open never shows the rows, not even for a frame.
   if (_options.open_path.empty() && [self welcomeListsRecents]) {
     const char* home = NSHomeDirectory().fileSystemRepresentation;
-    mv::shell::fill_welcome_recents(_recentFolders, home ? home : "", _snap.recents,
-                                    [self photosLibraryAvailable] == YES);
+    mv::shell::fill_welcome_recents([self shownFolders], home ? home : "", _snap.recents,
+                                    [self photosLibraryAvailable] == YES, _pinnedFolders.size());
+    [self nameRemoteWelcomeRows:_snap.recents];
   }
   // Straight into the state (no publish: the render thread is not up yet at
   // launch, and the next input publishes the snapshot anyway).
@@ -11789,6 +18004,9 @@ static NSString* const kDefaultsRecentFolders = @"mv.recentFolders";
   [self cancelKeyHolds];
   [self rebuildKeys];
   ++_keysGeneration;
+  // Enhance loaded after the Enhance tab showed: its cards were never asked
+  // for, and the cards said "Opening…" until the photo changed.
+  if (_enhanceDockPath.empty()) [self enhanceCardsSync];
 }
 
 - (void)cancelKeyCapture {
@@ -11998,7 +18216,8 @@ static NSString* const kDefaultsRecentFolders = @"mv.recentFolders";
   _pageSidebarShown = shown;
   self.pageSidebarHost.hidden = !shown;
   [self layoutHintNotice];
-  [self.view syncSize];  // chrome_left_px: the canvas frames right of it
+  [self syncCanvasGuide];
+  [self.view syncChrome];  // chrome_left_px: the canvas frames right of it
 }
 - (void)togglePageSidebar {
   _pageSidebarWanted = !_pageSidebarWanted;
@@ -12211,18 +18430,9 @@ static NSString* const kDefaultsRecentFolders = @"mv.recentFolders";
     _quitForReal = true;
   }
 #endif
-  // #452: a Quit the person asked for (the Dock's, or another app's quit
-  // event) goes to the background while an add-on keeps the process, as ⌘Q
-  // does. Logout, restart and shut down carry a reason and quit; the app's own
-  // terminate: calls (an update's restart) have no event and quit.
-  if (!_terminating && !_quitForReal && mv::addon::default_slots().keeping_alive()) {
-    NSAppleEventDescriptor* event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
-    if (event.eventClass == kCoreEventClass && event.eventID == kAEQuitApplication &&
-        [event paramDescriptorForKeyword:kAEQuitReason] == nil) {
-      [self quitFromMenu:nil];
-      return NSTerminateCancel;
-    }
-  }
+  // #452 hid the app for a Quit (⌘Q, the Dock's, another app's quit event)
+  // while an add-on kept the process; since 2026-10-29 every Quit quits, and
+  // only closing the viewer window leaves it in the menu bar.
   if (_terminating) return NSTerminateLater;
   _terminating = true;
   // PR 12: writes the user asked for and has not seen land -- a rating inside
@@ -12243,6 +18453,8 @@ static NSString* const kDefaultsRecentFolders = @"mv.recentFolders";
   if (_photosFetchCancel) _photosFetchCancel->store(true, std::memory_order_release);
   std::optional<mv::shell::rotation_write> exitTurn = _edits.take_pending_write();
   std::vector<mv::shell::meta_job> exitMeta = _metaWriter.drain_for_exit();
+  // "Tray": the server menu goes first; it never waits on a `host` verb in flight.
+  mv::abi::stop_host_tray();
   // Add-on chromes shut down here, before their packs stop (below, off the
   // main thread): nothing may call a table whose add-on is gone. Nothing
   // here waits on a pack.
@@ -12253,6 +18465,10 @@ static NSString* const kDefaultsRecentFolders = @"mv.recentFolders";
   // and joins running ones, so this ordering guarantees that. Both block,
   // so both run on a background queue; the window is already closed by the
   // time this method runs, so nothing user-visible waits on it.
+  // #612: a sweep waiting out a busy viewer would hold a worker the join
+  // below waits for; Clear no longer reaches the folder model.
+  g_storage_folder.store(nullptr, std::memory_order_release);
+  _folder.stop_thumb_sweep();
   dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
     // PR 13 / 14: running clip jobs are cancelled and their temporaries
     // removed (no partial output); joins the queue's workers.
@@ -12433,6 +18649,9 @@ void usage() {
                "                  folder browse + drag-drop (PR 18)\n"
                "  --soak N --json PATH [--gate] [--static] [--no-overlay]\n"
                "  --browse-soak --json PATH FOLDER   time arrows and jumps (tools/perf)\n"
+               "  --edit-tab N                       with --browse-soak: Edit open on tab N (5 = Enhance)\n"
+               "  --work-glow                        Edit open, Enhance's working glow held on\n"
+               "  --pane-drag-soak --json PATH STILL drag the right column 280<->720 for 20 s\n"
                "  --page-soak PATH DOCUMENT          fling the page sidebar, time page jumps\n"
                "  --compare     start with the two-up compare on (`|`)\n"
                "  --boot-report PATH   write the launch's boot timeline as JSON once ready, then quit\n"
@@ -12494,9 +18713,15 @@ int main(int argc, char** argv) {
       g_new_window_from = NSMakePoint(x, y);
     } else if (std::strcmp(arg, "--browse-soak") == 0) {
       g_mac_browse.enabled = true;
+    } else if (std::strcmp(arg, "--pane-drag-soak") == 0) {
+      g_pane_drag.enabled = true;
     } else if (std::strcmp(arg, "--page-soak") == 0) {
       g_mac_pages.enabled = true;
       g_mac_pages.json_path = next();
+    } else if (std::strcmp(arg, "--work-glow") == 0) {
+      g_work_glow = true;
+    } else if (std::strcmp(arg, "--edit-tab") == 0) {
+      g_browse_edit_tab = std::atoi(next());
     } else if (std::strcmp(arg, "--compare") == 0) {
       g_start_compare = true;
     } else if (std::strcmp(arg, "--background") == 0) {
@@ -12531,6 +18756,17 @@ int main(int argc, char** argv) {
     options.harness = true;
   }
   if (!g_boot_report.empty()) options.harness = true;
+  if (g_pane_drag.enabled) {
+    if (g_mac_browse.enabled || options.soak_seconds > 0.0 || options.json_report_path.empty() ||
+        options.open_path.empty()) {
+      std::fprintf(stderr, "mediaviewer_lab: --pane-drag-soak needs --json PATH and a still, not --soak\n");
+      return 2;
+    }
+    g_pane_drag.json_path = std::move(options.json_report_path);
+    options.json_report_path.clear();
+    options.harness = true;
+    options.pane_drag_soak = true;
+  }
   if (g_mac_browse.enabled) {
     if (options.soak_seconds > 0.0 || options.json_report_path.empty() || options.open_path.empty()) {
       std::fprintf(stderr, "mediaviewer_lab: --browse-soak needs --json PATH and a folder, not --soak\n");

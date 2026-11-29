@@ -37,6 +37,14 @@
     <Compile Include="..\Shared\AddonListWords.cs" Link="Shared\AddonListWords.cs" />
     <Compile Include="..\Shared\InstallWords.cs" Link="Shared\InstallWords.cs" />
     <Compile Include="..\Shared\ExceptionFrames.cs" Link="Shared\ExceptionFrames.cs" />
+    <Compile Include="..\Shared\GlowMath.cs" Link="Shared\GlowMath.cs" />
+    <Compile Include="..\Shared\PeopleWords.cs" Link="Shared\PeopleWords.cs" />
+    <Compile Include="..\Shared\ProgressWords.cs" Link="Shared\ProgressWords.cs" />
+    <!-- docs/design/16 "Drag and drop into folders": a drop's question and words. -->
+    <Compile Include="..\Shared\DropWords.cs" Link="Shared\DropWords.cs" />
+    <Compile Include="..\Shared\SpringLatch.cs" Link="Shared\SpringLatch.cs" />
+    <Compile Include="..\Shared\KeyUpLetters.cs" Link="Shared\KeyUpLetters.cs" />
+    <Compile Include="..\Shared\ScreenTreePatch.cs" Link="Shared\ScreenTreePatch.cs" />
   </ItemGroup>
 
 </Project>

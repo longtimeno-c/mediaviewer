@@ -191,6 +191,66 @@ enum chrome_command : int {
   // drain while it is attached), so the page count of what is on screen is
   // known: native shows or updates the page sidebar.
   chrome_cmd_image_opened = 1083,
+  // docs/plans/edit-adjust.md slice 2: a curve from the adjust pane. Native
+  // pulls "channel\tx,y;x,y;..." (0 image, 1 red, 2 green, 3 blue; x and y
+  // 0..1, at most 8 points) with take_parked_text. 1090 up for edit-adjust.
+  chrome_cmd_adjust_curve = 1090,
+  // Slice 3: one adjust parameter as parked "param\tvalue" (edit::adjust_param;
+  // selective colour's sliders, which have no command of their own).
+  chrome_cmd_adjust_param = 1091,
+  // Slice 5b: a typed request (edit/prompt.h), parked as UTF-8 text.
+  chrome_cmd_adjust_prompt = 1092,
+  // Slice 7: the Remove brush; the argument 0 the last stroke off, 1 all of
+  // them, 2 Remove (Enhance's sheet takes what is brushed).
+  chrome_cmd_adjust_brush = 1093,
+  // docs/plans/edit-refresh.md S2 (ids reserved in that plan). edit_strip_height:
+  // the Edit header's own height in DIPs (it is intrinsic: one row or two,
+  // labels or icons, the type scale); native clamps it to [72, 220] and lays
+  // the panes out under it, re-laying only on a change of more than 1 DIP.
+  chrome_cmd_edit_strip_height = 1094,
+  // The other way, through notify(): native tells the panes the column edge's
+  // state, arg 0 idle, 1 hot (the pointer is on it), 2 dragged. The pane on
+  // top turns its left border to the accent at 2 px (the Mac's MvPaneEdgeView).
+  chrome_cmd_pane_edge_state = 1095,
+  // docs/plans/edit-refresh.md S3: the canvas tools (shell/canvas_tool.h).
+  // canvas_tool: arg >= 0 arms a tool, tool x 1000 + size in DIP (size 0
+  // keeps the tool's own; tool 0 puts it down, the bar's Done); arg < 0 is one
+  // of the context bar's buttons, -(shell::tool_bar_action + 1). tool_size_set:
+  // the bar's size slider, DIP. tool_erase_set: the Paint / Erase toggle, 1 / 0.
+  chrome_cmd_canvas_tool = 1096,
+  chrome_cmd_tool_size_set = 1097,
+  chrome_cmd_tool_erase_set = 1098,
+  // inspector_min: the narrowest
+  // inspector the island lays out unclipped, in DIPs (300 x the theme's type
+  // scale; shell/pane_width.h theme_min). Sent with the theme; native re-clamps.
+  chrome_cmd_inspector_min = 1099,
+  // The Video Editor's light and colour (docs/plans/video-editor-look.md
+  // slice 2): one id per slider, arg the value (exposure in EV, the rest
+  // -100..100); chrome_cmd_editor_light_drag arg 1 starts a drag (one undo
+  // step), 0 ends it.
+  chrome_cmd_editor_light_exposure = 1100,
+  chrome_cmd_editor_light_contrast = 1101,
+  chrome_cmd_editor_light_saturation = 1102,
+  chrome_cmd_editor_light_temperature = 1103,
+  chrome_cmd_editor_light_tint = 1104,
+  chrome_cmd_editor_light_drag = 1105,
+  // Its sound (slice 3): volume (0..2), fade in and fade out (ms); a drag is
+  // chrome_cmd_editor_light_drag's too.
+  chrome_cmd_editor_sound_volume = 1106,
+  chrome_cmd_editor_sound_fade_in = 1107,
+  chrome_cmd_editor_sound_fade_out = 1108,
+  // docs/plans/edit-refresh.md S8: the Faces panel's controls (IslandHost.Faces.cs),
+  // arg = shell::pack_faces_op (op x 100000 + (face + 1) x 100 + (action + 1)).
+  chrome_cmd_faces = 1109,
+  // docs/plans/desktop-client.md: a pairing worked or a server was forgotten in
+  // the tree (IslandHost.Remote.cs); native pins the new server with the
+  // folders and drops the pins of servers gone (mv_remote_pair_state_json, mv_remote_servers_json).
+  chrome_cmd_remote_changed = 1110,
+  // Open > Home (owner 2026-11-18): back to the welcome card, nothing open.
+  chrome_cmd_go_home = 1111,
+  // docs/design/16 "Folder navigation": one click on a folder tile selects it
+  // (arg: the tile's index, -1 the images); two open it (open_subfolder).
+  chrome_cmd_folder_cursor = 1112,
 };
 
 // chrome_cmd_video_loop's argument. The C# side mirrors it.
@@ -219,6 +279,24 @@ enum class chrome_editor_action : std::int32_t {
   mark_in = 14,      // I: marks, cuts nothing (the Mac bridge's codes too)
   mark_out = 15,     // O
   clear_marks = 16,  // X
+  // The look (docs/plans/video-editor-look.md); the Mac bridge's codes too.
+  turn_left = 17,
+  turn_right = 18,
+  mirror_h = 19,     // left to right
+  mirror_v = 20,     // upside down
+  crop_original = 21,  // 21-26: original, 16:9, 9:16, 1:1, 4:3, 4:5
+  crop_16_9 = 22,
+  crop_9_16 = 23,
+  crop_1_1 = 24,
+  crop_4_3 = 25,
+  crop_4_5 = 26,
+  save_frame = 27,   // the frame at the playhead as a JPEG, with the look
+  auto_light = 28,   // auto tone on the frame at the playhead (exposure, contrast)
+  reset_light = 29,  // every light and colour slider back to 0
+  toggle_mute = 30,  // the edit's sound off / on
+  speed_half = 31,   // the edit at 0.5x, 1x, 2x (slice 4)
+  speed_normal = 32,
+  speed_double = 33,
 };
 
 // chrome_cmd_edit_action's argument. The C# side mirrors it.
@@ -227,9 +305,41 @@ enum class chrome_edit_action : std::int32_t {
   original_off = 1,  // the strip's Original toggle
   original_on = 2,
   save_copy = 3,     // applies a crop draft, then the PR 10 export dialog
+  enhance = 4,       // slice 5: Enhance's sheet for the photo, with the edit in its copy
+  restyle = 5,       // the wand menu: Enhance's sheet, started on Restyle with words
+  // docs/plans/edit-refresh.md S2: the Enhance tab's Remove card and the
+  // wand's Remove row: the Remove brush on (Adjust shows its Remove section).
+  arm_brush = 6,
+  arm_red_eye = 7,   // the rail's Red-eye: Adjust, with the red-eye picker on
+  show_enhance = 8,  // the rail's Faces, the flyout's last row: the Enhance tab
+  // docs/plans/edit-refresh.md S5 (owner call B): Enhance's docked panel
+  // (place "edit") on a tool, under its card on the Enhance tab; the sheet
+  // when the Enhance installed has no docked panel.
+  enhance_remove = 9,
+  enhance_restyle = 10,
+  enhance_detail = 11,
+  enhance_extend = 12,
+  // The docked panel's result row: Show (Edit closes) and Keep editing (Edit
+  // stays on the Enhance tab). Native pulls the new file's path with
+  // take_tree_path, as for chrome_cmd_open_path.
+  enhance_result_show = 13,
+  enhance_result_keep = 14,
+  // docs/plans/edit-refresh.md S10: the Faces card's and the flyout's Restore
+  // faces: Enhance's docked panel on Restore faces (its tool "faces"), else its
+  // sheet started on Restore faces (its "faces" command).
+  restore_faces = 15,
+  // One-click Enhance (docs/design/29 "One click"): the cards' run node as the
+  // chrome read it, parked as a tree path "<state>\t<id>\t<result>"
+  // (shell/enhance_run.h parse_enhance_run): the glow, the tool bar's band,
+  // the result opened once.
+  enhance_run = 16,
 };
 
 static_assert(chrome_cmd_popup >= kCommandCount);
+static_assert(chrome_cmd_adjust_curve >= kCommandCount && chrome_cmd_adjust_param >= kCommandCount &&
+              chrome_cmd_adjust_prompt >= kCommandCount && chrome_cmd_adjust_brush >= kCommandCount);
+static_assert(chrome_cmd_edit_strip_height >= kCommandCount && chrome_cmd_pane_edge_state >= kCommandCount &&
+              chrome_cmd_inspector_min >= kCommandCount);
 
 // Which flyout ShowPopup opens (0 closes whatever is up). The C# side mirrors it.
 enum class chrome_popup : std::int32_t {
@@ -243,6 +353,10 @@ enum class chrome_popup : std::int32_t {
   clip_tools = 7,    // PR 14; mode_mask carries clip flags (trim_state.h kClipFlag*)
   rename = 8,        // issue #210; mode_mask carries the folder index of the stop to rename
 };
+// chrome_popup::settings's mode_mask: bring Settings → Phone access into view
+// (docs/plans/self-hosted.md "Tray": the host's Open Phone access settings row).
+// IslandHost.Settings.cs mirrors it.
+inline constexpr std::int32_t kSettingsRevealPhone = 1;
 
 struct chrome_popup_args {
   std::int32_t kind;       // chrome_popup
@@ -367,6 +481,23 @@ static_assert(static_cast<int>(command_id::show_original) == 153);
 static_assert(static_cast<int>(command_id::search_open) == 157);
 // Issue #206: View > Show's items (arg = io::kind_filter).
 static_assert(static_cast<int>(command_id::kind_filter_set) == 174);
+// Issue #614: the Open flyout's Print… (IslandHost.Command.Print).
+static_assert(static_cast<int>(command_id::print) == 184);
+// docs/plans/edit-refresh.md S1 / S2 (IslandHost.cs Command.PaneWider .. AutoEnhance); 212 is
+// search_this_person (#642), appended first.
+static_assert(static_cast<int>(command_id::pane_wider) == 213 &&
+              static_cast<int>(command_id::pane_narrower) == 214 &&
+              static_cast<int>(command_id::auto_enhance) == 215);
+// docs/plans/edit-refresh.md S3 (IslandHost.cs Command.ToolSmaller .. ToolFaces).
+static_assert(static_cast<int>(command_id::tool_smaller) == 216 && static_cast<int>(command_id::tool_bigger) == 217 &&
+              static_cast<int>(command_id::tool_undo) == 218 && static_cast<int>(command_id::tool_redo) == 219 &&
+              static_cast<int>(command_id::tool_clear) == 220 && static_cast<int>(command_id::tool_apply) == 221 &&
+              static_cast<int>(command_id::tool_pan) == 222 && static_cast<int>(command_id::tool_pan_release) == 223 &&
+              static_cast<int>(command_id::tool_brush) == 224 && static_cast<int>(command_id::tool_red_eye) == 225 &&
+              static_cast<int>(command_id::tool_extend) == 226 && static_cast<int>(command_id::tool_faces) == 227);
+static_assert(chrome_cmd_canvas_tool >= kCommandCount && chrome_cmd_tool_erase_set >= kCommandCount);
+static_assert(chrome_cmd_faces >= kCommandCount && chrome_cmd_remote_changed >= kCommandCount &&
+              chrome_cmd_go_home >= kCommandCount && chrome_cmd_folder_cursor >= kCommandCount);
 static_assert(chrome_cmd_edit_tab >= kCommandCount && chrome_cmd_edit_action >= kCommandCount);
 static_assert(chrome_cmd_meta_tags >= kCommandCount && chrome_cmd_meta_date >= kCommandCount);
 static_assert(chrome_cmd_editor_seek >= kCommandCount && chrome_cmd_editor_action >= kCommandCount);
@@ -404,7 +535,10 @@ static_assert(is_reserved_notification(chrome_cmd_focus_changed));
       chrome_cmd_drag_items, chrome_cmd_drag_ended, chrome_cmd_open_recent,
       chrome_cmd_editor_trim_grab, chrome_cmd_editor_trim_to, chrome_cmd_open_in_app,
       chrome_cmd_video_volume, chrome_cmd_video_muted, chrome_cmd_video_track,
-      chrome_cmd_video_loop, chrome_cmd_rename, chrome_cmd_gallery_range};
+      chrome_cmd_video_loop, chrome_cmd_rename, chrome_cmd_gallery_range,
+      chrome_cmd_edit_strip_height, chrome_cmd_pane_edge_state, chrome_cmd_inspector_min,
+      chrome_cmd_canvas_tool, chrome_cmd_tool_size_set, chrome_cmd_tool_erase_set,
+      chrome_cmd_faces, chrome_cmd_remote_changed, chrome_cmd_go_home, chrome_cmd_folder_cursor};
   std::uint32_t h = 17;
   for (const int id : ids) h = h * 31u + static_cast<std::uint32_t>(id);
   return static_cast<std::int32_t>(h);
@@ -603,9 +737,102 @@ struct chrome_edit_args {
   std::uint64_t open_apps_utf8;
   std::int32_t open_apps_len;
   std::int32_t document;
+  // edit-adjust slice 5: the Enhance add-on is loaded; the strip offers Enhance….
+  std::int32_t enhance;
+  // The wand menu (adjust_pane.h kWand*): the Remove brush and what Enhance offers.
+  std::int32_t wand;
+  // docs/plans/edit-refresh.md S2: the header's chip (kEditChip*), and the
+  // inspector folded to the rail (edit_workspace::collapsed).
+  std::int32_t chips;
+  std::int32_t collapsed;
+  // docs/design/20 "Compare" (shell::compare_kind): 0 nothing to compare (no
+  // edits), 1 the edits, 2 an Enhance result and the photo it was made from,
+  // 3 a result whose photo is not beside it, 4 that photo being looked for.
+  // Compare is enabled on 1 and 2; show_original is the split up or Y held.
+  std::int32_t compare;
+  std::int32_t reserved;
 };
 
-static_assert(sizeof(chrome_edit_args) == 88, "keep in sync with IslandHost.Edit EditArgsSize");
+static_assert(sizeof(chrome_edit_args) == 112, "keep in sync with IslandHost.Edit EditArgsSize");
+
+// docs/plans/edit-refresh.md S2: what the Edit header's chip says about the item
+// (the Mac bridge's mv_edit_view.chips too).
+inline constexpr std::int32_t kEditChipLibrary = 1;  // a Photos-library item (the Mac only)
+inline constexpr std::int32_t kEditChipCloud = 2;    // in the cloud: reading it downloads it
+
+// docs/plans/edit-refresh.md S2: native to the island, a notification with one
+// number (chrome_command ids used the other way; chrome_cmd_pane_edge_state).
+struct chrome_notify_args {
+  std::int32_t id;
+  float value;
+};
+
+static_assert(sizeof(chrome_notify_args) == 8, "keep in sync with IslandHost.Notify");
+
+// docs/plans/edit-refresh.md S3: the canvas tool's context bar, a capsule in the
+// transport's island (a still has no transport) in the band the canvas leaves
+// below the photo (shell/canvas_tool.h kToolBarBand). Field for field
+// shell::tool_bar (main.cpp static_asserts it) and the Mac's mv_tool_bar_view.
+struct chrome_tool_bar_args {
+  std::int32_t visible;
+  std::int32_t tool;     // shell::canvas_tool: 1 Remove brush, 2 red-eye, 3 white-balance picker, 5 Extend
+  float size_px;         // the ring's diameter, DIP
+  std::int32_t erase;    // the Paint / Erase toggle
+  std::int32_t strokes;  // the brush's strokes
+  std::int32_t spots;    // red-eye fixes on the photo
+  std::int32_t can_apply;  // Remove / Find eyes can run
+  std::int32_t busy;       // Find eyes is reading the photo
+  std::int32_t progress_permille;
+  std::int32_t extend_w;  // S6
+  std::int32_t extend_h;
+  std::int32_t full;      // the brush holds all it can
+  std::int32_t can_redo;
+  std::int32_t eyes;      // red-eye: eyes the AI pack found (People on)
+  std::int32_t can_undo;  // S4a: a stroke or a Clear to undo
+  std::int32_t extend_growth;  // S6: Extend's readout, the growth in permille
+  std::int32_t extend_warn;    // S6: a side past the 25 % warning
+  std::int32_t extend_preset;  // S6: the chip the frame is (0 Original .. 3 All round), -1 none
+  std::int32_t extend_aspect;    // Extend's ratio held (shell::crop_aspect, 0 Free)
+  std::int32_t extend_portrait;  // ... turned portrait
+  std::int32_t extend_short;     // the frame falls short of it (the 50 % stop, Enhance's caps)
+};
+
+static_assert(sizeof(chrome_tool_bar_args) == 84, "keep in sync with IslandHost.ToolBar ToolBarArgsSize");
+
+// docs/plans/edit-refresh.md S8: the Faces tool's panel in the Enhance tab
+// (IslandHost.Faces.cs; the Mac's FacesPanelView), pushed with SetFacesPanel
+// whenever shell::faces_tool's revision moves. The pointers live for the call
+// only: the island copies what it keeps.
+struct chrome_face_card_args {
+  const std::uint8_t* rgba;  // thumb_w x thumb_h RGBA8 sRGB (null: none)
+  const char* name;          // UTF-8, NUL-terminated; "" unnamed
+  const char* source;        // "from 37 photos of Anna", "" none
+  std::int64_t person;       // People's cluster, 0 none
+  std::int32_t thumb_w;
+  std::int32_t thumb_h;
+  std::int32_t actions;  // bit per shell::face_action the face offers
+  std::int32_t shut;     // the eyes look shut
+};
+static_assert(sizeof(chrome_face_card_args) == 48, "keep in sync with IslandHost.Faces FaceCardSize");
+
+struct chrome_faces_args {
+  const chrome_face_card_args* cards;
+  std::int32_t count;
+  std::int32_t armed;           // the Faces tool is armed on a still
+  std::int32_t status;          // shell::faces_status
+  std::int32_t chosen;          // bit i: face i chosen
+  std::int32_t running;         // a fix is on the pool
+  std::int32_t running_face;    // -1 the chosen faces
+  std::int32_t running_action;  // shell::face_action, -1 Do all
+  std::uint32_t revision;
+};
+static_assert(sizeof(chrome_faces_args) == 40, "keep in sync with IslandHost.Faces FacesArgsSize");
+
+// The bar's geometry (ToolBarView.swift): 44 DIP high, at most 640 wide,
+// centred on the canvas, 8 above the filmstrip or the bottom edge.
+inline constexpr int kToolBarDip = 44;
+inline constexpr int kToolBarMaxWidthDip = 640;
+inline constexpr int kToolBarMarginDip = 8;
 
 // PR 30 (docs/design/21): the Video Editor window. Its timeline is an island on the
 // editor's own top-level window; the card that says where the picture went is
@@ -654,9 +881,22 @@ struct chrome_editor_view_args {
   std::int32_t frame_rate_milli;  // the clip's rate x 1000 (29970); 0 unknown
   std::int64_t mark_in_ns;        // the marked range on the program; -1 unset
   std::int64_t mark_out_ns;
+  // The look: extra quarter turns, mirror (1 left-right, 2 upside down), crop
+  // (chrome_editor_action crop_* - 21), whether Export on keyframes carries it.
+  std::int32_t look_turns;
+  std::int32_t look_mirror;
+  std::int32_t look_crop;
+  std::int32_t look_copyable;
+  // Light and colour: exposure (EV), contrast, saturation, temperature, tint.
+  float look_light[5];
+  std::int32_t look_mute;       // sound (slice 3)
+  float look_volume;            // 0..2
+  std::int32_t look_fade_in_ms;
+  std::int32_t look_fade_out_ms;
+  float look_speed;             // 0.5, 1 or 2 (slice 4)
 };
 
-static_assert(sizeof(chrome_editor_view_args) == 104, "keep in sync with IslandHost.VideoEditor");
+static_assert(sizeof(chrome_editor_view_args) == 160, "keep in sync with IslandHost.VideoEditor");
 
 // One timeline thumbnail (edit/clip_strip.h strip_frame): RGBA8, sRGB.
 struct chrome_editor_thumb {
@@ -808,7 +1048,8 @@ struct chrome_rect {
 // (PR 29), Jobs (PR 13). The C# side numbers them the same (IslandHost.cs).
 // A pane missing here falls through to command_bar and the router runs viewer
 // commands on keys meant for it (issue #213).
-inline constexpr std::int32_t kPaneIslandIds[] = {6, 7, 8, 9, 10};
+// docs/plans/edit-refresh.md S2: 11, the Edit workspace's icon rail.
+inline constexpr std::int32_t kPaneIslandIds[] = {6, 7, 8, 9, 10, 11};
 inline constexpr int kPaneIslandCount = static_cast<int>(std::size(kPaneIslandIds));
 
 // classify_focus over explicit bridge windows. `islands` is indexed by
@@ -979,6 +1220,25 @@ class chrome_host {
   // The strip, its pane and the command bar's Edit button read this. Pushed
   // whether or not the pane is up, so the button follows the item.
   void set_edit_view(const chrome_edit_args& args) noexcept;
+  // docs/plans/edit-refresh.md S2: the workspace's 44 DIP icon rail, its own
+  // island at the right edge (Crop, Adjust, Enhance, Info, the tools, Undo,
+  // Compare, Done). It reads set_edit_view. Optional like the panes.
+  void show_edit_rail(bool visible, int x, int y, int width, int height) noexcept;
+  [[nodiscard]] bool edit_rail_visible() const noexcept { return panels_attached_ && rail_visible_; }
+  // docs/plans/edit-refresh.md S3: the canvas tool's context bar, in the
+  // transport's island while a tool is armed on a still. set_tool_bar
+  // refreshes its content in place; show_tool_bar shows it at (x, y, w, h) or
+  // parks it (visible 0). Optional (SetToolBar): an older chrome has no bar.
+  void set_tool_bar(const chrome_tool_bar_args& args) noexcept;
+  void show_tool_bar(const chrome_tool_bar_args& args, int x, int y, int width, int height,
+                     int client_height) noexcept;
+  [[nodiscard]] bool tool_bar_visible() const noexcept { return tool_bar_visible_; }
+  // docs/plans/edit-refresh.md S8: the Faces panel's content (SetFacesPanel).
+  // Optional: an older chrome shows the Enhance tab without it.
+  void set_faces_panel(const chrome_faces_args& args) noexcept;
+  // A notification to the islands (chrome_notify_args). Optional: an older
+  // chrome ignores it.
+  void notify(chrome_command id, float value) noexcept;
 
   // PR 30 (docs/design/21): the Video Editor window's islands -- its timeline, on the
   // editor's own window, and the card on the viewer's that says where the
@@ -1063,8 +1323,11 @@ class chrome_host {
   [[nodiscard]] bool run_addon_command(const std::string& addon, const std::string& id,
                                        const std::string& json) noexcept;
   // #452: an add-on's screen, opened or brought forward (the notification-area
-  // icon's Open <screen>). False when the chrome has no such entry.
-  [[nodiscard]] bool open_addon_screen(const std::string& addon, const std::string& screen) noexcept;
+  // icon's Open <screen>). none when the chrome has no such entry. A
+  // settings-place screen is no window (docs/plans/vpn-addon.md): the chrome
+  // wants its add-on's page and answers settings_page; the host opens Settings.
+  enum class addon_screen_opened { none, window, settings_page };
+  [[nodiscard]] addon_screen_opened open_addon_screen(const std::string& addon, const std::string& screen) noexcept;
   // docs/design/25: an add-on package (*.mvaddon) handed to the app. The chrome
   // shows what it is in Settings and asks; nothing is installed without the
   // answer. False when the chrome has no such entry.
@@ -1104,7 +1367,8 @@ class chrome_host {
   [[nodiscard]] gallery_search_answer gallery_search(gallery_search_action action,
                                                      std::int32_t arg = 0) noexcept;
   void scale_gallery(std::int32_t direction, std::int32_t index) noexcept;
-  void apply_browse(std::int32_t folder_cursor, bool can_go_up, const std::string& crumbs,
+  // `moves`: bit 0 Up, bit 1 Back, bit 2 Forward.
+  void apply_browse(std::int32_t folder_cursor, std::int32_t moves, const std::string& crumbs,
                     bool finding = false, const std::string& query = {}) noexcept;
 
   // True when the island consumed the message (do not Translate/Dispatch).
@@ -1204,6 +1468,10 @@ class chrome_host {
   chrome_entry_fn set_trim_ = nullptr;        // PR 13
   chrome_entry_fn show_edit_pane_ = nullptr;  // PR 29
   chrome_entry_fn set_edit_view_ = nullptr;   // PR 29
+  chrome_entry_fn show_edit_rail_ = nullptr;  // docs/plans/edit-refresh.md S2
+  chrome_entry_fn notify_ = nullptr;          // S2
+  chrome_entry_fn set_tool_bar_ = nullptr;    // S3
+  chrome_entry_fn set_faces_panel_ = nullptr; // S8
   chrome_entry_fn attach_editor_ = nullptr;   // PR 30
   chrome_entry_fn layout_editor_ = nullptr;
   chrome_entry_fn set_editor_view_ = nullptr;
@@ -1230,6 +1498,8 @@ class chrome_host {
   bool adjust_visible_ = false;
   bool jobs_visible_ = false;
   bool edit_visible_ = false;
+  bool rail_visible_ = false;  // S2
+  bool tool_bar_visible_ = false;  // S3: the transport's island holds the tool bar
   chrome_entry_fn island_window_ = nullptr;
   chrome_entry_fn begin_detach_ = nullptr;  // unhooks static XAML events first
   chrome_entry_fn shutdown_for_exit_ = nullptr;

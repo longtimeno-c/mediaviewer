@@ -15,6 +15,11 @@
 //               (edit/bake.h), encoded as sRGB.
 // Either way the output is upright: EXIF Orientation = 1, EXIF pixel
 // dimensions = the written size, tiff:Orientation in XMP = 1.
+// #288: and one resolution — the stack's stated one (geometry::resize.stated),
+// else export_options::encode.stated, else the source's (source_resolution) —
+// in the JFIF density or pHYs and in
+// EXIF X/YResolution where those tags exist, so the file does not contradict
+// itself. A source that states none is written with none.
 //
 // Worker thread only. Pure bytes in, bytes out: the host reads the source and
 // writes the result (io::write_new), so this is testable without a disk.
@@ -42,7 +47,8 @@ struct export_options {
   // the requested edit stack contains only those ops"). Off forces a re-encode.
   bool prefer_lossless = true;
   // The export dialog's size: the long edge in pixels, applied on top of the
-  // stack (it replaces a resize op). 0 = the stack's own size.
+  // stack (it replaces a resize op's pixel size; a resolution the stack
+  // states is kept). 0 = the stack's own size.
   std::uint32_t long_edge = 0;
 };
 
@@ -75,6 +81,52 @@ struct export_result {
 [[nodiscard]] metadata_blobs source_metadata(std::span<const std::uint8_t> source,
                                              metadata_policy policy,
                                              const metadata_blobs* carried = nullptr);
+
+// #288: the resolution `source` states — JPEG: the JFIF density (dots/inch or
+// /cm), else EXIF X/YResolution; PNG: pHYs (per metre), else eXIf; any other
+// source: `carried`'s EXIF. Not stated when none says so in an absolute unit
+// (JFIF unit 0, EXIF ResolutionUnit 1, pHYs unit 0). The Adjust Size sheet
+// opens on it; export keeps it when the stack states none.
+[[nodiscard]] resolution source_resolution(std::span<const std::uint8_t> source,
+                                           const metadata_blobs* carried = nullptr);
+
+// Enhance (#297 slice 3): the picture a file holds at full resolution, as the
+// colour bake sees it — a RAW's own develop, ICC to sRGB, upright — encoded to
+// 8-bit sRGB RGBA with no geometry and no colour applied.
+[[nodiscard]] result<codec::raster> full_picture(std::span<const std::uint8_t> source,
+                                                 const job_context* ctx = nullptr);
+
+// docs/plans/edit-adjust.md slice 5: the same with the edit applied, as an
+// export bakes it (detail, geometry, colour), upright, 8-bit sRGB RGBA: what
+// Enhance gets for the photo being edited.
+[[nodiscard]] result<codec::raster> edited_picture(std::span<const std::uint8_t> source,
+                                                   const geometry& g, const colour& c,
+                                                   const job_context* ctx = nullptr);
+
+// New pixels for `source`, encoded with its metadata under `opt.policy`, as
+// an export carries it: Orientation 1, the written size, the EXIF thumbnail
+// dropped (it would show the old picture). `pixels` is sRGB RGBA8.
+[[nodiscard]] result<export_result> export_pixels(std::span<const std::uint8_t> source, const codec::raster& pixels,
+                                                  const export_options& opt,
+                                                  const metadata_blobs* carried = nullptr);
+
+// Issue #614 (Print, docs/design/07 "Print"): the pixels an export of `g` and
+// `c` would encode, before the encode — the bake (sRGB RGBA8, tagged_srgb) when
+// a colour adjust is set, else the decoded, upright source through the
+// geometry with its own ICC profile kept. So a print matches the export.
+// `box` bounds the result for the paper: when not {0, 0}, the picture is
+// scaled down (never up) until it fits inside it (`cover` false) or just
+// covers it (`cover` true, the page's fill). A RAW still develops in full;
+// only the resample is smaller. Worker thread only.
+[[nodiscard]] result<codec::raster> render_picture(std::span<const std::uint8_t> source,
+                                                   const geometry& g, const colour& c,
+                                                   size2 box = {}, bool cover = false,
+                                                   const job_context* ctx = nullptr);
+
+// The long edge (pixels) `picture` scales to so it fits in `box` (or covers
+// it), or 0 when it is already no bigger than that: render_picture never
+// enlarges, the printer's own resample does. Pure.
+[[nodiscard]] std::uint32_t shrink_to_box(size2 picture, size2 box, bool cover) noexcept;
 
 // "IMG_0001.HEIC" → "IMG_0001-edit.jpg". The host runs it through
 // io::unique_name, so an existing export is never overwritten either.

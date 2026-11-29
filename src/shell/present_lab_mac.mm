@@ -3,9 +3,11 @@
 #include "shell/present_lab_mac.h"
 #include "shell/present_busy.h"
 #include "shell/video_report.h"
+#include "shell/tool_overlay.h"
 #include "shell/edit_view.h"
 #include "shell/af_focus.h"
 #include "shell/compare.h"
+#include "shell/compare_overlay.h"
 #include "shell/loupe.h"
 #include "shell/dino_draw.h"
 #include "shell/home_ground.h"
@@ -376,6 +378,94 @@ void present_lab_mac::submit_prefetch(const std::vector<std::string>& paths_utf8
   }
 }
 
+// docs/design/20 "Compare": the before of an Enhance result's split. The still
+// cache's entry when it holds this file at its current stamp (the source is
+// usually the photo just left), else a decode on the pool like a neighbour's,
+// at the current view generation. The render thread takes it by exchange.
+std::uint64_t present_lab_mac::load_side_still(std::string path_utf8) noexcept {
+  const std::uint64_t token = side_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (path_utf8.empty() || !options_.jobs) return token;
+  void* mtl_device = device_.native_device();
+  options_.jobs->submit([this, path = std::move(path_utf8), mtl_device, token](const job_context& ctx) -> status {
+    std::int64_t mtime = 0;
+    std::uint64_t size = 0;
+    if (!stat_stamp(path, &mtime, &size)) return status::io;
+    side_still_mac* side = nullptr;
+    {
+      std::lock_guard lock(still_cache_mutex_);
+      for (const cached_still& c : still_cache_) {
+        if (c.path != path || c.mtime != mtime || c.size != size) continue;
+        side = new (std::nothrow) side_still_mac{c.image.share(), token};
+        break;
+      }
+    }
+    if (!side) {
+      auto bytes = io::read_all(path);
+      if (!bytes) return bytes.error();
+      if (ctx.cancelled()) return status::cancelled;
+      auto decoded = image::decode_bytes_mac(bytes.value(), &ctx, 0);
+      if (!decoded) return decoded.error();
+      if (ctx.cancelled()) return status::cancelled;
+      auto uploaded = image::upload(mtl_device, decoded.value(), &ctx);
+      if (!uploaded) return uploaded.error();
+      if (cacheable_still(path)) cache_put(path, mtime, size, uploaded.value());
+      side = new (std::nothrow) side_still_mac{std::move(uploaded).value(), token};
+    }
+    if (!side) return status::out_of_memory;
+    if (ctx.cancelled()) {
+      delete side;
+      return status::cancelled;
+    }
+    delete pending_side_.exchange(side, std::memory_order_acq_rel);
+    wake();
+    return status::ok;
+  });
+  return token;
+}
+
+bool present_lab_mac::take_side_still() noexcept {
+  side_still_mac* p = pending_side_.exchange(nullptr, std::memory_order_acq_rel);
+  if (!p) return false;
+  side_.reset(p);
+  return true;
+}
+
+bool present_lab_mac::before_changed(const input_snapshot& s) noexcept {
+  before_seen now;
+  now.mode = s.before_after;
+  now.layout = s.before_layout;
+  now.whole = s.before_whole;
+  now.hot = s.before_hot;
+  now.split = s.before_split;
+  now.token = s.before_token;
+  for (int i = 0; i < 4; ++i) now.rect[i] = s.before_rect[i];
+  const bool same = now.mode == seen_before_.mode && now.layout == seen_before_.layout &&
+                    now.whole == seen_before_.whole && now.hot == seen_before_.hot &&
+                    now.split == seen_before_.split && now.token == seen_before_.token &&
+                    std::equal(std::begin(now.rect), std::end(now.rect), std::begin(seen_before_.rect));
+  seen_before_ = now;
+  return !same;
+}
+
+compare_frame present_lab_mac::before_frame(const input_snapshot& s) const noexcept {
+  if (s.before_after == 0 || !current_image_ || video_frame_ || anim_frame_ || s.blackout ||
+      compare_split_.valid || s.edit[0].crop_overlay) {
+    return {};
+  }
+  if (s.before_after == 2 && (!side_ || side_->token != s.before_token || !side_->image.valid())) return {};
+  float pw = 0.0f, ph = 0.0f;
+  if (!picture_size(&pw, &ph)) return {};
+  const float vx = canvas_origin_x(s);
+  const float vy = static_cast<float>(s.chrome_height_px);
+  const float vw = usable_window_w(s);
+  const float vh = usable_window_h(s);
+  const float z = camera_.zoom();
+  const float cx = vx + vw * 0.5f - camera_.pan_x() * z;
+  const float cy = vy + vh * 0.5f - camera_.pan_y() * z;
+  return compare_frame_of(vx, vy, vw, vh, cx, cy, cx + pw * z, cy + ph * z,
+                          s.before_whole ? 1.0f : s.before_split);
+}
+
 // [any-thread]. Runs on the job pool: reads and decodes a file, then uploads
 // an immutable MTLTexture. Never on the render thread (rule 1, CLAUDE.md /
 // docs/design/02) -- device_.native_device() is safe to use from any thread. The
@@ -649,13 +739,37 @@ bool present_lab_mac::apply_compare_split(input_snapshot& snapshot,
   return true;
 }
 
+edit::clip::frame_geometry present_lab_mac::video_geometry() const noexcept {
+  if (!video_frame_) return {};
+  return edit::clip::geometry_of(video_frame_->width, video_frame_->height,
+                                 static_cast<int>(video_frame_->rotation & 3u) * 90, video_look_);
+}
+
+bool present_lab_mac::apply_video_look(const input_snapshot& snapshot) noexcept {
+  const edit::clip::look l = canvas_look_of(snapshot);
+  if (l == video_look_) return false;
+  const bool geometry = l.turns != video_look_.turns || l.crop != video_look_.crop;
+  video_look_ = l;
+  video_light_ = edit::uniforms_of(l.light);
+  if (float pw = 0, ph = 0; geometry && video_frame_ && picture_size(&pw, &ph)) {
+    // A fitted (or filled) clip stays fitted as it turns or its crop changes.
+    if (camera_.fit_mode()) {
+      camera_.fit(pw, ph, usable_window_w(snapshot), usable_window_h(snapshot), /*immediate=*/true);
+    } else if (camera_.fill_mode()) {
+      camera_.fill(pw, ph, usable_window_w(snapshot), usable_window_h(snapshot), /*immediate=*/true);
+    }
+  }
+  return true;
+}
+
 bool present_lab_mac::picture_size(float* w, float* h) const noexcept {
   if (video_frame_) {
     // The picture as displayed: a clip with a 90 / 270 degree matrix is
     // coded landscape and shown portrait (video_source.h rotation).
-    const bool turned = (video_frame_->rotation & 1u) != 0;
-    *w = static_cast<float>(turned ? video_frame_->height : video_frame_->width);
-    *h = static_cast<float>(turned ? video_frame_->width : video_frame_->height);
+    // The Video Editor's look turns, mirrors and crops it further.
+    const edit::clip::frame_geometry g = video_geometry();
+    *w = static_cast<float>(g.out_w);
+    *h = static_cast<float>(g.out_h);
     return true;
   }
   if (current_image_) {
@@ -682,6 +796,29 @@ edit::placement present_lab_mac::place_image(const image::gpu_image_mac& img) co
 void present_lab_mac::draw_crop_overlay(const input_snapshot& snapshot) noexcept {
   if (!current_image_ || video_frame_) return;
   const edit_view* v = edit_for(current_image_->item_id);
+  // docs/plans/edit-refresh.md S3: the canvas tools (tool_overlay.h).
+  if (v && tool_overlay_wanted(*v)) {
+    float pw = 0.0f, ph = 0.0f;
+    if (!picture_size(&pw, &ph)) return;
+    const float win_w = usable_window_w(snapshot), win_h = usable_window_h(snapshot);
+    const float origin_x = canvas_origin_x(snapshot);
+    const float origin_y = static_cast<float>(snapshot.chrome_height_px);
+    const float zoom = camera_.zoom();
+    // S4a: the brush's tint, when it was built for this view.
+    ImTextureID mask = 0;
+    if (brush_mask_ && brush_mask_->image.valid() && brush_mask_->item == v->item &&
+        brush_mask_->epoch == v->brush_mask_epoch) {
+      mask = static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(brush_mask_->image.texture));
+    }
+    draw_tool_overlay(*v, pw, ph, zoom, snapshot.dpi_scale > 0.0f ? snapshot.dpi_scale : 1.0f,
+                      snapshot.home.accent, steady_ms(), mask,
+                      [&](float ix, float iy) {
+                        return ImVec2(origin_x + win_w * 0.5f + (ix - camera_.pan_x()) * zoom,
+                                      origin_y + win_h * 0.5f + (iy - camera_.pan_y()) * zoom);
+                      },
+                      ImVec4(origin_x, origin_y, origin_x + win_w, origin_y + win_h), snapshot.reduce_motion);
+    return;
+  }
   if (!v || !v->crop_overlay) return;
   float pw = 0.0f, ph = 0.0f;
   if (!picture_size(&pw, &ph)) return;
@@ -713,6 +850,18 @@ void present_lab_mac::draw_crop_overlay(const input_snapshot& snapshot) noexcept
     fg->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), line, scale);
   }
   fg->AddRect(a, b, IM_COL32(255, 255, 255, 235), 0.0f, 0, 1.5f * scale);
+  // docs/design/20 Behaviour 4: handles at the corners and the middles of the
+  // edges, as Extend's frame draws them (a drag there resizes, inside moves).
+  {
+    const float k = 4.0f * scale;
+    const float mx = (a.x + b.x) * 0.5f, my = (a.y + b.y) * 0.5f;
+    for (const ImVec2 c : {a, ImVec2(mx, a.y), ImVec2(b.x, a.y), ImVec2(b.x, my), b, ImVec2(mx, b.y),
+                           ImVec2(a.x, b.y), ImVec2(a.x, my)}) {
+      fg->AddRectFilled(ImVec2(c.x - k - scale, c.y - k - scale), ImVec2(c.x + k + scale, c.y + k + scale),
+                        IM_COL32(0, 0, 0, 170));
+      fg->AddRectFilled(ImVec2(c.x - k, c.y - k), ImVec2(c.x + k, c.y + k), IM_COL32(255, 255, 255, 235));
+    }
+  }
   char label[96];
   std::snprintf(label, sizeof(label), "%u x %u   %+.1f\xC2\xB0   Enter apply   Esc cancel",
                 static_cast<unsigned>(std::lround(v->overlay[2] * pw)),
@@ -757,6 +906,17 @@ void present_lab_mac::retire_media() noexcept {
 // item_kind::clip and item_kind::animation to mode::video on Windows for the
 // same reason); everything else here only ever applies to a clip. Returns
 // true when it changed what should be on screen, so the caller redraws.
+void present_lab_mac::apply_sound_envelope(bool force) noexcept {
+  const std::uint32_t seq = envelope_seq_.load(std::memory_order_acquire);
+  if (!media_ || (!force && seq == seen_envelope_)) return;
+  // try_lock: the render thread never waits on the UI thread; a miss is
+  // picked up on the next frame.
+  std::unique_lock lock(envelope_mu_, std::try_to_lock);
+  if (!lock.owns_lock()) return;
+  media_->set_sound_envelope(envelope_);
+  seen_envelope_ = seq;
+}
+
 bool present_lab_mac::apply_playback_input(const input_snapshot& s) noexcept {
   static constexpr double kLadder[] = {0.25, 0.5, 1.0, 1.5, 2.0, 4.0};
   constexpr int kRungs = 6;
@@ -900,6 +1060,7 @@ bool present_lab_mac::apply_playback_input(const input_snapshot& s) noexcept {
     media_->set_loop(s.video_loop_a_ns, s.video_loop_b_ns);
     changed = true;
   }
+  apply_sound_envelope(false);
   if (s.video_mute_seq != seen_video_mute_) {
     if ((s.video_mute_seq - seen_video_mute_) & 1u) {
       video_muted_ = !video_muted_;
@@ -967,6 +1128,7 @@ expected present_lab_mac::start(void* nsview, const mac_lab_options& options) no
   overlay_visible_ = options.overlay_visible;
   animating_ = options.start_animating;
   sweep_mode_ = options.soak_seconds > 0.0;
+  if (options.pane_drag_soak) drag_log_.arm();
 
   running_.store(true, std::memory_order_release);
   render_thread_ = std::thread([this] { render_thread_main(); });
@@ -1025,6 +1187,43 @@ bool present_lab_mac::take_working() noexcept {
   }
   if (working_texture_mac* w = pending_working_.exchange(nullptr)) {
     working_.reset(w);
+    changed = true;
+  }
+  return changed;
+}
+
+bool present_lab_mac::upload_brush_mask(const std::uint8_t* rgba, std::uint32_t width, std::uint32_t height,
+                                        std::uint64_t item, std::uint32_t epoch) noexcept {
+  if (item == 0 || !rgba) return false;
+  void* mtl_device = device_.native_device();
+  if (!mtl_device) return false;
+  auto up = image::upload_overlay(mtl_device, rgba, width, height);
+  if (!up) return false;
+  auto* made = new (std::nothrow) brush_mask_texture_mac{};
+  if (!made) return false;
+  made->image = std::move(up).value();
+  made->item = item;
+  made->epoch = epoch;
+  drop_brush_mask_.store(false, std::memory_order_release);
+  delete pending_brush_mask_.exchange(made);
+  wake();
+  return true;
+}
+
+void present_lab_mac::drop_brush_mask() noexcept {
+  delete pending_brush_mask_.exchange(nullptr);
+  drop_brush_mask_.store(true, std::memory_order_release);
+  wake();
+}
+
+bool present_lab_mac::take_brush_mask() noexcept {
+  bool changed = false;
+  if (drop_brush_mask_.exchange(false, std::memory_order_acq_rel)) {
+    changed = brush_mask_ != nullptr;
+    brush_mask_.reset();
+  }
+  if (brush_mask_texture_mac* m = pending_brush_mask_.exchange(nullptr)) {
+    brush_mask_.reset(m);
     changed = true;
   }
   return changed;
@@ -1367,6 +1566,7 @@ void present_lab_mac::render_thread_main() noexcept {
         // Before anything frames the camera: usable_window_w and
         // canvas_origin_x are then the right half while compare is up.
         if (apply_compare_split(snapshot, host_chrome_left)) redraw = true;
+        if (apply_video_look(snapshot)) redraw = true;
         if (!seen_home_valid_ || !(snapshot.home == seen_home_)) {
           seen_home_ = snapshot.home;
           seen_home_valid_ = true;
@@ -1426,20 +1626,45 @@ void present_lab_mac::render_thread_main() noexcept {
           pacer_.set_refresh(layer_.refresh_interval_seconds());
           redraw = true;
         }
+        // docs/plans/edit-refresh.md S6: what fit frames (Extend's frame past
+        // the photo's edges, with room around it). A change comes with
+        // refit_seq, so the fits below pick it up; no presents of its own.
+        (void)camera_.set_fit_frame(snapshot.fit_rect_uv[0], snapshot.fit_rect_uv[1], snapshot.fit_rect_uv[2],
+                                    snapshot.fit_rect_uv[3]);
+        bool resized_now = false;
         if (snapshot.resize_seq != seen_resize_seq_) {
           seen_resize_seq_ = snapshot.resize_seq;
+          resized_now = true;
           const double sc =
               snapshot.dpi_scale > 0.0f ? static_cast<double>(snapshot.dpi_scale) : 1.0;
           if (auto r = layer_.resize(snapshot.width, snapshot.height, sc); !r) {
             MV_LOG_WARN("present_lab_mac: resize failed (%s)", status_name(r.error()));
             measurement_valid_ = false;
           }
+          drawable_sets_.store(layer_.drawable_sets(), std::memory_order_relaxed);
           pacer_.set_refresh(layer_.refresh_interval_seconds());
           if (float pw = 0, ph = 0; picture_size(&pw, &ph) && camera_.fit_mode()) {
             camera_.fit(pw, ph, usable_window_w(snapshot), usable_window_h(snapshot),
                         /*immediate=*/false);
           }
           redraw = true;
+        }
+        // docs/design/12 2026-11-04 (refit_seq): the chrome moved the canvas
+        // rect (a pane docked, the right column's edge, the filmstrip, the
+        // bar's height), the window did not. Only the fit or fill re-runs: the
+        // layer's drawable size and the refresh probe are never touched. While
+        // the edge is dragged the picture tracks it exactly; on release it springs.
+        if (snapshot.refit_seq != seen_refit_seq_) {
+          seen_refit_seq_ = snapshot.refit_seq;
+          redraw = true;
+          const bool immediate = snapshot.chrome_live_resize != 0;
+          if (float pw = 0, ph = 0; !resized_now && picture_size(&pw, &ph)) {
+            if (camera_.fit_mode()) {
+              camera_.fit(pw, ph, usable_window_w(snapshot), usable_window_h(snapshot), immediate);
+            } else if (camera_.fill_mode()) {
+              camera_.fill(pw, ph, usable_window_w(snapshot), usable_window_h(snapshot), immediate);
+            }
+          }
         }
 
         // close_item(): the canvas goes back to the welcome. A clip closes on
@@ -1452,6 +1677,7 @@ void present_lab_mac::render_thread_main() noexcept {
           previous_image_.reset();
           fade_from_.reset();
           fade_.cancel();
+          result_fade_.cancel();
           camera_.reset();
           redraw = true;
         }
@@ -1514,6 +1740,19 @@ void present_lab_mac::render_thread_main() noexcept {
           }
           // Hold `\` (docs/design/16): the still just left stays as the
           // previous one; a re-publish of the same item is not an advance.
+          // One-click Enhance: the host just opened a run's result. Fade it
+          // in over the photo it was made from (docs/design/20 "Craft rules");
+          // any other new still cuts, and ends a fade still running.
+          if (!refinement) {
+            const bool asked = snapshot.result_fade_ms != 0 && snapshot.result_fade_ms != seen_result_fade_ms_;
+            if (asked) seen_result_fade_ms_ = snapshot.result_fade_ms;
+            if (asked && current_image_ && !video_frame_ && !clip_placeholder && !snapshot.reduce_motion &&
+                steady_ms() - snapshot.result_fade_ms < canvas::k_result_fade_window_ms) {
+              result_fade_.begin(elapsed, canvas::k_result_fade_seconds);
+            } else {
+              result_fade_.cancel();
+            }
+          }
           if (!refinement && current_image_) previous_image_ = std::move(current_image_);
           current_image_.reset(loaded);
           {
@@ -1565,6 +1804,14 @@ void present_lab_mac::render_thread_main() noexcept {
 
         // PR 11: a working texture handed over (or dropped) is one more frame.
         if (take_working()) redraw = true;
+        // S4a: so is the brush's tint texture. Taken after the snapshot: the
+        // worker hands it over before the host publishes the view that stops
+        // drawing its dabs live, so no frame shows neither.
+        if (take_brush_mask()) redraw = true;
+        // docs/design/20 "Compare": the side still landing, or the split
+        // changing (a toggle, a drag of the divider, Y), is one frame each.
+        if (take_side_still() && snapshot.before_after == 2) redraw = true;
+        if (before_changed(snapshot)) redraw = true;
         // PR 10: the edit geometry of the still on screen changed (a turn, a
         // committed crop, crop mode's draft). A new picture size refits, as a
         // new item would; an overlay-only change just redraws — and so does a
@@ -1631,6 +1878,7 @@ void present_lab_mac::render_thread_main() noexcept {
           speed_rung_ = 2;
           video_muted_ = false;
           media_->set_volume(video_volume_);
+          apply_sound_envelope(true);  // the editor's sound look, if any, on its clip
           if (moment_ms >= 0) {
             // Milestone H: a search result lands paused on its moment. The
             // exact seek decodes forward from the keyframe before it and
@@ -1671,6 +1919,7 @@ void present_lab_mac::render_thread_main() noexcept {
         const bool panned = input_cursor_.consume_pan(snapshot, pan_steps_x, pan_steps_y);
         // A still that just landed may start the split; refit before input.
         if (apply_compare_split(snapshot, host_chrome_left)) redraw = true;
+        if (apply_video_look(snapshot)) redraw = true;
         bool picture_framed = false;
         const float wheel = input_cursor_.consume_wheel(snapshot);
         if (wheel != 0.0f) redraw = true;
@@ -1753,6 +2002,39 @@ void present_lab_mac::render_thread_main() noexcept {
           last_mouse_x_ = snapshot.mouse_x;
           last_mouse_y_ = snapshot.mouse_y;
 
+          // --pane-drag-soak (the Windows lab's twin): while the host drags
+          // the right column's edge, pan at 100 % on the --pan-soak path for
+          // 10 s, then fit, so the rest of the drag refits the picture live.
+          if (options_.pane_drag_soak && current_image_ && !video_frame_) {
+            const bool dragging_edge = snapshot.chrome_live_resize != 0;
+            if (dragging_edge && drag_pan_start_ < 0.0) {
+              drag_pan_start_ = elapsed;
+              camera_.set_zoom(1.0f, image_w, image_h, window_w, window_h);
+              camera_.carry(image_w, image_h, image_w, image_h, window_w, window_h);
+              camera_.drag_begin();
+            }
+            if (dragging_edge && !drag_pan_done_ && camera_.dragging()) {
+              const double t = elapsed - drag_pan_start_;
+              if (t >= 10.0) {
+                camera_.drag_end();
+                camera_.fit(image_w, image_h, window_w, window_h, /*immediate=*/true);
+                drag_pan_done_ = true;
+              } else {
+                const float ax = std::max(0.0f, (image_w - window_w) * 0.5f);
+                const float ay = std::max(0.0f, (image_h - window_h) * 0.5f);
+                const float want_x = image_w * 0.5f + ax * static_cast<float>(std::sin(t * 6.2831853 / 20.0));
+                const float want_y = image_h * 0.5f + ay * static_cast<float>(std::sin(t * 6.2831853 / 13.0));
+                const float z = camera_.zoom() > 0.0f ? camera_.zoom() : 1.0f;
+                camera_.drag_delta((camera_.pan_x() - want_x) * z, (camera_.pan_y() - want_y) * z);
+              }
+              redraw = true;
+            }
+            if (!dragging_edge && camera_.dragging() && drag_pan_start_ >= 0.0 && !drag_pan_done_) {
+              camera_.drag_end();
+              drag_pan_done_ = true;
+            }
+          }
+
           if (wheel != 0.0f && snapshot.mouse_in_client) {
             // Over either half of a compare, toward the same spot of the picture.
             camera_.wheel_toward(compare_cursor_x(snapshot.mouse_x, compare_split_) -
@@ -1795,6 +2077,21 @@ void present_lab_mac::render_thread_main() noexcept {
           ground_tick_ = ground_.step(ground_every_, elapsed);
           if (ground_tick_) redraw = true;
         }
+        // S3: the tool's size label and red-eye pulse fade on their own: draw
+        // until the deadline, then once more to clear, then idle again.
+        if (current_image_ && !video_frame_) {
+          const edit_view* tv = edit_for(current_image_->item_id);
+          const std::uint64_t until = tv ? tool_hud_until(*tv) : 0;
+          // One-click Enhance: the working glow animates while the run goes
+          // (and fades), then once more to clear.
+          if (until > steady_ms() || (tv && work_glow_live(*tv, steady_ms(), snapshot.reduce_motion))) {
+            redraw = true;
+            tool_hud_drawn_ = true;
+          } else if (tool_hud_drawn_) {
+            redraw = true;
+            tool_hud_drawn_ = false;
+          }
+        }
         if (redraw) last_input_time_ = elapsed;
         if (fade_from_ && !fade_.active(elapsed)) {
           fade_from_.reset();
@@ -1821,7 +2118,7 @@ void present_lab_mac::render_thread_main() noexcept {
         }
         req.video_active = (media_ && media_->needs_present()) || anim_live_;
         req.video_loading = video_opening_.load(std::memory_order_acquire) != 0;
-        req.redraw = redraw || redraw_owed_ || fade_.active(elapsed);
+        req.redraw = redraw || redraw_owed_ || fade_.active(elapsed) || result_fade_.active(elapsed);
         req.painted_static = painted_static_;
         req.elapsed_seconds = elapsed;
         req.last_input_time = last_input_time_;
@@ -1868,6 +2165,23 @@ void present_lab_mac::render_thread_main() noexcept {
           continue;
         }
 
+        // The layer's drawable must be the canvas the frame is laid out in
+        // (snapshot.width x height, the fit, the brush and the overlays):
+        // re-set it when AppKit or Core Animation moved it (metal_layer::
+        // drifted). Two property reads on a drawn frame; idle never gets here.
+        if (const double sc = snapshot.dpi_scale > 0.0f ? static_cast<double>(snapshot.dpi_scale) : 1.0;
+            layer_.drifted(snapshot.width, snapshot.height, sc)) {
+          static int warned = 0;  // render thread only; a live resize may race it a few times
+          if (warned < 8) {
+            ++warned;
+            MV_LOG_WARN("present_lab_mac: the layer's drawable no longer matched the canvas (%ux%u @%.2f); re-set",
+                        snapshot.width, snapshot.height, sc);
+          }
+          if (auto r = layer_.resize(snapshot.width, snapshot.height, sc); !r) measurement_valid_ = false;
+          drawable_sets_.store(layer_.drawable_sets(), std::memory_order_relaxed);
+          pacer_.set_refresh(layer_.refresh_interval_seconds());
+        }
+
         if (!was_presenting_ && options_.soak_seconds == 0.0) pacer_.reset_window();
         was_presenting_ = true;
         live_link.paused = NO;
@@ -1909,6 +2223,7 @@ void present_lab_mac::render_thread_main() noexcept {
               current_image_.reset();
               fade_from_.reset();
               fade_.cancel();
+              result_fade_.cancel();
               camera_.reset();
               // Fit the picture as displayed, not the coded frame: an iPhone
               // portrait clip is coded landscape with a 90 degree matrix, and
@@ -1925,6 +2240,7 @@ void present_lab_mac::render_thread_main() noexcept {
 
         // A clip's first frame ends the split (a clip never splits).
         if (apply_compare_split(snapshot, host_chrome_left)) redraw = true;
+        if (apply_video_look(snapshot)) redraw = true;
         pacer_.frame_begin();
         const double now = monotonic_seconds();
         const float delta = static_cast<float>(now - last_frame);
@@ -2063,6 +2379,13 @@ void present_lab_mac::render_thread_main() noexcept {
         const float view_y = static_cast<float>(snapshot.chrome_height_px);
         const float view_w = usable_window_w(snapshot);
         const float view_h = usable_window_h(snapshot);
+        // docs/design/20 "Compare": the before/after split, when there is one
+        // to draw this frame; the host hit-tests the divider against it.
+        const compare_frame before = show_previous ? compare_frame{} : before_frame(snapshot);
+        {
+          std::lock_guard<std::mutex> lock(eye_mutex_);
+          compare_frame_ = before;
+        }
         if (!snapshot.blackout) {
           draw_text_overlay(snapshot);
           draw_photo_overlays(snapshot);
@@ -2093,6 +2416,9 @@ void present_lab_mac::render_thread_main() noexcept {
                         IM_COL32(0, 0, 0, 200), label);
             fg->AddText(ImGui::GetFont(), fs, ImVec2(lx, view_y + pad), text, label);
           }
+          if (before.valid && !snapshot.before_whole) {
+            draw_compare_divider(fg, before, scale, snapshot.home.accent, snapshot.before_hot);
+          }
         }
 
         ImGui::Render();
@@ -2113,7 +2439,17 @@ void present_lab_mac::render_thread_main() noexcept {
           vp.origin_y = static_cast<float>(snapshot.chrome_height_px);
           vp.image_w = static_cast<float>(video_frame_->width);
           vp.image_h = static_cast<float>(video_frame_->height);
-          vp.rotation = video_frame_->rotation;
+          // The Video Editor's look: its turn on top of the clip's, mirror and crop.
+          const edit::clip::frame_geometry g = video_geometry();
+          const edit::clip::uv_crop uc = edit::clip::uv_crop_of(g);
+          vp.rotation = g.turns;
+          vp.mirror = (g.flip_h ? 1u : 0u) | (g.flip_v ? 2u : 0u);
+          vp.crop_x = uc.origin[0];
+          vp.crop_y = uc.origin[1];
+          vp.crop_w = uc.size[0];
+          vp.crop_h = uc.size[1];
+          vp.adjust = !video_look_.light.identity();
+          vp.adjust_u = video_light_;
           id<MTLTexture> luma_tex = (__bridge id<MTLTexture>)video_frame_->luma;
           vp.texture_w = static_cast<float>(luma_tex.width);
           vp.texture_h = static_cast<float>(luma_tex.height);
@@ -2171,11 +2507,10 @@ void present_lab_mac::render_thread_main() noexcept {
             bp.texture_w = static_cast<float>(working_->image.texture_width);
             bp.texture_h = static_cast<float>(working_->image.texture_height);
           }
-          if (show_previous) {
-            // Hold `\`: the previous still through its own placement. A
-            // same-size burst keeps the camera so the pick is like for like; a
-            // different frame is shown whole rather than at the wrong crop.
-            const image::gpu_image_mac& prev = *previous_image_;
+          // The previous still through its own placement. A same-size burst
+          // keeps the camera so the pick is like for like; a different frame
+          // is shown whole rather than at the wrong crop.
+          const auto previous_params = [&](const image::gpu_image_mac& prev) {
             const edit::placement pp = place_image(prev);
             const edit_view* pev = edit_for(prev.item_id);
             gfx::blit_params_mac pb = bp;
@@ -2191,17 +2526,30 @@ void present_lab_mac::render_thread_main() noexcept {
               pb.pan_x = pb.image_w * 0.5f;
               pb.pan_y = pb.image_h * 0.5f;
             }
-            blitter_.draw((__bridge void*)enc, prev.texture, pb);
+            return pb;
+          };
+          if (show_previous) {
+            // Hold `\`.
+            blitter_.draw((__bridge void*)enc, previous_image_->texture, previous_params(*previous_image_));
           } else {
+            // One-click Enhance's result fading in over the photo it was made
+            // from: the old one under, everything new at the fade's alpha.
+            float result_alpha = 1.0f;
+            if (result_fade_.active(elapsed) && previous_image_ && !anim_frame_ && !split) {
+              blitter_.draw((__bridge void*)enc, previous_image_->texture, previous_params(*previous_image_));
+              result_alpha = result_fade_.alpha(elapsed);
+            }
             if (fade_from_ && !anim_frame_) {
               auto base = bp;
               // The preview covers the full image's output rectangle and uses
               // the same normalized edit map, even if its raster size differs.
               base.texture_w = static_cast<float>(fade_from_->width);
               base.texture_h = static_cast<float>(fade_from_->height);
+              base.opacity = result_alpha;
               blitter_.draw((__bridge void*)enc, fade_from_->texture, base);
               bp.opacity = fade_.alpha(elapsed);
             }
+            bp.opacity *= result_alpha;
             void* const shown =
                 use_working ? working_->image.texture
                             : (anim_frame_ ? anim_frame_->texture : current_image_->texture);
@@ -2275,6 +2623,48 @@ void present_lab_mac::render_thread_main() noexcept {
             [enc setScissorRect:MTLScissorRect{0, 0, drawable.texture.width,
                                                drawable.texture.height}];
           }
+          if (before.valid) {
+            // docs/design/20 "Compare": the before, left of the divider (all of
+            // the view while Y is held), over the after through a scissor in
+            // this same present. Its own texture through an identity
+            // placement and no colour (the photo with no edit), or the side
+            // still laid onto the after's frame (an Enhance result's source,
+            // shell/compare_source.h source_map). The after's camera.
+            const bool by_source = snapshot.before_after == 2;
+            const image::gpu_image_mac& b = by_source ? side_->image : *current_image_;
+            gfx::blit_params_mac pb = bp;
+            pb.opacity = 1.0f;
+            apply_adjust(nullptr, pb);
+            pb.texture_w = static_cast<float>(b.texture_width ? b.texture_width : b.width);
+            pb.texture_h = static_cast<float>(b.texture_height ? b.texture_height : b.height);
+            if (by_source) {
+              const compare_rect where{snapshot.before_rect[0], snapshot.before_rect[1], snapshot.before_rect[2],
+                                       snapshot.before_rect[3]};
+              const compare_map m =
+                  source_map(bp.image_w, bp.image_h, static_cast<float>(b.width), static_cast<float>(b.height),
+                             static_cast<compare_layout>(snapshot.before_layout), where);
+              for (int i = 0; i < 6; ++i) pb.uv_map[i] = m.m[i];
+              pb.clip_to_source = m.clip;
+            } else {
+              const edit::placement ip = place_through(nullptr, b.width, b.height);
+              pb.image_w = static_cast<float>(ip.cropped.w);
+              pb.image_h = static_cast<float>(ip.cropped.h);
+              for (int i = 0; i < 6; ++i) pb.uv_map[i] = ip.map.m[i];
+              pb.clip_to_source = false;
+              // A crop or a turn changed the frame: the same region, as the
+              // two-up links its halves.
+              const compare_camera lc = linked_camera(bp.pan_x, bp.pan_y, bp.zoom, bp.image_w, bp.image_h,
+                                                      pb.image_w, pb.image_h, view_w, view_h);
+              pb.pan_x = lc.pan_x;
+              pb.pan_y = lc.pan_y;
+              pb.zoom = lc.zoom;
+            }
+            const float right = snapshot.before_whole ? view_x + view_w : before.divider_x;
+            if (scissor_to(view_x, view_y, right - view_x, view_h)) {
+              blitter_.draw((__bridge void*)enc, b.texture, pb);
+            }
+            [enc setScissorRect:MTLScissorRect{0, 0, drawable.texture.width, drawable.texture.height}];
+          }
         }
         ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);
         [enc endEncoding];
@@ -2283,6 +2673,8 @@ void present_lab_mac::render_thread_main() noexcept {
 
         if (warmed_up_ && !options_.start_animating) ++idle_stats_.presents;
         ++total_presents_;
+        drag_log_.on_present(monotonic_seconds() - start, snapshot.chrome_live_resize != 0,
+                             layer_.refresh_interval_seconds());
         // Issue #486. First marks win, so these cost a load after launch.
         mv::boot::mark(mv::boot::stage::first_frame);
         if (boot_pixel_due_) mv::boot::mark(mv::boot::stage::first_pixel);
@@ -2348,9 +2740,14 @@ void present_lab_mac::render_thread_main() noexcept {
     previous_image_.reset();
     fade_from_.reset();
     fade_.cancel();
+    result_fade_.cancel();
     delete pending_image_.exchange(nullptr);
     working_.reset();  // PR 11: before device_.destroy()
     delete pending_working_.exchange(nullptr);
+    brush_mask_.reset();  // S4a, likewise
+    delete pending_brush_mask_.exchange(nullptr);
+    side_.reset();  // docs/design/20 "Compare", likewise
+    delete pending_side_.exchange(nullptr);
     // Joins the animation decode thread before device_.destroy() below, the
     // same ordering reason submit_image_load's job must finish first: its
     // make_texture_fn closure holds the raw MTLDevice pointer.

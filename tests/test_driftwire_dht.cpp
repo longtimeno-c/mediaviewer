@@ -7,10 +7,14 @@
 
 #include <sodium.h>
 
+#include <condition_variable>
+#include <random>
+
 #include "addons/driftwire/bencode.h"
 #include "addons/driftwire/dht_item.h"
-#include "addons/driftwire/known.h"
-#include "addons/driftwire/secrets.h"
+#include "wire/known.h"
+#include "addons/driftwire/presence_keys.h"
+#include "wire/secrets.h"
 #include "addons/driftwire/sha1.h"
 
 namespace bc = mv::driftwire::bencode;
@@ -156,7 +160,13 @@ TEST_CASE("driftwire dht: an item is sealed to the code, padded, and refused whe
 
 // ---- one UDP socket: the DHT, the probes, the reliable stream ------------------------------------
 
-#include "addons/driftwire/udp_hub.h"
+#include "wire/udp_hub.h"
+
+#if defined(__APPLE__)
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 namespace {
 struct hub_pair {
@@ -173,13 +183,16 @@ struct hub_pair {
   sp::net::endpoint at_b(const char* ip = "127.0.0.1") const { return {ip, b->port()}; }
 };
 
-// `bytes` through a stream pair; true when every byte arrived in order.
+// `bytes` through a stream pair; true when every byte was written and
+// arrived in order. (The writer's result is checked here, on the test's own
+// thread: an assertion that fails on another thread ends the whole run.)
 bool stream_through(hub_pair& h, std::size_t bytes, double* mb_s = nullptr, const char* ip = "127.0.0.1") {
   auto sa = h.a->stream(h.at_b(ip), 77);
   auto sb = h.b->stream(h.at_a(ip), 77);
   const auto data = pattern(bytes, 11);
   const auto t0 = std::chrono::steady_clock::now();
-  std::thread w([&] { REQUIRE(sa->write_all(data)); });
+  bool wrote = false;
+  std::thread w([&] { wrote = static_cast<bool>(sa->write_all(data)); });
   std::vector<std::uint8_t> got;
   got.reserve(bytes);
   std::vector<std::uint8_t> buf(64 * 1024);
@@ -191,9 +204,50 @@ bool stream_through(hub_pair& h, std::size_t bytes, double* mb_s = nullptr, cons
   w.join();
   const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   if (mb_s) *mb_s = static_cast<double>(bytes) / 1e6 / s;
-  return got == data;
+  return wrote && got == data;
 }
+
+// Whether this machine has IPv6 at all: a kernel built or booted without it
+// (some containers' and CI sandboxes') refuses an AF_INET6 socket, and the
+// hub then runs on IPv4 alone (open_udp_dual), as it would in the product.
+bool has_ipv6_loopback() { return static_cast<bool>(sp::net::open_udp(true, 1, true)); }
 }  // namespace
+
+#if defined(__APPLE__)
+// macOS picks a dual-stack socket's ephemeral port without looking at IPv4
+// sockets, and the IPv4 socket then takes every IPv4 datagram for that port:
+// the hub would hear IPv4 peers never. Other programs hold such sockets (homed
+// did, in the failure that found this).
+TEST_CASE("driftwire dht: an ephemeral UDP port is not shared with an IPv4 socket", "[driftwire]") {
+  constexpr int kHeld = 1500;  // about 9 % of the ephemeral range: a collision every 11 binds without the fix
+  sp::net::reserve_sockets(kHeld + 16);
+  std::vector<int> held;
+  for (int i = 0; i < kHeld; ++i) {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    REQUIRE(fd >= 0);
+    held.push_back(fd);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(i % 2 ? INADDR_ANY : INADDR_LOOPBACK);  // both forms shadow a dual-stack socket
+    REQUIRE(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+  }
+  auto tx = sp::net::open_udp_dual(0, true);
+  REQUIRE(tx);
+  int lost = 0;
+  for (int i = 0; i < 200; ++i) {
+    auto rx = sp::net::open_udp_dual(0, true);
+    REQUIRE(rx);
+    const std::uint8_t ping[] = {'p'};
+    REQUIRE((*tx)->send_to(ping, {"127.0.0.1", (*rx)->port()}));
+    std::uint8_t back[4];
+    sp::net::endpoint from;
+    auto n = (*rx)->receive_from(back, 300, from);
+    if (!n || *n != 1) ++lost;
+  }
+  for (const int fd : held) ::close(fd);
+  CHECK(lost == 0);
+}
+#endif
 
 TEST_CASE("driftwire dht: a stream over the UDP hub delivers every byte in order, lossy or not", "[driftwire]") {
   hub_pair h;
@@ -208,8 +262,12 @@ TEST_CASE("driftwire dht: a stream over the UDP hub delivers every byte in order
   one.a->test_loss(10);
   one.b->test_loss(10);
   CHECK(stream_through(one, 8u * 1024 * 1024, &lossy1));
-  hub_pair v6;
-  CHECK(stream_through(v6, 1024 * 1024, nullptr, "::1"));  // the same socket, IPv6
+  if (has_ipv6_loopback()) {
+    hub_pair v6;
+    CHECK(stream_through(v6, 1024 * 1024, nullptr, "::1"));  // the same socket, IPv6
+  } else {
+    WARN("This machine has no IPv6: the hub's IPv6 stream was not run (its IPv4 fallback carried the rest)");
+  }
   std::printf("{\"case\":\"udp_stream\",\"clean_mb_s\":%.1f,\"lossy_1pct_mb_s\":%.1f,\"lossy_5pct_mb_s\":%.1f}\n", clean,
               lossy1, lossy);
 }
@@ -232,6 +290,158 @@ TEST_CASE("driftwire dht: protocol 2 opens and carries a session over the UDP st
     REQUIRE((*server)->receive(m, 5000));
     CHECK(m.body == chunk);
   }
+}
+
+TEST_CASE("driftwire dht: a stream someone opens to the hub is handed to on_open, and carries both ways",
+          "[driftwire]") {
+  hub_pair h;
+  std::mutex m;
+  std::condition_variable cv;
+  std::unique_ptr<sp::link> opened;
+  sp::net::endpoint from;
+  h.b->on_open([&](std::unique_ptr<sp::link> l, const sp::net::endpoint& who) {
+    std::lock_guard lock(m);
+    opened = std::move(l);
+    from = who;
+    cv.notify_all();
+  });
+  auto sa = h.a->stream(h.at_b(), 0x5150);
+  const auto hello = pattern(5000, 7);  // more than one packet
+  REQUIRE(sa->write_all(hello));
+  {
+    std::unique_lock lock(m);
+    REQUIRE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return opened != nullptr; }));
+  }
+  CHECK(from.port == h.a->port());
+  std::vector<std::uint8_t> got, buf(8192);
+  while (got.size() < hello.size()) {
+    auto n = opened->read_some(buf, 5000);
+    REQUIRE(n);
+    got.insert(got.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(*n));
+  }
+  CHECK(got == hello);
+  const auto back = pattern(3000, 9);
+  REQUIRE(opened->write_all(back));
+  got.clear();
+  while (got.size() < back.size()) {
+    auto n = sa->read_some(buf, 5000);
+    REQUIRE(n);
+    got.insert(got.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(*n));
+  }
+  CHECK(got == back);
+
+  // With no handler, a stranger's stream is dropped as before.
+  h.b->on_open(nullptr);
+  auto other = h.a->stream(h.at_b(), 0x6160);
+  REQUIRE(other->write_all(hello));
+  CHECK_FALSE(other->read_some(buf, 300));
+}
+
+TEST_CASE("driftwire dht: a stream opened to the hub holds 64 KB until its peer is proven, then the full buffer",
+          "[driftwire]") {
+  hub_pair h;
+  std::mutex m;
+  std::condition_variable cv;
+  std::unique_ptr<sp::link> opened;
+  std::vector<std::unique_ptr<sp::link>> markers;  // under m: the streams that only mark a point
+  h.b->on_open([&](std::unique_ptr<sp::link> l, const sp::net::endpoint&) {
+    std::lock_guard lock(m);
+    if (!opened) opened = std::move(l);
+    else markers.push_back(std::move(l));
+    cv.notify_all();
+  });
+  // Sent blind, as a spoofer would: data packets that ignore every ack and window.
+  constexpr std::size_t kPayload = 1000;
+  constexpr std::uint32_t kId = 0x7a7a;
+  std::uint32_t seq = 0;
+  const auto packet = [&](std::uint32_t id, std::uint32_t at) {
+    std::vector<std::uint8_t> d(10 + kPayload, static_cast<std::uint8_t>(at));
+    d[0] = sp::kStream;
+    d[1] = 1;  // data
+    for (int b = 0; b < 4; ++b) {
+      d[2 + b] = static_cast<std::uint8_t>(id >> (8 * b));  // little-endian, as the hub writes
+      d[6 + b] = static_cast<std::uint8_t>(at >> (8 * b));
+    }
+    return d;
+  };
+  // The hub takes its socket's datagrams in order, so once it has opened the stream a marker
+  // starts, it has taken everything sent before it. Nothing is read until then: a reader that
+  // drained the stream while packets still arrived would make room for all of them.
+  std::uint32_t next_marker = 0x7b00;
+  const auto wait_taken = [&] {
+    std::unique_lock lock(m);
+    const std::size_t had = markers.size();
+    for (int tries = 0; tries < 50 && markers.size() == had; ++tries) {  // a marker the socket dropped is sent again
+      lock.unlock();
+      REQUIRE(h.a->send(packet(next_marker++, 0), h.at_b()));
+      lock.lock();
+      cv.wait_for(lock, std::chrono::milliseconds(200), [&] { return markers.size() > had; });
+    }
+    REQUIRE(markers.size() > had);
+  };
+  // A few at a time, each lot taken before the next, so the socket's own buffer never drops one.
+  const auto send_packets = [&](int n) {
+    for (int i = 0; i < n; ++i, ++seq) {
+      REQUIRE(h.a->send(packet(kId, seq), h.at_b()));
+      if (i % 32 == 31) wait_taken();
+    }
+    wait_taken();
+  };
+  const auto take_all = [&] {
+    std::size_t total = 0;
+    std::vector<std::uint8_t> buf(1 << 20);
+    for (;;) {
+      auto n = opened->read_some(buf, 300);
+      if (!n || *n == 0) return total;
+      total += *n;
+    }
+  };
+  send_packets(1);
+  {
+    std::unique_lock lock(m);
+    REQUIRE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return opened != nullptr; }));
+  }
+  send_packets(199);  // 200 KB in all
+  const std::size_t before = take_all();
+  CHECK(before > 0);
+  CHECK(before <= sp::kStreamUnprovenRx + sp::kStreamPayload);
+  // Proven (its handshake ended): what comes next is held as on any stream.
+  opened->peer_proven();
+  seq = static_cast<std::uint32_t>(before / kPayload);  // the next one it wants
+  send_packets(100);
+  CHECK(take_all() > sp::kStreamUnprovenRx + sp::kStreamPayload);
+  h.b->on_open(nullptr);
+}
+
+TEST_CASE("driftwire dht: the hub's timer waits while nothing is in flight, and wakes for the next write",
+          "[driftwire]") {
+  hub_pair h;
+  std::shared_ptr<sp::link> la(h.a->stream(h.at_b(), 9)), lb(h.b->stream(h.at_a(), 9));
+  const auto data = pattern(20000, 5);
+  std::vector<std::uint8_t> buf(32768), got;
+  const auto send_and_take = [&] {
+    REQUIRE(la->write_all(data));
+    got.clear();
+    while (got.size() < data.size()) {
+      auto n = lb->read_some(buf, 5000);
+      REQUIRE(n);
+      got.insert(got.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(*n));
+    }
+    CHECK(got == data);
+  };
+  send_and_take();
+  // Once every packet is acknowledged both timers go quiet: over 400 ms a timer ticking every
+  // 5 ms would make ~80 passes; waiting, it makes a handful (the last acks, then its 1 s wait).
+  const auto quiet = [&] {
+    const auto a0 = h.a->timer_passes_for_test(), b0 = h.b->timer_passes_for_test();
+    CHECK_FALSE(lb->read_some(buf, 400));  // nothing comes: 400 ms of an idle stream
+    return std::max(h.a->timer_passes_for_test() - a0, h.b->timer_passes_for_test() - b0);
+  };
+  std::uint64_t passes = quiet();
+  for (int i = 0; i < 3 && passes > 10; ++i) passes = quiet();  // the first may still hold the last acks
+  CHECK(passes <= 10);
+  // And the next write after the quiet goes through at once, acks and all.
+  send_and_take();
 }
 
 TEST_CASE("driftwire dht: the hub hands KRPC and probes to their handlers, and drops strangers' stream packets",
@@ -417,6 +627,165 @@ TEST_CASE("driftwire dht: an item put by one client is found by another, and a f
   CHECK(dht::open(*k, salt, got->v, c.written_ms)->gone);
   // Nothing under a salt nobody used.
   CHECK_FALSE(b.get(k->public_key, dht::salt_of(*k, dht::role::sender, 3), {}));
+}
+
+namespace {
+// The swarm's nodes, nearest an item's target first.
+std::vector<swarm_node*> nearest(swarm& s, const dht::keys& k, const std::string& salt) {
+  std::string kt(reinterpret_cast<const char*>(k.public_key.data()), k.public_key.size());
+  kt += salt;
+  const auto target = mv::driftwire::sha1({reinterpret_cast<const std::uint8_t*>(kt.data()), kt.size()});
+  std::vector<swarm_node*> out;
+  for (auto& n : s.nodes) out.push_back(n.get());
+  const auto far = [&](const swarm_node* n) {
+    dht::node_id d;
+    for (int i = 0; i < 20; ++i) d[i] = n->self.id[i] ^ target[i];
+    return d;
+  };
+  std::sort(out.begin(), out.end(), [&](auto* x, auto* y) { return far(x) < far(y); });
+  return out;
+}
+}  // namespace
+
+TEST_CASE("driftwire dht: a lookup goes past nodes that have gone on its way", "[driftwire]") {
+  // The public DHT is full of nodes that left. A lookup asked in rounds of three and waited for
+  // all three, so a round of gone ones held the lookup a whole query time each.
+  swarm s(32);
+  swarm_node* seed = s.nodes.front().get();
+  // An item whose 14 nearest leave the seed out (the seed is where the way on is).
+  std::unique_ptr<dht::keys> k;
+  std::string salt;
+  std::vector<swarm_node*> near;
+  for (std::uint16_t i = 0; i < 200; ++i) {
+    auto kk = dht::derive({i, 4, 3, 2}, true);
+    REQUIRE(kk);
+    const std::string sl = dht::salt_of(*kk, dht::role::receiver, 0);
+    auto n = nearest(s, *kk, sl);
+    if (std::find(n.begin(), n.begin() + 14, seed) == n.begin() + 14) {
+      k = std::make_unique<dht::keys>(std::move(*kk));
+      salt = sl;
+      near = std::move(n);
+      break;
+    }
+  }
+  REQUIRE(k);
+  auto ha = sp::udp_hub::open(0, true);
+  auto hb = sp::udp_hub::open(0, true);
+  REQUIRE(ha);
+  REQUIRE(hb);
+  auto o = test_options(s);
+  o.query_ms = 10000;  // far above the bound below: a loaded machine cannot blur the two
+  o.lookup_ms = 60000;
+  dht::client a(*ha, o);
+  REQUIRE(a.start({}));
+  dht::contents c;
+  c.candidates = {{"81.2.69.160", 41000}};
+  c.written_ms = 1'760'000'000'000;
+  REQUIRE(a.put(*k, salt, 1, dht::seal(*k, salt, c), {}) >= 4);  // on the 8 nearest
+  // b starts knowing the seed and the next six out from the item; then those six go.
+  for (std::size_t i = 8; i < 14; ++i) seed->find_node_reply.push_back(near[i]->self);
+  dht::client b(*hb, o);
+  REQUIRE(b.start({}));
+  seed->find_node_reply.clear();
+  for (std::size_t i = 8; i < 14; ++i) near[i]->silent = true;
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto got = b.get(k->public_key, salt, {});
+  const auto took = std::chrono::steady_clock::now() - t0;
+  REQUIRE(got);
+  CHECK(got->seq == 1);
+  CHECK(took < std::chrono::milliseconds(5000));  // in rounds: two of 10 s each before the seed
+}
+
+TEST_CASE("driftwire dht: the nearest nodes answering slowly are still heard", "[driftwire]") {
+  // A query unanswered for 500 ms steps aside, so a gone node does not hold the lookup up; but
+  // the nodes nearest the item, which hold it, are waited for even when slow (farther ones fast).
+  swarm s(32);
+  auto ha = sp::udp_hub::open(0, true);
+  auto hb = sp::udp_hub::open(0, true);
+  REQUIRE(ha);
+  REQUIRE(hb);
+  auto o = test_options(s);
+  o.query_ms = 6000;
+  o.lookup_ms = 30000;
+  dht::client a(*ha, o), b(*hb, o);
+  REQUIRE(a.start({}));
+  REQUIRE(b.start({}));
+  auto k = dht::derive({9, 9, 9, 1}, true);
+  REQUIRE(k);
+  const std::string salt = dht::salt_of(*k, dht::role::receiver, 0);
+  dht::contents c;
+  c.written_ms = 1'760'000'000'000;
+  REQUIRE(a.put(*k, salt, 3, dht::seal(*k, salt, c), {}) >= 4);  // on the 8 nearest
+  const auto near = nearest(s, *k, salt);
+  for (std::size_t i = 0; i < 8; ++i) near[i]->delay_ms = 2500;  // they, and only they, answer late
+  const auto got = b.get(k->public_key, salt, {});
+  REQUIRE(got);
+  CHECK(got->seq == 3);
+}
+
+TEST_CASE("driftwire dht: start is not held up by saved nodes that have gone", "[driftwire]") {
+  // A saved table is full of nodes that left since. Start asked its seeds in batches and waited
+  // for each, so a batch with one gone took a whole query time.
+  swarm s(24);
+  for (std::size_t i = 0; i < s.nodes.size(); i += 2) s.nodes[i]->silent = true;
+  auto h = sp::udp_hub::open(0, true);
+  REQUIRE(h);
+  auto o = test_options(s);
+  o.query_ms = 10000;  // far above the bound below
+  o.extra.clear();
+  for (const auto& n : s.list) o.extra.push_back(n.at);
+  dht::client c(*h, o);
+  const auto t0 = std::chrono::steady_clock::now();
+  REQUIRE(c.start({}));
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(5000));  // under half a query time
+  CHECK(c.known() >= 8);
+}
+
+// Lookups among nodes many of which have gone, as on the public DHT: start, and gets of items
+// put, timed. One JSON line. MV_DHT_BENCH_SILENT: the share gone (default 0.3).
+TEST_CASE("driftwire dht: lookups when many nodes have gone (bench)", "[.driftwire-dht-bench]") {
+  const char* env = std::getenv("MV_DHT_BENCH_SILENT");
+  const double gone = env && *env ? std::atof(env) : 0.3;
+  swarm s(64);
+  auto hp = sp::udp_hub::open(0, true);
+  auto hg = sp::udp_hub::open(0, true);
+  REQUIRE(hp);
+  REQUIRE(hg);
+  auto o = test_options(s);
+  o.query_ms = 1500;  // the product's
+  o.lookup_ms = 15000;
+  o.extra.clear();
+  for (const auto& n : s.list) o.extra.push_back(n.at);
+  dht::client putter(*hp, o);
+  REQUIRE(putter.start({}));
+  std::vector<std::pair<std::unique_ptr<dht::keys>, std::string>> items;
+  for (int i = 0; i < 20; ++i) {
+    auto k = dht::derive({static_cast<std::uint16_t>(i), 7, 7, 7}, true);
+    REQUIRE(k);
+    const std::string salt = dht::salt_of(*k, dht::role::receiver, 0);
+    dht::contents c;
+    c.written_ms = 1'760'000'000'000;
+    REQUIRE(putter.put(*k, salt, 1, dht::seal(*k, salt, c), {}) >= 4);
+    items.emplace_back(std::make_unique<dht::keys>(std::move(*k)), salt);
+  }
+  std::mt19937 rng(5);
+  for (auto& n : s.nodes) n->silent = std::uniform_real_distribution<double>(0, 1)(rng) < gone;
+  dht::client getter(*hg, o);
+  auto t0 = std::chrono::steady_clock::now();
+  REQUIRE(getter.start({}));
+  const double start_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  std::vector<double> ms;
+  int found = 0;
+  for (auto& [k, salt] : items) {
+    t0 = std::chrono::steady_clock::now();
+    found += getter.get(k->public_key, salt, {}) ? 1 : 0;
+    ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+  std::sort(ms.begin(), ms.end());
+  std::printf("{\"case\":\"dht_gone\",\"gone\":%.2f,\"start_ms\":%.0f,\"get_p50_ms\":%.0f,\"get_max_ms\":%.0f,"
+              "\"found\":%d,\"of\":%zu}\n",
+              gone, start_ms, ms[ms.size() / 2], ms.back(), found, items.size());
+  std::fflush(stdout);
 }
 
 TEST_CASE("driftwire dht: the routing table is kept between runs", "[driftwire]") {
@@ -1467,4 +1836,19 @@ TEST_CASE("driftwire relay: a computer not marked as the person's own there does
   ann.eng.on_event("out_cancel", 1, "");
   ann.eng.wait_idle();
   CHECK(ann.eng.snapshot().out == sp::view::out_phase::ended);
+}
+
+TEST_CASE("driftwire dht: the other side's own-network addresses are probed only from one site", "[driftwire]") {
+  using mv::driftwire::net::endpoint;
+  // One router: the same public address.
+  CHECK(dht::one_site("203.0.113.7", {endpoint{"203.0.113.7", 4000}}));
+  // A campus: one /16, the NAT pool's address and a lab PC's public one,
+  // whose inside routes to itself without the NAT (2026-10-28, a university).
+  CHECK(dht::one_site("203.0.113.10", {endpoint{"203.0.7.149", 64630}}));
+  CHECK(dht::one_site("203.0.113.10", {endpoint{"198.51.100.1", 1}, endpoint{"203.0.0.9", 2}}));
+  // Elsewhere: that address is a stranger's on this side's network.
+  CHECK_FALSE(dht::one_site("203.0.113.10", {endpoint{"203.1.113.10", 4000}}));
+  CHECK_FALSE(dht::one_site("203.0.113.10", {}));
+  CHECK_FALSE(dht::one_site("", {endpoint{"203.0.113.10", 4000}}));
+  CHECK_FALSE(dht::one_site("2001:db8::1", {endpoint{"2001:db8::2", 4000}}));
 }

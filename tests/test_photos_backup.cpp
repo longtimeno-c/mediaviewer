@@ -3,7 +3,7 @@
 // shell/photos_backup (docs/design/26 "Backup"): the engine over a fake library. The
 // real one is PhotoKit (shell/photos_backup_mac.mm) and needs the user's
 // permission, so what is proved here is the engine: layout, verified copies,
-// the manifest making a second run free, a deleted file coming back, a cloud
+// the manifest making a second run free, a deleted file held until someone chooses (and Leave deleted by hash), a cloud
 // fetch, a name collision, a cancel that leaves nothing behind, and the
 // folder layouts (issue #414) with a manifest that finds a file in any of them.
 #include "catch_compat.h"
@@ -194,45 +194,135 @@ TEST_CASE("a first backup copies every original into YYYY/YYYY-MM-DD, verified",
   CHECK(fs::exists(keep / "last-run.txt"));
 }
 
-TEST_CASE("a second run writes nothing; a file deleted from the backup comes back", "[shell][photos_backup]") {
+TEST_CASE("a second run writes nothing; a file deleted from the backup is held until someone chooses",
+          "[shell][photos_backup]") {
+  // Owner, 2026-11-14 (docs/plans/check-library.md §2.3, A+B): a photo removed
+  // from the folder after it was backed up is not brought back by itself.
   scratch_dir lib("pb_lib2");
   scratch_dir dest("pb_dest2");
   scratch_dir scratch("pb_scratch2");
-  auto first = std::make_unique<fake_library>();
-  first->files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.HEIC", kDay1, 120'000, 5, true));
-  first->files.push_back(make(lib, "B", bk::file_kind::original, "IMG_0002.MOV", kDay1, 400'000, 6, false));
-  auto second = std::make_unique<fake_library>();
-  second->files = first->files;
-  auto third = std::make_unique<fake_library>();
-  third->files = first->files;
-  fake_library* raw2 = second.get();
-  fake_library* raw3 = third.get();
-
-  {
+  auto source = [&] {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.HEIC", kDay1, 120'000, 5, true));
+    s->files.push_back(make(lib, "B", bk::file_kind::original, "IMG_0002.MOV", kDay1, 400'000, 6, false));
+    return s;
+  };
+  const auto run = [&](std::unique_ptr<fake_library> s, bool check_only = false) {
     bk::engine e;
-    REQUIRE(e.start(std::move(first), {utf8(dest.root()), utf8(scratch / "tmp")}));
-    CHECK(run_to_end(e).done == 2);
-  }
-  {
-    bk::engine e;
-    REQUIRE(e.start(std::move(second), {utf8(dest.root()), utf8(scratch / "tmp")}));
+    bk::options o{utf8(dest.root()), utf8(scratch / "tmp")};
+    o.check_only = check_only;
+    REQUIRE(e.start(std::move(s), std::move(o)));
     const bk::progress p = run_to_end(e);
+    return std::make_pair(p, e.last_check());
+  };
+  CHECK(run(source()).first.done == 2);
+  {
+    const bk::progress p = run(source()).first;
     CHECK(p.state == bk::run_state::done);
     CHECK(p.done == 0);
     CHECK(p.skipped == 2);
-    CHECK(p.bytes == 0);
-    CHECK(raw2->fetches == 0);  // nothing was fetched from the "cloud" again
+    CHECK(p.bytes == 0);  // nothing was fetched from the "cloud" or written again
   }
   const fs::path gone = fs::path(bk::layout_dir(utf8(dest.root()), kDay1)) / "IMG_0002.MOV";
   REQUIRE(fs::exists(gone));
   fs::remove(gone);
   {
-    bk::engine e;
-    REQUIRE(e.start(std::move(third), {utf8(dest.root()), utf8(scratch / "tmp")}));
-    const bk::progress p = run_to_end(e);
-    CHECK(p.done == 1);
+    const bk::progress p = run(source()).first;
+    CHECK(p.done == 0);
+    CHECK(p.held == 1);
     CHECK(p.skipped == 1);
-    CHECK(raw3->fetches == 1);
+    CHECK(p.bytes == 0);
+    CHECK_FALSE(fs::exists(gone));
+  }
+  // Check library lists it with what was chosen (nothing yet).
+  {
+    const auto [p, rep] = run(source(), true);
+    CHECK(p.state == bk::run_state::done);
+    REQUIRE(rep.deleted.size() == 1);
+    CHECK(rep.deleted[0].asset == "B");
+    CHECK(rep.deleted[0].name == "IMG_0002.MOV");
+    CHECK_FALSE(rep.deleted[0].left);
+  }
+  // Copy again: the next run copies it back.
+  REQUIRE(bk::decide_deleted(utf8(dest.root()), {{"B", bk::file_kind::original, true}}));
+  {
+    const bk::progress p = run(source()).first;
+    CHECK(p.done == 1);
+    CHECK(p.held == 0);
+    CHECK(fs::exists(gone));
+  }
+  // An unknown file is refused and nothing changes.
+  CHECK_FALSE(bk::decide_deleted(utf8(dest.root()), {{"Z", bk::file_kind::original, false}}));
+}
+
+TEST_CASE("Leave deleted is remembered by hash, whatever asset the bytes come back as", "[shell][photos_backup]") {
+  scratch_dir lib("pb_lib2b");
+  scratch_dir dest("pb_dest2b");
+  scratch_dir scratch("pb_scratch2b");
+  const auto run = [&](std::unique_ptr<fake_library> s, bool check_only = false) {
+    bk::engine e;
+    bk::options o{utf8(dest.root()), utf8(scratch / "tmp")};
+    o.check_only = check_only;
+    REQUIRE(e.start(std::move(s), std::move(o)));
+    const bk::progress p = run_to_end(e);
+    return std::make_pair(p, e.last_check());
+  };
+  auto first = std::make_unique<fake_library>();
+  first->files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.HEIC", kDay1, 120'000, 7, true));
+  first->files.push_back(make(lib, "B", bk::file_kind::original, "IMG_0002.JPG", kDay1, 90'000, 8, true));
+  REQUIRE(run(std::move(first)).first.done == 2);
+  const fs::path gone = fs::path(bk::layout_dir(utf8(dest.root()), kDay1)) / "IMG_0002.JPG";
+  fs::remove(gone);
+  REQUIRE(bk::decide_deleted(utf8(dest.root()), {{"B", bk::file_kind::original, false}}));
+
+  // The same asset: left deleted, not held, not copied.
+  {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.HEIC", kDay1, 120'000, 7, true));
+    s->files.push_back(make(lib, "B", bk::file_kind::original, "IMG_0002.JPG", kDay1, 90'000, 8, true));
+    const bk::progress p = run(std::move(s)).first;
+    CHECK(p.done == 0);
+    CHECK(p.held == 0);
+    CHECK(p.left_deleted == 1);
+  }
+  // The photo comes back into Photos as a new asset (re-downloaded, re-imported):
+  // its bytes are still left deleted.
+  {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.HEIC", kDay1, 120'000, 7, true));
+    s->files.push_back(make(lib, "B2", bk::file_kind::original, "IMG_0002 copy.JPG", kDay2, 90'000, 8, false));
+    const bk::progress p = run(std::move(s)).first;
+    CHECK(p.done == 0);
+    CHECK(p.left_deleted == 1);  // B2's bytes: fetched to learn them, then not written
+    CHECK(p.bytes == 0);
+    CHECK(files_under(dest.root()).size() == 1);
+  }
+  // Recorded for B2 too: the next run does not fetch it again.
+  {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(make(lib, "B2", bk::file_kind::original, "IMG_0002 copy.JPG", kDay2, 90'000, 8, false));
+    fake_library* raw = s.get();
+    bk::engine e;
+    REQUIRE(e.start(std::move(s), {utf8(dest.root()), utf8(scratch / "tmp")}));
+    const bk::progress p = run_to_end(e);
+    CHECK(p.left_deleted == 1);
+    CHECK(p.done == 0);
+    CHECK(raw->fetches == 0);
+  }
+  // Check library shows the choice, and Copy again undoes it.
+  {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(make(lib, "B", bk::file_kind::original, "IMG_0002.JPG", kDay1, 90'000, 8, true));
+    const auto [p, rep] = run(std::move(s), true);
+    REQUIRE(rep.deleted.size() == 1);
+    CHECK(rep.deleted[0].left);
+  }
+  REQUIRE(bk::decide_deleted(utf8(dest.root()), {{"B", bk::file_kind::original, true}}));
+  {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(make(lib, "B", bk::file_kind::original, "IMG_0002.JPG", kDay1, 90'000, 8, true));
+    const bk::progress p = run(std::move(s)).first;
+    CHECK(p.done == 1);
     CHECK(fs::exists(gone));
   }
 }
@@ -380,6 +470,7 @@ TEST_CASE("each layout writes its own folders", "[shell][photos_backup]") {
   const expectation cases[] = {
       {bk::layout::year, y + "/IMG_0001.HEIC"},
       {bk::layout::year_day, y + "/" + ymd + "/IMG_0001.HEIC"},
+      {bk::layout::year_month, y + "/" + local(kDay1, "%m") + "/IMG_0001.HEIC"},
       {bk::layout::year_month_day, y + "/" + local(kDay1, "%m") + "/" + local(kDay1, "%d") + "/IMG_0001.HEIC"},
       {bk::layout::day, ymd + "/IMG_0001.HEIC"},
       {bk::layout::flat, "IMG_0001.HEIC"},
@@ -500,4 +591,213 @@ TEST_CASE("manifest rows from before 2026-10-05 (absolute paths) still match aft
   CHECK(p.done == 0);
   CHECK(raw->fetches == 0);
   CHECK(files_under(new_root).size() == 1);
+}
+
+#if !defined(_WIN32)
+TEST_CASE("a file whose stat is refused is never held as deleted", "[shell][photos_backup]") {
+  scratch_dir lib("pb_lib_perm");
+  scratch_dir dest("pb_dest_perm");
+  scratch_dir scratch("pb_scratch_perm");
+  const auto source = [&] {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.HEIC", kDay1, 50'000, 3, true));
+    return s;
+  };
+  {
+    bk::engine e;
+    REQUIRE(e.start(source(), {utf8(dest.root()), utf8(scratch / "tmp")}));
+    REQUIRE(run_to_end(e).done == 1);
+  }
+  const fs::path day(bk::layout_dir(utf8(dest.root()), kDay1));
+  fs::permissions(day, fs::perms::none);  // the folder answers nothing about its files
+  bk::progress p;
+  {
+    bk::engine e;
+    REQUIRE(e.start(source(), {utf8(dest.root()), utf8(scratch / "tmp")}));
+    p = run_to_end(e);
+  }
+  fs::permissions(day, fs::perms::owner_all);
+  CHECK(p.held == 0);
+  CHECK(p.skipped == 1);
+  CHECK(p.done == 0);
+}
+#endif
+
+// ---- a server's folder as the destination (docs/design/26 "Backup to a server") ----------
+
+namespace {
+
+// A server's shared folder, as a folder here: what was sent, and what it answers.
+class fake_server final : public bk::server_folder {
+ public:
+  fs::path root;
+  bool up = true;
+  int puts = 0;
+  int stats = 0;
+  int fail_from = -1;  // the put (0-based) at which the server drops away
+  bool mute = false;       // answers that it is there, but not what it holds (a refused stat)
+  int unplug_after = -1;   // stats after which its drive is gone: everything reads "not there"
+  std::atomic<int> stops{0};
+
+  bool reachable() override { return up; }
+  void stop() noexcept override { ++stops; }
+  mv::result<bool> has(const std::string& place) override {
+    if (unplug_after >= 0 && stats >= unplug_after) {
+      up = false;
+      return false;
+    }
+    ++stats;
+    if (!up || mute) return mv::err(mv::status::io);
+    return fs::is_regular_file(root / fs::path(place));
+  }
+  mv::result<std::string> put(const std::string& local, const std::string& sub, const std::string& name,
+                              const std::atomic<bool>*, const std::function<void(std::uint64_t)>& on_bytes) override {
+    if (fail_from >= 0 && puts >= fail_from) up = false;
+    if (!up) return mv::err(mv::status::io);
+    ++puts;
+    const fs::path dir = sub.empty() ? root : root / fs::path(sub);
+    fs::create_directories(dir);
+    std::string got = name;
+    for (int n = 2; fs::exists(dir / got); ++n) {
+      const fs::path as(name);
+      got = as.stem().string() + " (" + std::to_string(n) + ")" + as.extension().string();
+    }
+    fs::copy_file(fs::path(local), dir / got);
+    if (on_bytes) on_bytes(fs::file_size(dir / got));
+    return got;
+  }
+};
+
+}  // namespace
+
+TEST_CASE("a backup to a server sends every original there and keeps its manifest here", "[shell][photos_backup]") {
+  scratch_dir lib{"photos_backup_server_lib"}, far{"photos_backup_server_far"}, here{"photos_backup_server_here"};
+  auto server = std::make_shared<fake_server>();
+  server->root = far.root();
+  const auto run = [&](bool check_only = false) {
+    auto src = std::make_unique<fake_library>();
+    src->files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.HEIC", kDay1, 30'000, 1, true));
+    src->files.push_back(make(lib, "B", bk::file_kind::original, "IMG_0002.MOV", kDay2, 70'000, 2, false));
+    // Another asset's file of the same name on the same day: both kept.
+    src->files.push_back(make(lib, "C", bk::file_kind::original, "IMG_0001.HEIC", kDay1, 31'000, 3, true));
+    bk::options o = opts_for(here.root(), here, bk::layout::year_day);
+    o.server = server;
+    o.check_only = check_only;
+    bk::engine e;
+    REQUIRE(e.start(std::move(src), std::move(o)));
+    return run_to_end(e);
+  };
+  const std::string day1 = local(kDay1, "%Y") + "/" + local(kDay1, "%Y-%m-%d");
+  const std::string day2 = local(kDay2, "%Y") + "/" + local(kDay2, "%Y-%m-%d");
+
+  bk::progress p = run();
+  CHECK(p.state == bk::run_state::done);
+  CHECK(p.done == 3);
+  CHECK(p.fetched == 1);
+  CHECK(p.bytes == 131'000);
+  CHECK(files_under(far.root()) ==
+        std::vector<std::string>{day1 + "/IMG_0001 (2).HEIC", day1 + "/IMG_0001.HEIC", day2 + "/IMG_0002.MOV"});
+  CHECK(fs::file_size(far.root() / fs::path(day2) / "IMG_0002.MOV") == 70'000);
+  // Nothing of the photos on this machine: the manifest and the report only.
+  CHECK(files_under(here.root()).empty());
+  CHECK(fs::exists(here.root() / ".mediaviewer-photos-backup" / "manifest.sqlite"));
+
+  // Again: nothing is sent, each file is asked for once.
+  server->puts = 0;
+  server->stats = 0;
+  p = run();
+  CHECK(p.state == bk::run_state::done);
+  CHECK(p.done == 0);
+  CHECK(p.skipped == 3);
+  CHECK(server->puts == 0);
+  CHECK(server->stats == 3);
+
+  // Deleted on the server: held, not sent again by itself.
+  fs::remove(far.root() / fs::path(day2) / "IMG_0002.MOV");
+  p = run();
+  CHECK(p.held == 1);
+  CHECK(p.skipped == 2);
+  CHECK(server->puts == 0);
+}
+
+TEST_CASE("a server that cannot say is never taken for a deletion, and one that drops away stops the run",
+          "[shell][photos_backup]") {
+  scratch_dir lib{"photos_backup_server_drop_lib"}, far{"photos_backup_server_drop_far"},
+      here{"photos_backup_server_drop_here"};
+  auto server = std::make_shared<fake_server>();
+  server->root = far.root();
+  const auto run = [&] {
+    auto src = std::make_unique<fake_library>();
+    for (int i = 0; i < 4; ++i) {
+      const std::string id = "A" + std::to_string(i);
+      const std::string name = "IMG_000" + std::to_string(i) + ".HEIC";
+      src->files.push_back(make(lib, id.c_str(), bk::file_kind::original, name.c_str(), kDay1, 10'000,
+                                static_cast<std::uint8_t>(i), true));
+    }
+    bk::options o = opts_for(here.root(), here, bk::layout::flat);
+    o.server = server;
+    bk::engine e;
+    REQUIRE(e.start(std::move(src), std::move(o)));
+    return run_to_end(e);
+  };
+  // Not reachable at the start: nothing begins.
+  server->up = false;
+  bk::progress p = run();
+  CHECK(p.state == bk::run_state::failed);
+  CHECK(p.done == 0);
+
+  // It drops away after one file: the run stops there, with one failure, not three.
+  server->up = true;
+  server->fail_from = 1;
+  p = run();
+  CHECK(p.state == bk::run_state::failed);
+  CHECK(p.done == 1);
+  CHECK(p.failed == 1);
+  CHECK(p.error.find("server") != std::string::npos);
+
+  // Back, but answering nothing about what it holds: the one file sent is skipped, never
+  // held as deleted; the rest go.
+  server->up = true;
+  server->fail_from = -1;
+  server->mute = true;
+  p = run();
+  CHECK(p.state == bk::run_state::done);
+  CHECK(p.held == 0);
+  CHECK(p.skipped == 1);
+  CHECK(p.done == 3);
+  CHECK(files_under(far.root()).size() == 4);
+
+  // Its drive unplugged while the files are asked for (each then reads "not there"): the
+  // run stops at the first such answer; nothing is held, and nothing is sent again.
+  server->mute = false;
+  server->stats = 0;
+  server->puts = 0;
+  server->unplug_after = 2;
+  p = run();
+  CHECK(p.state == bk::run_state::failed);
+  CHECK(p.held == 0);
+  CHECK(p.skipped == 2);
+  CHECK(server->puts == 0);
+  CHECK(server->stats == 2);  // not one wait per remaining file
+}
+
+TEST_CASE("cancelling a backup to a server tells the send in flight to stop", "[shell][photos_backup]") {
+  scratch_dir lib{"photos_backup_server_stop_lib"}, far{"photos_backup_server_stop_far"},
+      here{"photos_backup_server_stop_here"};
+  auto server = std::make_shared<fake_server>();
+  server->root = far.root();
+  auto src = std::make_unique<fake_library>();
+  src->files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.MOV", kDay1, 10'000, 1, false));
+  src->slow_fetch = true;  // the run is mid-file when the cancel lands
+  fake_library* raw = src.get();
+  bk::options o = opts_for(here.root(), here, bk::layout::flat);
+  o.server = server;
+  bk::engine e;
+  REQUIRE(e.start(std::move(src), std::move(o)));
+  while (raw->fetches.load() == 0) std::this_thread::yield();
+  e.cancel();
+  const bk::progress p = run_to_end(e);
+  CHECK(p.state == bk::run_state::cancelled);
+  CHECK(server->stops.load() >= 1);
+  CHECK(server->puts == 0);
 }

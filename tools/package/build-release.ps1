@@ -40,6 +40,9 @@ param(
     [string]$Blocklist = "",
     # Oldest version allowed to stay on the channel.
     [string]$MinVersion,
+    # #620: the update's "What's new" (UTF-8, from tools/package/whats_new.py),
+    # signed into the manifest's notes. Optional; none leaves the field out.
+    [string]$NotesFile,
     [string]$Iscc,
     # A local copy of the .NET runtime ZIP, for an offline or air-gapped
     # build. Must be the exact pinned version below; its SHA-256 is checked
@@ -128,7 +131,12 @@ if (-not (Test-Path (Join-Path $bin "MediaViewer.Chrome.dll"))) { Fail "chrome n
 if (Test-Path $payload) { Remove-Item -Recurse -Force $payload }
 New-Item -ItemType Directory -Force $payload, $releases | Out-Null
 
-$skipFile = '^(mv_.*|.*_tests?|frametime.*|mediaviewer_lab\.exe)$'
+# Programs built beside the app that it does not ship: the test binaries
+# (mv_*), the Driftwire relay server (mv-driftwire-relay, docs/design/28
+# "Relays": the person's own, never the app's) and the driftwire command line
+# (driftwire.exe, docs/design/28 "From a terminal": a program of its own,
+# never in the app's payload).
+$skipFile = '^(mv_.*|mv-driftwire-relay\.exe|driftwire\.exe|.*_tests?|frametime.*|mediaviewer_lab\.exe)$'
 
 # docs/design/13, "Delta patches earn their keep here": "Do not ship Windows App SDK
 # AI / ONNX / DirectML / WebView2: they are not a dependency, and they are
@@ -161,6 +169,10 @@ foreach ($required in "MediaViewer.exe", "MediaViewer.Chrome.dll", "crashpad_han
 $bloat = Get-ChildItem $payload -Recurse -File | Where-Object { $_.Name -match $forbiddenBloat }
 if ($bloat) {
     Fail ("docs/design/13 forbids shipping these: " + (($bloat | Select-Object -Expand Name) -join ", "))
+}
+$notOurs = Get-ChildItem $payload -Recurse -File | Where-Object { $_.Name -match '^(mv-driftwire-relay|driftwire|mv_driftwire_cli.*)\.exe$' }
+if ($notOurs) {
+    Fail ("the app does not ship these programs: " + (($notOurs | Select-Object -Expand Name) -join ", "))
 }
 
 # ---- the private .NET runtime ----------------------------------------------
@@ -310,7 +322,12 @@ $tool = Join-Path $repo "src.managed\MediaViewer.Updater.Tests"
 # "-" for an empty blocklist: Windows PowerShell 5.1 drops an empty string
 # argument to a native command, which shifted $channel into the blocklist slot.
 $blockArg = if ($Blocklist) { $Blocklist } else { '-' }
-& dotnet run --project $tool -c Release -- manifest $releases $Version $MinVersion $blockArg $channel
+$notesArg = '-'
+if ($NotesFile) {
+    if (-not (Test-Path -LiteralPath $NotesFile -PathType Leaf)) { Fail "Notes file not found: $NotesFile" }
+    $notesArg = (Resolve-Path -LiteralPath $NotesFile).Path
+}
+& dotnet run --project $tool -c Release -- manifest $releases $Version $MinVersion $blockArg $channel $notesArg
 if ($LASTEXITCODE) { Fail "manifest generation failed" }
 $manifest = Join-Path $releases "mediaviewer-manifest.json"
 if ($ManifestKey) {

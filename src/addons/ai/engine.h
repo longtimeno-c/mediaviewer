@@ -34,11 +34,13 @@
 
 #include <mediaviewer/mediaviewer_ai.h>
 
+#include "addons/ai/catalog.h"
 #include "addons/ai/faces.h"
 #include "addons/ai/fetch.h"
 #include "addons/ai/host.h"
 #include "addons/ai/index_db.h"
 #include "addons/ai/cloud_files.h"
+#include "wire/secrets.h"
 #include "addons/ai/pdf_reader.h"
 #include "addons/ai/photos_source.h"
 #include "addons/ai/platform.h"
@@ -117,6 +119,9 @@ struct loaded_sound {
   float dedupe = 0.97f;
   float query_margin = 0.04f;
   float result_margin = 0.015f;
+  float stand_out = 1.06f;    // text_thresholds::stand_out
+  float result_z = 3.0f;
+  float rank_per_sd = 0.2f;   // a row's rank among the pictures' per SD of z
   std::vector<std::string> generic_prompts;
   std::vector<std::vector<float>> generic;
 };
@@ -173,6 +178,8 @@ struct engine_deps {
   // Null when the ai-faces piece is not installed.
   // The embedder on a compute choice (mv_ai_compute), self-tested against CPU.
   std::function<result<std::unique_ptr<face_analyzer>>(std::uint32_t compute)> open_faces;
+  // Where the catalogue's signing key is kept. Unset: this OS's secret store.
+  std::function<std::unique_ptr<driftwire::secrets::store>()> key_store;
   // Audio: an error when the ai-audio piece is not installed.
   std::function<result<loaded_sound>(std::uint32_t compute)> open_sound;
   std::function<result<loaded_speech>(std::uint32_t quality, std::uint32_t compute)> open_speech;
@@ -259,6 +266,35 @@ struct engine_deps {
   // At most one change-driven Photos library rescan per this many seconds
   // (PhotoKit reports an iCloud sync as a burst of changes).
   double photos_rescan_gap_s = 10;
+  // docs/plans/index-watcher.md: the folders a watched root's host said
+  // changed are walked once the changes have been quiet this long, or this
+  // long after the first at most (a long copy).
+  double tree_quiet_s = 2;
+  // Phone access (docs/plans/mobile.md §6): a scan quiet this long publishes,
+  // at most this often; a generation waiting for its share is offered this
+  // often; thumbnails work this long before the catalogue goes out anyway.
+  double phone_quiet_s = 120;
+  double phone_min_interval_s = 3600;
+  double phone_share_poll_s = 30;
+  double phone_retry_base_s = 30;
+  // Tests: runs as the phone state is about to be written.
+  std::function<void()> phone_save_hook;
+  // Tests: the publisher thread's very last step, after its run has ended.
+  std::function<void()> phone_thread_exit_hook;
+  // Tests: a starter's step right after its thread exists.
+  std::function<void()> phone_start_hook;  // a failed delivery waits this, doubling, to an hour
+  double phone_thumb_budget_s = 1800;
+  // Tests only: after a worker commits a transcript window, before memory
+  // follows it; after load_audio installs a Whisper and its lines.
+  std::function<void()> after_speech_commit;
+  std::function<void()> after_speech_install;
+  // Tests only: a full install has read the index, and holds no lock yet;
+  // a worker has settled the window it committed.
+  std::function<void()> after_speech_read;
+  std::function<void()> after_speech_settle;
+  // The answering text tower's files, for a phone (a tower of this spec), or none.
+  std::function<std::vector<std::string>(const std::string& spec)> text_tower_files;
+  double tree_max_wait_s = 10;
 };
 
 // How an engine runs. The app's engine indexes and owns the index; a reader
@@ -272,6 +308,10 @@ struct engine_deps {
 // every kReaderCatchUpSeconds, appending new frames rather than reloading.
 struct engine_options {
   bool read_only = false;
+  // A reader over files that can never change (a phone's installed catalogue,
+  // docs/plans/mobile.md §5 rule 2): opened with SQLite's immutable=1 and
+  // defensive mode, and never polled for what the app committed.
+  bool immutable = false;
   // Issue #299: a root whose picture indexing was unfinished when the engine
   // started (a quit or a kill part-way) is held, neither walked nor indexed,
   // until resume_root (set_setting "resume_root") or an explicit Rescan /
@@ -285,6 +325,19 @@ struct engine_options {
   // loaded machine a background thread can wait a minute for a core, and a
   // test asserts what the engine does, not how the OS ranks it (issue #154).
   bool background_threads = true;
+  // A description no pass answers (the "nothing found" gate held every row
+  // back) is answered with every picture ranked by how much closer it is to
+  // the words than to the generic prompts ("a photo."), best first, never #412's newest-first list. The phone's search
+  // turns it on (owner, 2026-11-14): the gate holds back one-word subjects
+  // ("dog") that rank correctly, and there "dog" must show the dogs. Filters
+  // alone ("is:video in:2024") still list newest first.
+  bool rank_when_unanswered = false;
+  // Settings → Local search attaches the pack so folders and settings can
+  // be managed without opening ONNX sessions, downloading weights, or
+  // starting indexing threads. First search or set_setting "start" loads
+  // them (issue #292, amended 2026-11-14). Off (the default) for tests,
+  // install, search, Resume, and Faces: those still full-start.
+  bool defer_models = false;
 };
 inline constexpr double kReaderCatchUpSeconds = 5.0;
 
@@ -353,6 +406,14 @@ class engine {
   [[nodiscard]] expected clear_index();
   [[nodiscard]] expected root_set_media(std::int64_t id, std::uint32_t media);
   [[nodiscard]] expected root_set_documents(std::int64_t id, std::uint32_t docs);  // #354: MV_AI_DOCS_*
+  // docs/plans/edit-adjust.md slice 6 (mv_ai_api eyes_json): the faces in the
+  // still and, for each, the same person's faces in `candidates`.
+  [[nodiscard]] result<std::string> eyes_json(const std::string& path, const std::vector<std::string>& candidates);
+  // docs/plans/edit-refresh.md S10 (mv_ai_api faces_json): the faces in a
+  // picture handed over as pixels, and with `other` (the same size: that
+  // picture changed, Enhance's restored faces) each face's cosine to the face
+  // of `other` at the same place (-1: none there). Reads no file, keeps nothing.
+  [[nodiscard]] result<std::string> faces_json(const rgb_frame& img, const rgb_frame* other);
 
   // ---- the Photos library (issue #72; macOS) --------------------------------
   // Remembers the library as a root ("photos:") and scans it. unsupported_format
@@ -364,6 +425,19 @@ class engine {
   // ---- search ------------------------------------------------------------------
   [[nodiscard]] std::uint64_t search_text(const std::string& query, const std::string& scope_dir,
                                           std::uint32_t scope, std::uint32_t kinds);
+  // Transcript lines `said:` reads from now (tests: no line twice). [no-block]
+  [[nodiscard]] std::size_t speech_lines() const {
+    std::lock_guard lock(speech_m_);
+    return speech_rows_.size();
+  }
+  // Clips remembered for full installs still reading (tests: none kept once idle). [no-block]
+  [[nodiscard]] std::size_t speech_commits_kept() const {
+    std::lock_guard lock(speech_m_);
+    return speech_committed_.size() + speech_dropped_.size();
+  }
+  // A reader: whether search_text can answer this query now, before (or
+  // without) its tower: names, dates, places, words said, files. [no-block]
+  [[nodiscard]] bool answerable_now(const std::string& query);
   [[nodiscard]] std::uint64_t search_similar(const std::string& path, std::int64_t pts_ms,
                                              const std::string& scope_dir, std::uint32_t scope,
                                              std::uint32_t kinds);
@@ -391,9 +465,25 @@ class engine {
   [[nodiscard]] std::string people_json(const std::string& scope_dir = std::string(),
                                         std::uint32_t scope = MV_AI_SCOPE_ALL);
   [[nodiscard]] std::string person_faces_json(std::int64_t person); // [worker-thread]
-  [[nodiscard]] expected person_rename(std::int64_t person, const std::string& name);
+  [[nodiscard]] expected person_rename(std::int64_t person, const std::string& name, std::int64_t cover = 0);
   [[nodiscard]] expected person_merge(std::int64_t into, std::int64_t from);
   [[nodiscard]] expected face_reject(std::int64_t face);
+  // Correcting people (docs/design/17 "Correcting people"). [worker-thread]
+  // The user's merge, with the covers they saw; returns an undo token.
+  [[nodiscard]] result<std::int64_t> person_merge(std::int64_t into, std::int64_t from, std::int64_t cover_into,
+                                                  std::int64_t cover_from);
+  [[nodiscard]] expected person_merge_undo(std::int64_t token);
+  [[nodiscard]] expected faces_assign(const std::vector<std::int64_t>& faces, std::int64_t person, bool pin,
+                                      bool undo = false);
+  [[nodiscard]] expected faces_pin(const std::vector<std::int64_t>& faces, bool pinned);
+  // {"unassigned":N,"spread":N,"to":[{"id":7,"name":"Ben","faces":2}]}
+  [[nodiscard]] result<std::string> faces_reject_json(const std::vector<std::int64_t>& faces);
+  // A person's faces, doubtful first, with how well the person and its rival vouch for each.
+  [[nodiscard]] std::string person_review_json(std::int64_t person);
+  // {"total":N,"faces":[...]}: unassigned usable faces, clearest first, with a suggestion.
+  [[nodiscard]] std::string unknown_faces_json(std::uint32_t offset, std::uint32_t limit);
+  // {"people":[...],"faces":[...]}: "Might also be X".
+  [[nodiscard]] std::string person_suggest_json(std::int64_t person, std::uint32_t limit);
   [[nodiscard]] result<std::int64_t> face_split(const std::vector<std::int64_t>& faces);
   // "Refine": files this person's misplaced faces out (docs/design/17 "People
   // refinement"); how many left them. Only ever on request. [worker-thread]
@@ -406,6 +496,13 @@ class engine {
     std::uint32_t moved = 0;   // faces that moved, left, joined or regrouped
   };
   [[nodiscard]] result<dedupe_result> people_dedupe();
+  // Refine / Merge duplicates in detail (docs/design/17 "Refine and Merge
+  // duplicates in detail"): `dry` looks first and changes nothing. [worker-thread]
+  // {"dry":b,"removed":N,"faces":[{face,path,pts_ms,box,"why","to","group","to_name"}]}
+  [[nodiscard]] result<std::string> person_refine_json(std::int64_t person, bool dry);
+  // {"dry":b,"merged":N,"moved":N,"merges":[{"into",.."into_name","into_faces",cover..,
+  //   "from":[{"id","name","faces",cover..,"undo"}]}]}
+  [[nodiscard]] result<std::string> people_dedupe_json(bool dry);
 
   // "Re-analyse faces" (docs/design/17 "People model"): every asset through the
   // People pass again, then one settle. [no-block]
@@ -430,6 +527,12 @@ class engine {
   // What a file holds and whether its vectors can answer here. [worker-thread]
   [[nodiscard]] result<std::string> inspect_export(const std::string& file);
   [[nodiscard]] std::string transfer_json() const;
+  // docs/plans/mobile.md §5, §6: builds a catalogue generation here and delivers
+  // it to `destination`'s .mediaviewer folder, on its own thread while indexing
+  // goes on. status::busy while one is running. phone_json reports it. [no-block]
+  [[nodiscard]] expected phone_publish(const std::string& destination);
+  void phone_cancel() noexcept;
+  [[nodiscard]] std::string phone_json() const;
   void transfer_cancel() noexcept;
 
   // ---- for tests -----------------------------------------------------------------
@@ -494,6 +597,16 @@ class engine {
 
   // threads
   void control_loop();
+  // Settings attached with defer_models: open the towers and start workers.
+  // Whatever asks for work calls it: a search (and typing one), set_setting
+  // "start" and "resume_root", Rescan, an export or import, the Edit tools'
+  // face reads. Folders and settings do not. Idempotent, never waits.
+  void request_models();
+  // defer_models, not yet requested, towers still closed.
+  [[nodiscard]] bool models_held() const noexcept;
+  // Search thread only, and only when defer_models: request_models then wait
+  // until the towers are in, they failed, or stop. The UI thread never waits.
+  void wait_for_models();
   void reader_loop();  // a reader's control thread: load, then catch up
   // A reader: the answering tower's text half, its vectors, People's names and
   // the audio index, all read-only. False when there is nothing to answer
@@ -521,6 +634,10 @@ class engine {
   // #403: the text in a batch of photos, read by the OS, one cue row each;
   // a clip goes to process_text_moments.
   void process_text(std::vector<work_item>& items);
+  // One photo's text from pixels already decoded (at kTextEdge), committed
+  // under `spec`: process_text's read, and the picture pass's when it reads
+  // a photo still owed its text (one read of the file for both passes).
+  void read_photo_text(const work_item& w, const rgb_frame& img, text_reader& reader, const std::string& spec);
   // The text on the moments a clip's picture pass kept: each decoded again,
   // read, one cue row at its pts_ms (the same text as the moment before is
   // not stored twice). Committed every few moments under `spec`, so a stop
@@ -589,7 +706,21 @@ class engine {
     std::string text;
     std::vector<std::string> words;
   };
-  void load_speech(const std::string& spec);
+  // Every clip's transcript, `preferred`'s where there is one, else another
+  // Whisper's (index_db::each_speech). "": no Whisper, so none.
+  // Lock order wherever both are held: models_m_, then speech_m_.
+  void load_speech(const std::string& preferred);
+  // The same rows, read without taking a lock; `only_asset` > 0: one clip's.
+  [[nodiscard]] std::vector<speech_row> read_speech(const std::string& preferred, std::int64_t only_asset = 0);
+  // The one way memory changes for transcripts (models_m_, then speech_m_):
+  // a window committed marks its clip dirty; settling installs dirty clips as
+  // read_speech reads them now; a full install reads outside the locks, then
+  // settles what was committed during the read.
+  void note_speech_commit(std::int64_t asset);
+  void settle_speech();
+  void install_speech(const std::string& preferred, const std::function<void()>& with_locks);
+  void forget_speech_locked(const std::set<std::int64_t>* assets);  // speech_m_ held; null: all
+  void prune_speech_committed_locked();                              // speech_m_ held
   // #406: a clip's own text in memory, matched like transcript lines but kept
   // apart from them: removing the audio piece clears speech, never these.
   struct cue_row {
@@ -620,6 +751,11 @@ class engine {
   // unavailable so the whole clip is indexed once its original is on this Mac.
   void index_poster(const work_item& item, const loaded_clip& clip, std::uint32_t edge);
   void faces_of(std::int64_t asset, const std::string& path, std::int64_t pts_ms, const rgb_frame& img);
+  // docs/design/17 "Faces the camera marked": the faces the camera marked in a
+  // still's XMP that `found` (the full-frame pass over `shown`) does not hold,
+  // looked for again in a crop of the photo at kHintEdge; added to `found`.
+  void faces_from_hints(face_analyzer& model, const std::string& path, const rgb_frame& shown,
+                        std::vector<face_in>& found) const;
   // #407: the moments the picture pass stored for an asset (its build
   // tower's, else the answering one's), and the People pass over exactly
   // those frames of `media` (a clip, or a Live Photo's movie). False when
@@ -646,15 +782,45 @@ class engine {
   // scans
   void scan_root(const root_row& root);
   void scan_photos(const root_row& root);
+  // One folder of `root` into `batch` as scan_root walks it (`depth` as
+  // host::walk), with its pairs; the walk's own result (cancelled: stopping).
+  struct walk_kinds {
+    bool audio = false;      // #355
+    bool documents = false;  // #354
+  };
+  [[nodiscard]] expected walk_dir(const root_row& root, const std::string& dir, int depth, walk_kinds kinds,
+                                  std::int64_t gen, std::vector<index_db::seen_file>& batch,
+                                  std::vector<std::int64_t>& changed, bool& failed, std::uint64_t* listed = nullptr);
+  // docs/plans/index-watcher.md: walks only the folders the host said
+  // changed (MV_ADDON_TREE_* flags; a folder gone takes its rows with it).
+  void scan_dirs(const root_row& root, const std::map<std::string, std::uint32_t>& dirs);
+  // Tells the host which folder roots to watch when that changed (or, with
+  // `retry`, to try again those it could not). `fresh` reads the roots from
+  // the index rather than refresh_counts' copy (a walk is about to start).
+  // Control thread.
+  void sync_watch(bool retry, bool fresh);
+  static void MV_CALL on_tree_change(void* user, std::uint32_t root, const char* dir_utf8, std::uint32_t flags);
+  // The host's changes, once due (tree_quiet_s / tree_max_wait_s), walked
+  // by root: a root with too many, or that lost some, is walked whole.
+  void scan_changes(const std::map<std::string, std::uint32_t>& changes);
   // A scan's batch into the index and the asset map; false on a write error.
   bool see_batch(const root_row& root, std::vector<index_db::seen_file>& batch, std::int64_t gen,
                  std::vector<std::int64_t>& changed);
   // A scan's end: removed assets leave every index, changed ones their vectors.
+  void keep_unlistable(const root_row& root, std::int64_t gen, const std::vector<std::string>* trees = nullptr);
   void end_root_scan(const root_row& root, std::int64_t gen, const std::vector<std::int64_t>& changed);
+  // end_root_scan's part after the index: `gone` and `changed` leave the
+  // matrices, faces and text rows.
+  // `walked_whole` false: a walk that failed part way (the root is not marked
+  // as checked; what it found is still indexed).
+  void after_scan(const root_row& root, const std::vector<std::int64_t>& gone,
+                  const std::vector<std::int64_t>& changed, bool walked_whole = true);
   void forget_vectors(const std::vector<std::int64_t>& ids);
   // Whether an unavailable Photos asset is on this Mac now (the launch check).
   [[nodiscard]] bool photos_local(const asset_row& a) const;
-  void scan_all();
+  // Every enabled root not held; with `watched` false, not those the host
+  // watches either (the hourly backstop takes them, docs/plans/index-watcher.md).
+  void scan_all(bool watched = true);
   // #291: reads the tags of assets that have none yet (new, changed, or an
   // index migrated from schema 3) through the host's tag_facts, in batches,
   // yielding to the viewer. Resumable: the index's `tags` column is the
@@ -717,6 +883,26 @@ class engine {
   // are filed into the people (a full refinement, no focus), then merged.
   // The control thread, when indexing is idle.
   void settle_people();
+  struct refine_run {
+    refine_output out;
+    refine_stats stats;  // empty for a look first
+    refine_params params;
+    std::uint32_t dim = 0;
+    std::uint64_t serial = 0;
+    // The faces judged, and the person each is in after the moves (0 nobody;
+    // a look first: after the moves it would make): find_duplicates' input.
+    refine_snapshot snap;
+    std::vector<std::int64_t> where;
+  };
+  // person 0: everyone (no focus).
+  [[nodiscard]] result<refine_run> refine_person_run(std::int64_t person, bool dry);
+  struct dedupe_run {
+    std::vector<std::vector<std::int64_t>> groups;      // survivor first
+    std::vector<std::vector<std::int64_t>> tokens;      // undo per merged member (0: not merged)
+    std::map<std::int64_t, person_row> rows;
+    std::uint32_t merged = 0, moved = 0;
+  };
+  [[nodiscard]] result<dedupe_run> people_dedupe_run(bool dry);
   std::atomic<bool> settling_{false};
   // Faces landed since the control loop last posted AI_PEOPLE (faces_of).
   std::atomic<bool> people_changed_{false};
@@ -777,8 +963,10 @@ class engine {
       std::int64_t to_unix = std::numeric_limits<std::int64_t>::max()) const;
   // The picture tower's rows for a description (find_text), the query and the
   // matrix read as one pair (answer_gen_). `gate` false: no "nothing found".
+  // `closest`: no rule at all, every allowed row, for group() to rank by its
+  // margin over the generic prompts (engine_options::rank_when_unanswered).
   std::vector<vector_store::hit> picture_hits(const std::string& text, const std::function<bool(std::int64_t)>& allow,
-                                              bool gate, std::uint32_t precision);
+                                              bool gate, std::uint32_t precision, bool closest = false);
   // Merges one model's hits into the result rows (one row per asset, its best
   // moment first). `text`: rank by margin over the generic prompts and apply
   // the "nothing found" rule; else rank by score.
@@ -805,7 +993,7 @@ class engine {
   void run_transfer(transfer_job job);  // control thread
   [[nodiscard]] std::string run_export(const transfer_job& job, mv::status& st);
   // An export's thumbnail: the viewer's cached one, else made now.
-  [[nodiscard]] result<std::vector<std::uint8_t>> export_thumb(const transfer::thumb_want& w);
+  [[nodiscard]] result<std::vector<std::uint8_t>> export_thumb(const transfer::thumb_want& w, const std::atomic<bool>& cancel);
   [[nodiscard]] std::string run_import(const transfer_job& job, mv::status& st);
   // The picture specs a file's rows may land under here, and the Quality to
   // adopt (0 none) when this index is empty and the file's tower is carried.
@@ -843,6 +1031,10 @@ class engine {
   std::atomic<std::int64_t> photos_root_{0};
   std::atomic<bool> photos_readable_{false};
   std::atomic<bool> photos_changed_{false};  // PhotoKit said so; the control thread rescans
+  // Photos assets first seen this session (control thread): one that came
+  // only in iCloud is asked again at each change, not only at launch.
+  std::set<std::int64_t> photos_new_;
+  bool photos_note_new_ = false;  // this walk's additions are new (not the library's first walk)
   std::string data_dir_;
   std::unique_ptr<index_db> db_;
 
@@ -855,6 +1047,10 @@ class engine {
   loaded_clip answer_;  // the tower whose vectors answer queries (the active spec)
   std::uint32_t build_compute_ = MV_AI_COMPUTE_AUTO;  // the compute choice build_ opened on
   std::shared_ptr<face_analyzer> faces_model_;
+  // The unknown-faces queue in answering order, and the faces.db generation it was scored at.
+  std::mutex unknown_m_;
+  std::shared_ptr<const std::vector<loose_face>> unknown_;
+  std::uint64_t unknown_gen_ = 0;
   std::unique_ptr<faces_db> faces_;
   std::set<std::int64_t> faces_scanned_;  // under models_m_
   loaded_sound sound_;    // empty model: no ai-audio piece
@@ -863,8 +1059,21 @@ class engine {
   loaded_docs docs_;      // #354 D3: empty model: no ai-docs piece
   vector_store meanings_; // its passage vectors (pts: the passage id)
   std::int64_t reader_meaning_ = 0;  // a reader: the last passage id taken
+  // A reader: people and transcripts are in, so searches that need no tower answer.
+  std::atomic<bool> catalogue_ready_{false};
   mutable std::mutex speech_m_;
   std::vector<speech_row> speech_rows_;
+  // Under speech_m_: marks handed out in order; the clips committed and not
+  // yet settled into memory, with their mark; every clip's last commit mark.
+  std::uint64_t speech_mark_ = 0;
+  std::map<std::int64_t, std::uint64_t> speech_dirty_;
+  // Commits and drops since the oldest full install still reading began
+  // (empty while none reads); the starts of the installs reading now; the
+  // mark of the last clear, for an install whose read it overtook.
+  std::unordered_map<std::int64_t, std::uint64_t> speech_committed_;
+  std::unordered_map<std::int64_t, std::uint64_t> speech_dropped_;  // assets dropped, by mark
+  std::multiset<std::uint64_t> speech_installs_;
+  std::uint64_t speech_cleared_mark_ = 0;
   std::vector<cue_row> cue_rows_;  // under speech_m_ (#406)
   // #403: made on the control thread (Windows joins it to the MTA first), set
   // once under models_m_ and never replaced, so a worker may keep the pointer.
@@ -876,6 +1085,9 @@ class engine {
   std::atomic<bool> pdf_ready_{false};
   std::atomic<bool> models_ready_{false};
   std::atomic<bool> models_failed_{false};
+  // Settings opened the pack without the towers (defer_models). First search
+  // or set_setting "start" sets this; control_loop then load_models().
+  std::atomic<bool> models_requested_{false};
   std::atomic<bool> reload_models_{false};
   std::atomic<bool> reload_pieces_{false};
   std::atomic<bool> first_compile_{false};  // this load compiles a tower for the first time
@@ -972,6 +1184,18 @@ class engine {
   std::condition_variable control_cv_;
   std::set<std::int64_t> rescan_roots_;
   bool rescan_all_ = true;
+  // What the host's watch said changed (control_m_): folder -> flags, and
+  // when the first and the last came (now_s()).
+  std::map<std::string, std::uint32_t> dirty_dirs_;
+  double dirty_first_ = 0;
+  double dirty_last_ = 0;
+  // The set last sent to watch_tree (control thread), and whether one is on.
+  std::vector<std::int64_t> watch_ids_;
+  std::vector<std::string> watch_paths_;
+  bool watching_ = false;
+  // Roots on a network share (control thread): the host may stop telling
+  // without an error, so they keep the 15-minute walk.
+  std::set<std::int64_t> network_roots_;
   std::atomic<bool> scanning_{true};  // the control thread is scanning (wait_idle)
   // The roots the control thread is walking now (control_m_; 0 = every root):
   // roots_json's "scanning", so Rescan shows it is working.
@@ -1037,6 +1261,9 @@ class engine {
   std::atomic<std::uint64_t> cloud_fetched_count_{0};
   // Roots whose last walk failed (unreadable, offline), under status_m_.
   std::set<std::int64_t> root_errors_;
+  // docs/plans/index-watcher.md: the folder roots the host watches for us
+  // (status_m_; roots_json's "watching", the backstop's skip).
+  std::set<std::int64_t> watched_roots_;
 
   // status
   mutable std::mutex status_m_;
@@ -1090,6 +1317,87 @@ class engine {
     std::string outcome;      // the finished job's counts, a JSON object
   } transfer_;
   std::atomic<bool> transfer_cancel_{false};
+
+  // Phone access: one publish at a time, on its own thread, so a share that
+  // hangs holds up only this and never the control thread.
+  struct phone_view {
+    bool running = false;
+    std::string phase;   // "building" / "sending"
+    double fraction = 0;
+    std::string error;   // "" / unreachable / other_library / no_index / no_folders / cancelled / failed
+    std::string library_id;
+    std::string destination;
+    std::uint64_t generation = 0;   // the last one that became current
+    std::uint64_t high_water = 0;   // the highest ever used: never used twice
+    std::uint64_t epoch = 1;
+    std::string public_key_hex;
+    std::string fingerprint;
+    std::int64_t published_unix = 0;
+    std::uint64_t assets = 0;
+    std::map<std::string, std::string> root_ids;  // index root id -> stable id
+    bool auto_on = true;           // a quiet scan publishes (the person turned it on by publishing)
+    std::uint64_t runs = 0;        // publishes started, either way
+    std::uint64_t thumbs_made = 0;
+    bool thumbs_left = false;      // the last run stopped short: the next hour carries on
+    std::uint64_t waiting = 0;     // built here, not on the share yet
+    std::uint64_t waiting_assets = 0;
+    std::int64_t waiting_created = 0;
+    std::string stamp;             // the index as the current generation has it
+    std::string waiting_stamp;
+    double last_attempt = 0;       // wall clock: at most hourly survives a restart
+    std::vector<catalog::root_map> roots;  // as last seen on the share, for building while it is away
+    std::string share_device;      // its volume, to tell whether a new folder is on it
+    // A generation that failed to land waits longer each time, until the share
+    // or its free space changes.
+    int retries = 0;
+    double retry_at = 0;           // wall clock
+    bool share_seen = true;
+    std::uint64_t last_free = 0;
+    std::string deliver_error;     // said again while waiting out the back-off
+    std::uint64_t needs_bytes = 0; // no_space: what the generation needs
+    std::uint64_t deliver_attempts = 0;
+  };
+  void load_phone_state();
+  [[nodiscard]] bool save_phone_state() const;
+  [[nodiscard]] bool write_phone_state(const phone_view& v) const;
+  void finish_phone(const std::function<void(phone_view&)>& change, const std::string& error);
+  bool start_phone_thread(const char* phase, const std::function<bool(const phone_view&)>& admit,
+                          std::function<void()> body);
+  void run_phone_publish(const std::string& destination, bool automatic);
+  void run_phone_deliver();
+  void deliver_phone_generation(const std::vector<std::uint8_t>& secret, const std::vector<std::uint8_t>& public_key,
+                                const std::string& library_id, const std::function<void(const std::string&)>& finish,
+                                const std::function<void(const char*, double)>& set_progress);
+  void phone_publish_auto();
+  void phone_deliver_waiting();
+  void phone_tick(bool walked);
+  void fill_phone_thumbs(catalog::thumb_store& store, const std::vector<std::int64_t>& roots,
+                         const std::string& destination, bool& left);
+  [[nodiscard]] result<std::vector<std::uint8_t>> phone_thumb(const catalog::thumb_want& w);
+  void note_phone_delivery_failed(const std::string& why);
+  [[nodiscard]] std::uint64_t phone_bytes_needed(const std::string& gen_dir, const std::vector<catalog::shared_file>& shared,
+                                                 const std::string& destination) const;
+  [[nodiscard]] std::vector<std::int64_t> phone_carried_roots();
+  [[nodiscard]] std::string phone_stamp(std::span<const std::int64_t> roots) const;
+  [[nodiscard]] result<std::vector<std::string>> stored_place_matches(const std::string& place);
+  // The publisher key, shared with the app's Phone access (catalogue/publisher.h).
+  [[nodiscard]] result<std::vector<std::uint8_t>> phone_key(bool make);
+  bool adopt_phone_library(const std::string& destination, std::span<const std::uint8_t> public_key);
+  mutable std::mutex phone_m_;
+  mutable std::mutex phone_save_m_;  // taken before phone_m_
+  bool phone_stopped_ = false;       // under phone_m_: stop() has taken the thread
+  phone_view phone_;
+  std::atomic<bool> phone_cancel_{false};
+  std::thread phone_thread_;
+  // The control thread's alone (phone_tick).
+  bool phone_check_ = true;      // compare the index with the published stamp, once
+  bool phone_was_busy_ = false;
+  bool phone_changed_ = false;
+  double phone_quiet_since_ = 0;
+  double phone_next_poll_ = 0;
+  std::map<std::string, bool> phone_root_on_share_;  // folders added since the last build
+  std::atomic<bool> phone_recheck_{false};      // a delivery found this generation can never land
+  std::atomic<double> phone_cancelled_at_{0};   // wall clock
   std::atomic<bool> transferring_{false};  // workers wait (an import)
   std::deque<std::pair<std::string, std::vector<float>>> text_cache_;
 };

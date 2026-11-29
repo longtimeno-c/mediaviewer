@@ -8,6 +8,102 @@ Trade-offs for the D1–D9 decisions are in [01-decisions.md](01-decisions.md).
 
 ---
 
+## Phone access
+
+**A paired device learns the server's addresses from the server (2026-11-18).** Until now a phone or
+desktop dialled only the addresses in the code it scanned, so a DuckDNS name or a relay added after
+pairing left every device on the home network until each was paired again (and each re-pair left a stale
+device on the server). The service now keeps the owner's addresses (`set_addresses`, from Phone access)
+and sends `local`, `public` and `relay` in every session's `serve_caps`; the client keeps any it is given
+(`servers.json` on a desktop, the Keychain record on the phone). Safe because the handshake pins the
+service's key: an address can only ever lead back to the same server. An address the service leaves out
+never wipes a kept one, so an older service, or one with none set, changes nothing.
+
+**Phone access is an add-on, offered the first time someone opens it (2026-11-14, owner; reverses
+2026-11-12 below).** Issue #686 §1: the Synology path, this computer as the server and their setup screens
+leave the base viewer for a new Phone access add-on (`src/addons/phone`, id `phone-access`), not installed by
+default and offered in Settings → Phone access. The owner wants the viewer to carry the viewer only, now that
+self-hosting made the feature large; the 2026-10-11 rule (add-ons carry their own code) applies again. What
+2026-11-12 built stays: the protocol in `src/wire`, the catalogue's generic half in `src/catalogue`, Local
+search as the catalogue's only builder. The core no longer links either; Local search's catalogue reaches the
+add-on through the host table (`catalogue_*`), and its card is a view tree both hosts draw, so its words exist
+once instead of twice. Phones already paired keep working: the NAS or this computer's `driftwire host` serves
+them on its own; the add-on reads the same OS secret-store items and the same feature folder (the library id)
+in place, nothing is copied or renamed. Plan: [phone-access-addon.md](../plans/phone-access-addon.md).
+
+**Phone access is part of the app, not an add-on (2026-11-12, owner; reversed 2026-11-14 above).** It pairs a phone, claims and
+manages the NAS service, serves nearby and keeps the publisher key with no add-on installed: the phone app
+is its own product and must work without Local search. This is a deliberate exception to the 2026-10-11
+rule that optional features ship as add-ons carrying their own code. The Driftwire protocol it needs moves
+to `src/wire` (linked by the core, the Driftwire add-on, the `driftwire` CLI and iOS), the feature to
+`src/phone`; Local search only builds the catalogue the core signs and delivers. Plan:
+[phone-in-the-app.md](../plans/phone-in-the-app.md).
+
+**On the phone a description the gate holds back is ranked by closeness (owner, 2026-11-14).**
+Reverses #412 (below, "Result order") on the phone only; the desktop keeps the newest-first list. The
+owner reported phone search "not showing accurate results" and "not updating": the "nothing found"
+gate holds back broad one-word subjects that rank correctly, and #412 then showed the whole library
+newest first, the same grid for every such query. Measured the same day on a copy of the owner's
+Dolomites folder (779 items, L/14): snow, sky, clouds, tree, road, river, sunset, church, dog, car,
+food and selfie were all held back, while mountain (314), hiking (279) and "a snowy mountain" (104)
+answered; on the sample library (47, B/32) dog, beach, lake and sunset were held back. A first
+attempt that same day said "Nothing found" instead; the owner rejected it at once ("dog shows nothing
+and I can literally see a dog"). Now `engine_options::rank_when_unanswered` (set by
+`src/mobile/search.cpp`) ranks every allowed picture by its margin over the generic prompts, as an
+answered query ranks, with no cut-off. Not by raw cosine: dark and blurred clip frames sit close to
+every query and filled the top of every list. On the sample library "dog" then leads with five dogs,
+and beach, lake, sunset, city and food with their own photos; on the Dolomites copy "church" leads with
+the cathedral and "snow" with snow. The cost: a query that describes nothing still lists the closest
+pictures. Filters alone (`is:video in:2024`) still list newest first. Retuning the gate for broad
+subjects (desktop too) is separate work.
+
+**Nearby sync is the NAS's protocol, pulled by the phone (2026-11-10).** `docs/plans/mobile.md` §7.5 describes
+the Mac sending files as a Driftwire transfer that skips Accept. Instead the Mac runs a LAN-only
+`serve::server` over a local copy and the phone reads it as it reads the NAS. The phone needs no second
+receive path, resume is `read_range`, and "newest wins" is the check it already does on `current.json`.
+The Mac's identity is not in the QR, so nothing pins it; the catalogue's signature is the trust.
+
+**A sample library, opened by a code, in every build (owner, 2026-11-12).** Reverses two earlier
+calls: "no sample library" (2026-11-09, `docs/plans/mobile.md` §2, which also removed the Welcome
+screen's "Try the sample library"), and §11.1's order for App Review, where a review server and a
+reusable review grant came first and a demo mode was the last resort. The owner: "maybe there is a
+specific code that can be entered that will just open a test library? that seems easiest. all
+simulated", and "in built on all app versions". Why: App Review cannot reach a NAS, a review server
+must stay up for every future update, and the app does nothing without one. What is built: the code
+`SAMPLE` on the Scan screen ("Enter a code"), or `mediaviewer://sample` as a QR code or link, opens a
+real signed generation from the GitHub release `sample-library` (`src/mobile/sample.*`). Only the
+transport is simulated: `sample::static_remote` is a second `remote_file`, HTTPS range reads done by
+the host (`SampleFetch.swift`), so the pinned-key signature, the newest-wins rule, every manifest
+hash, the install, the tiny pack, the JPEG-512 cache, originals, clips and search on the phone are
+the code a NAS library runs. Downloaded, not bundled: the B/32 text tower alone is 127 MB, which every
+install would carry for a library few customers open; the download is free, needs no server
+process, and the app grows by code only. Its own publisher key (the secret is off the repository),
+a fixed library id, read-only. Write access to the release is not enough to put a file on a phone:
+the originals, clips and JPEG-512 pack are listed with their SHA-256 in `files.json`, signed by the
+same key, and checked whole before use (review fix, 2026-11-12). Nothing about the person is sent:
+no cookies, no cache, a fixed user agent "MediaViewer" and any language; GitHub sees an address, as
+for any download. Never hidden (App Review guideline
+2.3.1): the Enter-a-code prompt says to type SAMPLE for it, the grid carries a "Sample library" chip,
+Settings names it and where it comes from, and Forget removes it like any library. Cost: a release
+of about 185 MB on GitHub that must stay published, a key to keep, and one more `remote_file`.
+
+**Users of the self-hosted computer, and a LAN SMB share made through one elevated step (owner, 2026-11-14, #686 §2).**
+There is one admin password, the owner's passphrase. Anyone signed in with it, in the app or in the `driftwire`
+CLI, adds and changes other users (`admin`, `change`, `view`). The list is kept in the host service's store
+beside the passphrase, and never holds a password: an SMB password is the OS account's, typed and handed to
+the OS once. This bends call **C3** ("the CLI does not ask for it locally",
+[nas-owner-and-guests.md](../plans/nas-owner-and-guests.md) §3.7) for `host users` only, because the owner asked
+for sign-in in the CLI. The limit is said plainly: whoever can edit the host's files can edit the list, but
+every change to the OS's accounts and shares needs an OS administrator's approval besides. That approval is
+one elevated step (`driftwire host smb-apply`), started by the unprivileged command and approved each time.
+The always-running host still refuses elevation. The share is SMB3 with encryption on that share, has no
+guest access, and is never SMB1. It is LAN only: `host_ports` refuses 137–139, 445 and 3389 whoever asks, which
+keeps self-hosted.md's "never SMB, never RDP". The step changes only accounts and shares it marked as
+MediaViewer's. Plan: [self-host-users-smb.md](../plans/self-host-users-smb.md).
+
+**Claim tokens do not expire (2026-11-10).** Reading one needs access to the share, and that access could write a
+new one, so an expiry adds nothing, while comparing a NAS clock with a file's time could lock a person out.
+
 ## Architecture and threading
 
 **Shell is native; chrome is hosted (2026-09-06).** The Win32 window and the D3D11 swapchain
@@ -142,6 +238,107 @@ docks through `input_snapshot.chrome_right_px`, which narrows the rect the pictu
 The swapchain is never resized, only refitted. Panes hide under the gallery, Settings and
 chrome-off fullscreen.
 
+**`refit_seq`: chrome moves refit, only the window resizes (2026-11-04).** Docking was meant to
+be "a refit, not a swapchain resize", but both hosts bumped `resize_seq` for it, so every dock,
+filmstrip toggle, bar-height or page-sidebar change also ran `swapchain_.resize` /
+`layer_.resize` (the Mac reassigned `drawableSize` and re-probed the refresh each time).
+`input_snapshot.refit_seq` now carries every chrome-only change of the canvas rect, and both labs
+re-run only the fit or fill on it; `resize_seq` means a real window, DPI or backing change. While
+the right column's edge is dragged (`chrome_live_resize`) the refit is immediate, so the picture
+tracks the edge; on release it springs (ω = 18, ζ = 1). The Mac `metal_layer::resize` also
+returns early when the size and scale are unchanged. `--pane-drag-soak` measures the drag
+(docs/plans/edit-refresh.md S1). *Amended 2026-11-05:* the early return compares the layer's own
+`drawableSize` and `contentsScale`, not the values last set, and the Mac lab checks them on every
+frame it draws (`metal_layer::drifted`, two property reads; idle draws nothing) and re-sets them
+when they no longer match the canvas, with a warning in the log. Before the early return every
+chrome move re-set both, which hid any change made under the lab; after it, a layer that drifted
+stayed so (driving the app: the photo drawn larger than the canvas and cut off, Fit to Window not
+fixing it, brush dabs off the pointer). The same day: dragging the column's edge wide grew the
+window, because the transport's 720 and the tool bar's 640 preferred widths were
+`NSLayoutPriorityDefaultHigh`, above `NSLayoutPriorityWindowSizeStayPut`; they are now just under
+it.
+
+**The Edit tabs move to a 44 pt icon rail; the strip becomes a header (2026-11-04).** The tab
+row and Done left the strip for a rail at the window's right edge, beside the inspector, while
+the workspace is open (docs/plans/edit-refresh.md S2): Crop, Adjust (tab 1, the wire value
+kept), Enhance (tab 5, new) and Info, then the tools (Remove, Red-eye, Faces, Extend), then
+Undo, Compare and Done. A click on the active tab's icon folds the inspector to the rail (the
+picture refits into the wider rect); any icon unfolds it; a window too narrow for any inspector
+beside the canvas folds it too. The strip is now a header as tall as its content (the Mac
+hosts it with an intrinsic height; Windows sends `chrome_cmd_edit_strip_height`), so a theme's
+type scale or a narrow pane never clips it. ✦ Auto (`auto_enhance`, tone then white balance) is
+one undo step, and a second click right after takes it back.
+
+**One right column, 280–720 wide, the user's (2026-11-04).** The metadata, adjust, Jobs and Edit
+panes share one width (`shell/pane_width.h`): 360 by default (it was 360 pt on the Mac and
+min(half the client, 340 DIP) on Windows), dragged by its edge from 280 (or the theme's minimum,
+which density and type scale widen) to 720, never more than 60 % of the client and never so wide
+the canvas drops under 320. The preference is kept (Mac defaults `MVRightPaneWidth`, Windows
+`[view] right_pane_dip`), rounded to 4 and saved on release; a release within 6 of 360 or 560
+snaps to it; a double-click on the edge resets it. `pane_wider` / `pane_narrower` (±40) have no
+default key. The panes still float except the Edit workspace, which docks as before.
+
+**The transport's slot holds the canvas tool bar on a still (2026-11-04, owner call A).** A
+still has no transport, so while a canvas tool is armed (the Remove brush, red-eye, the
+white-balance picker; `shell/canvas_tool.h`) its context bar takes that slot: a 44 pt capsule
+centred on the canvas above the filmstrip (the Mac's `toolBarHost`; on Windows the transport's own
+island holds `IslandHost.ToolBar.cs`). Unlike the clip transport it does not float: the canvas
+leaves a 56 pt band for it (`kToolBarBand` in `chrome_bottom_px`, a `refit_seq` refit), so the bar
+never covers the photo and nothing new is drawn over the picture but the tool's own overlay
+(docs/plans/edit-refresh.md S3).
+
+**An add-on screen may dock inside the Edit pane (2026-11-05, owner call B).** Enhance's tools
+ran in a sheet over the viewer, which covered the photo being edited and lost the Edit context. A
+screen may now be in place `"edit"` (contribution API 13): drawn by the add-on screens' renderer
+inside the Edit workspace's Enhance tab, under the tool's card, never a window. Only the workspace
+opens it, with a command (`mv_slots_screen_command`): never `screen_show`, an item or a status
+click, so an add-on cannot put UI into the inspector on its own. Navigating (Show, Keep editing)
+stays the host's; the add-on's tree names the file, the host decides. The sheet is kept as the
+fallback for an add-on without one ([29](29-enhance.md) "Docked in Edit"; docs/plans/edit-refresh.md S5).
+
+**Extend fills at the model's side, two deep, then gives the detail back (2026-11-05).** "Quality over
+speed" (owner 2026-11-04) first grew Extend's tiles to 768 px and three deep, which made the
+margins visibly softer. Measured with the real LaMa ([29](29-enhance.md) "Extend": three tilings
+and the detail pass, on a 1280 and a 3840 photo), the mean of three different fills lost most of
+the detail and the 768-px tiles lost more by being shrunk to 512. Extend is back to tiles of at
+least the model's side, half overlapping, and wherever a tile is larger than the model's side
+Remove's detail transfer runs on it (`extend_detail`): the sharpest margins of every variant, with
+the best or level seams, at more time on large photos (99 s against 66 s for a 3840 px "all" on a
+loaded Mac). Quality over speed still holds: the change is for detail, not time.
+
+**Extend's frame is shell state; its margins reach Enhance by a host-table row (2026-11-05, owner
+call E).** Extend (docs/plans/edit-refresh.md S6) drags a frame past the photo's edges on the
+canvas. The edit stack never holds a rect past 0..1 ([07](07-photo-editing.md)): Fill lands the
+part of the frame over the photo as an ordinary crop op and hands the overhang to Enhance through
+`still_extend` (appended last, after S10's `still_faces`), as fractions of the cropped picture, so the add-on
+never sees the stack. A side warns past 25 % and stops at 50 % (the add-on grows a picture at most
+twice each way). The frame's margins are held to 16384 px a side and shrunk evenly to 100 MP
+rather than refused (a sheet preset over 100 MP is still refused), and the bar's readout uses the
+same sums, so the file is the size it showed. The result is `<stem>-extended.jpg` (it was
+`-enhance`). While a frame is being dragged the camera does not refit; it frames the photo and
+the frame (`fit_rect_uv`) when the drag ends, so the held edge never runs from the pointer.
+
+**One-click Enhance: no sheet and no panel in the Edit flow (2026-11-05, owner).** "Why does
+'enhance' open this window? It should just show quality / ETA and when clicked use an Apple
+Intelligence pattern over the image while it works, then open the new image", and "don't keep that
+sheet as a backup, remove it". Reverses S5's docked panel (owner call B, above) for the photo
+tools and the sheet as their fallback. Enhance's `edit` screen is now the Enhance tab's cards: each
+card draws its tool's compact choices, an estimate and one button from the add-on's tree; one click
+runs (downloading the model first when it is not here), the photo glows while it works, the tool
+bar under it carries the line and Cancel, and the new photo opens with Edit kept on the tab and a
+"Saved as … · Move to Trash" line. The strip's Enhance…, the ✦ popover / flyout, Enhance's palette
+rows and its context entry on the photo on screen open the tab; Enhance's sheet stays only where
+there is no Edit pane (an audio file, a clip, the Video Editor's Enhance…). The add-on's sheet
+code for a photo is unreachable from both hosts and kept only as the engine's shared view
+(docs/design/29 "One click").
+
+**The working glow is drawn over the photo (2026-11-05, owner; relaxes call A for a run only).**
+Call A keeps the photo clear of anything but the armed tool's own overlay. While a one-click run
+works on the photo, the present path also draws the working glow (`shell/tool_overlay.h`
+`draw_work_glow`, both labs): colour flowing round the photo's edges and a sheen crossing it,
+presenting each frame only while the run goes and for a 300 ms fade after (Reduce Motion: still, no
+presents). Nothing else floats over the photo; the run's words are the tool bar's.
+
 **The clip transport floats and auto-hides (2026-09-26).** Issue #38: one layout on both hosts,
 over the video rather than a reserved strip (auto-hiding a strip would refit the video on every
 wake). One portable rule, `shell/transport_autohide.h`: hide after 2.5 s idle while playing; held
@@ -187,9 +384,101 @@ after the CPU mip chain, while the render loop presents a moving camera
   `texture_max_create_ms` and dropped frames, before and after). Until that run, 8 MiB is a
   guess.
 
+**Linux: `eglSwapInterval(0)` and a frame-callback wait before recording (2026-10-23, Linux
+PR 1).** The waitable-object analogue. At interval 1 Mesa and NVIDIA's egl-wayland wait for the
+frame callback *inside* `eglSwapBuffers`, after the frame is recorded, so input and springs would
+be a frame stale. At interval 0 the swap never blocks; the render thread asks for the next
+`wl_surface.frame` callback and a `wp_presentation` feedback before the swap commits, and waits
+for that callback before it reads input for the next frame. It never commits while a callback is
+outstanding: one frame in flight, `SetMaximumFrameLatency(1)`'s rule. The wait runs on a private
+`wl_event_queue` with proxy wrappers, so it never dispatches the host's queue (the lab's UI
+thread now, Qt's from Linux PR 3); `wl_display_prepare_read_queue` / `read_events` share the
+socket with every other reader. `wp_fifo_v1` and `wp_commit_timing_v1` are never created: they
+belong to whoever attaches buffers, which is EGL (egl-wayland2 uses them itself).
+`wp_tearing_control_v1` is never bound.
+
+**Linux sRGB surface: ARGB8888, alpha written 1, an opaque region (2026-10-23, Linux PR 1).**
+D6's `_SRGB` view is `EGL_GL_COLORSPACE_SRGB` on the window surface plus
+`GL_FRAMEBUFFER_SRGB`. Mesa refuses the colour space on a config without alpha (`EGL_BAD_MATCH`
+on llvmpipe, measured), so the config is an exact 8:8:8:8, every frame writes alpha 1 and the
+surface's opaque region covers it, so the compositor never blends it (Windows' swapchain is
+premultiplied for the same reason). The surface is checked on both sides, the EGL colour space
+and the default framebuffer's `GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING`; if either says linear
+the lab exits 2 rather than present linear values as sRGB. Under headless Weston the theme's
+canvas colour, cleared as linear 0.0152 / 0.0168 / 0.0232, reads back from the compositor's
+screenshot as `#21232A`, with the GL renderer and with pixman.
+
+**Linux: the buffer count is the driver's (2026-10-23, Linux PR 1).** EGL on Wayland has no
+`BufferCount` or `maximumDrawableCount`; Mesa allocates up to four buffers at interval 0. The
+frame-callback rule above bounds what is in flight, so the count does not add latency.
+
+**Linux: presentation timestamps stay in the compositor's clock (2026-10-23, Linux PR 1).** The
+feedback's timestamps are in `wp_presentation.clock_id`'s domain, which is not always ours:
+headless Weston uses `CLOCK_MONOTONIC_RAW`, measured 233 ms off this process's
+`CLOCK_MONOTONIC`. They are only ever differenced with each other. The gate's intervals, the
+springs and every deadline stay on `CLOCK_MONOTONIC`, as on the other labs.
+
+**Linux: `wp_presentation` is bound at version 1 (2026-10-23, Linux PR 1).** Under v1 a
+variable-rate output must report `refresh` 0; v2 lets it report its fastest rate, and a VRR run
+would then look paced. A presented answer with refresh 0 invalidates a soak, and a refresh that
+moves more than 0.1 % mid-window does too; the output's mode (`wl_output`, the cloned-output rule)
+is only the first guess.
+
+**Linux: the msc counts misses, the presentation clock reconciles (2026-10-23, Linux PR 1).** A
+presented answer with `VSYNC` and `HW_CLOCK` and a vblank counter is authoritative: an msc step of
+n is n − 1 missed refreshes, a `discarded` commit is a dropped frame, a rewind or a jump over 1000
+is a discontinuity. KWin sends seq 0 on every answer, with both flags and the refresh (Plasma 6.0
+to 6.4 and master, `presentationtime.cpp`); there the hardware timestamps count the refreshes,
+round(Δt / refresh), or the verify line's second compositor could never pass. Seq 0 with refresh 0
+counts nothing, and a counter that comes or goes mid-window is a discontinuity. Anything else
+(headless Weston's flags 0 and seq 0) is judged by the clock and
+labelled weaker, and so is a frame whose answer never came (counted when the window closes, after
+a bounded 100 ms wait). The idle-gap rule differs from DXGI's and the display link's: they zero
+misses when the *application's* interval is under 1.5 refreshes, but a Wayland frame shown late
+was committed on time and its answer comes later, so that rule would hide every compositor miss.
+Here the msc steps count unless the *presentation* timestamps say only one refresh passed (a
+counter that ran on or changed output), and the timestamps overrule an msc that counted fewer
+refreshes than they did: Mutter steps a surface's counter by 1 whenever the driver gives it no
+vblank sequence, so a frame shown a refresh late could otherwise arrive one clean step on. An
+idle gap never reaches a delta: the lab resets the window on each idle → live edge outside a
+soak, a soak never idles, and the first answer after a reset only seeds the counter.
+
+**Linux occlusion: a frame callback that does not come (2026-10-23, Linux PR 1).** A compositor
+sends no callbacks to a hidden surface, so a wait that times out after `k_occlusion_poll_ms`
+(200 ms) marks the surface occluded and the loop stops presenting; the callback still outstanding
+is the probe, and wakes the idle wait when the surface is shown. xdg-shell v6's `suspended`
+state, read on the UI thread, makes the window not visible in the snapshot (the Mac reads its
+occlusion on the render thread; Linux does not). Either one invalidates a soak.
+
+**Linux: the render thread at the default priority, workers below it (2026-10-23, Linux PR 1).**
+There is no unprivileged analogue of MMCSS "Games" or `USER_INTERACTIVE` (rtkit and the portal
+need a session service and a policy), so `mv.render` stays `SCHED_OTHER` at the default nice and
+the pool's workers step five nice levels down (`core/job_system_posix.cpp`), which needs no
+privilege. Revisit with a measured stall.
+
+**Linux: configures are acked by the render thread (2026-10-23, Linux PR 1).** xdg-shell wants
+the ack before the commit that applies the new size. The window publishes each configure's serial
+with its size; right before a commit the render thread acks the newest one whose size it is
+committing and sets the viewport (or buffer scale) for it, so size, scale and ack land in one
+commit, and a configure of another size waits for the frame that has it. The first configure is
+acked by the window before anything is committed. Fractional scale is
+`wp_fractional_scale_v1` with a viewport onto the logical size and buffer scale 1.
+
 ---
 
 ## Measurement and performance gates
+
+**Headless Weston proves plumbing, never pacing (2026-10-23, Linux PR 1).** Weston 13's headless
+backend answers every commit with flags 0 and seq 0 while advertising 16.67 ms, and repaints at
+a mean of 25.8 ms with the GL renderer and llvmpipe (max 62 ms over a 10 s soak) and 26.3 ms
+with pixman (max 85 ms). The
+CI smoke (`linux-lab-smoke`, `tools/linux/lab_smoke.sh`) therefore asserts that the lab runs,
+reports in the shape `frametime` parses, labels its source "clock intervals (weaker)", fails the
+gate, presents nothing in the static soak at ~0 % CPU, and goes on presenting after one failed
+`eglSwapBuffers` (a swap that fails commits nothing, so the frame callback and feedback it asked
+for are dropped; waiting on that callback froze the lab). It must never count as a pass: Linux
+PR 1's verify is owed on a real session (Mutter or KWin, Mesa on Intel or AMD), in
+`frametime-linux`.
 
 **What counts as a dropped frame (2026-09-06, 2026-09-07).** `DXGI_FRAME_STATISTICS`, not QPC
 intervals: a present the compositor held for an extra vblank looks clean from inside the app. The
@@ -290,6 +579,16 @@ on view), keyed in SQLite by `(path, mtime, size, spec)`. The
 ABI returns a UTF-8 path; C# `BitmapImage` loads the file, so pixels never cross the ABI. On-disk
 BC7 is not used: a BC7 blob cannot be an `Image.Source`; it is the format to take if thumbs ever
 need to be GPU-resident. The Mac uses the same spec and schema (`image/thumb_mac.cpp`, 2026-09-17).
+
+**The thumbnail cache tidies itself; no cap by default (2026-11-02, #612).** Every bump above, and
+every edit or rotate, left the old JPEGs behind: the store only ever added. Now `store` drops the
+path's rows of other stamps and specs with their files (the issue's draft said on the next lookup;
+on the store the hot lookup stays a read), and a sweep once a launch, after the first image, drops
+old-spec rows, rows whose JPEG is gone and unnamed JPEGs, paced behind the view like the tag pass.
+A size cap exists but is **off by default** (owner, in the issue): a cap too small would bring back
+cold thumbnails, the first-pixel path the cache exists for. With a cap the oldest-written go first,
+not the least recently used: recording use would turn every lookup into a write. Metadata
+snapshots are never swept (they are not a cache, docs/design/06 "Undo").
 
 **Warm browse is a five-slot GPU LRU (2026-09-07).** Current ± 2 decoded textures, not a second
 `mv_image_open`. Prefetch jobs use the view generation; thumb jobs use a folder generation so arrow
@@ -462,6 +761,22 @@ pane. The chrome moves the last bitmap during the gesture and the add-on re-draw
 scale (0.2°) with cities1000 town dots and names, never streets, and says so under the map. The pin
 never leaves the picture: a pan is clamped to keep the photo's point inside it.
 
+**Places gets a window: the world map of the whole library (2026-11-04, owner).** This amends the
+row above ("no bar, path or status item and no window") and the 2026-10-11 row's "clicking it opens
+nothing" (already relaxed by #601's folder-map dots). The owner asked for the map full screen, out to
+the whole world, with every geotagged item of the library on it and a click on a dot opening those
+photos. Places now contributes one window, `world` (`docs/plans/places-world-map.md`, folded into 27
+"The world map"), opened from an Open map button under the section's map and a World Map command;
+the section itself is unchanged and still the pane's last thing. The window's span runs past the
+section's 40° (`map_view::max_span_deg`) to the whole world's width; the section keeps 40°. A click
+shows the dot's items in the viewer as a result list, as Local search's results open (host table
+`open_list`, from a window only). Still read-only, still offline: the picture is drawn on Places'
+worker from its own data, the index's coordinates are read from index.db, nothing leaves the
+machine (rule 6). Measured on the full place blob with 100 000 items at 1440 × 900 pt and 2×: a
+settled gesture redraws in 25–40 ms median, 50 ms at most, off the UI and render threads; the
+canvas presents nothing. On Windows the map's window is not owned by the viewer, so the viewer can
+come in front of it when a click opens a list (it gets its own taskbar button).
+
 **Location is editable; blank removes, with a confirmation (owner, 2026-10-12, #352).** Summary's
 Location row has Edit instead of Remove: coordinates typed in, read by one core parser
 (`meta::parse_location`) on both hosts, and a blank save removes the location only after a
@@ -531,6 +846,43 @@ disabled until the working image exists.
 **The Edit workspace (2026-09-26).** Issue #39: **Edit image / Edit video**, `Enter` and a Mac Edit
 menu open a workspace of tabs over the existing panes, a base feature with no new engine. It docks
 (see "Panes float" above).
+
+**Face data may serve one edit: Open closed eyes (owner, 2026-11-02).** The People promise was
+"face data is used for nothing but local search". The owner approved its use for the eyes-open
+edit ([plan](../plans/edit-adjust.md) slice 6): the AI pack matches the face in the photo being
+edited to the same person in the frames of the same moment (within 10 s, same folder) by the
+People embedding. Bounds kept: only on a click, only while People is on, nothing written to
+`faces.db`, nothing kept, the result a new file beside the original. Why: matching by position
+alone picks the wrong person in a group shot. The generative alternative (eyes drawn from the
+person's other photos) was not taken: gigabytes of weights, minutes on Windows' CPU, eyes that may
+not be theirs, and identity models under non-commercial licences.
+
+**No *Eyes closed* tag; Open eyes on every face (2026-11-07).** S8 tagged faces whose eyes "look
+shut" (`edit::eyes_look_shut`, brightness in a patch about each eye) and offered Open eyes only
+there. On the owner's photos it was wrong both ways: two smiling, open-eyed faces tagged, the one
+shut pair (a tilted head) not, so the fix wasn't offered where it was needed. Measured over 43
+faces: no brightness rule (axis-aligned or along the eye line), Vision's eye contours or
+MediaPipe's blink score separated a blink from a big smile or flash red-eye. A wrong tag is worse
+than none: the tag goes, Open eyes is offered on every face, and on faces the person chose it
+takes the most open donor at their pose rather than second-guessing them. Revisit when the AI
+pack carries an eye-state model.
+
+***Eyes closed* comes back, from a model (2026-11-07, later the same day).** The owner asked for
+closed eyes to be detected. The row above failed for two reasons found since: YuNet's eye points
+sit a quarter of an eye distance off on a tilted face (every rule read the brow or the cheek), and
+brightness cannot tell a blink from a squint. Now each face is read again upright by the pack's
+own detector, and each eye by OpenVINO's open-closed-eye-0001 (Apache-2.0, 46 KB, run in plain
+C++ in `edit/eye_state`) on grey, contrast-standardised crops. On 68 labelled faces of the owner's
+it separates every shut face (≤ 0.57) from every open one (≥ 0.68), red eye and squints included.
+Open eyes stays on every face; the badge chooses the shut faces. Not MediaPipe's blendshapes
+(they false-alarm on smiles, and need a TFLite runtime), not a model trained on CEW
+(research-only licence) or on the owner's own photos (their faces would ship in the weights).
+
+**Detail is a CPU pass, not a kernel term (2026-11-02).** Definition, brilliance, sharpen and
+noise reduction need neighbours. They run on the working image on a worker after the slider
+settles and replace the working texture; the export runs the same code at full size. Not a GPU
+base layer: no new texture binding or shader twin on either GPU, and export matches the preview
+by construction. Cost: the canvas follows a detail slider a quarter second after it settles.
 
 ---
 
@@ -673,6 +1025,25 @@ keyboard-only browse never reads anything. Selection is by whole words because
 
 ---
 
+**Contributed rows' remaps are saved too, by name (owner, 2026-10-29).** Only built-in rows were
+saved (by row index), so a key the person gave a Local search or Driftwire row came back on its
+manifest key at the next launch ("keybinds aren't saved between sessions"). A contributed row's
+index moves as add-ons come and go, so its remap is kept by `<add-on id>/<command id>`
+(`live_addon_key_remaps`; Windows `settings.ini [addon_keys]`, Mac `mv.addonKeys`), kept while its
+add-on is away, and put back when the add-on's rows are appended. Reset and a keymap pack clear it.
+
+**Tool mode: `[` `]` size the tool, `A` / `D` wait for the strokes (2026-11-04, owner calls D
+and G).** A canvas tool armed on a still is a key mode (`mode::tool`) that layers over browse.
+In it `[` `]` size the ring instead of rotating, `Backspace` / `Delete` clear strokes instead of
+trashing the photo, `Enter` applies, `Space` held pans instead of walking, and `Ctrl+Z` is one
+stroke or fix. Rotate, flip, crop and the Bin are refused while a tool is armed, so strokes are
+never silently wiped; while strokes are pending, walking away (`A` `D`, `←` `→`, `Home` `End`, the
+folder walks) is refused too and says so, once per press (`blocked_in_tool`). Plain `B` arms the
+brush; `Ctrl+B` stays the clip split. `Esc` puts the tool down after crop and before the pane,
+keeping the strokes (docs/plans/edit-refresh.md S3).
+
+---
+
 ## Windows chrome (XAML islands)
 
 **Island layout (2026-09-07).** Top island: command bar (48 DIP). Bottom island: filmstrip with
@@ -732,7 +1103,57 @@ triplets; `tools/mac/lipo_merge.py` joins the trees, then `macpack release` sign
 packages once. Pacing on Intel has not been measured. Windows ARM64 is not built.
 
 **A headless Linux build of the shared core (2026-09-24).** `cmake/portable` runs the shared suites
-under ASan / UBSan / TSan. It is a test build, not a product platform.
+under ASan / UBSan / TSan. It is a test build, not a product platform. Amended by the row below.
+
+**Linux is a third host of the shared core (owner, 2026-10-23; amends "macOS is a host of the shared
+core" and the row above).** The owner asked for a Linux version. It is built as the Mac host was: a
+host plus backends behind the same narrow ports, not a port of either app
+([plan](../plans/linux.md)). The owner's calls:
+- **Present: OpenGL via EGL, Wayland first.** The canvas's own EGL surface, `eglSwapInterval(0)`,
+  and a wait for the previous commit's `wl_surface.frame` callback before recording (the
+  waitable-object analogue); `wp_presentation` feedback is the gate's truth. X11 runs through EGL
+  but is not gated: it has no wait before recording. "No Vulkan" stands on every OS; GL keeps D9 as
+  written, its immutable-texture model maps onto D3D11's, and VA-API frames import as dma-buf
+  through `EGL_EXT_image_dma_buf_import`.
+- **Chrome: Qt 6 / QML** (D1 amended). The canvas is a child `QWindow`: Qt makes it a desync
+  `wl_subsurface` (a child X window on X11), and C++ presents into it on its own render thread;
+  Qt never draws it. GTK 4 was refused: it owns every surface and commits through its frame clock
+  on the UI thread, which puts the UI thread in the present path (rules 1 and 2).
+- **Shaders: GLSL**, the third hand-written twin, compiled from source by the driver at startup as
+  MSL is. No SPIR-V, no cross-compiler.
+Not the owner's call: the order. The plan recommends the Linux halves of PRs 1–8 first (as the
+Mac's were), then the Linux halves of what has landed since, then every PR on all three; that, and
+the rule for PRs until then, is its open call 8. Until it is settled a PR stays dual-track (D9 as
+amended 2026-09-24), and shared code takes no dependency a Linux host could not replace.
+
+Cost: a third half for every feature once Linux has caught up; Qt's QPA native interface is
+private API (Qt ≥ 6.5) and Qt may have to be bundled where the LTS distributions are older (22.04
+ships 6.2, 24.04 ships 6.4); QML cannot overlap the canvas ("airspace"), so whatever sits over it
+is its own child window; the swap chain's buffer count is the driver's, not ours. Open calls
+(video decode on NVIDIA, the audio clock, floor and architectures, channel and signing, Qt
+bundling, crash reports, Bluetooth, the catch-up order) are in the plan's §10. Reopen only if the
+Linux PR 1 gate cannot hold on Mutter and KWin, or Qt's subsurface cannot hold the PR 3 gate (then
+rule 2's island fallback applies, as on Windows).
+
+**Linux packages make Linux a product platform for the command line (owner, 2026-10-23; amends "A
+headless Linux build of the shared core").** The `driftwire` command line ships for Linux as a
+`.deb`, an `.rpm` and a tarball, x86_64 and arm64, built by `cmake/driftwire-cli` on Ubuntu 22.04
+with GCC 12 on every release run. The program needs only
+glibc, 2.35 or newer: libsodium 1.0.22 (protocol 2's ML-KEM-768; Ubuntu 24.04's 1.0.18 cannot
+build it), BLAKE3, FTXUI and the C++ runtime (`-static-libstdc++ -static-libgcc`, under the GCC
+Runtime Library Exception) are linked in, and the build fails if `readelf -d` shows anything
+`NEEDED` but libc, libm and the loader. libsecret and libsystemd are opened at run time, so a
+server or a container without them still runs it; the packages only recommend libsecret.
+MediaViewer itself is still Windows and macOS: `cmake/portable` stays the shared core's test
+build, and this decides nothing for a Linux app. How the packages are updated was left open here;
+since 2026-10-24 it is the signed apt and dnf repositories a stable release publishes
+([Driftwire](#driftwire), "`driftwire` installs from signed apt and dnf repositories"), and the
+packages stay off the release page (`MV_RELEASE_LINUX_CLI`, `RELEASING.md`). Cost: no glibc
+older than 2.35 (RHEL 8 and 9, Debian 11); Linux joins Windows and macOS in what a Driftwire
+change must keep working. Measured here only (Ubuntu 24.04 container, GCC 13 and GCC 12): built, `"[cli]"`
+green, the `.deb` installed and run; CI's Ubuntu 22.04 legs are the first to build the shipped
+ones. Reopen if a distribution wants its own package built from source (then libsodium 1.0.21+
+comes from the distribution, and the gate changes).
 
 ---
 
@@ -764,7 +1185,22 @@ every still type. It reports duration, size, codecs, audio, bit rate, media type
 title and camera (`shell/spotlight_fields.h`) through `meta/`, never a decoder.
 
 **Quick Look (2026-09-23).** A sandboxed thumbnail `.appex` running `image::make_thumb_jpeg`, the
-filmstrip's pixels, with no cache of its own. Stills only.
+filmstrip's pixels, with no cache of its own. Stills only (until 2026-11-02, below).
+
+**Clip thumbnails in Explorer and Finder (issue #610, 2026-11-02).** Reverses "stills only" for
+both the Explorer handler (2026-09-25, `MediaViewer.Image` only) and Quick Look (2026-09-23). Why: a
+camera dump is photos and clips in one folder, and Windows has no thumbnail for MKV, WebM, AVI, TS
+or an AV1 / VP9 / HEVC MP4 without a Store extension (D3 says never require one); macOS has none
+for the first four. The same handler now also sits on `MediaViewer.Video`, still only on our
+ProgIds, so it serves what the user made MediaViewer the default for and replaces no other
+vendor's handler. Quick Look adds only the four containers macOS cannot thumbnail and leaves MP4 /
+QuickTime to Apple. The path is chosen by magic bytes, not ProgId or UTI. A clip is never read into
+memory (the stills' 512 MB read would refuse a long clip and is the wrong shape for one): FFmpeg
+reads the stream through a seekable reader, decodes one frame in software on one thread (no
+D3D11VA / VideoToolbox session in a shell process), and shares the stills' deadline and four-slot
+cap. Cost: the handler's folder now carries the FFmpeg DLLs (dynamic, LGPL, as everywhere), and
+`avcodec` is mapped in the surrogate, never in Explorer or Finder. The Explorer handler reads the
+shell's `IStream` from its decode thread; that it is callable there is part of the Windows verify.
 
 **Associations and the default app (2026-09-24).** Windows: the wizard writes per-user `ProgId` /
 `OpenWithProgids` / `RegisteredApplications` keys for D5 stills (`MediaViewer.Image`) and video
@@ -833,6 +1269,19 @@ and "newer than running" checks are unchanged, and asset URLs outside the repo's
 ignored. Previews are signed exactly like stable. `github-release.py` refuses a release that does
 not exceed every published one, so switching back to Stable never downgrades. Add-ons ship on stable
 releases only.
+
+**"What's new" rides in what is already signed and fetched; the manifest stays schema 1 on the
+wire (2026-11-02, #620).** The update notice's short notes are the Windows manifest's optional
+`notes` and the Mac appcast item's embedded plain-text description, both under the existing
+signature, so no request is added (a Sparkle `releaseNotesLink` would be one, and an unsigned
+page). The Windows reader accepts schema 1 and 2 (2 = 1 with `notes` defined), but the release
+tool keeps writing `"schema": 1` with `notes` in it: every installed reader before this one
+rejects any schema but 1 as `UnsupportedSchema` and ignores unknown members, so a schema 2
+manifest would strand every existing install on its version for good. The bump to 2 waits until
+no supported version predates the schema 2 reader. Notes that break the bound (3 lines, 400 bytes,
+no links, a fixed list of forbidden characters) make the manifest malformed rather than being
+trimmed: they are ours and signed, and the release's own `verify-release` step and the writers
+check the same rule first.
 
 **Add-on updates are offered, not silent (2026-09-27).** Opening Settings probes the channel for
 installed add-ons; a newer signed manifest shows **Update to X**. Nothing is fetched without a
@@ -939,6 +1388,12 @@ Authenticode certificate, as the Mac pack signs every dylib it carries.
 
 ## CI and fuzzing
 
+**The Linux gate's skip is a warning until its runner exists (2026-10-23, Linux PR 1).**
+`present-gates` reports Windows PR 1, Mac PR 1 and Linux PR 1. `MV_REQUIRE_PRESENT_GATES` makes a
+skip a failure, but for Linux only once `MV_LINUX_GPU_RUNNER_ENABLED` is set: no Linux GPU runner
+exists yet, and requiring its gate before then would fail every pull request for a machine that is
+not there. A skip is still not a pass, and the summary says so.
+
 **`fuzz_decode` and `fuzz_animation` are not in the gating fuzz step (2026-09-23 to 2026-09-25).**
 Both exit `0xC0000142` (`STATUS_DLL_INIT_FAILED`, not a missing DLL) before libFuzzer runs a unit
 on the CI image, while the other eleven harnesses fuzz clean. They are still built and run alone in
@@ -971,7 +1426,9 @@ only what the chrome declared, and the chrome zeroes the rest, so an older or ne
 attach. The size check is dropped for `mv_ai_status`. `mv_ai_result` keeps its exact check, because
 it comes back as an array with no `struct_size`, so its size is the stride. Drift is now caught
 in CI: `tools/abi-layout` prints the offset and size of each field as MSVC lays them out, and the
-ABI smoke test compares them, both ways, with the C# mirror.
+ABI smoke test compares them, both ways, with the C# mirror. **2026-11-10:** the `mv_ai_api` table
+is compared too. 0.1.41's `MvAiApi` lacked `eyes_json`, so every People correction entry after it
+called its neighbour, and opening the People grid crashed the app.
 
 **Developer key (2026-09-26).** `MV_ADDON_DEV_PUBLIC_KEY` lets a developer build trust a local key
 so a pack can be sideloaded; with it, `MV_DEV_ADDONS_DIR` / `MV_DEV_THUMBS_DIR` keep the run out of
@@ -1059,6 +1516,32 @@ on the other.
 **`F8` across volumes moves through the verified copy (2026-09-24).** The base app deletes the
 source only after the copy is verified, on both hosts.
 
+**Check library (2026-11-14, owner: "does the backup recognise photos already in the library, by
+hash?").** Import's library index is the one index of what a library folder holds, whoever put the
+files there: Check library walks the folder and adds every file it hashes to `library` under the
+destination's volume key, and the Mac's Photos backup reaches it through `mv.import.1`
+(`check_library`, `library_find`, `library_record`) rather than opening `import.db` itself, because
+the add-on owns that file (add-ons carry their own code, 2026-10-11). So the backup's
+skip-by-content needs Import installed; without it the backup is as before. A file is read only
+when its size is one the source has, or one another library file has. Hashes from a check are
+cached reads (a comparison, as Find duplicates), so verify-a-folder's later re-hash compares against
+the bytes as they were at the check. The backup's manifest gains `found` rows (bytes already in the
+library, not copied), re-confirmed by content each run, so a library reorganised by hand keeps them
+found. iCloud-only originals are never downloaded to answer a check; their size comes from
+`PHAssetResource`'s `fileSize` key (KVC: Photos has no public size property), and a size match is
+settled when the backup fetches the file anyway.
+
+**Deleted on purpose: held, then chosen (owner, 2026-11-14, "A+B").** Reverses 2026-10-03's "a file
+the user deleted there is copied again": a photo backed up and then removed from the folder is no
+longer brought back by Back Up Now. It is *held* until someone chooses in Check library: *Copy
+again* forgets its manifest row (the next run copies it), *Leave deleted* writes its hash to the
+manifest's `left_deleted` table, and those bytes are never copied to that destination again, under
+any asset id or name, until *Copy again*. Its bytes elsewhere in the library is a move, not a
+deletion. Never decided from a missing file alone: the destination must answer with its manifest
+(an offline share's empty mount point has none), and a file found in another library counts as gone
+only when its own folder answers (2026-11-09). Nothing is lost by holding: Photos keeps the
+original. A "Delete from library" command that records the choice when deleting waits.
+
 **Find duplicates (2026-10-03).** A tool in Import that hashes every file under a folder (not only
 media; hidden, system, packages and empty files are skipped) and reports groups.
 
@@ -1077,11 +1560,45 @@ media; hidden, system, packages and empty files are skipped) and reports groups.
 
 ---
 
+**Destinations are volume keys, not absolute paths (2026-11-10).** `import.db` keyed `library`,
+`seq` and the journal on the destination's absolute path, so a share back at `/Volumes/photos-1`
+or a re-lettered drive looked new: every file re-read to dedupe, renamed files copied again, `{seq}`
+restarted, and an interrupted job never resumed. Rows now carry a volume identity plus the folder
+inside the volume. Not `volume_id` alone: a Mac share's fsid changes at each mount, so a share goes
+by its mount source, and Windows' network `device_key` now resolves a drive letter to its UNC name
+(it was the path). Not the ABI: `mv_addon_volume` already has both fields. Absolute rows migrate
+only after a file check, because a stale mount point or another disk at the same path must not
+adopt them; offline rows are never rewritten or dropped. Details: [18](18-import.md) "Destination
+identity".
+
 ## Local search (AI add-on)
 
 **Runtime (2026-09-24).** ONNX Runtime; GPU through vendor providers shipped as optional pieces
 (CUDA, OpenVINO) with CPU always underneath, and Core ML on the Mac. No DirectML, so no D3D12. A
 download from Settings, never in the base installer. Indexes are local to one machine.
+
+**ONNX Runtime's uploader is never created outside Windows (2026-11-10).** `DisableTelemetryEvents`
+after `CreateEnv` was not enough. ORT 1.30's official macOS and Linux builds carry Microsoft's 1DS
+uploader, and by the time that call runs the uploader, its event queue and its device id exist and
+the once-per-process `ProcessInfo` event (hardware, OS, app name, hashed device id, no paths) is
+queued. Observed on the Mac with the AI 0.1.41 pack's dylib through the old `runtime::load`: a TLS
+connection to a `*.events.data.microsoft.com` collector within about ten seconds, about 6.7 KB up
+and 9.9 KB down, ORT's `onnxruntime.db` open in the process, and four threads. `dylib::open` now
+sets `ORT_DISABLE_TELEMETRY=1` before `dlopen`, overwriting any other value, because ORT reads it
+once when its platform Env is constructed. Over seven minutes each with the AI and Enhance packs:
+no socket, no network bytes, no `onnxruntime.db` open, one thread, and no ORT folder created in an
+empty home. `setenv` runs on the loading thread, while other threads may be running; a later load
+only reads the variable. Child processes inherit it, which is what we want.
+
+Windows has no such uploader: ORT writes ETW events, which leave the machine only if the OS's
+diagnostic-data service collects them. The ETW provider is registered in Microsoft's telemetry
+group and ignores this variable, so `DisableTelemetryEvents` is the only switch. `ProcessInfo` is
+written inside `CreateEnv`, so `runtime::load` on Windows now makes the call first, with a null env:
+ORT 1.30 ignores the argument and sets a process-wide flag, so this has to be rechecked whenever
+`MV_ORT_VERSION` moves. One gap stays, because only a `--no_telemetry` build of ORT would close it:
+ORT's ETW enable callback sets the flag from the trace session's state, so a session started after
+the call turns events back on. All of this is from ORT's source at the pinned tag; none of it has
+been run on Windows. The null-env call was run against the Mac dylib, which shares that C API code.
 
 **3 GB ceiling for the AI family (2026-09-25).** The base viewer's 250 MB limit does not apply to
 the optional pack. Installed pieces may total up to 3 GB; `index.db` and thumbnails are user data,
@@ -1162,6 +1679,15 @@ of noise, and a 705-label vocabulary that keeps a row only where the query score
 ninth-best label. At 25 k assets nonsense answered 63 → 23 of 85 (L/14), category precision .60 →
 .87, P@5 unchanged, category recall −.06 to −.08. Sentence-like gibberish still floods on L/14.
 
+**Sounds rank by stand-out, not margin (2026-10-28).** The owner searched "surfing" and got ski
+runs: CLAP heard their wind as surf, and its margin over the generic prompts (+0.17) outranked the
+best surf clip's picture margin (+0.10), because both were ranked as margin / 0.1. CLAP's margins
+are as large for gibberish ("qwzx plorn" +0.31), so the margin rule answered almost any query with
+hundreds of sound rows ("dog", "beach", "a birthday cake" were led by them). From 30 clips up a
+sound query now answers only when its best clips stand out (1.06 × noise), keeps rows 3 SD over
+the mean, and ranks them at z × 0.2 (a picture row's 0.22 per SD). Fitted on one library, 21
+queries; the picture tower is unchanged. [17](17-local-ai-search.md) "Sounds (CLAP)".
+
 **Result order (#412, 2026-10-15).** Best match when the search knows what it is answering;
 newest by date created to oldest when it does not. A description the "nothing found" gate holds
 back used to be an empty page (and, the report said, read as a weak ranking); the owner asked for
@@ -1208,6 +1734,44 @@ then rescored by the refinement's exemplar `support`, so the faces the user conf
 photos are matched against. Weak faces and unconfirmed people keep the mean. Exemplars for every
 person were tried and dropped: on LFW they cost online BCubed F 0.9975 → 0.9945, because a newcomer
 joined a lookalike. Numbers are in docs/design/17 "Online clustering".
+
+**Corrections hold, and a frame is evidence (2026-11-02, owner: "the wrong person is in another
+person's group").** Five calls, numbers in docs/design/17 "Corrections that hold":
+- The idle merge never joins two people the user confirmed (a name or a pinned face), even by way
+  of a third, and joins an unconfirmed cluster to a confirmed person only when the person's
+  exemplars do not call it a stranger. It no longer merges by average alone into a person the
+  user named: an unnamed lookalike could carry one named person's faces into another. Requiring
+  the exemplars at `merge_at` was measured and dropped: a varied person's own fragments stayed out.
+- Two faces of one photo or frame are two people (online, refinement, regroup, the merges),
+  unless they are one face twice (≥ join + 2 margins: a mirror). Without the exception the rule
+  split 113 of the owner's faces off himself.
+- A clip's frames are one sighting: one exemplar per photo or clip, the medoid counts each once,
+  and a face is not vouched for by its own clip while its person has other photos. LFW is
+  unchanged (one face a photo).
+- A lone pin another person explains clearly better stops anchoring the person (it stays pinned);
+  one nobody explains still anchors (#434's side-on cover).
+- "Not this person" counts against the person (negatives), except a rejection the person vouches
+  for as its own (a slip); corrections are remapped by every merge, kept across a changed file by
+  box, and never name a reused id. Undo for a merge; "Move to…", "Yes", an unknown-faces queue
+  and suggestions in both chromes.
+Held out and filed again, a tenth of the named people's clear faces return to their person 597 → 695
+of 862, none to another named person either way.
+Cost: the library-wide settle 3.8 → 5.2 s on the owner's copy (once per re-run or rules change);
+`add` 0.285 → 0.297 ms a face (one run each). Rules 3 settles every library once.
+
+**A person's own fragment is no rival; tracks; the unknown faces' order (2026-11-02, later
+the same day).** The first build of the rules above moved 408 of the owner's clear faces into
+tighter fragments of himself, because a clip no longer vouched for its own frames. Now a face its
+person vouches for unmistakably stays, a smaller person whose core is no stranger to its own is no
+destination (join − margin / 2: join − margin cost LFW one correct move), and a lone pin is
+distrusted only when the rest of its person calls it a stranger. A weak clip frame follows the
+clear frames of its track. The unknown-faces queue puts suggestions of named people first. Against
+the base commit on today's copy (50,588 faces): faces better matched by a different person 45 → 5,
+unfiled 31,107 → 29,805, settle 4.6 → 4.0 s, LFW unchanged; weak held-out faces back to their person
+118 → 139 of 179; the first 60 one-click suggestions 39 right / 5 wrong → 60 / 0. Tried and left
+out, with numbers in docs/design/17 "Measured": admitting into unconfirmed people by their average
+in the settle, and farthest-point exemplars. Refine and Merge duplicates look first and can be
+undone; Find this person is Ctrl+Shift+P.
 
 **People follow the open folder (2026-10-03).** While a folder is open the People grid offers
 "This folder | + Subfolders" only; everyone shows only with no folder open. A folder open is the
@@ -1302,6 +1866,15 @@ the whole pack. **Cost:** files added while search was never opened are indexed 
 is first opened that session, so the first search after launch may say "Indexing new files…" for
 a while. Launch → first pixel and idle memory / CPU with the pack installed, before and after, are
 owed on both platforms (the measurement needs a release-signed pack).
+
+**Settings manages libraries without the models (2026-11-14, owner; issue #292).** Start now gated
+the pack's own panel, so indexed folders, the index cap, Clear, compute, precision and the rest
+were invisible until the towers opened. Settings now attaches the pack with the towers held
+(`engine_options::defer_models`, `mv_ai_hold_models`): folders and those settings save; ONNX
+sessions, indexing threads and weight download still wait for the first search or **Start
+indexing**. `MV_AI_STATUS_MODELS_HELD` is the line. **Cost:** opening Settings still verifies the
+pack (hashes), which can take seconds; it does not open the models. Files added before the first
+search of the session still wait to be indexed (#292's cost, unchanged).
 
 **An unfinished index waits for Resume (2026-10-11, owner; issue #299, amending the entry
 above).** Reopening the app after a quit or a kill part-way through a large root (the Photos
@@ -1487,6 +2060,90 @@ calls, each because the alternative measured or reasoned worse:
 
 ---
 
+**Local search watches its folders; the full walk becomes a backstop (2026-11-02, owner; docs/plans/index-watcher.md).**
+[17](17-local-ai-search.md) said folder roots had a watcher, but the pack had none: a file added
+to an indexed folder waited for the next full walk of every root (every 15 minutes) unless the
+viewer opened its folder, and a OneDrive file made available offline waited the same. The host
+now watches each enabled, unheld folder root's tree (`watch_tree`, `io::tree_watcher`) and the
+pack walks only the folders it names. **Budget change:** a root the host watches is walked whole
+once an hour instead of every 15 minutes; a root it could not watch, and one on a network share,
+keep 15 minutes. **Photos:** an iCloud-only asset first seen this session is asked again at each
+change notice, not only at the next launch; the launch check of every iCloud-only asset is
+unchanged (asking all ~4,000 on each change was the cost rejected before). **Not changed:**
+nothing is noticed before the pack loads (#292), and a held root is not watched (#299).
+**Not measured:** idle CPU with watched roots, and the PR 1 gates during a large copy into a
+watched root, on either platform; the Windows watcher has been compiled only by CI.
+
+**What a phone's catalogue carries, and when it is published (2026-11-10, `docs/plans/mobile.md`
+§5, §6).** People travel as names and asset links in a `faces.db` with an empty `emb` and a zero box:
+the reader's own code opens it, and no embedding or face position leaves the machine (owner call
+7). Thumbnails are tracked in a local ledger, each committed when made, so a cancel keeps hours of
+work; a tile lives in SQLite until a pack is sealed, which needs no crash-recovery of a growing file.
+Packs and model files are named by content and listed in the signed manifest, so a file already
+on the share at full size is not copied again. A pack under 16 MiB is folded into the next, or
+hourly publishes would leave a pack an hour. NFC is our own table, not the OS's, because OS
+normalisers differ by Unicode version and a phone and a desktop must produce the same bytes; it
+matches Python's Unicode 16 `NFC` on every code point and 400 000 random mark sequences. The bytes
+on disk go in `disk_path`, only in a catalogue, so `index.db` needs no migration. Place labels
+reach Places through a separate `mv.place_labels.1` interface: appending to `mv_addon_slots` broke
+every add-on that fills that struct under `-Wmissing-field-initializers`. Publishing is part of
+the control loop's existing tick and compares a content stamp only after a scan, so idle gains no
+wakeup. Generations go 2 hours after their successor arrives, not 7 days: hourly publishing kept
+about 170 of them, some 45 GB per 100 k assets. A small pack, replaced by folding, likewise goes
+in 2 hours rather than 30 days. The stamp covers only the folders a generation carries, so a
+local folder or the Photos library never triggers a publish.
+
+Measured against `28aa6af7`, Release, same machine, runs alternated, 30 s idle after a 40-file
+publish, fake embedder, `mv_ai_tests "[.perf-bench][phone-cost]"`. Raw output (scan 0.0: not run in
+that state):
+
+```
+base 1 {"idle_cpu_pct":0.0367,"idle_wakeups_per_s":4.967,"scan_files_per_s_median":2070.8}
+new 1 {"idle_cpu_pct":0.0372,"idle_wakeups_per_s":4.967,"scan_files_per_s_median":2144.5}
+new-waiting 1 {"idle_cpu_pct":0.0376,"idle_wakeups_per_s":4.967,"scan_files_per_s_median":0.0}
+new-thumbs_left 1 {"idle_cpu_pct":0.0391,"idle_wakeups_per_s":5.000,"scan_files_per_s_median":0.0}
+base 2 {"idle_cpu_pct":0.0357,"idle_wakeups_per_s":4.967,"scan_files_per_s_median":2417.8}
+new 2 {"idle_cpu_pct":0.0365,"idle_wakeups_per_s":5.000,"scan_files_per_s_median":2354.4}
+new-waiting 2 {"idle_cpu_pct":0.0378,"idle_wakeups_per_s":5.000,"scan_files_per_s_median":0.0}
+new-thumbs_left 2 {"idle_cpu_pct":0.0395,"idle_wakeups_per_s":5.000,"scan_files_per_s_median":0.0}
+base 3 {"idle_cpu_pct":0.0366,"idle_wakeups_per_s":4.967,"scan_files_per_s_median":1484.6}
+new 3 {"idle_cpu_pct":0.0375,"idle_wakeups_per_s":5.000,"scan_files_per_s_median":2199.1}
+new-waiting 3 {"idle_cpu_pct":0.0378,"idle_wakeups_per_s":5.000,"scan_files_per_s_median":0.0}
+new-thumbs_left 3 {"idle_cpu_pct":0.0373,"idle_wakeups_per_s":5.000,"scan_files_per_s_median":0.0}
+```
+
+Idle CPU rose slightly: 0.0357 to 0.0367 % on the base, 0.0365 to 0.0375 % new (the ranges barely
+overlap), 0.0376 to 0.0378 % with a generation waiting and 0.0373 to 0.0395 % with thumbnails left.
+Neither of those two overlaps the base; the increase is about 0.001 to 0.003 percentage points.
+Wakeups were 5.0 per second in every state. The bench is 30 s, so it holds at most one 30 s share
+poll, and it leaves out the stamp after a scan, a publish itself, and anything at library scale. Scan 1485 to 2418 files per second
+on the base, 2145 to 2354 new. The machine's load rose to about 60 during the last runs, so the
+scan rows are noisy. The vector comparator: 1.70 to 1.76 ms base, 1.65 to 1.75 ms new, six runs
+each. The stamp, once per finished scan and on no timer: about 400 ms at 100 k assets and 1 M
+frames on that loaded machine (`[.perf-bench][phone-scale]`), its lock released between queries.
+A 64 px tile averaged 1510 bytes and 0.43 ms over 13 system wallpapers made into JPEG-512s, not a
+camera library.
+
+**Not measured:** a pan soak or either present-loop gate during an active publish, because lab runs
+open windows on the owner's screen; a publish against a NAS; anything on Windows.
+
+**A walk deletes only what it can vouch for, and a damaged `.mvindex` is refused (2026-11-09,
+audit in `docs/plans/mobile.md` §1).** Reading the code showed a share dropping mid-walk could
+delete index rows: a subfolder that failed to open was skipped, a `readdir` error looked like the
+end of the folder, and `end_root_scan` then removed everything unseen, embeddings and face rows
+with it. `io::walk_files` now reports an `incomplete` listing unless each failure was a refused
+permission or a folder really gone (checked against the root's device or attributes after the
+walk, since an unmounted share also reads as "not found"). Only `walk_files2` hears it, as
+`MV_ERR_IO` after the files; Import's and Driftwire's walks behave as before, so a failing card
+still gives up what it can. The engine adds what was listed and deletes nothing. A refused folder
+is complete for the walk but keeps its rows: `keep_unlistable` lists the nearest existing folder of
+each unseen row and spares those that cannot list (one listing per folder, unseen rows only).
+Not exercised against a real share dropping: the tests use a refused folder and a walk made to
+fail. `.mvindex` import noted no read errors, so a damaged file committed as a shorter one, with
+assets marked done and no vectors; row loops now note any failed step and the transaction rolls
+back. Export checks its last writes, flushes each commit and passes `quick_check` before it takes
+its name.
+
 ## Final Cut Pro search (Mac)
 
 **Mac-only, over a shared reader (2026-09-28).** FCP is Mac-only, so the extension and agent have
@@ -1532,6 +2189,74 @@ MTU are never changed by the app.
 
 Issues #410 and #413, [28](28-driftwire.md).
 
+**The Tunnel's VPN mode puts one thin piece in the app's bundle (owner asked for slice 5,
+2026-11-12; confirm).** The owner asked for Driftwire VPN (slice 5 of
+[the plan](../plans/driftwire-menu-and-tunnel.md)): every app's traffic through the person's own
+relay, not only those that follow the proxy. On the Mac that needs a Network Extension packet
+tunnel provider, and macOS loads a system extension only from the app that installs it, so it
+cannot ship inside the add-on. This bends "add-ons carry their own code" (2026-10-11): the
+extension (`src/addons/driftwire/mac_tunnel`) is a thin pump. It holds no relay, key or TCP/IP
+stack, does nothing unless the Driftwire add-on starts it, and passes packets to the add-on over
+loopback after a token; the stack, the flows and the relay stay in the add-on (`vpn.cpp`,
+`netstack.cpp`). Owed before it ships: Apple's Network Extension entitlement on the signing team
+(never faked; the extension is not built or embedded until then). On Windows the interface is
+Wintun, loaded at run time from beside the add-on; shipping `wintun.dll` waits for the owner's
+licence call ([11](11-licensing.md)), and creating its adapter needs an administrator (an
+elevated helper is owed). The TCP/IP stack is Driftwire's own (`netstack.cpp`, the app side of each
+connection only): lwIP (BSD-3, compatible) is not in vcpkg, and accepting a connection to any
+address needs patches to it.
+
+**The VPN is one add-on of its own (owner, 2026-11-19).** The Tunnel, All traffic and Connect to a
+VPN host were Driftwire's, and hosting the VPN (this computer or the NAS as the exit) was Phone
+access's card; the owner chose "One VPN add-on" ([plan](../plans/vpn-addon.md)). It reaches Phone
+access's link only through `addon_request` (Phone access answers caller `vpn` alone), keeps its own
+server field and key apart from Driftwire's relay for transfers, and takes the Tunnel's settings over
+from Driftwire once. The Mac's packet tunnel provider stays in the app's bundle (`src/addons/vpn/mac_tunnel`)
+and keeps the id `<app>.DriftwireTunnel`: 0.1.44 ships it signed with profiles for that App ID, so a
+rename would need a new App ID and profiles first. The `driftwire` program's `/tunnel` is `/vpn`
+(`/tunnel` kept), and links the add-on's engine.
+
+**The Mac release carries the VPN's extension with its entitlement (checked 2026-11-19).** Read
+from the installed v0.1.44 (release run 43786302385): `Contents/Library/SystemExtensions/
+io.github.longtimeno-c.mediaviewer.DriftwireTunnel.systemextension` is signed by the team's
+Developer ID with `packet-tunnel-provider-systemextension`, its Developer ID profile (made
+2026-11-14) is embedded and grants it, the app claims `system-extension.install` under its own
+profile, and the app is notarized and stapled (Gatekeeper: "Notarized Developer ID"). So the
+"entitlement owed" above is settled. Not yet run: activating it on a real Mac (the extension
+approval in System Settings, the VPN configuration prompt, traffic through an exit), which no
+release could do while the add-on did not start the VPN (it does from #743, 2026-11-24, with no
+kill switch on the Mac yet); the owner chose to do that together once a release carries it.
+
+**Windows' VPN carries `wintun.dll` under an additional permission, only in its own process
+(owner, 2026-11-19, #672).** WireGuard LLC's licence for the signed `wintun.dll` lets it ship beside
+software that uses it only through `wintun.h`, but it is not GPL-compatible, so the copyright holder
+grants a GPL-3.0 §7 permission to combine MediaViewer's code with it. The permission covers only
+longtimeno-c's code, and Exiv2 (GPL-2.0-or-later, other authors) loads into `MediaViewer.exe`, so
+`wintun.dll` is never to be loaded there: only the VPN service below, which holds no third-party
+GPL code, loads it (`LICENSE-WINTUN.md`). The official signed DLL ships unchanged under its own name. Rejected: loading it
+inside the app (Exiv2's licence has no such exception); OpenVPN's tap-windows6 (GPL-2.0, no linking,
+but an older, slower NDIS 6 driver with its own install prompt); building and signing our own Wintun
+(GPL-2.0-only source, and a kernel driver needs an EV certificate and Microsoft attestation signing);
+wireguard-nt and ovpn-dco-win (they carry their own protocols, not raw packets).
+
+**Windows' VPN gets administrator rights from a service the add-on installs (owner, 2026-11-19,
+#672).** Creating the Wintun adapter, opening a session on it (its device is SYSTEM and
+Administrators only), routes, DNS and WFP filters all need an administrator, and MediaViewer installs
+per user and never elevates. Turning on **All traffic (VPN)** the first time shows one UAC prompt: the
+add-on copies its small pump program and `wintun.dll` into `Program Files` (a LocalSystem service must
+never run from the user-writable `%LocalAppData%`) and registers a Windows service. The service owns
+the adapter, routes, DNS and the kill switch's filters and passes packets to the add-on over a named
+pipe only the installing person can open, the same split as the Mac's extension (the stack, flows and
+relay stay in the add-on). It is the add-on's own code, not a second app anyone opens (2026-10-11).
+The kill switch's filters stay while the app is closed or crashed, until the person turns the VPN off;
+the service adds them again at boot while the VPN is on (today's in-process filters, in
+[28](28-driftwire.md), end at a reboot).
+Removing the add-on asks UAC once and deletes the service, its filters and the adapter. **Not built
+yet:** until it is, `vpn_win.cpp` loads Wintun in process and starts only when MediaViewer runs
+elevated, and no release ships `wintun.dll`. Rejected: a
+UAC prompt at every start (no start at login), a scheduled task (less standard, no restart on
+failure), and running the whole app elevated (today's stopgap).
+
 **Sharepoint is now Driftwire, everywhere (owner, 2026-10-19).** Microsoft already sells a product
 called SharePoint, so the add-on was renamed in full: its name on screen, its id (`driftwire`), its
 files and folders, the release packages (`mediaviewer-addon-driftwire-*`), the relay tool
@@ -1542,6 +2267,91 @@ person reads). An installed Sharepoint does not update itself into Driftwire (a 
 menu offers Driftwire's one-click install, and Sharepoint is removed in Settings → Add-ons. Its
 settings carry over once (`adopt_old_prefs` reads `<root>/sharepoint/data/sharepoint.json`, the one
 place the old name stays in the code).
+
+**The self-host may map its own router ports (owner, 2026-11-14; plan call 2).** `driftwire serve`
+never touches a router's mapping ([28](28-driftwire.md#the-nas-service-driftwire-serve)). With the
+Synology dead the owner wants their own PC to be the NAS and the VPN exit, easy for someone who has
+never forwarded a port, and accepted [the self-hosting plan](../plans/self-hosted.md)'s call 2: the
+host (`driftwire host`, not `serve` run alone) asks the router for **its own ports only** (the
+service's, and the relay's with the VPN on; 443 for the TLS look unless someone else forwards it),
+with the code's mapping rules (#499: the gateway only, never another's forward taken over, short
+leases renewed while it runs, removed on stop, a ledger for a crash). Never SMB, RDP or another
+program's port. Built as `host_ports.*` (slice 4); behind carrier NAT it says that no forward helps.
+
+**The Phone access add-on carries `driftwire` for "This computer" (2026-11-14, owner: "Yes, ship it
+inside"; amends the row below).** The add-on's package has the program in `host/` (on Windows with the DLLs
+it loads), signed as the command line is (Developer ID and notarized on the Mac, Trusted Signing on
+Windows), and installs it into `<Phone access folder>/bin`, a place that survives add-on updates and that the
+start-at-login entry points at. Installing the add-on with one click is all "This computer" needs: no
+Homebrew or install.ps1 line. Still never the viewer's child: the card runs it, `host start-at-login on`
+registers it, launchd / Task Scheduler start it. **Updates:** a MediaViewer update never touches `bin`, so it
+never stops or replaces the running host. An add-on update copies the new files beside the old ones and
+renames them in, never writing over a running program (on Windows the running .exe and its DLLs are renamed
+aside first); the supervisor sees its program change and ends 75, and the login entry starts the new one, so
+phones see one reconnect. A separately installed command line keeps its own path and its own channel; the
+card runs the add-on's copy, and the login entry points at whichever program last ran
+`host start-at-login on`. Removing the add-on (any Remove but a reinstall) turns the login entry off when it
+runs the add-on's copy, which stops the host, and deletes `bin`; the shared folders, the host's data and the
+pairings stay. The Synology's signed package feed is unaffected. Plan: [phone-access-addon.md](../plans/phone-access-addon.md) §8.
+
+**The app runs an installed `driftwire` for "This computer" (2026-11-14, self-hosting slice 6; amends
+"the app never starts it", 2026-10-23).** Settings → Phone access → Set up the service… → **This
+computer** (owner: "done in-app, no terminal"; plan §8) needs the host to run at login with no
+MediaViewer open, so the host stays the command line's, never the viewer's (plan §4: DuckDNS never in
+the viewer). On the person's click, and only then, the app runs the installed program's own
+`driftwire host share` and `driftwire host start-at-login on` (which registers the login entry and
+starts the host through launchd / Task Scheduler / systemd, never as the app's child), and reads the
+host's files (`state.json`, `host.lock`, `serve.json`, `host.json`) for the status row. The DuckDNS
+name is written where `host name duckdns` (slice 5, built beside this) writes it (`host.json` `ddns`,
+the token as `ddns_token` in `<data>/host/secrets`), because that command asks at a terminal only. The program is still **not in
+the app's payload** (`build-release.ps1` still refuses it) and is installed once with its own one line
+(Homebrew, `install.ps1`); the card says so and checks again. Still no second *app*: nothing opens a
+window. Reopen if the owner wants the program shipped inside the app or the add-on (so the card needs
+no install line), or a non-terminal `host name duckdns` for the card to call instead of the files.
+
+**MediaViewer may erase and combine drives, at the owner's explicit request (owner, 2026-11-14;
+issue #686 §3; against the spirit of rule 5).** Rule 5 says never modify an original, and erasing a
+drive is the most dangerous thing the app could do. With the Synology dead, the owner wants the PC to
+be the NAS, two or more drives combined the way a Synology would. So `driftwire host drives combine`
+(and the "This computer" card's drive step, which runs it) may erase the drives the person picks and
+combine them with **the OS's own tools only**, no RAID code of ours: Storage Spaces on Windows (simple,
+two-way mirror, parity), AppleRAID on the Mac (`diskutil appleRAID create mirror|stripe|concat`),
+`mdadm` on Linux later. **Every choice is offered equally** (owner): Separate (nothing erased),
+Mirror (RAID 1), Span (JBOD), Stripe (RAID 0) and Parity (RAID 5, 3+ drives; macOS has none and the
+row says so), side by side with the space each gives, what a dead drive costs and its speed, under the
+line that **RAID is not a backup**. The guards are not optional: each drive's name, size, model and
+what is on it are shown; the person types each drive's name; a drive holding this computer's system,
+the MediaViewer library or catalogue, or a folder the app shares (it may be the only copy) is refused;
+the erase itself needs an administrator once, approved in the OS's own prompt, never by the running
+host (which still refuses elevation); and tests touch only disk images made for them (the test build
+refuses any other disk). Plan: [self-host-drives.md](../plans/self-host-drives.md). Reopen before
+adding any other erase, or RAID code of our own.
+
+**The app keeps itself, and starts at login, while the self-host does (owner, 2026-11-14; issue
+#686 §4, plan "Tray").** The owner asked for a tray / menu-bar icon while hosting "through the app's
+existing background icon code". So the icon is MediaViewer's own #452 background presence, never a
+second app or a tray in `driftwire host`: while the host runs (its `host.lock` held), the app's
+registry holds one kept entry of its own (`set_shell_keep`, "shell": true) that the hosts draw as a
+kept add-on's, and closing the viewer's window hides it to the icon; while the host's start-at-login
+entry is there, the app's own login item is wanted too (it starts hidden, as #452's does), so the
+icon is there after a login with no window opened. The app runs the host's own `pause`, `resume`
+and `quit` (owner-only, through `host.json`; no socket). Reopen if the cost of MediaViewer hidden
+at every login while hosting is too much (then the icon appears only once the app is opened), or
+when Phone access becomes an add-on (#686 §1), which takes this entry over with `keep_alive` /
+`keep_menu`.
+
+**The server converts phone clips with the app's clip helper, not FFmpeg in the add-on (owner,
+2026-11-15; docs/plans/phone-clip-convert.md).** An exception to "add-ons carry their own code"
+(2026-10-11): `driftwire host` runs the app's `MediaViewerClipJob` (`--convert-*`), which already
+holds FFmpeg, the hardware encoder port and the OS's AAC, rather than the Phone access add-on
+carrying a second FFmpeg (~40 MB) for the same code. The add-on tells the host where the helper is.
+Reopen if the host must convert on a computer without MediaViewer installed.
+
+**A service on the Synology, started before the M1 spikes (owner, 2026-11-10).** The owner's setup
+(`docs/plans/mobile.md` §2.1) puts the library on a Synology reached through one forwarded port from
+anywhere, with no VPN, and they chose to build the headless core (`driftwire serve`,
+[28](28-driftwire.md#the-nas-service-driftwire-serve)) now rather than wait for spike S5, which
+still decides the package format. This records only that; the details of the service are in 28.
 
 **Nearby handshakes carry no long-term key; the name is off the air with the window closed; the Mac
 keeps secrets in the data protection keychain (owner, 2026-10-20, #501).** Protocol 2 used the
@@ -1600,6 +2410,19 @@ rendezvous keeps sharing its port (`SO_REUSEADDR`/`SO_REUSEPORT`): the OSes allo
 one user account, and the authenticated hello makes a taken connection worthless, so an exclusive
 port was not worth losing the listener. Reopen if old peers must still be met: a flag in the
 sealed item could pick the old probes for them (only the code's holders could set or strip it).
+
+**A word code's meeting probes the other side's own-network addresses from one /16 too
+(2026-10-28).** Narrows #499's "only behind the same public address". A Mac on a university's Wi-Fi
+(behind a symmetric NAT pool) and a lab PC on a public address in the same /16
+(Windows Firewall's Domain profile: `BlockInbound`, local rules ignored by policy)
+met on v0.1.35 and stopped meeting from v0.1.36: the campus routes inside without the NAT, so the
+Mac's probes reach the PC from its 10.x address, and the PC's firewall lets them in only once it has sent
+there, which it no longer did (the two public addresses differ). Measured on that network: the Mac's
+packets to the PC take campus routers only, the PC's `tracert` to the Mac's 10.x address answers,
+and the Mac's UDP port differs per destination. #499's reason, a stranger at that address answering
+first, went with the MAC on every probe; what is left is a few authenticated 46-byte probes and TCP
+connects, for 10 s, to an address that may be a stranger's when two unrelated networks share a
+/16 (an ISP's). Reopen if that matters more than campuses and offices.
 
 **A first-party add-on may open a local link the person asked for (owner, 2026-10-14).** Driftwire
 listens, beacons and uses Bluetooth only while its window is open, receiving is on or a transfer
@@ -1669,6 +2492,13 @@ but never shows it, so a person sees only the menu-bar item / tray icon. A login
 add-on keeps within 60 s removes its own item and quits. Not a LaunchAgent with its own plist on
 the Mac (the Final Cut Pro agent's way): a login item needs no second launchd job, no bundle
 change and no separate approval path, and Login Items names it "MediaViewer".
+
+**…but ⌘Q quits (owner, 2026-10-29).** On the Mac, ⌘Q, the menu's Quit and the Dock's Quit hid
+the app while Receive when closed was on, so the app never really closed and an old version stayed
+running past updates ("when I close the application it doesn't fully close"). Every Quit now quits;
+only closing the viewer window leaves the process receiving in the menu bar. Still the same app,
+not a helper (owner chose this over a separate background process). Windows is unchanged: closing
+the window is its only quit gesture, and its tray icon's Quit quits.
 
 **Protocol 2: Noise with ML-KEM-768 beside X25519, not a bespoke handshake (2026-10-18, #472 PR 1).**
 `Noise_XXhfs_25519+MLKEM768_ChaChaPoly_BLAKE2b`: a published framework whose core is checked against
@@ -1853,6 +2683,29 @@ the DHT on); the code carries the address. TURN is left out:
 it is a server protocol of its own (allocations, permissions, STUN, credentials) for what the
 splice does in a few hundred lines.
 
+**The hop to a relay server is sealed; the own-computer relay carries only Driftwire, and never
+into its own networks (2026-10-22, #500).** Changes the relay server's protocol (`MVRL` 2 → 3),
+so a build from before and a server after refuse each other; nothing released spoke 2 (it was on
+`main` only), and codes are unchanged. Review (2026-10-19): the waiter's proof was a keyed hash of
+the token with no nonce, sent in the clear every minute with the token, so anyone on the receiver's
+path could replay it and turn the server into an open relay, read the token to burn the code or
+take the slot, answer for the server's name to collect both, or test guesses at a short key
+offline. Now a waiter runs CPace on the server key (one live guess per connection, nothing to
+test offline) and a sender names its token by a keyed hash and keys the handshake with it; then
+Noise NNpsk0 with the server first, so the client's answer is bound to the server's fresh key and
+the token goes only sealed. Noise NK was not chosen: the code would have to carry the server's
+public key, and the person types a key, not a public key. The server's words (registered,
+paired) are sealed; the receiver drops its old wait only once the new one is acknowledged, and a
+server that fails to prove the key is not asked again for that code. Caps count an IPv6 /64 or an
+IPv4 /24 as one source. The hop is not post-quantum: it guards a token that lives 10 minutes. The
+own-computer relay now refuses any network R is on (interface prefixes; IPv6 by its /56), its
+default gateway and its router's outside IPv4 as the DHT saw it, and Teredo, ORCHID, benchmarking
+and 6to4 relay ranges (`is_public`, so a sender skips them too); it forwards nothing until A's bytes
+start as an internet hello. The server key moved from the prefs file to the secret store (the file
+keeps the address); `mv-driftwire-relay` prints a key only when it made it and takes `--key-file`.
+Not done here (#500's low items): asking before an own relay shows R's address to a stranger.
+[28](28-driftwire.md#relays-472).
+
 **Tor: dropped for #472, on paper (2026-10-18).** C tor as a child process (BSD-3; OpenSSL,
 libevent) is the feasible way on both OSes: mature v3 onion services, ephemeral `ADD_ONION` with no
 key on disk, about 5–10 MB a platform, but an executable to sign in the add-on, tens of seconds to
@@ -1948,6 +2801,17 @@ whole file before the rename is unchanged, so a wrong partial is refused, never 
 file. A record goes after 7 days. Reopen only with a reason the read-back does not cover.
 [28](28-driftwire.md#resuming-a-receive-that-stopped-530).
 
+**An internet link takes only a rejoin while a transfer runs; the busy path makes room (2026-10-22,
+#496).** The way in and a code's listener ran a nearby XX handshake and sent `ident` (id and
+machine name) to anyone who connected while a transfer ran, and four idle connections (the
+busy path's whole budget, 8 s each) kept a Wi-Fi rescue out. Now a non-rejoin hello over the
+internet is closed before any handshake; internet links get their own pool of 8 with a 2 s hello
+and at most 4 per source (an address or IPv6 /64); a full pool closes a random link still in its
+hello rather than refusing the new one (nearby keeps its 4 and its 8 s); rejoin tags are spent
+once (256 kept per session); only adopting a rejoin is serialised. A rejoin from behind the same
+NAT as someone flooding the way in can still lose a race, with odds that fall with the flood's
+size; the sender tries again until `kRejoinMs`. [28](28-driftwire.md#the-session-protocol-2-472).
+
 **Transfers keep the machine awake (2026-10-21, #530).** A power request (Windows) or an IOKit
 assertion (Mac) against idle sleep, from the accept to the end. Not against a closed lid.
 
@@ -1962,6 +2826,170 @@ cross-country 0.83 → 5.5 MB/s, intercontinental 0.24 → 3.0, Wi-Fi with jitte
 0.42 → 9.2, bufferbloat's queue 500 → 82 ms, no profile worse; no real path yet. Kept: our own
 stream over the hub (it must share the punched socket). BBR is not fair to a loss-based flow in a
 shallow queue; accepted for a person's own transfer. [28](28-driftwire.md#four-words-over-the-dht-472-pr-3).
+
+**Driftwire has a command line (owner, 2026-10-23; amends "there is no second app").** `driftwire`
+is a terminal host of the same engine on Linux, Windows and macOS: a program of its own, outside
+MediaViewer, with the wire, the code, Accept and the verified receive unchanged, so it sends to
+and receives from the add-on and another `driftwire` ([28](28-driftwire.md#from-a-terminal-driftwire)).
+It is not a helper of the app: the app never starts it, and inside MediaViewer the add-on is still
+the only Driftwire, so "there is never a second *app* to install or open" (2026-10-11, #348) still
+holds for MediaViewer itself. Interactive only (owner): no `--yes`, no auto-accept, and the program
+refuses to run the session without a terminal (exit 2). Its look is built in C++ (FTXUI, MIT, its
+dom and screen parts only; Node is out by CLAUDE.md), an inline UI after Claude Code's terminal UI
+with Driftwire's colours: a transcript that stays in the scrollback over a live region at the
+bottom. No Bluetooth in it on any OS: CoreBluetooth needs a bundle's usage string, the WinRT GATT
+server in an unpackaged console is unverified, Linux has no bearer. Linux gets packages; the
+Windows and macOS programs are built and tested with the app and uploaded by CI, unsigned, and are
+not released (the owner asked for Linux packages; Windows and macOS releases are not decided) nor
+in the app's payload. Since 2026-10-24 stable releases publish them (once the owner sets
+`MV_DRIFTWIRE_REPO=1`), through a Homebrew tap and a PowerShell one-liner (below, "`driftwire`
+on macOS from a Homebrew tap"), and still never in the app's payload. Cost: a second face for every
+flow; one session controller that makes only the window's `on_event` calls keeps it to what the
+window does, and the session tests drive two engines through it.
+
+**Accept in a terminal is typed (owner, 2026-10-23; amends "Accept stays in the window").** In
+`driftwire` the receiver accepts at the terminal where the session runs, after the sender typed
+the code, as in the window: `1`, `y` or Enter on Accept in the offer's numbered list, `2` to save
+somewhere else, `3`, `n` or Esc to decline, or `y` at plain mode's `[y/N/s]`. Nothing else
+accepts: no option, no notification (the command line posts none), no pipe (refused). Nothing
+secret is an argument either: no code, check digits or relay key on the command line, where the
+shell's history and `ps` would keep them; a code someone gave you is pasted into `/send-to`, and
+`send --to NAME` names a computer, never a code. Reopen only with a way to accept that is still a
+person answering at that machine.
+
+**The command line keeps its own identity (2026-10-23).** Its identity key and remembered devices
+are under the secret-store service "Driftwire CLI" (`secrets::kCliService`), its settings, resume
+file, DHT table and lock in a data folder of its own (`${XDG_STATE_HOME:-~/.local/state}/driftwire`,
+`~/Library/Application Support/Driftwire`, `%LOCALAPPDATA%\Driftwire`, made 0700), never the
+add-on's. One key in two programs would race: a remembered device's DHT meeting is answered by
+whichever holds it, and each would rewrite the other's list of devices. Two identities make them
+two devices, each remembered on its own. Cost: a device the app remembers is not remembered by the
+command line on the same computer, and with both open the others would see two computers of the
+same name (not measured). On macOS the command line has no store at all (the data protection keychain needs an access
+group, which a bare program cannot be entitled to): each run has a key of its own and Remember does
+not show. Reopen if the two should be one device (then one of them must hand the other its key).
+
+**Linux Secret Service has no per-app ACL (2026-10-23).** Unlike the Mac's access group, the
+freedesktop Secret Service lets any process of the same user on the session bus read, list or
+plant an item, with no prompt. So `secrets_linux.cpp` seals each value (`crypto_secretbox`, a key
+derived from "<service> secrets v1") and refuses one that does not open, as Windows does with DPAPI
+(#501): listing the keyring (Seahorse, `secret-tool search`) shows only the sealed text, and an item
+another program wrote in plain is not believed. It is not a boundary against a program of the same
+user that does the same (the constant is in the source). libsecret is loaded at run time; with no
+session bus nothing is loaded, and a probe or a call that takes over 10 s (an unlock prompt nobody
+answers, a daemon that does not reply) is no store, so that run's identity is its own and nothing
+is remembered. Over SSH with the keyring locked, saving fails at once and Remember does not show.
+Reopen if the Secret Service gains per-application access (the Secret portal's per-app collection
+inside a Flatpak is one).
+
+**`driftwire` installs from signed apt and dnf repositories (2026-10-24; amends "Linux packages
+make Linux a product platform for the command line").** The owner asked to install `driftwire`
+on its own, like `npm i -g` or `sudo apt install`, and to have it work with no MediaViewer
+present. The answer chosen here: signed apt and dnf repositories as a static site on this
+repository's GitHub Pages (`<Pages URL>/driftwire/`), built by `tools/package/driftwire_repo.py`
+and published by release.yml's `driftwire-repo` job after each stable release once the owner turns
+it on (`MV_DRIFTWIRE_REPO=1`, the key in `DRIFTWIRE_REPO_GPG_KEY`, Pages from GitHub Actions), with
+a one-line installer (`curl -fsSL <site>/install.sh | sh`) that adds the source to apt, dnf, yum or
+zypper, or unpacks the checked tarball where there is none ([28](28-driftwire.md#installing)). The
+system's package manager then updates it: this is the updater CLAUDE.md requires before a build
+leaves this machine, so it settles what the 2026-10-23 row left open, and the packages reach people
+this way, not as release attachments (`MV_RELEASE_LINUX_CLI` stays `0`: a `.deb` from the release
+page would install without the source that updates it). npm is refused: a package there needs a
+Node launcher, and Node is ruled out of the project (CLAUDE.md). Ours, not the owner's: GitHub
+Pages (no server to run, served from the release workflow); one OpenPGP key the owner makes and
+keeps (RSA-4096, which every rpm verifies; the private half only in the Actions secret and an
+offline backup), signing `InRelease`, `Release.gpg`, every `.rpm`, `repomd.xml` and `SHA256SUMS`,
+each signature checked against the published key before the site replaces the old one; and
+`Valid-Until` one year ahead in `Release`, so an old signed index cannot be replayed to hold back a
+fix for longer. Cost: a stable release must come within each year, or `apt update` fails on
+every installed machine ("Release file … is expired", exit 100); each deploy replaces the whole Pages site, so Pages holds nothing else and the repository
+holds the newest version only; a new key reaches an apt machine only through the installer (or by
+hand), so a key change overlaps the two across at least one release; no glibc older than 2.35
+(RHEL 9 and older, Debian 11). Measured in a Linux container only (Ubuntu 24.04, apt 2.8, dnf 4.14):
+installed, upgraded, a changed `InRelease` and a changed `repomd.xml` refused, removed; CI and Pages
+have not run it. Reopen if a distribution packages `driftwire` itself, or if the site moves off
+GitHub Pages.
+
+**`driftwire` on macOS from a Homebrew tap, on Windows from a PowerShell one-liner (owner,
+2026-10-24; amends "Driftwire has a command line", which left Windows and macOS releases
+undecided, and the row above).** The owner asked for the install instructions on the macOS and
+Windows command line, with the README and the docs, and chose: on macOS a Homebrew tap, `brew
+install longtimeno-c/tap/driftwire`, updated by `brew upgrade`, from a public repository
+`longtimeno-c/homebrew-tap` holding one formula that each release updates, the program universal,
+signed and notarized by the release job; on Windows a PowerShell one-liner, `irm
+https://longtimeno-c.github.io/mediaviewer/driftwire/install.ps1 | iex`, the signed `driftwire.exe`
+in the user's folder and on their `Path`, per user, no admin, running it again to update; winget
+may come later. Both work with no MediaViewer installed, and each stable release publishes both
+([28](28-driftwire.md#installing)). Ours, not the owner's: one switch for the whole command line
+(`MV_DRIFTWIRE_REPO`, which also publishes the Linux repository: the archives then become
+required assets of a stable release, the site gets the zip and `install.ps1`, and a new job
+pushes the formula with a token, `HOMEBREW_TAP_TOKEN`, scoped to the tap); the zip served from the
+Pages site beside `install.ps1` rather than from the release page, so the script and the file it
+checks go live together; its SHA-256 written into the script, and every program in it required to
+carry a valid Authenticode signature when the release is signed; the user's `Path` edited through
+the registry, keeping its kind and `%VARIABLES%`; the Visual C++ runtime carried beside the program
+(the build uses the dynamic C runtime and a per-user install cannot run `vc_redist`); the Mac
+program signed with no entitlements (it has no keychain identity, so Remember stays off on macOS,
+#501) and an `-arm64` archive with `depends_on arch: :arm64` when the release's Intel leg does not
+build. Cost: a bare program cannot be stapled, so Gatekeeper checks its ticket online the first
+time a quarantined copy runs (Homebrew does not quarantine); the runtime beside `driftwire.exe` is
+not serviced by Windows Update between releases; a token to renew before it expires, or the
+formula stays behind; with the switch on, a stable release cannot publish without the two
+archives; the signed `driftwire.exe` needs the optional Trusted Signing secrets, which are not set
+up (the Windows installer is not Authenticode-signed either), so until they are the zip ships
+unsigned and `install.ps1` checks only its SHA-256. Run in a Linux container only: `install.ps1`
+in a test mode under PowerShell 7.6, the formula under Ruby 3.3 against a stand-in for Homebrew; CI's Windows installer check, the
+release's macOS and Windows jobs, Homebrew and Pages have not run. Reopen for winget, if Homebrew
+itself takes the formula, or if the site moves.
+
+**`install.sh` installs the macOS archive on a Mac without Homebrew (owner, 2026-10-25; amends the
+row above).** The owner asked what a Mac without Homebrew gets: `install.sh` used to print brew.sh
+and the release page and stop. Now, with no `brew` on the `PATH`, it takes its tarball route with
+the macOS archive, which the site now carries (as published) in its signed `SHA256SUMS`: macOS 14
+or later, into `~/.local` (`/usr/local` as root), the flat archive laid out as `bin`,
+`share/man/man1` and `share/doc/driftwire`, `--uninstall` from its manifest. Homebrew stays the
+channel: with `brew` there it still installs nothing, and without it it prints Homebrew's install
+line first. Ours: the archive from the site, not the release page, so it is checked against the
+signed checksums like the Linux tarball; `sysctl hw.optional.arm64` so a Rosetta shell gets the
+arm64 archive. Cost: that copy does not update itself. Run on WSL Ubuntu only, against a local
+site with a stand-in Mac (`uname`, `sw_vers`, `sysctl`, `brew` faked; dash and `bash --posix`;
+`shasum` with `sha256sum` hidden); not run on a real Mac.
+
+**`driftwire` says when a newer version is out, and `driftwire update` installs it (owner,
+2026-10-25; amends "Driftwire has a command line", whose only network was Driftwire's own).** The
+owner asked for an upgrade prompt as Claude Code's command line has, and chose a notice plus a
+command over asking at start, and the check on by default with a way to turn it off, as the app's
+`[update] auto_check`. As the session opens, once a day at most, a thread of its own GETs
+`<site>/latest.json` (`{"version": "x.y.z"}`, written by the release that deploys the site); a
+newer version is one line in the transcript under the banner, "driftwire 0.1.40 is available ·
+this is 0.1.38", with "Run driftwire update". `driftwire update` runs the channel that installed
+this copy, worked out from where it runs: `brew upgrade driftwire` for a Cellar's, `install.sh`
+again for `/usr/bin` or a tarball prefix with the installer's record (it upgrades through apt, dnf
+or zypper), `install.ps1` again for `%LOCALAPPDATA%\Programs\Driftwire` (it moves a running copy
+aside, so the session can stay open). Ours, not the owner's: a copy no installer put there (a build
+of one's own) never checks and is not offered an update; the answer is kept in
+`driftwire_update.json` in the data folder, with the switch (`/updates on|off`) and
+`DRIFTWIRE_NO_UPDATE_CHECK`; the request carries no cookie, identifier or version (the
+User-Agent is `driftwire`), so the site sees the address and the time only; only digits and dots
+from the site are a version, so it cannot write into the terminal; `latest.json` is not signed (it
+only says an update exists; what installs it is checked as before); libcurl is opened at run time
+on Linux so the package still needs only glibc, and without it there is no check (`driftwire
+update` still works: `install.sh` fetches with curl or wget). Cost: one request a day to GitHub
+Pages from every copy that checks, the command line's first network call that is not Driftwire's;
+built and run on Windows only (`[cli]` there), the Mac and Linux ports compile in CI only. Reopen
+if the site moves, or for winget (its own update).
+
+**`driftwire`'s choices take a click, while they show (owner, 2026-10-25).** The owner asked for
+options to be chosen with the mouse as well as the keys, and chose mouse reporting only while
+something on screen can be clicked (over always on, or a `/mouse` switch), so selecting and
+scrolling the transcript keep working the rest of the time; and a click on a computer in Nearby
+that points rather than sends (Enter, or a second click on it, sends). Ours: a click on a choice
+is that choice's number typed, so the 750 ms rule that keeps a stray key from answering a consent
+card holds for a stray click too; the wheel is ↑↓; where the live region is comes from the
+terminal (CSI 6n after each write) rather than from counting rows, which a resize or a scrolled
+terminal would put wrong. Cost: while a card shows, selecting text needs Shift (Option on macOS);
+a terminal that does not answer CSI 6n takes no clicks (the keys still work). Tested in the tests'
+terminal only. Reopen if people want clicks with nothing to click (a `/mouse` switch).
 
 **The receiver checks file N while file N+1 arrives (2026-10-15, #442).** Two verifier threads,
 at most four whole files waiting, each still flushed, read back uncached, hashed and renamed with
@@ -1992,6 +3020,13 @@ its anchor is no longer selected, so no selection path needs a hook.
 **Gallery drag-out on the Mac starts below SwiftUI (2026-10-15, #413).** In the grid's vertical
 `ScrollView` the cell's `DragGesture` never saw the mouse drag; a local event monitor turns a
 press on a hovered cell that moves 4 pt into the file drag.
+
+**One Share button, and a folder tile shares the folder (2026-11-14, owner).** Reverses #413's
+share icon over the grid: two buttons judged "something to share" differently (the bar's was off
+over a folder of folders, the grid's stayed on and did nothing), so the command bar's button beside
+Home is the only one, on both hosts. With the gallery open and the keyboard on a folder tile (no
+range), Share sends that folder through Driftwire, whole (`share_takes_folder`); the system sheet,
+which takes files, is off for it. A folder tile's right-click has Share ▸ Driftwire.
 
 ---
 
@@ -2369,6 +3404,204 @@ owner: the Driftwire that asks for 8 needs this MediaViewer or later ("needs a n
 MediaViewer" on an older one), and a new place in the core and both hosts. Not opened to other
 makers' scripts.
 
+**Enhance is its own add-on; its weights are a pinned download, one per kind, on its own page
+(2026-10-26, #297 slices 1–2).** Enhance writes a restored copy of the item on screen; it is not
+part of Local search (search reads pixels and writes an index, Enhance writes a new file), not in
+the `ai` family, and never runs on the view or the render device. Its weights are never in its zip
+or a GitHub asset (a release asset is capped at 2 GB): its signed manifest pins each file under
+`remote` (Hugging Face URL at a fixed revision, size, SHA-256, licence), and the add-on fetches a
+kind's files with the AI pack's downloader (#482 T3, now its own library, `mv_model_fetch`) only
+when the person clicks that kind's Download on Enhance's page in Settings → Add-ons. One weights
+file is at most **5 GB** (owner, 2026-10-10): a bigger pin is refused before any request, and by
+`addon-pack.py`. Free disk is the install gate; free memory against `run_bytes` in `model.json`
+is the run gate. The sheet follows the item: each model's `model.json` lists its knobs and the
+kinds they apply to, and the sheet shows only the item's own; a clip offers picture, sound or
+both; values are remembered per kind. **Changed from the issue's wording:** #297 (written
+2026-10-10) had photo, video and audio as three separately installed pieces of the add-on.
+Since #482 (2026-10-18) a model's weights are a download the add-on makes itself, so what a piece
+was for — a photo model never pulling a video one — is kept without pieces: each kind has its
+own Download, Resume and Remove on the one add-on's page, drawn by the hosts from its view tree.
+That is one GitHub asset per platform, not three, and no per-piece install UI in either host.
+The command is not greyed per kind (manifest commands carry no state); the sheet opens and names
+what is missing instead.
+
+**Enhance moves into the Video Editor; Brighten dark scenes is a knob, not a model (2026-11-02,
+owner).** The owner asked for Enhance inside Edit video (and Edit image, done in its own change)
+rather than as a button of its own on the viewer's bar, and for video that brightens dark scenes.
+The editor gets a contribution point, `editor_items` (contribution API 11), not a call that names
+Enhance: the editor stays part of the base app, Enhance stays an add-on that links nothing of the
+core. **Enhance runs on the edit, not the original clip** (the alternative, the whole clip with a
+note, would surprise inside an editor): the host applies the kept ranges as it reads
+(`frames_keep` / `sound_keep`), so the add-on's runner is unchanged apart from writing a cut
+clip's sound again (packets of a cut cannot be copied whole). **Brighten dark scenes** is a fitted
+tone lift with temporal easing, in the add-on, as a knob of the video model: no new download, no
+licence to vet, deterministic, about 1.6 ms a 1080p frame. A low-light model (the Zero-DCE
+family and its kin) was set aside until one's licence and its flicker on video are checked; the
+knob can be served by one later without a change to the sheet. Cost: Enhance now asks for
+contribution API 11, so this Enhance needs this MediaViewer or later. The palette and context-menu
+`Enhance…` stay. **The command-bar ✦ Enhance button (#570) is dropped (2026-11-03, owner):**
+Enhance lives in the editors, not on the bar beside them.
+
+**The Video Editor gets a look: turn, mirror, crop, colour, sound, speed, Save frame
+(2026-11-03, owner).** The owner asked for the edits a photo gets in Edit image to reach Edit
+video. 21 said the base editor is "cuts only" and 22 keeps grading, an audio engine and
+multi-track for the Editor add-on; the line now drawn: **one set of settings for the whole edit**
+(`edit::clip::look`), each one a photo edit's twin (PR 11's five colour sliders, the photo crop's
+ratios, quarter turns), plus mute, volume, fades and 0.5× / 2×, stays in the base app; anything
+keyframed, per-piece, graded beyond PR 11's sliders, or mixed stays the add-on's. The look shares
+the pieces' undo history. **Preview** is the canvas's own video blit (turn, mirror and crop in its
+uv map, HLSL and MSL twins; the colour kernel in slice 2), not a second present path. **Export
+exact with a look** renders in the clip helper through Enhance's `frame_reader` /
+`picture_writer` (the hardware encoder, the OS's AAC) rather than a new FFmpeg filter graph:
+8-bit BT.709 SDR out, as Enhance's clips are, and stated. **Export on keyframes** carries only what
+packet copy can: a turn (the display matrix) and mute (no sound stream); it is greyed otherwise.
+ABI 0.36 (`mv_clip_look`). Plan: [`docs/plans/video-editor-look.md`](../plans/video-editor-look.md).
+
+**Enhance's first audio model, and where its sound is written (2026-10-26, #297 slice 4).**
+DeepFilterNet3 (MIT / Apache-2.0), the streaming ONNX export pinned at
+`kimtos-labs/denoiser-dfn3@888f33c4` (16.1 MB, its card's SHA-256 matches the file). Chosen over the
+three-graph export of the same model for being one file with one call per 10 ms frame. Measured on this Mac, CPU, one thread: speech under noise
+at 5 dB SNR from 5.0 to 9.7 dB SI-SDR, at 0.13 × real time a channel; about 58 MB with ONNX
+Runtime, so `run_bytes` is 150 MB and `cpu` is true. Its attenuation-limit input did not behave
+monotonically (6 dB scored below the noisy input), so the strength knob mixes the model's output
+with the time-aligned original instead. **The result is written in the app's process**, through new
+host-table rows (`sound_open` … `sound_write_close`, appended, host API not bumped), not the clip
+helper: the sound comes from the add-on, and the picture of a clip is stream-copied, never decoded.
+The sound is the operating system's AAC (AudioToolbox `aac_at`, Media Foundation `aac_mf`), never
+FFmpeg's own: docs/design/11's "no software AAC encoder anywhere" holds. Where the OS has none (a
+Linux build) it is FLAC, lossless and royalty-free (`.flac`, or a clip in Matroska). An MP3 comes
+back as an M4A: the LGPL build has no MP3 encoder. The real-ESRGAN video model
+(`jonathanst29/tinier-upscale-models`, realesr-general-x4v3, BSD-3-Clause, 4.9 MB) is downloaded
+for slice 5's measurement and not yet pinned.
+
+**Enhance's first video model, and how a clip's picture is written (2026-10-26, #297 slice 5).**
+Real-ESRGAN general x4v3 (BSD-3-Clause), the ONNX export pinned at
+`jonathanst29/tinier-upscale-models@899dc1e4` (4.9 MB). Chosen over the Qualcomm export of the same
+weights (its own licence) and over RealESRGAN x4plus (64 MB, about ten times the work a pixel).
+Run in fixed 256-pixel tiles overlapping by 16: Core ML refuses the export's unbounded height and
+width, and pinned it runs about 3.5× the 4-thread CPU (0.05 s a tile); tiled output agrees with one
+pass over the picture (mean 0.02 of 255). The new clip's frames are encoded on the hardware encoders
+Path 2 uses (docs/design/11 holds: no software encoder), in the app's process like the sound, since
+the frames come from the add-on; at most 4K, and HDR clips are refused until the picture can stay
+HDR. Windows runs the model on the CPU: Enhance carries ORT's CPU build, and a GPU build is the
+`ai-cuda` piece's question, not this one's.
+
+**Enhance on photos: the export path's decode and metadata, not the viewer's (2026-10-26, #297 slice 3).**
+A photo is decoded as an export decodes it (`edit::full_picture`: a RAW's LibRaw develop, ICC to
+sRGB, upright), not through the add-on table's `decode_still_rgb`, which is the first-pixel path
+and gives a RAW's embedded preview. The new photo carries the source's metadata as an export does
+(`edit::export_pixels`). The model is the video one's file, pinned again under `still/` so each
+kind keeps its own Download and Remove. Capped at 100 megapixels written: the picture in and out
+are held whole (a 12 MP photo at 2× peaked at about 850 MB). **Not done:** #297 asks for a crop or
+colour stack on screen to be baked into the copy; the stack lives in the host's UI-thread edit
+session (`shell/edit_session`), session-only and unpersisted, and handing it to an add-on is a
+host change of its own.
+
+**Enhance's sheet glows while it works: contribution API 10 (2026-10-28).** The owner asked for
+the run to feel like Apple Intelligence's: a live before/after preview with a slow multicolour
+glow round it and a matching progress bar. The glow is a host drawing on two generic nodes (a
+`surface`'s `"glow"`, a `progress` `"look": "glow"`), not pixels the add-on paints, so it stays in
+the chrome's own animation (30 fps at most, only while shown, off with Reduce Motion / animations
+off) and costs the canvas nothing: the viewer's present loop and idle cost are untouched, and the
+preview's copies are made on Enhance's runner thread from frames it already decoded. The cost: an
+Enhance that asks for 10 needs this MediaViewer or later ("needs a newer MediaViewer" on an older
+one). Not measured: the glow's own CPU on either chrome.
+
+**Enhance offers a choice of model per kind, and the Mac host can run it (2026-10-29).** The owner
+asked why Enhance said it "cannot run its models yet", why its models were only about 5 MB, and why
+nothing led to it. Three answers. (1) **A Mac host bug:** the Mac loads slot add-ons with
+`slot_services()`, and slices 3–5 had put the sound, frame and photo rows only in the AI pack's
+`ai_services()`, so Enhance on the Mac never got a runner; Windows hands every add-on the rows. Now
+the slot services carry them too. (2) **A choice, like Local search's tiers:** every
+`models/<kind>/<id>.json` in the add-on is a model of that kind; `model.json` is the one used until
+the person picks another (Settings → Add-ons → Enhance, or the sheet), and each model downloads,
+stops and is removed on its own (keyed `<kind>.<id>`). The photo and video kinds gain **Real-ESRGAN
+x4plus** (64 MB, BSD-3-Clause, the same pinned repo and revision as x4v3, the same tensor contract)
+as "Detail, best"; x4v3 stays the default, "Detail, fast". This does not reverse "Enhance's first
+video model": x4plus was turned down as the *only* model for its cost, and it is still not the
+default. Measured with ONNX Runtime (Python) on this Mac, one 256-pixel tile: x4plus 0.135 s on
+Core ML against x4v3's 0.023 s, and 3.4 s against 0.20 s on the CPU (7 threads); peak memory about
+470 MB on Core ML and 1.8 GB on the CPU against 220 / 150 MB, hence its `run_bytes` of 2.0 GB
+(photo) and 2.2 GB (clip). On a CPU-only PC a 12 MP photo at x4plus takes minutes, which its summary
+says. Not measured: x4plus's quality against x4v3 on a set of our own (upstream's comparisons only),
+its end-to-end run times in the app, and Windows at all. (3) **A way in:** Enhance's command gets
+`Ctrl+Shift+R` / `⌘⇧R` (free in the table), the sheet downloads a missing model itself instead of
+pointing at Settings, and the settings page says where Enhance opens from. A **✦ Enhance**
+button in the command bar was built here and dropped before merge (owner, 2026-11-03): Enhance
+belongs in Edit image and Edit video, not on the bar beside them.
+
+**Enhance's sheet, seen in the app (2026-10-29).** Run on the Mac by the owner and then by us in a
+dev copy: the sheet cut off its own buttons, a square photo sat small between dark bands with
+"Before" on the band and "Enhanced" hidden, the bar's icon-only button was not found, and the
+progress bar read as "so dead". Changed: the sheet's root is a `scroll`, with no title or Close of
+its own (the host's header has both) and a taller default (680); the preview is as tall as the
+picture asks; its labels are a caption under it (the hosts' marks are map labels, unreadable over
+a light photo); a photo is shown being redrawn tile by tile behind a glowing front; command-bar
+items show their name beside the icon on both hosts; the glow edge is three layers turning at their
+own pace with a breathing halo, and the bar's colours flow. Nothing in the tree vocabulary changed,
+so no contribution API step. Cost: the reveal samples the output four times a second on the
+runner's thread (nearest samples at 960 pixels: a few milliseconds a time, not measured
+separately); the hosts' drawing stays capped at 30 fps, only while shown, off with Reduce Motion /
+animations off. Not measured: the glow's CPU on either host, and Windows not run at all.
+
+**One progress language; the glow bar goes (2026-11-05, contribution API 14).** Partly reverses
+the progress half of "Enhance's sheet glows while it works" and the flowing bar of "Enhance's
+sheet, seen in the app" above. The owner, of the Edit pane: "improve the UI using lessons
+learned from Stageshow — like the progress bar for enhance etc… all ugly". Every bar the chromes
+draw is now one component per host (Mac `ProgressTrack` / `ProgressLine`, Windows `JobBar` /
+`ProgressLine`): a 3 pt track, an accent fill that eases forward and never back, a calm sweep when
+nothing is known, and one line under it ("Enhancing · 40 % · about 1 min left") with a quiet
+Cancel. A multicolour bar beside accent bars elsewhere was a second language, so a `progress`
+`"look": "glow"` is drawn as every bar; the glow round a `surface` stays, as does the working glow
+over the photo the owner asked for. API 13 adds a bar's `detail` (amounts in place of the
+percentage) and `timed` (the host estimates and says the time left, Driftwire's meter and words,
+`src.managed/Shared/ProgressWords.cs` and `ProgressWords.swift`), so the add-on's separate "time
+left" and "Downloading… 48 of 161 MB" text nodes went. The cost: Enhance asks for 13. The rest of
+the pass (header, rail, cards, Adjust) is in [20 "Craft rules"](20-edit-workspace.md#craft-rules).
+
+**The craft rules apply to every surface (2026-11-05).** The owner: "take a look at this skill
+[Stageshow] and apply it to all areas of this application". The Edit workspace's rules ([20 "Craft
+rules"](20-edit-workspace.md#craft-rules)) now hold for the whole chrome on both hosts, and gained
+what the rest of the app needed: cards are a fill with the hairline only in contrast modes; selection
+lifts or washes and the accent ring means where the keys act; typed glyphs become icons; state
+changes fade or slide over 150 ms and changing numbers roll in tabular digits, one shot and never
+while idle; corner notices share one card; long waits are a skeleton or the progress line, not a
+spinner. Visible reversals: the AI badge loses its sparkle (#345 drew one) and is the letters "AI";
+the Video Editor's playhead is the title colour, not red, its waveform the body colour, and the
+selected piece is shown by dimming the others instead of a 3 pt accent ring; Windows' Settings tabs slide as a segmented control; Mac Photos backup's
+live line drops the file name that changed many times a second. Cost: chrome animations on state
+changes only; nothing added to the canvas, the gallery's scroll path or idle. Not measured: no
+present-loop or browse soak was run for this pass, and neither host was looked at running.
+
+**A choice of model per kind meets one-click Enhance (2026-11-05, merging main's #570 into the
+Edit refresh).** Both lines changed Enhance at once. Kept from main: every `models/<kind>/<id>.json`
+is a model of its kind, chosen per kind (`model.<kind>`, keyed downloads `<kind>.<id>`), on the
+settings page, the sheet and now also the Enhance tab's card when the tool's kind has more than
+one; Real-ESRGAN x4plus for clips ("Detail, best") and for photos, its pins and licence as main
+made them. Kept from the refresh: the photo kind's default is Real-HAT-GAN ("Sharpen & restore";
+x4v3 is the video kind's only, so still's x4v3 pin is gone), and Enhance image's five choices stay
+kinds of their own (`detail`). So the photo kind's x4plus is named "Real-ESRGAN" beside HAT (main's
+"Detail, best" beside a "Detail, fast" that photos no longer have) and takes the same size and
+shrink to the detail as HAT. A download resumes at start only when a quit cut it short (the
+refresh's rule), per model now. The sheet's tile-by-tile reveal of a photo (main) is not drawn:
+a photo's run has no sheet since one-click, and the working glow over the photo stands for it.
+Renumbered after main's: ABI 0.36 (S5's docked screens) became 0.38, `chrome_cmd_faces` 1100 became
+1109.
+
+**The Mac keychain group is also claimed as `keychain-access-groups` (2026-11-15).** Reverses half
+of #501's "a team-prefixed app group, no profile": the data protection keychain does not take an
+app group as an access group. A copy of v0.1.43, signed with its own entitlements and profile,
+got -34018 (`errSecMissingEntitlement`) from `SecItemAdd` in `<team>.<bundle id>.driftwire`, and
+the same with the profile removed and only the app group claimed; adding the group as
+`keychain-access-groups` made it 0. So no Mac release has kept anything in that store: Driftwire's
+identity and remembered devices were this run's only, and a desktop that paired with a NAS (#686)
+was listed there but could not keep the keys, and said "Can't reach". The group's name is
+unchanged, so nothing moves. `keychain-access-groups` is restricted, so `macpack.py` claims it
+only when the app's Developer ID profile is embedded (every release with the VPN extension since
+2026-11-14; Apple's profiles grant `<team>.*`, and `check_profiles` stops a release whose profile
+does not). A release without a profile still has no working store. A refused write now says so
+(`pair_problem_words`, `status::internal`) instead of "Can't reach".
+
 ## Not built
 
 - Voice query add-on (PRs 27–28): no voice add-on or `search_query` host entry exists.
@@ -2381,3 +3614,11 @@ makers' scripts.
 - Live Photo ContentIdentifier check: pairing is by name only.
 - `F2` rename and an `X` reject mark.
 - Reverse playback in the Video Editor.
+
+**Renumbered on the 2026-11-06 merge with main (edit-refresh).** Main's Places world map took ABI
+0.38 and contribution API 12 ("fill") first, so the Edit refresh's docked screens are ABI **0.39**,
+a screen in place `"edit"` contribution API **13** and the progress line's `detail` / `timed`
+**14** (Enhance's manifest asks for 14). Main's `search_this_person` and host-table row
+`open_list` keep their places; ours (`pane_wider` … `tool_faces`, `still_faces`, `still_extend`,
+the AI table's `faces_json`) follow them.
+

@@ -7,11 +7,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <set>
 
 namespace mv::ai {
 namespace {
 
-constexpr int kSchemaVersion = 10;
+constexpr int kSchemaVersion = 12;
 
 // A prepared statement that finalizes itself; binds are 1-based.
 class stmt {
@@ -93,6 +94,38 @@ bool has_column(sqlite3* db, const char* table, const char* column) {
     if (s.text(1) == column) return true;
   }
   return false;
+}
+
+// #606: a track as tracks.points holds it: int32 microdegree pairs (lat, lon),
+// little-endian, at most kTrackPoints. Out-of-range points are dropped.
+std::vector<std::uint8_t> encode_track(std::span<const track_point> pts) {
+  std::vector<std::uint8_t> out;
+  out.reserve(std::min(pts.size(), kTrackPoints) * 8);
+  for (const track_point& p : pts) {
+    if (out.size() >= kTrackPoints * 8) break;
+    if (!std::isfinite(p.lat) || !std::isfinite(p.lon) || std::fabs(p.lat) > 90 || std::fabs(p.lon) > 180) continue;
+    for (const double d : {p.lat, p.lon}) {
+      const auto v = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::llround(d * 1e6)));
+      for (int b = 0; b < 32; b += 8) out.push_back(static_cast<std::uint8_t>(v >> b));
+    }
+  }
+  return out;
+}
+
+std::vector<track_point> decode_track(std::span<const std::int8_t> blob) {
+  std::vector<track_point> out;
+  const std::size_t n = std::min(blob.size() / 8, kTrackPoints);
+  out.reserve(n);
+  const auto at = [&](std::size_t i) {
+    std::uint32_t v = 0;
+    for (int b = 0; b < 4; ++b) v |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(blob[i + b])) << (8 * b);
+    return static_cast<std::int32_t>(v) / 1e6;
+  };
+  for (std::size_t i = 0; i < n; ++i) {
+    const track_point p{at(i * 8), at(i * 8 + 4)};
+    if (std::fabs(p.lat) <= 90 && std::fabs(p.lon) <= 180) out.push_back(p);
+  }
+  return out;
 }
 
 constexpr const char* kAssetCols =
@@ -360,24 +393,59 @@ result<std::unique_ptr<index_db>> index_db::open(const std::string& path) {
     }
     v = "10";
   }
+  // Schema 10 -> 11 (#606): a clip's telemetry route. Tags level 3 reads it;
+  // a row already at level 2 that is not a clip has nothing more to read and
+  // moves to 3 here, so the backfill reads only clips again.
+  if (v == "10") {
+    if (!d->exec("BEGIN")) return err(status::corrupt);
+    const bool ok =
+        d->exec("CREATE TABLE IF NOT EXISTS tracks(asset_id INTEGER PRIMARY KEY REFERENCES assets(id)"
+                " ON DELETE CASCADE, points BLOB NOT NULL);") &&
+        d->exec("UPDATE assets SET tags = 3 WHERE tags = 2 AND kind <> 2;") &&
+        static_cast<bool>(d->set_meta("schema", "11"));
+    if (!ok || !d->exec("COMMIT")) {
+      d->exec("ROLLBACK");
+      return err(status::corrupt);
+    }
+    v = "11";
+  }
+  // Schema 11 -> 12: tags level 4 reads a clip's length from its header. A row
+  // at level 3 with nothing to add moves to 4 here, so the backfill reads only
+  // the clips and audio files whose length is not known yet.
+  if (v == "11") {
+    if (!d->exec("BEGIN")) return err(status::corrupt);
+    const bool ok = d->exec("UPDATE assets SET tags = 4 WHERE tags = 3 AND (kind NOT IN (2, 4) OR duration_ms > 0);") &&
+                    static_cast<bool>(d->set_meta("schema", "12"));
+    if (!ok || !d->exec("COMMIT")) {
+      d->exec("ROLLBACK");
+      return err(status::corrupt);
+    }
+    v = "12";
+  }
   if (v != std::to_string(kSchemaVersion)) {
     return err(status::unsupported_format);  // a newer add-on's index
   }
   return d;
 }
 
-result<std::unique_ptr<index_db>> index_db::open_read_only(const std::string& path) {
+result<std::unique_ptr<index_db>> index_db::open_read_only(const std::string& path, bool immutable) {
   std::unique_ptr<index_db> d(new index_db());
   d->path_ = path;
-  const int rc = sqlite3_open_v2(path.c_str(), &d->db_, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
+  const int rc = immutable ? sqlite3_open_v2(immutable_uri(path).c_str(), &d->db_,
+                                             SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI, nullptr)
+                           : sqlite3_open_v2(path.c_str(), &d->db_, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
   // No index yet (the app has not indexed anything): not_found, so a second
   // window says "nothing indexed yet" rather than "needs an update".
   if (rc == SQLITE_CANTOPEN) return err(status::not_found);
   if (rc != SQLITE_OK) return err(status::unsupported_format);
   sqlite3_busy_timeout(d->db_, 5000);
+  if (immutable) sqlite3_db_config(d->db_, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
   // An index this build cannot read as it is (older or newer): the app
-  // migrates it, never a reader.
-  if (d->meta("schema") != std::to_string(kSchemaVersion)) return err(status::unsupported_format);
+  // migrates it, never a reader. Schema 11 reads as it is: 11 -> 12 changed no
+  // table, only tags levels, which no search reads. A phone's catalogue comes
+  // from whichever desktop published it, so this keeps an older one searchable.
+  const std::string schema = d->meta("schema");
+  if (schema != std::to_string(kSchemaVersion) && schema != "11") return err(status::unsupported_format);
   return d;
 }
 
@@ -385,6 +453,52 @@ std::int64_t index_db::data_version() {
   std::lock_guard lock(m_);
   stmt s(db_, "PRAGMA data_version");
   return s.step_row() ? s.i64(0) : 0;
+}
+
+namespace {
+std::string id_list(std::span<const std::int64_t> ids) {
+  std::string out;
+  for (const std::int64_t i : ids) out += (out.empty() ? "" : ",") + std::to_string(i);
+  return out;
+}
+}  // namespace
+
+std::string index_db::content_stamp(const std::string& spec, std::span<const std::int64_t> roots) {
+  const std::string in = id_list(roots);
+  std::string out = in + ";";
+  {
+    // A lock per query, so the indexer gets in between them. `+root_id`: nearly
+    // every row qualifies, and a table scan beats a lookup for each one.
+    std::lock_guard lock(m_);
+    stmt s(db_, ("SELECT COUNT(*), TOTAL(mtime), TOTAL(size), TOTAL(tags), TOTAL(id), TOTAL(duration_ms) FROM assets WHERE +root_id IN (" + in + ")").c_str());
+    if (s.step_row()) {
+      out += std::to_string(s.i64(0)) + "," + std::to_string(s.real(1)) + "," + std::to_string(s.real(2)) + "," +
+             std::to_string(s.real(3)) + "," + std::to_string(s.real(4)) + "," + std::to_string(s.real(5));
+    }
+  }
+  const std::string of_roots = "asset_id IN (SELECT id FROM assets WHERE root_id IN (" + in + "))";
+  for (const std::string& q : {"SELECT COUNT(*) FROM frames WHERE spec = ?1 AND " + of_roots, "SELECT COUNT(*) FROM speech WHERE " + of_roots,
+                               "SELECT COUNT(*) FROM cues WHERE " + of_roots, "SELECT COUNT(*) FROM passages WHERE " + of_roots}) {
+    std::lock_guard lock(m_);
+    stmt s(db_, q.c_str());
+    if (q.find("?1") != std::string::npos) s.bind(1, spec);
+    if (s.step_row()) out += "," + std::to_string(s.i64(0));
+  }
+  return out;
+}
+
+std::vector<std::int64_t> index_db::asset_ids_in(std::span<const std::int64_t> roots) {
+  std::lock_guard lock(m_);
+  std::vector<std::int64_t> out;
+  stmt s(db_, ("SELECT id FROM assets WHERE root_id IN (" + id_list(roots) + ") ORDER BY id").c_str());
+  while (s.step_row()) out.push_back(s.i64(0));
+  return out;
+}
+
+void index_db::each_place(const std::function<void(const std::string&, const std::string&)>& visit) {
+  std::lock_guard lock(m_);
+  stmt s(db_, "SELECT path, place FROM assets WHERE place IS NOT NULL AND place != ''");
+  while (s.step_row()) visit(s.text(0), s.text(1));
 }
 
 std::vector<root_row> index_db::roots() {
@@ -442,12 +556,14 @@ expected index_db::set_root_docs(std::int64_t id, std::uint32_t docs) {
 
 expected index_db::remove_root(std::int64_t id) {
   std::lock_guard lock(m_);
+  speech_totals_valid_ = false;  // may remove or add speech lines (cascades included)
   stmt s(db_, "DELETE FROM roots WHERE id = ?1");  // cascades
   return s.bind(1, id).run() ? expected{} : err(status::io);
 }
 
 result<std::vector<std::int64_t>> index_db::remove_kind(asset_kind kind) {
   std::lock_guard lock(m_);
+  speech_totals_valid_ = false;  // may remove or add speech lines (cascades included)
   std::vector<std::int64_t> gone;
   if (!exec("BEGIN")) return err(status::io);
   {
@@ -467,6 +583,7 @@ result<std::vector<std::int64_t>> index_db::remove_kind(asset_kind kind) {
 
 expected index_db::merge_root(std::int64_t from, std::int64_t to) {
   std::lock_guard lock(m_);
+  speech_totals_valid_ = false;  // may remove or add speech lines (cascades included)
   if (!exec("BEGIN")) return err(status::io);
   stmt a(db_, "UPDATE assets SET root_id = ?2 WHERE root_id = ?1");
   stmt r(db_, "DELETE FROM roots WHERE id = ?1");
@@ -587,8 +704,53 @@ result<std::vector<index_db::upsert>> index_db::see_assets(std::int64_t root,
   return out;
 }
 
+result<std::vector<std::pair<std::int64_t, std::string>>> index_db::unseen_assets(
+    std::int64_t root, std::int64_t generation, const std::vector<std::string>* trees) {
+  std::lock_guard lock(m_);
+  std::vector<std::pair<std::int64_t, std::string>> out;
+  if (!trees) {
+    stmt q(db_, "SELECT id, path FROM assets WHERE root_id = ?1 AND seen != ?2");
+    q.bind(1, root).bind(2, generation);
+    while (q.step_row()) out.emplace_back(q.i64(0), q.text(1));
+    return out;
+  }
+  // The same range on the path as end_scan_dirs: both separators, bounded by
+  // the next character up.
+  stmt q(db_, "SELECT id, path FROM assets WHERE root_id = ?1 AND seen != ?2 AND path > ?3 AND path < ?4");
+  for (const std::string& dir : *trees) {
+    for (const char sep : {'/', '\\'}) {
+      std::string lo = dir;
+      while (lo.size() > 1 && (lo.back() == '/' || lo.back() == '\\')) lo.pop_back();
+      std::string hi = lo;
+      lo.push_back(sep);
+      hi.push_back(static_cast<char>(sep + 1));
+      q.reset();
+      q.bind(1, root).bind(2, generation).bind(3, lo).bind(4, hi);
+      while (q.step_row()) out.emplace_back(q.i64(0), q.text(1));
+    }
+  }
+  return out;
+}
+
+expected index_db::mark_seen(const std::vector<std::int64_t>& ids, std::int64_t generation) {
+  std::lock_guard lock(m_);
+  if (!exec("BEGIN")) return err(status::io);
+  stmt u(db_, "UPDATE assets SET seen = ?1 WHERE id = ?2");
+  bool ok = true;
+  for (const std::int64_t id : ids) {
+    u.reset();
+    ok = u.bind(1, generation).bind(2, id).run() && ok;
+  }
+  if (!ok || !exec("COMMIT")) {
+    exec("ROLLBACK");
+    return err(status::io);
+  }
+  return {};
+}
+
 result<std::vector<std::int64_t>> index_db::end_scan(std::int64_t root, std::int64_t generation) {
   std::lock_guard lock(m_);
+  speech_totals_valid_ = false;  // may remove or add speech lines (cascades included)
   std::vector<std::int64_t> gone;
   stmt q(db_, "SELECT id FROM assets WHERE root_id = ?1 AND seen != ?2");
   q.bind(1, root).bind(2, generation);
@@ -596,6 +758,47 @@ result<std::vector<std::int64_t>> index_db::end_scan(std::int64_t root, std::int
   stmt d(db_, "DELETE FROM assets WHERE root_id = ?1 AND seen != ?2");
   if (!d.bind(1, root).bind(2, generation).run()) return err(status::io);
   return gone;
+}
+
+result<std::vector<std::int64_t>> index_db::end_scan_dirs(std::int64_t root, std::int64_t generation,
+                                                         const std::vector<std::string>& dirs,
+                                                         const std::vector<std::string>& trees) {
+  std::lock_guard lock(m_);
+  speech_totals_valid_ = false;  // may remove or add speech lines (cascades included)
+  std::set<std::int64_t> gone;
+  // A range on the path (UNIQUE, so indexed) per folder and separator: the
+  // host spells paths with either, and the next character up bounds it.
+  stmt q(db_, "SELECT id, path FROM assets WHERE root_id = ?1 AND seen != ?2 AND path > ?3 AND path < ?4");
+  const auto collect = [&](const std::string& dir, bool deep) {
+    for (const char sep : {'/', '\\'}) {
+      std::string lo = dir;
+      while (lo.size() > 1 && (lo.back() == '/' || lo.back() == '\\')) lo.pop_back();
+      std::string hi = lo;
+      lo.push_back(sep);
+      hi.push_back(static_cast<char>(sep + 1));
+      q.reset();
+      q.bind(1, root).bind(2, generation).bind(3, lo).bind(4, hi);
+      while (q.step_row()) {
+        const std::string path = q.text(1);
+        if (!deep && path.find_first_of("/\\", lo.size()) != std::string::npos) continue;
+        gone.insert(q.i64(0));
+      }
+    }
+  };
+  for (const std::string& d : dirs) collect(d, false);
+  for (const std::string& t : trees) collect(t, true);
+  if (gone.empty()) return std::vector<std::int64_t>{};
+  if (!exec("BEGIN")) return err(status::io);
+  stmt d(db_, "DELETE FROM assets WHERE id = ?1");
+  for (const std::int64_t id : gone) {
+    d.reset();
+    if (!d.bind(1, id).run()) {
+      (void)exec("ROLLBACK");
+      return err(status::io);
+    }
+  }
+  if (!exec("COMMIT")) return err(status::io);
+  return std::vector<std::int64_t>(gone.begin(), gone.end());
 }
 
 // The assets a track covers (track_filter), as SQL over `a` and `r`. An audio
@@ -935,17 +1138,81 @@ expected index_db::commit_speech(std::int64_t asset, const std::string& spec,
     exec("ROLLBACK");
     return err(status::io);
   }
-  return exec("COMMIT") ? expected{} : err(status::io);
+  if (!exec("COMMIT")) {
+    speech_totals_valid_ = false;
+    return err(status::io);
+  }
+  if (speech_totals_valid_) speech_totals_[spec] += static_cast<std::int64_t>(segments.size());
+  return {};
+}
+
+const std::map<std::string, std::int64_t>& index_db::speech_totals_locked() {
+  // Counted once, then kept: commit_speech adds its lines; every method that
+  // can remove or add others marks the count stale; another process's
+  // commit shows as a new data_version.
+  std::int64_t version = 0;
+  {
+    stmt v(db_, "PRAGMA data_version");
+    if (v.step_row()) version = v.i64(0);
+  }
+  if (!speech_totals_valid_ || version != speech_totals_version_) {
+    speech_totals_.clear();
+    stmt t(db_, "SELECT spec, COUNT(*) FROM speech GROUP BY spec");
+    while (t.step_row()) speech_totals_[t.text(0)] = t.i64(1);
+    speech_totals_version_ = version;
+    speech_totals_valid_ = true;
+  }
+  return speech_totals_;
 }
 
 expected index_db::each_speech(
-    const std::string& spec,
-    const std::function<void(std::int64_t, std::int64_t, std::int64_t, const std::string&)>& visit) {
+    const std::string& preferred,
+    const std::function<void(std::int64_t, std::int64_t, std::int64_t, const std::string&, bool)>& visit,
+    std::int64_t only_asset) {
   std::lock_guard lock(m_);
-  stmt s(db_, "SELECT asset_id, start_ms, end_ms, text FROM speech WHERE spec = ?1 ORDER BY asset_id, start_ms");
+  if (only_asset > 0) {
+    // One clip: its own rows through speech_asset(asset_id, spec), nothing
+    // else. The same choice as below; the table's totals only when the clip
+    // has lines from two Whispers or more and none from the preferred one.
+    stmt s(db_, "SELECT spec, start_ms, end_ms, text FROM speech WHERE asset_id = ?1 ORDER BY spec, start_ms");
+    if (!s.ok()) return err(status::io);
+    s.bind(1, only_asset);
+    struct line {
+      std::int64_t start, end;
+      std::string text;
+    };
+    std::map<std::string, std::vector<line>> by_spec;
+    while (s.step_row()) by_spec[s.text(0)].push_back(line{s.i64(1), s.i64(2), s.text(3)});
+    if (by_spec.empty()) return {};
+    auto pick = by_spec.find(preferred);
+    if (pick == by_spec.end()) {
+      pick = by_spec.begin();
+      if (by_spec.size() > 1) {
+        const auto& totals = speech_totals_locked();
+        const auto total = [&](const std::string& spec) {
+          auto t = totals.find(spec);
+          return t == totals.end() ? std::int64_t{0} : t->second;
+        };
+        for (auto it = std::next(by_spec.begin()); it != by_spec.end(); ++it) {
+          if (total(it->first) > total(pick->first)) pick = it;  // ties keep the first by name
+        }
+      }
+    }
+    for (const line& l : pick->second) visit(only_asset, l.start, l.end, l.text, pick->first == preferred);
+    return {};
+  }
+  // One spec per clip: the preferred one where the clip has it, else the
+  // spec with the most lines overall, then by name, so every run agrees.
+  stmt s(db_,
+         "WITH totals AS (SELECT spec, COUNT(*) AS n FROM speech GROUP BY spec),"
+         " pick AS (SELECT a.asset_id, (SELECT x.spec FROM speech x JOIN totals t ON t.spec = x.spec"
+         "   WHERE x.asset_id = a.asset_id GROUP BY x.spec ORDER BY (x.spec = ?1) DESC, t.n DESC, x.spec LIMIT 1) AS spec"
+         "   FROM (SELECT DISTINCT asset_id FROM speech) a)"
+         " SELECT s.asset_id, s.start_ms, s.end_ms, s.text, s.spec = ?1 FROM speech s"
+         " JOIN pick p ON p.asset_id = s.asset_id AND p.spec = s.spec ORDER BY s.asset_id, s.start_ms");
   if (!s.ok()) return err(status::io);
-  s.bind(1, spec);
-  while (s.step_row()) visit(s.i64(0), s.i64(1), s.i64(2), s.text(3));
+  s.bind(1, preferred);
+  while (s.step_row()) visit(s.i64(0), s.i64(1), s.i64(2), s.text(3), s.i64(4) != 0);
   return {};
 }
 
@@ -1196,6 +1463,7 @@ std::uint64_t index_db::passage_count(std::int64_t asset) {
 
 expected index_db::drop_spec(const std::string& spec) {
   std::lock_guard lock(m_);
+  speech_totals_valid_ = false;  // may remove or add speech lines (cascades included)
   if (!exec("BEGIN")) return err(status::io);
   stmt f(db_, "DELETE FROM frames WHERE spec = ?1");
   stmt p(db_, "DELETE FROM progress WHERE spec = ?1");
@@ -1393,8 +1661,9 @@ expected index_db::set_meta(const std::string& key, const std::string& value) {
 
 expected index_db::clear() {
   std::lock_guard lock(m_);
+  speech_totals_valid_ = false;  // may remove or add speech lines (cascades included)
   if (!exec("DELETE FROM speech; DELETE FROM cues; DELETE FROM passage_vecs; DELETE FROM passages;"
-            " DELETE FROM passage_text;"
+            " DELETE FROM passage_text; DELETE FROM tracks;"
             " DELETE FROM frames; DELETE FROM progress; DELETE FROM asset_text; DELETE FROM assets; DELETE FROM roots;")) {
     return err(status::io);
   }
@@ -1437,10 +1706,14 @@ expected index_db::commit_tags(std::span<const asset_tags> rows) {
     // its stamp meanwhile set tags back to 0, and this row is dropped.
     stmt up(db_, "UPDATE assets SET tags = ?11, taken_at = ?4, lat = ?5, lon = ?6, camera = ?7, lens = ?8,"
                  " made_with = ?9, ai = ?10, rating = ?12, label = ?13, iso = ?14, aperture_x100 = ?15,"
-                 " focal_mm = ?16, shutter_den = ?17, shutter_us = ?18"
+                 " focal_mm = ?16, shutter_den = ?17, shutter_us = ?18,"
+                 " duration_ms = CASE WHEN ?19 > 0 THEN ?19 ELSE duration_ms END"
                  " WHERE id = ?1 AND mtime = ?2 AND size = ?3");
     stmt del(db_, "DELETE FROM asset_text WHERE rowid = ?1");
     stmt ins(db_, "INSERT INTO asset_text(rowid, text) VALUES(?1, ?2)");
+    // #606: the track is replaced whole whenever level 3 was read.
+    stmt tdel(db_, "DELETE FROM tracks WHERE asset_id = ?1");
+    stmt tins(db_, "INSERT INTO tracks(asset_id, points) VALUES(?1, ?2)");
     for (const asset_tags& t : rows) {
       up.reset();
       up.bind(1, t.id).bind(2, t.mtime).bind(3, static_cast<std::int64_t>(t.size));
@@ -1458,11 +1731,27 @@ expected index_db::commit_tags(std::span<const asset_tags> rows) {
         if (t.shutter_den > 0) up.bind(17, std::int64_t{t.shutter_den});
         if (t.shutter_us > 0) up.bind(18, t.shutter_us);
       }
+      up.bind(19, t.level >= 4 ? t.duration_ms : std::int64_t{0});
       if (!up.run()) {
         ok = false;
         break;
       }
       if (sqlite3_changes(db_) == 0) continue;
+      if (t.level >= 3) {
+        tdel.reset();
+        if (!tdel.bind(1, t.id).run()) {
+          ok = false;
+          break;
+        }
+        if (!t.track.empty()) {
+          const std::vector<std::uint8_t> blob = encode_track(t.track);
+          tins.reset();
+          if (!tins.bind(1, t.id).bind_blob(2, blob.data(), blob.size()).run()) {
+            ok = false;
+            break;
+          }
+        }
+      }
       del.reset();
       if (!del.bind(1, t.id).run()) {
         ok = false;
@@ -1541,8 +1830,9 @@ result<std::vector<index_db::located>> index_db::located_assets(std::int64_t aft
   std::vector<located> out;
   std::lock_guard lock(m_);
   // The primary key walks in order; a row without both columns is skipped.
-  stmt s(db_, "SELECT id, path, lat, lon FROM assets WHERE id > ?1 AND lat IS NOT NULL AND lon IS NOT NULL"
-              " ORDER BY id LIMIT ?2");
+  // #606: a clip's track rides along (a primary-key lookup per located row).
+  stmt s(db_, "SELECT a.id, a.path, a.lat, a.lon, t.points FROM assets a LEFT JOIN tracks t ON t.asset_id = a.id"
+              " WHERE a.id > ?1 AND a.lat IS NOT NULL AND a.lon IS NOT NULL ORDER BY a.id LIMIT ?2");
   if (!s.ok()) return err(status::io);
   s.bind(1, after_id).bind(2, static_cast<std::int64_t>(limit));
   while (s.step_row()) {
@@ -1551,6 +1841,7 @@ result<std::vector<index_db::located>> index_db::located_assets(std::int64_t aft
     l.path = s.text(1);
     l.lat = s.real(2);
     l.lon = s.real(3);
+    if (!s.is_null(4)) l.track = decode_track(s.blob(4));
     out.push_back(std::move(l));
   }
   return out;
@@ -1573,6 +1864,7 @@ std::vector<std::int64_t> index_db::match_text(const std::string& words, std::si
 
 expected index_db::with_connection(const std::function<expected(sqlite3*)>& fn) {
   std::lock_guard lock(m_);
+  speech_totals_valid_ = false;  // may remove or add speech lines (cascades included)
   return fn(db_);
 }
 

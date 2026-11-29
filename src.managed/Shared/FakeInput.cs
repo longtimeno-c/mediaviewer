@@ -63,7 +63,7 @@ internal class FakeInput : ContentControl
     private int _caretAt;
     private int _anchor;
     private bool _typing;  // the last edit was a typed character: the next one joins its undo step
-    private bool _tookChar;
+    private readonly KeyUpLetters _keyUp = new();
     private string _text = "";
 
     /// <summary>Setting it is an edit, as TextBox.Text: <see cref="Changed"/> runs.
@@ -101,6 +101,10 @@ internal class FakeInput : ContentControl
     /// would pass it keeps as much of the new text as fits, as a TextBox's
     /// MaxLength does; an add-on's settings page counts its limit in bytes.</summary>
     public int MaxUtf8Bytes { get; set; }
+
+    /// <summary>A passphrase: each character drawn as a dot, and never copied or cut
+    /// (paste still works). Nothing exposes the text to automation either way.</summary>
+    public bool Secret { get; init; }
 
     // The main chrome's fields keep Enter and Down even with no listener, as
     // they always have: the native router must not see them while one has focus.
@@ -169,6 +173,7 @@ internal class FakeInput : ContentControl
             StopCaret();
             _anchor = _caretAt;
             _typing = false;
+            _keyUp.Clear();
             Paint();
         };
         PointerPressed += (_, e) =>
@@ -182,20 +187,22 @@ internal class FakeInput : ContentControl
         {
             char c = e.Character;
             if (char.IsControl(c)) return;
-            _tookChar = true;
+            _keyUp.Typed();
             Type(c.ToString());
             e.Handled = true;
         };
         KeyDown += (_, e) =>
         {
-            _tookChar = false;
-            if (OnKey(e.Key)) e.Handled = true;
+            bool took = OnKey(e.Key);
+            _keyUp.Down((int)e.OriginalKey, took || Down(VirtualKey.Control) || Down(VirtualKey.Menu));
+            if (took) e.Handled = true;
         };
         KeyUp += (_, e) =>
         {
             // This island sometimes never raises CharacterReceived on a
-            // ContentControl; letters still have to reach the field.
-            if (_tookChar) return;
+            // ContentControl; letters still have to reach the field, but only
+            // a key typed here (KeyUpLetters: never Ctrl+V's V).
+            if (!_keyUp.Up((int)e.OriginalKey)) return;
             if (!TryCharFromKey(e, out char c)) return;
             Type(c.ToString());
             e.Handled = true;
@@ -380,7 +387,7 @@ internal class FakeInput : ContentControl
 
     private bool CopySelection()
     {
-        if (!HasSelection) return false;
+        if (!HasSelection || Secret) return false;
         try
         {
             var package = new Windows.ApplicationModel.DataTransfer.DataPackage();
@@ -404,6 +411,9 @@ internal class FakeInput : ContentControl
             var view = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
             if (!view.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text)) return;
             string pasted = await view.GetTextAsync();
+            // A passphrase copied from a password manager often ends in a line
+            // break: trimmed, never turned into a space that would make it wrong.
+            if (Secret) pasted = pasted.Trim('\r', '\n', '\t');
             // One line: breaks and tabs become spaces, other controls go.
             var line = new System.Text.StringBuilder(pasted.Length);
             foreach (char ch in pasted)
@@ -496,9 +506,19 @@ internal class FakeInput : ContentControl
         else
         {
             int start = SelStart, end = SelEnd;
-            _before.Text = Shown(_text[..start]);
-            _selected.Text = Shown(_text[start..end]);
-            _after.Text = Shown(_text[end..]);
+            if (Secret)
+            {
+                // The text itself never reaches a TextBlock: a dot per character.
+                _before.Text = new string('\u2022', start);
+                _selected.Text = new string('\u2022', end - start);
+                _after.Text = new string('\u2022', _text.Length - end);
+            }
+            else
+            {
+                _before.Text = Shown(_text[..start]);
+                _selected.Text = Shown(_text[start..end]);
+                _after.Text = Shown(_text[end..]);
+            }
         }
         Brush ink = empty ? _look.Body() : _look.Title();
         _before.Foreground = ink;

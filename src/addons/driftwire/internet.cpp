@@ -5,7 +5,7 @@
 #include <algorithm>
 
 #include "addons/driftwire/meet.h"
-#include "addons/driftwire/splice.h"
+#include "wire/splice.h"
 
 namespace mv::driftwire {
 
@@ -13,60 +13,9 @@ namespace {
 
 using clock = std::chrono::steady_clock;
 
-std::optional<net::endpoint> parse_hostport(const std::string& text) {
-  // "203.0.113.5:41000" or "[2001:db8::5]:41000".
-  std::string host;
-  std::string port;
-  if (!text.empty() && text.front() == '[') {
-    const auto close = text.find(']');
-    if (close == std::string::npos || close + 1 >= text.size() || text[close + 1] != ':') return std::nullopt;
-    host = text.substr(1, close - 1);
-    port = text.substr(close + 2);
-  } else {
-    const auto colon = text.rfind(':');
-    if (colon == std::string::npos) return std::nullopt;
-    host = text.substr(0, colon);
-    port = text.substr(colon + 1);
-  }
-  if (port.empty() || port.size() > 5 || !std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; })) {
-    return std::nullopt;
-  }
-  const unsigned long p = std::stoul(port);
-  const auto ip = net::parse_address(host);
-  if (!ip || p == 0 || p > 65535) return std::nullopt;
-  return net::endpoint{net::address_text(*ip), static_cast<std::uint16_t>(p)};
-}
 
 }  // namespace
 
-std::optional<net::endpoint> relay_endpoint(const std::string& text) {
-  if (auto e = parse_hostport(text)) return e;
-  const auto colon = text.rfind(':');
-  if (colon == std::string::npos || colon == 0 || text.front() == '[') return std::nullopt;
-  const std::string host = text.substr(0, colon);
-  const auto port = parse_hostport("0.0.0.0" + text.substr(colon));
-  if (!port || host.size() > 253) return std::nullopt;
-  const auto all = net::resolve(host);
-  if (all.empty()) return std::nullopt;
-  // IPv4 first: a sender's network has it more often than IPv6.
-  const auto v4 = std::find_if(all.begin(), all.end(), [](const net::address& a) { return !a.v6; });
-  return net::endpoint{net::address_text(v4 != all.end() ? *v4 : all.front()), port->port};
-}
-
-std::optional<relay_server_field> relay_server_of(const std::string& text, std::string& why) {
-  const auto hash = text.rfind('#');
-  if (hash == std::string::npos || text.size() - hash - 1 < relay::kMinKeyChars) {
-    why = "Your relay server needs its key after the address: <address>:<port>#<key>, as the server prints it.";
-    return std::nullopt;
-  }
-  relay_server_field f{text.substr(0, hash), text.substr(hash + 1)};
-  const auto colon = f.at.rfind(':');
-  if (colon == std::string::npos || colon == 0 || colon + 1 >= f.at.size()) {
-    why = "Your relay server's address is not one (address or name, a colon, the port, then #key).";
-    return std::nullopt;
-  }
-  return f;
-}
 
 internet_receiver::internet_receiver(options o, link_fn on_link, std::function<void()> changed)
     : opts_(std::move(o)), on_link_(std::move(on_link)), changed_(std::move(changed)) {
@@ -88,6 +37,12 @@ void internet_receiver::notify() {
 
 void internet_receiver::make_code() {
   std::lock_guard lock(m_);
+  // One being made, or one waiting: this is the same request again (a host
+  // asks until its view shows a code, and its view lags this one). A second
+  // code would replace the first after its text was shown and given out,
+  // and on Windows its listener can take the first one's freed port: the
+  // sender typing the first code then reaches the second code's listener.
+  if (snap_.p == phase::preparing || snap_.p == phase::ready) return;
   want_code_ = true;
   cv_.notify_all();
 }
@@ -251,14 +206,14 @@ void internet_receiver::prepare(std::unique_lock<std::mutex>& lock) {
   // Its name is resolved and it is asked on a thread of its own, beside the
   // router's mapping below; the code waits for it kRelaySetupMs at most.
   std::optional<invite::relay_place> relay;
-  std::unique_ptr<link> relay_link;
+  std::unique_ptr<relay::waiting> relay_link;
   std::string relay_note, relay_key;
   struct relay_setup {
     std::mutex m;
     std::condition_variable cv;
     bool done = false, abandoned = false;
     std::optional<invite::relay_place> place;
-    std::unique_ptr<link> registered;
+    std::unique_ptr<relay::waiting> registered;
     std::string note;
   };
   auto setup = std::make_shared<relay_setup>();
@@ -270,16 +225,22 @@ void internet_receiver::prepare(std::unique_lock<std::mutex>& lock) {
       relay_started = true;
       relay_setup_thread_ = std::thread([setup, server = *server] {
         std::optional<invite::relay_place> place;
-        std::unique_ptr<link> registered;
+        std::unique_ptr<relay::waiting> registered;
         std::string note;
         if (const auto at = relay_endpoint(server.at)) {
           invite::relay_place r;
           r.at = *at;
           r.token = relay::random_token();
           auto c = net::connect(*at, kReachConnectMs);
-          if (c && relay::register_waiter(**c, r.token, server.key)) {
-            registered = std::move(*c);
+          auto w = c ? relay::register_waiter(std::move(*c), r.token, server.key, relay::kHelloMs)
+                     : result<std::unique_ptr<relay::waiting>>(err(c.error()));
+          if (w) {
+            registered = std::move(*w);
             place = r;
+          } else if (w.error() == status::permission_denied) {
+            // #500: it did not prove the key: the wrong key, or not that server.
+            note = " Your relay server did not take its key (check what follows # in the field), so this code "
+                   "does not use it.";
           } else {
             note = " Your relay server did not answer, so this code does not use it.";
           }
@@ -446,12 +407,12 @@ void internet_receiver::prepare(std::unique_lock<std::mutex>& lock) {
     // A path the sender agrees on after its handshake over the first failed
     // (#499): handed on the same way.
     mo.later = [this](std::unique_ptr<link> l) {
-      if (on_link_) on_link_(std::move(l));
+      if (on_link_) on_link_(std::move(l), {});
     };
     meet_thread_ = std::thread([this, mo] {
       const auto stopped = [this] { return meet_stop_.load(); };
       auto l2 = dht::meet(hub_, *dht_, *dht_keys_, dht::role::receiver, mo, stopped, {});
-      if (l2 && on_link_) on_link_(std::move(*l2));  // the internet hello comes over it
+      if (l2 && on_link_) on_link_(std::move(*l2), {});  // the internet hello comes over it
       dht::withdraw(*dht_, *dht_keys_, dht::role::receiver, stopped);
     });
   } else if (l && s.p != phase::failed) {
@@ -488,14 +449,22 @@ void internet_receiver::prepare(std::unique_lock<std::mutex>& lock) {
 
 void internet_receiver::accept_loop(net::listener* l) {
   for (;;) {
-    auto c = l->accept(500);
+    net::address from;
+    auto c = l->accept_from(500, from);
     if (c) {
-      if (on_link_) on_link_(std::move(*c));
+      if (on_link_) on_link_(std::move(*c), source_of(from));
       continue;
     }
     if (c.error() == status::cancelled) return;
     if (c.error() != status::timeout) std::this_thread::sleep_for(std::chrono::milliseconds(200));
   }
+}
+
+std::string source_of(const net::address& a) {
+  if (!a.v6) return net::address_text(a);
+  net::address prefix = a;
+  std::fill(prefix.bytes.begin() + 8, prefix.bytes.end(), std::uint8_t{0});
+  return net::address_text(prefix) + "/64";
 }
 
 way_in::~way_in() {
@@ -537,9 +506,10 @@ std::unique_ptr<way_in> way_in::open(bool loopback_only, const std::optional<map
   net::listener* raw = w->listener_.get();
   w->accept_thread_ = std::thread([raw, on_link = std::move(on_link)] {
     for (;;) {
-      auto c = raw->accept(500);
+      net::address from;
+      auto c = raw->accept_from(500, from);
       if (c) {
-        on_link(std::move(*c));
+        on_link(std::move(*c), source_of(from));
         continue;
       }
       if (c.error() == status::cancelled) return;
@@ -550,7 +520,7 @@ std::unique_ptr<way_in> way_in::open(bool loopback_only, const std::optional<map
 }
 
 void internet_receiver::relay_loop(net::endpoint at, std::array<std::uint8_t, 16> token, std::string key,
-                                   std::unique_ptr<link> first) {
+                                   std::unique_ptr<relay::waiting> first) {
   const auto stopped = [this] {
     if (relay_stop_.load()) return true;
     std::lock_guard lock(m_);
@@ -561,20 +531,28 @@ void internet_receiver::relay_loop(net::endpoint at, std::array<std::uint8_t, 16
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
   };
-  const auto fresh = [&]() -> std::unique_ptr<link> {
+  // #500: a server that does not prove the key once is not asked again for
+  // this code (it would be one more live guess at the key, each time).
+  bool refused_key = false;
+  const auto fresh = [&]() -> std::unique_ptr<relay::waiting> {
     auto c = net::connect(at, kReachConnectMs);
-    if (!c || !relay::register_waiter(**c, token, key)) return nullptr;
-    return std::move(*c);
+    if (!c) return nullptr;
+    auto w = relay::register_waiter(std::move(*c), token, key, relay::kHelloMs);
+    if (!w) {
+      refused_key = w.error() == status::permission_denied;
+      return nullptr;
+    }
+    return std::move(*w);
   };
-  // A pair on `l`: on once the sender has spoken (a sender that lost its
+  // A pair on `w`: on once the sender has spoken (a sender that lost its
   // race to a direct place closes without a byte).
-  const auto hand_on = [&](std::unique_ptr<link> l) {
-    auto spoke = relay::first_bytes(std::move(l), kConnectMs, stopped, "relay");
-    if (spoke && on_link_) on_link_(std::move(*spoke));  // the internet hello comes over it
+  const auto hand_on = [&](std::unique_ptr<relay::waiting> w) {
+    auto spoke = relay::first_bytes(w->release(), kConnectMs, stopped, "relay");
+    if (spoke && on_link_) on_link_(std::move(*spoke), {});  // the internet hello comes over it
   };
-  std::unique_ptr<link> l = std::move(first);
+  std::unique_ptr<relay::waiting> l = std::move(first);
   auto registered = clock::now();
-  while (!stopped()) {
+  while (!stopped() && !refused_key) {
     if (!l) {
       // The relay let the wait go, or paired it: wait there again, same token.
       l = fresh();
@@ -598,7 +576,8 @@ void internet_receiver::relay_loop(net::endpoint at, std::array<std::uint8_t, 16
       continue;
     }
     // Ahead of a NAT that drops an idle connection: register again (the
-    // server replaces the old wait), new before old.
+    // server replaces the old wait), new before old: the old one goes only
+    // once the server said the new one waits (#500).
     registered = clock::now();
     auto next = fresh();
     if (!next) continue;  // the old one may still do; try again in a minute

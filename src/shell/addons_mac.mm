@@ -29,6 +29,7 @@
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
 
+#include "addon/catalogue_port.h"
 #include "shell/addons_mac.h"
 
 #include <mediaviewer/mediaviewer_ai.h>
@@ -112,7 +113,7 @@
 // pack running for the exit (a read inside it must not see it freed). A chrome
 // without it gets -shutdown.
 - (BOOL)shutdownForQuit;
-// search_open / search_similar / search_next_match / search_prev_match.
+// search_open / search_similar / search_next_match / search_prev_match / search_this_person.
 - (BOOL)runCommand:(NSString*)name;
 // A directory opened in the viewer (the chrome calls note_folder_opened).
 - (void)folderChanged:(NSString*)dir;
@@ -170,6 +171,8 @@ struct addon_slot {
   // first search or Settings (issue #292, docs/design/17 "Starting on
   // demand"): no runtime, no model sessions, no indexing threads until then.
   bool on_demand = false;
+  // This load is Settings without the towers (issue #292, 2026-11-14).
+  bool hold_models = false;
   // Issue #299 (docs/design/17 "Unfinished roots wait for Resume"): the roots
   // the pack's resume.json listed at launch, read without loading the pack,
   // for the bottom-right notice. Cleared when it is answered (Resume or
@@ -383,6 +386,7 @@ bool tag_facts(const std::string& path, mv_addon_tag_facts& out) {
     out.flags |= MV_ADDON_TAG_HAS_LOCATION;
     out.lat = f.where->lat;
     out.lon = f.where->lon;
+    if (f.has_route) out.flags |= MV_ADDON_TAG_HAS_ROUTE;  // #606: the first fix of a telemetry route
   }
   if (f.ai_generated) out.flags |= MV_ADDON_TAG_AI_GENERATED;
   put(out.camera_utf8, sizeof(out.camera_utf8), f.camera);
@@ -397,6 +401,7 @@ bool tag_facts(const std::string& path, mv_addon_tag_facts& out) {
   out.shutter_den = f.shutter_den;
   out.shutter_us = f.shutter_us;
   put(out.label_utf8, sizeof(out.label_utf8), f.label);
+  out.duration_ms = f.duration_ms;  // a clip's length from its header (the phone's catalogue)
   return true;
 }
 
@@ -471,6 +476,8 @@ bool ai_installed_ok(std::string* data_dir = nullptr) {
 // [main-thread] The chrome shuts down first: it closes the table and waits
 // (bounded) for the calls its detached tasks have inside the pack (a RAW
 // thumbnail, an eject), so nothing reaches the engine after the reset below.
+bool (*g_import_unload_hook)(double seconds) = nullptr;
+
 void unload_import() {
   mac_addons& s = state();
   if (s.chrome) {
@@ -668,6 +675,20 @@ mv::addon::host_services ai_services() {
   svc.thumbnail_jpeg = &mv::addon::media::thumbnail_jpeg;
   svc.store_thumbnail_jpeg = &mv::addon::media::store_thumbnail_jpeg;
   svc.document_text = &mv::addon::media::document_text;  // #354
+  svc.open_sound = &mv::addon::media::open_sound;                  // #297
+  svc.open_sound_writer = &mv::addon::media::open_sound_writer;  // #297
+  svc.open_frames = &mv::addon::media::open_frames;            // #297 slice 5
+  svc.open_clip_writer = &mv::addon::media::open_clip_writer;  // #297 slice 5
+  svc.full_still = &mv::addon::media::full_still;    // #297 slice 3
+  svc.write_still = &mv::addon::media::write_still;  // #297 slice 3
+  svc.route = &mv::addon::media::route;              // #606: the index's tracks
+  svc.still_mask = &mv::addon::media::still_mask;    // slice 7: the Remove brush
+  svc.still_faces = &mv::addon::ai_faces_json;       // edit-refresh S10: Restore faces
+  svc.still_extend = &mv::addon::media::still_extend;  // edit-refresh S6: Extend's frame
+  svc.jpeg_shrink = &mv::addon::media::jpeg_shrink;     // the phone's catalogue
+  svc.jpeg_face_crop = &mv::addon::media::jpeg_face_crop;  // its People covers
+  svc.face_hints = &mv::addon::media::face_hints;          // People: faces the camera marked
+  svc.thumbnail_make = &mv::addon::media::make_thumbnail_jpeg;
   // piece_dir is left empty: loaded_addon::load serves the family's own
   // verified pieces from the store.
   return svc;
@@ -689,6 +710,7 @@ void unload_ai() {
   }
   s.ai.chrome = nil;
   s.ai.table = nullptr;
+  mv::addon::catalogue::set_provider({});  // nothing calls the pack's phone entries from here
   // #398: other add-ons' locations_of_index stop reading the pack's index now
   // (a walk in flight stops at its next row). The wait for it to leave the
   // pack runs on addon_queue(), ahead of the retire queued there: never on
@@ -755,6 +777,12 @@ bool attach_ai(std::unique_ptr<mv::addon::loaded_addon>& loaded) {
   // both read index.db), its index's coordinates serve every add-on's
   // locations_of_index (Places' place: over the whole index).
   mv::addon::publish_index_locations(mv::addon::ai_index_locations(static_cast<const mv_ai_api*>(table)));
+  mv::addon::publish_ai_eyes(mv::addon::ai_eyes(static_cast<const mv_ai_api*>(table)));  // edit-adjust slice 6
+  mv::addon::publish_ai_faces(mv::addon::ai_faces(static_cast<const mv_ai_api*>(table)));  // edit-refresh S10
+  mv::addon::publish_ai_person_faces(mv::addon::ai_person_faces(static_cast<const mv_ai_api*>(table)));  // Faces donors
+  // The phone's catalogue for the Phone access add-on (host table catalogue_*,
+  // docs/plans/phone-access-addon.md §2): the writer only.
+  if (!s.reader) mv::addon::catalogue::set_provider(mv::addon::catalogue::from_ai(static_cast<const mv_ai_api*>(table)));
   mv::shell::set_addon_commands_available(mv::shell::addon_family::ai, true);
   register_local_search_provider(true);
   // #355: before anything is searched, whether audio files are.
@@ -779,19 +807,23 @@ bool attach_ai(std::unique_ptr<mv::addon::loaded_addon>& loaded) {
 // (MV_AI_READER_ENTRY_SYMBOL): the same mv.ai.1 table over index.db opened
 // read-only, text towers only, no scans, catching up with the first window's
 // commits every few seconds. status::not_found from it: nothing indexed yet.
-bool start_ai_load() {
+bool start_ai_load(bool hold_models = false) {
   mac_addons& s = state();
   if (!ai_supported()) return false;
   if (s.ai.chrome || s.ai.loading) return true;
   if (!ensure_store()) return false;
   s.ai.loading = true;
+  s.ai.hold_models = hold_models && !s.reader;
   s.ai.error.clear();
   s.ai.reason.clear();
   const std::uint64_t seq = ++s.ai.load_seq;
   mv::addon::store* store = s.store.get();  // lives until exit
   const bool reader = s.reader;
+  const bool hold = s.ai.hold_models;
   dispatch_async(addon_queue(), ^{
-    auto loaded = mv::addon::loaded_addon::load(*store, "ai", ai_services(),
+    mv::addon::host_services svc = ai_services();
+    svc.ai_hold_models = hold;
+    auto loaded = mv::addon::loaded_addon::load(*store, "ai", std::move(svc),
                                                 reader ? MV_AI_READER_ENTRY_SYMBOL : MV_ADDON_ENTRY_SYMBOL);
     const mv::status st = loaded ? mv::status::ok : loaded.error();
     // Thread-local: read here, on the thread that loaded.
@@ -807,6 +839,12 @@ bool start_ai_load() {
         return;
       }
       sm.ai.loading = false;
+      sm.ai.hold_models = false;
+      // Whatever came of it, said once it is settled (attached or not): a
+      // waiting Faces read reads again (main_mac.mm kMvAiLoadEnded).
+      struct load_ended {
+        ~load_ended() { [[NSNotificationCenter defaultCenter] postNotificationName:@"MvAiLoadEnded" object:nil]; }
+      } on_settled;
       const bool asked = sm.ai.open_when_attached;
       sm.ai.open_when_attached = false;
       sm.ai.tried_at = std::chrono::steady_clock::now();
@@ -1228,8 +1266,15 @@ void exit_guard() {
 }  // namespace
 
 void MvAddonsQuit() {
+  // A Photos backup holding Import's table is cancelled and its gate closed,
+  // without waiting (the main thread never waits on it at quit): a call still
+  // inside Import leaves the pack running for the exit, as the chrome's does.
+  const bool backup_idle = !g_import_unload_hook || g_import_unload_hook(0);
   mac_addons& s = state();
   g_quitting.store(true, std::memory_order_relaxed);
+  // Phone access's link reaches Local search through the host table: nothing
+  // calls the pack from here on (waits out a call in flight), before it stops.
+  mv::addon::catalogue::set_provider({});
   MvSlotAddonsQuit();
   MvScriptsQuit();
   g_quit_at = std::chrono::steady_clock::now();
@@ -1248,7 +1293,7 @@ void MvAddonsQuit() {
     }
   }
   s.chrome = nil;
-  if (import_idle) {
+  if (import_idle && backup_idle) {
     mv::addon::stop_for_exit(std::move(s.import));
   } else {
     mv::addon::abandon_for_exit(std::move(s.import));
@@ -1704,8 +1749,20 @@ extern "C" bool mv_addons_install(const char* staged_dir) {
 
 extern "C" bool mv_addons_load(void) { return load_import(); }
 
+const mv_import_api* MvAddonsImportTable() {
+  mac_addons& s = state();
+  if (!s.import) return nullptr;
+  return static_cast<const mv_import_api*>(s.import->query(MV_IMPORT_INTERFACE));
+}
+
+void MvAddonsSetImportUnloadHook(bool (*hook)(double seconds)) { g_import_unload_hook = hook; }
+
 extern "C" bool mv_addons_remove(bool keep_data) {
   if (state().reader) return false;  // the first window manages add-ons
+  // A Photos backup using Import's index is cancelled; its call into Import
+  // gets a short, bounded wait. Still inside after that: nothing is removed
+  // (the table must outlive the call), and Remove can be pressed again.
+  if (g_import_unload_hook && !g_import_unload_hook(2.0)) return false;
   unload_import();
   // Not under store_writes: this runs on the main thread, and an install in
   // flight holds that lock while it hashes a download.
@@ -1737,6 +1794,8 @@ extern "C" bool mv_addon2_supported(const char* id) {
   const std::string s(id);
   if (s == "import") return true;
   if (s == "ai-cuda") return false;  // a Windows NVIDIA piece; never offered here
+  // Enhance (#297) runs its models on ONNX Runtime too: Apple silicon only.
+  if (s == "enhance") return ai_supported();
   return is_ai_family(s) && ai_supported();
 }
 
@@ -1800,6 +1859,22 @@ extern "C" bool mv_addon2_elsewhere(void) { return state().reader; }
 // #292), or in a later window its reader if it is due (see reader_begin), so
 // Local search's own view can show. False when nothing is on its way.
 extern "C" bool mv_addon2_ai_wake(void) { return state().reader ? reader_begin() : ai_begin(); }
+
+// Settings → Local search: attach without opening the towers. A later window
+// still loads its reader. False when nothing is on its way.
+extern "C" bool mv_addon2_ai_manage(void) {
+  mac_addons& s = state();
+  if (s.reader) return reader_begin();
+  if (s.ai.chrome || s.ai.loading) return true;
+  return s.ai.on_demand && start_ai_load(true);
+}
+
+extern "C" bool mv_addon2_ai_opening(void) {
+  const mac_addons& s = state();
+  return s.ai.hold_models && s.ai.loading;
+}
+
+bool MvAddonsWakeAi() { return mv_addon2_ai_wake(); }
 
 // Installed and verified, not loaded, nothing on its way: the first search
 // (or Settings) starts it. The search icon offers Local search meanwhile.
@@ -1956,6 +2031,25 @@ extern "C" void* mv_addon2_settings_view(const char* addon_id) {
 // indexing pill opens the search panel).
 extern "C" bool mv_addon2_run_command(const char* name) { return MvAddonsRunCommand(name); }
 
+// 0.38 (docs/plans/places-world-map.md): an add-on asked for the Local search
+// index (Places' world map) and none is attached. Start the pack as the search
+// button would, without opening its panel; or say there is none to start, so
+// the add-on stops waiting. [main-thread]; the installed check reads the
+// store's manifests, so it runs on addon_queue() (rule 1).
+extern "C" void mv_addon2_index_wanted(void) {
+  mac_addons& s = state();
+  if (s.ai.chrome || s.ai.loading) return;  // attached (published) or on its way
+  dispatch_async(addon_queue(), ^{
+    const bool installed = ai_installed_ok();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      mac_addons& st = state();
+      if (st.ai.chrome || st.ai.loading) return;
+      const bool started = installed && (st.reader ? reader_begin() : start_ai_load());
+      if (!started) mv::addon::decline_index_request();
+    });
+  });
+}
+
 // [main-thread][no-block] The command bar's indexing pill: mv.ai.1 status,
 // read directly (it never blocks).
 extern "C" bool mv_addon2_ai_status(mv_chrome_ai_status* out) {
@@ -2078,7 +2172,8 @@ std::optional<mv_addon_location> read_location(const std::string& path) {
   if (!row || !row->facts.where) return std::nullopt;
   const mv::meta::geo_point* fix = &*row->facts.where;
   mv_addon_location l{};
-  l.has = 1;
+  l.has = MV_ADDON_LOCATION_HAS;
+  if (row->facts.has_route) l.has |= MV_ADDON_LOCATION_ROUTE;  // #606: route_of has the rest
   l.lat = fix->lat;
   l.lon = fix->lon;
   if (fix->altitude) {
@@ -2095,6 +2190,19 @@ mv::addon::host_services slot_services() {
   svc.should_yield = [] { return mv::shell::g_present_busy.load(std::memory_order_relaxed); };
   svc.post = [](const mv_addon_event&) {};  // slot add-ons answer through the v3 rows
   svc.location = &read_location;
+  svc.route = &mv::addon::media::route;  // #606: Places' route on the map and along it
+  // Enhance (#297, edit-adjust slices 5 and 7) is a slot add-on: without these
+  // its runner never starts ("cannot run its models yet"). Windows gives every
+  // add-on the same rows (addon_abi.cpp).
+  svc.open_sound = &mv::addon::media::open_sound;
+  svc.open_sound_writer = &mv::addon::media::open_sound_writer;
+  svc.open_frames = &mv::addon::media::open_frames;
+  svc.open_clip_writer = &mv::addon::media::open_clip_writer;
+  svc.full_still = &mv::addon::media::full_still;
+  svc.write_still = &mv::addon::media::write_still;
+  svc.still_mask = &mv::addon::media::still_mask;
+  svc.still_faces = &mv::addon::ai_faces_json;  // edit-refresh S10: Restore faces
+  svc.still_extend = &mv::addon::media::still_extend;
   if (auto lib = mv::io::default_library_dir()) svc.default_library = *lib;
   return svc;
 }
@@ -2215,6 +2323,7 @@ extern "C" bool mv_chrome_slot_addon_remove(const char* id, bool keep_data) {
     if (ensure_store()) {
       mac_addons& st = state();
       std::lock_guard<std::mutex> lock(st.store_writes);
+      mv::addon::tell_removed(*st.store, s, keep_data);
       if (!keep_data) mv::addon::forget_outside_data(*st.store, s);
       (void)st.store->remove(s, keep_data);
     }

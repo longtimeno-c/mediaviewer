@@ -182,8 +182,8 @@ Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueN
 ; PR 15: the Explorer thumbnail handler (docs/design/12 2026-09-25). The app copies
 ; it to {app}\shellext\<version> and writes these keys' values on its first
 ; start (shell/shellext_install.cpp); the wizard only creates them, so that
-; uninstall deletes them. The handler's ShellEx sits under MediaViewer.Image
-; and goes with that key.
+; uninstall deletes them. The handler's ShellEx sits under MediaViewer.Image and
+; MediaViewer.Video (clips, issue #610) and goes with those keys.
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{6A3F1B52-8C0E-4D7A-9B21-5E4C7D2F9A13}"; ValueType: none; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\AppID\{{3E91A7C2-5B4D-4F18-8C6E-9D2A1B7F4E05}"; ValueType: none; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\.jpg\OpenWithProgids"; ValueType: string; ValueName: "MediaViewer.Image"; ValueData: ""; Flags: uninsdeletevalue
@@ -268,6 +268,14 @@ Root: HKCU; Subkey: "Software\Classes\.ts\OpenWithProgids"; ValueType: string; V
 Root: HKCU; Subkey: "Software\MediaViewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".ts"; ValueData: "MediaViewer.Video"
 Root: HKCU; Subkey: "Software\Classes\.m4v\OpenWithProgids"; ValueType: string; ValueName: "MediaViewer.Video"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\MediaViewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m4v"; ValueData: "MediaViewer.Video"
+Root: HKCU; Subkey: "Software\Classes\.mts\OpenWithProgids"; ValueType: string; ValueName: "MediaViewer.Video"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\MediaViewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mts"; ValueData: "MediaViewer.Video"
+Root: HKCU; Subkey: "Software\Classes\.m2ts\OpenWithProgids"; ValueType: string; ValueName: "MediaViewer.Video"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\MediaViewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m2ts"; ValueData: "MediaViewer.Video"
+Root: HKCU; Subkey: "Software\Classes\.mpg\OpenWithProgids"; ValueType: string; ValueName: "MediaViewer.Video"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\MediaViewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mpg"; ValueData: "MediaViewer.Video"
+Root: HKCU; Subkey: "Software\Classes\.mpeg\OpenWithProgids"; ValueType: string; ValueName: "MediaViewer.Video"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\MediaViewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mpeg"; ValueData: "MediaViewer.Video"
 ; Audio (docs/plans/audio-and-documents.md §3): "Open with" only. No
 ; Capabilities\FileAssociations line, so MediaViewer is not even a candidate
 ; for these in Default apps — it is never made their default (owner, 2026-10-03).

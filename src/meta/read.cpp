@@ -166,7 +166,8 @@ result<metadata> read(std::string_view utf8_path) {
   if (family == codec::format_family::unknown) {
     // Not a still we know: a clip, or a file with nothing to say. Either way
     // the answer is a (possibly empty) metadata, not an error.
-    (void)detail::read_clip(utf8_path, out, &ev);  // false = nothing to say
+    // #606: the pane keeps the whole telemetry route; the tag pass below, its head.
+    (void)detail::read_clip(utf8_path, out, &ev, detail::telemetry_read::full);  // false = nothing to say
     read_beyond(utf8_path, *prefix, family, ev, out);
     out.where_in_file = out.s.where.has_value();  // #352: before the sidecar's goes over it
     detail::overlay_sidecar(utf8_path, out);
@@ -220,6 +221,19 @@ result<search_facts> read_search_facts(std::string_view utf8_path) {
   read_beyond(utf8_path, *prefix, family, ev, out);
   detail::overlay_sidecar(utf8_path, out);
   return search_facts_of(out);
+}
+
+std::vector<face_region> read_face_regions(std::string_view utf8_path) noexcept {
+  try {
+    // The XMP is in the head, as for the folder pass (JPEG APP1, the HEIF meta box).
+    auto prefix = io::read_prefix(utf8_path, kSearchPrefixBytes);
+    if (!prefix) return {};
+    const std::span<const std::uint8_t> head(prefix->data(), std::min<std::size_t>(prefix->size(), 1024));
+    if (codec::probe(head) == codec::format_family::unknown) return {};
+    return detail::still_face_regions(*prefix);
+  } catch (...) {
+    return {};
+  }
 }
 
 std::optional<std::int64_t> read_date_taken(std::string_view utf8_path) {

@@ -1,8 +1,20 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "addons/ai/engine.h"
+#include "catalogue/publisher.h"
+#include "catalogue/catalog_chain.h"
 
+#include <ctime>
+#include <random>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "addons/ai/face_hints.h"
 #include "addons/ai/machine.h"
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #include <algorithm>
 #include <numeric>
@@ -102,6 +114,51 @@ void copy_str(char* dst, std::size_t cap, const std::string& src) {
 }
 
 constexpr std::size_t kPhotoBatch = 4;
+// Small text on a sign or a shirt needs pixels: a 2,048 px decode, not the
+// picture pass's 448. A clip's moment is decoded at the same edge (capped at
+// the clip's own size by the host).
+constexpr std::uint32_t kTextEdge = 2048;
+
+// Box filter fitting the long edge (never enlarging): the host's decode_still
+// fit, on pixels already decoded. The picture pass decodes a photo owed its
+// text once at kTextEdge and shrinks it to its own edge with this.
+void fit_long_edge(rgb_frame& img, std::uint32_t edge) {
+  const std::uint32_t w = img.width, h = img.height;
+  const std::uint32_t long_edge = std::max(w, h);
+  if (edge == 0 || long_edge <= edge || w == 0 || h == 0) return;
+  const std::uint32_t dw = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::uint64_t{w} * edge / long_edge));
+  const std::uint32_t dh = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::uint64_t{h} * edge / long_edge));
+  std::vector<std::uint8_t> out(static_cast<std::size_t>(dw) * dh * 3);
+  const std::uint8_t* src = img.rgb.data();
+  for (std::uint32_t y = 0; y < dh; ++y) {
+    const std::uint32_t y0 = static_cast<std::uint32_t>(std::uint64_t{y} * h / dh);
+    std::uint32_t y1 = static_cast<std::uint32_t>((std::uint64_t{y + 1} * h + dh - 1) / dh);
+    if (y1 <= y0) y1 = y0 + 1;
+    for (std::uint32_t x = 0; x < dw; ++x) {
+      const std::uint32_t x0 = static_cast<std::uint32_t>(std::uint64_t{x} * w / dw);
+      std::uint32_t x1 = static_cast<std::uint32_t>((std::uint64_t{x + 1} * w + dw - 1) / dw);
+      if (x1 <= x0) x1 = x0 + 1;
+      std::uint32_t r = 0, g = 0, b = 0, n = 0;
+      for (std::uint32_t sy = y0; sy < y1 && sy < h; ++sy) {
+        const std::uint8_t* row = src + static_cast<std::size_t>(sy) * w * 3;
+        for (std::uint32_t sx = x0; sx < x1 && sx < w; ++sx) {
+          r += row[sx * 3];
+          g += row[sx * 3 + 1];
+          b += row[sx * 3 + 2];
+          ++n;
+        }
+      }
+      if (n == 0) n = 1;
+      std::uint8_t* p = out.data() + (static_cast<std::size_t>(y) * dw + x) * 3;
+      p[0] = static_cast<std::uint8_t>(r / n);
+      p[1] = static_cast<std::uint8_t>(g / n);
+      p[2] = static_cast<std::uint8_t>(b / n);
+    }
+  }
+  img.width = dw;
+  img.height = dh;
+  img.rgb = std::move(out);
+}
 // #354 D3: passages embedded per run of the text model, between wait_turns.
 constexpr std::size_t kMeaningBatch = 16;
 constexpr std::size_t kFrameBatch = 8;
@@ -192,11 +249,12 @@ expected engine::start() {
   if (options_.read_only) {
     // A reader creates nothing: no folder, no schema, no settings file.
     load_settings();
-    MV_TRY(auto db, index_db::open_read_only(join(data_dir_, "index.db")));
+    MV_TRY(auto db, index_db::open_read_only(join(data_dir_, "index.db"), options_.immutable));
     db_ = std::move(db);
   } else {
     MV_TRY_VOID(host_.make_directories(data_dir_));
     load_settings();
+    load_phone_state();
     MV_TRY(auto db, index_db::open(join(data_dir_, "index.db")));
     db_ = std::move(db);
   }
@@ -251,7 +309,9 @@ expected engine::start() {
     }
     // Nothing downloads until a tier is chosen (the picker); with one, what
     // is missing of it (a cut download, a piece installed) comes now.
-    if (chosen) kick_download();
+    // Settings without the towers (defer_models): the download waits until
+    // request_models, so opening Settings does not fetch weights.
+    if (chosen && !options_.defer_models) kick_download();
   }
   search_thread_ = std::thread([this] { search_loop(); });
   return {};
@@ -373,6 +433,9 @@ bool engine::backfill_tags() {
     tags_pending_ = false;
     return false;
   }
+  // #606: a host without route_of reads to level 2 and no further this run,
+  // so the first host that has it reads the clips' routes.
+  if (!host_.has_route_of() && tags_level_.load() > 2) tags_level_ = 2;
   const auto started = std::chrono::steady_clock::now();
   // A few seconds at most per control-loop turn: a scan or a model load waits
   // no longer than that behind it.
@@ -431,6 +494,22 @@ bool engine::backfill_tags() {
             t.focal_mm = f->focal_mm;
             t.shutter_den = f->shutter_den;
             t.shutter_us = f->shutter_us;
+            // #606 (level 3): a GoPro or DJI clip's route, read once here
+            // (every telemetry packet) and kept as kTrackPoints points.
+            if (level >= 3 && (f->flags & MV_ADDON_TAG_HAS_ROUTE)) {
+              if (auto r = host_.route_of(a.path, static_cast<std::uint32_t>(kTrackPoints))) {
+                for (const mv_addon_route_point& p : *r) t.track.push_back({p.lat, p.lon});
+              }
+            }
+            // Level 4: the clip's length from the same header read, so the
+            // phone's catalogue has it before the content pass opens the clip.
+            if (f->struct_size >= MV_ADDON_TAG_FACTS_V3_SIZE) {
+              t.duration_ms = f->duration_ms;
+            } else if (level > 3) {
+              // A host from before it: level 3, and no more asked of it this run.
+              t.level = 3;
+              tags_level_ = 3;
+            }
           } else {
             // A host from before #405: read to level 1 and ask nothing more
             // of it this run (the next host that knows them reads them).
@@ -509,16 +588,49 @@ std::int64_t engine::asset_of_key_locked(const std::string& key) const {
 void engine::stop() noexcept {
   if (stopping_.exchange(true)) return;
   transfer_cancel_ = true;  // an export making thumbnails stops at the next one
+  phone_cancel_ = true;
   if (photos_) photos_->observe(nullptr);  // before the threads it wakes go
-  control_cv_.notify_all();
-  work_cv_.notify_all();
-  search_cv_.notify_all();
-  fetch_cv_.notify_all();
+  // Every wake goes through the lock, so a thread about to wait (an immutable
+  // reader's has no timeout) cannot miss it. Each loop checks stopping_ under
+  // its own mutex before it waits. Taking
+  // that mutex once, after stopping_ is set, means a loop is either still
+  // before its check (and sees stopping_) or parked (and gets the notify):
+  // a notify sent with no lock can fall between the two, and a loop that
+  // waits with no timeout then never wakes, and stop() never returns.
+  const auto wake = [](std::mutex& m, std::condition_variable& cv) {
+    { std::lock_guard lock(m); }
+    cv.notify_all();
+  };
+  wake(control_m_, control_cv_);
+  wake(work_m_, work_cv_);
+  wake(search_m_, search_cv_);
+  wake(fetch_m_, fetch_cv_);
   if (fetch_thread_.joinable()) fetch_thread_.join();  // a download in flight cancels (stopping_)
-  dl_stop_ = true;
+  {
+    std::lock_guard lock(dl_m_);
+    dl_stop_ = true;
+  }
   dl_cv_.notify_all();
   if (download_thread_.joinable()) download_thread_.join();  // a model download stops between chunks
   if (control_.joinable()) control_.join();
+  // Phone access after the control thread: its tick starts both threads, and
+  // a tick between their joins and its own would start one nobody joins.
+  // Taken out under the lock their starters hold, which see stopping_ and
+  // phone_stopped_ there, and joined without it (start_phone_thread).
+  {
+    std::thread t;
+    {
+      std::lock_guard lock(phone_m_);
+      phone_stopped_ = true;
+      t = std::move(phone_thread_);
+    }
+    if (t.joinable()) t.join();
+  }
+  // After the control thread (which sets it): no change is called in after this.
+  if (watching_) {
+    (void)host_.watch_tree({}, nullptr, nullptr);
+    watching_ = false;
+  }
   for (std::thread& t : workers_) {
     if (t.joinable()) t.join();
   }
@@ -675,6 +787,7 @@ std::string engine::settings_json() const {
     std::lock_guard lock(machine_m_);
     w.key("machine").raw(machine_json_.empty() ? std::string("{}") : machine_json_);
   }
+  w.key("models_held").boolean(models_held());
   w.end_object();
   return w.take();
 }
@@ -688,7 +801,14 @@ expected engine::set_setting(const std::string& key, const std::string& value_js
     return {};
   }
   if (key == "fetch_retry") {
-    kick_download();
+    if (!models_held()) kick_download();
+    return {};
+  }
+  if (key == "start") {
+    // Settings' Start indexing: open the towers. Before the number parse:
+    // the value is unused.
+    request_models();
+    post(MV_ADDON_EVENT_AI_STATUS);
     return {};
   }
   const auto v = json::parse(value_json, 2);
@@ -699,8 +819,10 @@ expected engine::set_setting(const std::string& key, const std::string& value_js
     // failed it here; Auto opens it again (and re-indexes once it passes).
     if (deps_.forget_accelerated_failure) deps_.forget_accelerated_failure(MV_AI_QUALITY_HIGH);
     fallback_asked_ = false;
-    reload_models_ = true;
-    control_cv_.notify_all();
+    if (!models_held()) {
+      reload_models_ = true;
+      control_cv_.notify_all();
+    }
     post(MV_ADDON_EVENT_AI_STATUS);
     return {};
   }
@@ -708,6 +830,7 @@ expected engine::set_setting(const std::string& key, const std::string& value_js
     // Issue #299: Resume on the launch notice or a root's row (0: all).
     if (x < 0) return err(status::invalid_arg);
     (void)unhold(static_cast<std::int64_t>(x));
+    request_models();  // Resume asks for the work, held towers or not
     return {};
   }
   if (key == "battery_override") {
@@ -730,6 +853,13 @@ expected engine::set_setting(const std::string& key, const std::string& value_js
       if (x < 0 || x > 2) return err(status::invalid_arg);
       reload = settings_.quality != static_cast<std::uint32_t>(x);
       settings_.quality = static_cast<std::uint32_t>(x);
+    } else if (key == "phone_auto") {
+      // Publishing after a scan goes quiet; "Publish now" is always there.
+      {
+        std::lock_guard pl(phone_m_);
+        phone_.auto_on = x != 0;
+      }
+      (void)save_phone_state();
     } else if (key == "pause_on_battery_percent") {
       settings_.battery_percent = static_cast<int>(std::clamp(x, 0.0, 100.0));
     } else if (key == "index_cap_bytes") {
@@ -780,8 +910,9 @@ expected engine::set_setting(const std::string& key, const std::string& value_js
     }
   }
   if (!pieces) save_settings();
-  if (kick_.exchange(false)) kick_download();
-  if (reload || pieces) {
+  const bool held = models_held();
+  if (kick_.exchange(false) && !held) kick_download();
+  if ((reload || pieces) && !held) {
     (reload ? reload_models_ : reload_pieces_) = true;
     control_cv_.notify_all();
   }
@@ -1181,6 +1312,7 @@ void engine::refresh_counts() {
     status_.fetch_total_bytes = dl_progress_.total_bytes;
     if (dl_running_ || dl_progress_.state == fetch_state::waiting) flags |= MV_AI_STATUS_FETCHING;
   }
+  if (models_held()) flags |= MV_AI_STATUS_MODELS_HELD;
   status_.flags = flags;
 
   // Rates over the last minute of active work; the ETA is a range from them
@@ -1221,7 +1353,9 @@ void engine::refresh_counts() {
                        cn.assets > cn.done + cn.failed + cn.unavailable + cn.locked + cn.cloud_only ||
                        co.assets > co.done + co.failed + co.unavailable + co.locked + co.cloud_only;
   std::uint32_t state = MV_AI_STATE_INDEXING;
-  if (models_failed_) {
+  if (models_held()) {
+    state = MV_AI_STATE_IDLE;
+  } else if (models_failed_) {
     state = MV_AI_STATE_ERROR;
   } else if (!models_ready_ || loading_ || upgrading_now) {
     state = MV_AI_STATE_LOADING;
@@ -1325,11 +1459,45 @@ bool engine::wait_viewer_quiet() {
   return !stopping_;
 }
 
+void engine::request_models() {
+  if (!options_.defer_models || models_requested_.load()) return;
+  {
+    // Under the lock: control_loop tests the flag under it before it sleeps,
+    // so a request between that test and the sleep is not lost.
+    std::lock_guard lock(control_m_);
+    if (models_requested_.exchange(true)) return;
+  }
+  control_cv_.notify_all();
+}
+
+bool engine::models_held() const noexcept {
+  return options_.defer_models && !models_requested_.load() && !models_ready_.load();
+}
+
+void engine::wait_for_models() {
+  if (!options_.defer_models) return;
+  request_models();
+  std::unique_lock lock(control_m_);
+  // Timed: stop() sets stopping_ without this lock, and it joins this thread.
+  while (!stopping_ && !models_ready_ && !models_failed_ && !catalogue_ready_) {
+    control_cv_.wait_for(lock, std::chrono::milliseconds(200));
+  }
+}
+
 void engine::load_models() {
   // A reload keeps the towers in answering searches until the new ones are
   // open (the swap below); only a first load (or one after a failure) has
   // nothing to answer with. The indexer waits either way (loading_).
   loading_ = true;
+  // A search that asked for the towers waits on this (wait_for_models). Under
+  // the lock, or the wake can land between its test and its sleep.
+  struct wake_search {
+    engine* e;
+    ~wake_search() {
+      { std::lock_guard lock(e->control_m_); }
+      e->control_cv_.notify_all();
+    }
+  } wake{this};
   struct done_loading {
     std::atomic<bool>* flag;
     ~done_loading() { *flag = false; }
@@ -1526,6 +1694,7 @@ void engine::load_models() {
   {
     std::lock_guard lock(speech_m_);
     speech_rows_.clear();
+    forget_speech_locked(nullptr);
   }
   end_answer_swap();
   retire(std::move(old_build.model));
@@ -1608,14 +1777,25 @@ std::uint64_t engine::settled_answer_gen() const {
 // nothing, so an indexing worker or a People call never waits on it, and a
 // user correction made meanwhile wins (the commit skips any face that changed).
 result<std::uint32_t> engine::person_refine(std::int64_t person) {
+  MV_TRY(refine_run r, refine_person_run(person, false));
+  // Every move leaves `person` (focus): to someone else, to nobody, or to a
+  // new person made of faces that left together.
+  return r.stats.evicted + r.stats.moved + r.stats.regrouped;
+}
+
+// The refinement of one person (focus) or of everyone (0), as a look first
+// (`dry`: nothing committed) or for real. Same lock discipline as before: the
+// snapshot and the commit hold the People lock, the compute holds nothing.
+result<engine::refine_run> engine::refine_person_run(std::int64_t person, bool dry) {
   refine_snapshot snap;
   refine_params params;
   std::string spec;
   std::uint32_t dim = 0;
   {
     std::lock_guard lock(models_m_);
-    if (!faces_ || !faces_model_ || person <= 0) return err(status::invalid_arg);
-    params = faces_model_->tuning().refine();
+    if (!faces_ || !faces_model_ || person < 0) return err(status::invalid_arg);
+    if (!dry && options_.read_only) return err(status::unsupported_format);
+    params = faces_model_->tuning().refine();  // the model's own (model.json)
     spec = faces_model_->spec_key();
     dim = faces_model_->dim();
     snap = faces_->refine_begin(true);
@@ -1629,17 +1809,35 @@ result<std::uint32_t> engine::person_refine(std::int64_t person) {
   in.regroup = true;
   in.focus = person;
   in.cancel = &stopping_;
-  const refine_output out = refine_people(in, params);
+  refine_run r;
+  r.out = refine_people(in, params);
+  r.params = params;
+  r.dim = dim;
+  r.serial = snap.serial;
   if (stopping_) return err(status::cancelled);
-  refine_stats st;
+  const auto place = [&r](const std::vector<refine_move>& moves) {
+    std::map<std::int64_t, std::int64_t> to;
+    for (const refine_move& m : moves) to[m.face] = m.to > 0 ? m.to : 0;
+    r.where.clear();
+    r.where.reserve(r.snap.faces.size());
+    for (const refine_face& f : r.snap.faces) {
+      const auto it = to.find(f.id);
+      r.where.push_back(it == to.end() ? f.person : it->second);
+    }
+  };
+  if (dry) {
+    r.snap = std::move(snap);
+    place(r.out.moves);
+    return r;
+  }
   std::size_t rescanned = 0;
   {
     std::lock_guard lock(models_m_);
     if (!faces_ || faces_->serial() != snap.serial) return err(status::cancelled);  // People turned off or reopened
-    st = faces_->refine_commit(snap, out);
+    r.stats = faces_->refine_commit(snap, r.out);
     // Borderline stills from before flip averaging: the People pass looks
     // at them again, and the new vectors replace the old box by box.
-    for (std::int64_t asset : st.recheck_assets) {
+    for (std::int64_t asset : r.stats.recheck_assets) {
       if (faces_->rescan(asset, spec)) {
         faces_scanned_.erase(asset);
         ++rescanned;
@@ -1651,87 +1849,180 @@ result<std::uint32_t> engine::person_refine(std::int64_t person) {
     queue_exhausted_ = false;
     work_cv_.notify_all();
   }
-  if (st.changed()) post(MV_ADDON_EVENT_AI_PEOPLE);
-  // Every move leaves `person` (focus): to someone else, to nobody, or to a
-  // new person made of faces that left together.
-  return st.evicted + st.moved + st.regrouped;
+  if (r.stats.changed()) post(MV_ADDON_EVENT_AI_PEOPLE);
+  r.snap = std::move(snap);
+  place(r.stats.applied);
+  return r;
+}
+
+namespace {
+
+void face_fields(json::writer& w, const face_row& f) {
+  w.key("face").integer(f.id);
+  w.key("path").string(f.path);
+  w.key("pts_ms").integer(f.pts_ms);
+  w.key("box").begin_array();
+  w.number(f.x).number(f.y).number(f.w).number(f.h);
+  w.end_array();
+}
+
+const char* why_name(refine_why w) {
+  switch (w) {
+    case refine_why::move: return "move";
+    case refine_why::evict: return "evict";
+    case refine_why::admit: return "admit";
+    case refine_why::regroup: return "regroup";
+  }
+  return "move";
+}
+
+void cover_fields(json::writer& w, const face_row& c) {
+  w.key("cover_face").integer(c.id);
+  w.key("cover_path").string(c.path);
+  w.key("cover_ms").integer(c.pts_ms);
+  w.key("cover_box").begin_array();
+  w.number(c.x).number(c.y).number(c.w).number(c.h);
+  w.end_array();
+}
+
+}  // namespace
+
+result<std::string> engine::person_refine_json(std::int64_t person, bool dry) {
+  if (person <= 0) return err(status::invalid_arg);
+  MV_TRY(refine_run r, refine_person_run(person, dry));
+  // A look first lists what the refinement would do (a new person as its
+  // group number); for real, what it did, `to` the person each face went to.
+  const std::vector<refine_move>& moves = dry ? r.out.moves : r.stats.applied;
+  std::vector<std::pair<refine_move, face_row>> rows;
+  std::map<std::int64_t, std::string> names;
+  {
+    std::lock_guard lock(models_m_);
+    if (!faces_) return err(status::invalid_arg);
+    for (const auto& [id, name] : faces_->names()) names[id] = name;
+    for (const refine_move& m : moves) {
+      if (m.from != person) continue;
+      if (auto f = faces_->face(m.face)) rows.emplace_back(m, std::move(*f));
+    }
+  }
+  json::writer w;
+  w.begin_object();
+  w.key("dry").boolean(dry);
+  w.key("removed").integer(static_cast<std::int64_t>(rows.size()));
+  w.key("faces").begin_array();
+  for (const auto& [m, f] : rows) {
+    w.begin_object();
+    face_fields(w, f);
+    w.key("why").string(why_name(m.why));
+    w.key("to").integer(m.to > 0 ? m.to : 0);
+    w.key("group").integer(m.to < 0 ? -m.to : 0);
+    w.key("to_name").string(m.to > 0 && names.count(m.to) ? names[m.to] : std::string());
+    w.end_object();
+  }
+  w.end_array();
+  w.end_object();
+  return w.take();
 }
 
 result<engine::dedupe_result> engine::people_dedupe() {
-  refine_snapshot snap;
-  refine_params params;
-  std::string spec;
-  std::uint32_t dim = 0;
-  {
-    std::lock_guard lock(models_m_);
-    if (!faces_ || !faces_model_) return err(status::invalid_arg);
-    params = faces_model_->tuning().refine();  // the model's own (model.json)
-    spec = faces_model_->spec_key();
-    dim = faces_model_->dim();
-    snap = faces_->refine_begin(true);
-  }
+  MV_TRY(dedupe_run r, people_dedupe_run(false));
+  dedupe_result out;
+  out.merged = r.merged;
+  out.moved = r.moved;
+  return out;
+}
+
+result<engine::dedupe_run> engine::people_dedupe_run(bool dry) {
   // 1. Every face re-checked: person_refine's pass, for everyone at once.
   //    Misfiled faces move, unassigned faces join or regroup.
-  refine_input in;
-  in.dim = dim;
-  in.emb = snap.emb;
-  in.faces = snap.faces;
-  in.fixed = snap.fixed;
-  in.named = snap.named;
-  in.regroup = true;
-  in.cancel = &stopping_;
-  const refine_output out = refine_people(in, params);
-  if (stopping_) return err(status::cancelled);
-
-  // 2. Commit the moves (the user's later changes win), then read who is
-  //    named, how large, and which pairs the user kept apart.
-  dedupe_result r;
-  refine_stats st;
-  std::size_t rescanned = 0;
+  MV_TRY(refine_run rr, refine_person_run(0, dry));
+  // 2. Who is named, how large, and which pairs the user kept apart, after
+  //    the moves (committed, unless this is a look first).
+  dedupe_run r;
   std::vector<dedupe_person> people;
   std::vector<std::pair<std::int64_t, std::int64_t>> apart;
   {
     std::lock_guard lock(models_m_);
-    if (!faces_ || faces_->serial() != snap.serial) return err(status::cancelled);  // People turned off or reopened
-    st = faces_->refine_commit(snap, out);
-    for (std::int64_t asset : st.recheck_assets) {
-      if (faces_->rescan(asset, spec)) {
-        faces_scanned_.erase(asset);
-        ++rescanned;
-      }
+    if (!faces_ || faces_->serial() != rr.serial) return err(status::cancelled);  // People turned off or reopened
+    for (const person_row& p : faces_->people(0, nullptr)) {
+      people.push_back({p.id, p.name, p.faces});
+      r.rows[p.id] = p;
     }
-    for (const person_row& p : faces_->people(0, nullptr)) people.push_back({p.id, p.name, p.faces});
     apart = faces_->merge_blocks();
   }
   // 3. The same person twice (face_refine.h find_duplicates), computed with
   //    no lock held; then the merges, survivor first. merge_auto checks the
   //    pair again (a split or a rejection since) and pins nothing.
   dedupe_input din;
-  din.dim = dim;
-  din.protos = out.protos;
+  din.dim = rr.dim;
+  din.protos = rr.out.protos;
   din.people = people;
   din.apart = apart;
+  din.emb = rr.snap.emb;
+  din.faces = rr.snap.faces;
+  din.where = rr.where;
   din.cancel = &stopping_;
-  const auto groups = find_duplicates(din, params);
+  r.groups = find_duplicates(din, rr.params);
   if (stopping_) return err(status::cancelled);
-  {
+  r.tokens.assign(r.groups.size(), {});
+  if (!dry) {
     std::lock_guard lock(models_m_);
-    if (!faces_ || faces_->serial() != snap.serial) return err(status::cancelled);
-    for (const std::vector<std::int64_t>& g : groups) {
-      for (std::size_t i = 1; i < g.size(); ++i) {
-        const auto merged = faces_->merge_auto(g[0], g[i]);
-        if (merged && merged.value()) ++r.merged;
+    if (!faces_ || faces_->serial() != rr.serial) return err(status::cancelled);
+    for (std::size_t g = 0; g < r.groups.size(); ++g) {
+      r.tokens[g].assign(r.groups[g].size(), 0);
+      for (std::size_t i = 1; i < r.groups[g].size(); ++i) {
+        std::int64_t token = 0;
+        const auto merged = faces_->merge_auto(r.groups[g][0], r.groups[g][i], &token);
+        if (merged && merged.value()) {
+          ++r.merged;
+          r.tokens[g][i] = token;
+        }
       }
     }
+  } else {
+    for (const auto& g : r.groups) r.merged += static_cast<std::uint32_t>(g.size() - 1);
   }
-  if (rescanned > 0) {
-    std::lock_guard lock(work_m_);
-    queue_exhausted_ = false;
-    work_cv_.notify_all();
-  }
-  r.moved = st.evicted + st.moved + st.admitted + st.regrouped;
-  if (st.changed() || r.merged > 0) post(MV_ADDON_EVENT_AI_PEOPLE);
+  r.moved = dry ? static_cast<std::uint32_t>(rr.out.moves.size())
+                : rr.stats.evicted + rr.stats.moved + rr.stats.admitted + rr.stats.regrouped;
+  if (!dry && r.merged > 0) post(MV_ADDON_EVENT_AI_PEOPLE);
   return r;
+}
+
+result<std::string> engine::people_dedupe_json(bool dry) {
+  MV_TRY(dedupe_run r, people_dedupe_run(dry));
+  json::writer w;
+  w.begin_object();
+  w.key("dry").boolean(dry);
+  w.key("merged").integer(r.merged);
+  w.key("moved").integer(r.moved);
+  w.key("merges").begin_array();
+  for (std::size_t g = 0; g < r.groups.size(); ++g) {
+    const std::int64_t into = r.groups[g][0];
+    const person_row& in = r.rows[into];
+    w.begin_object();
+    w.key("into").integer(into);
+    w.key("into_name").string(in.name);
+    w.key("into_faces").integer(in.faces);
+    cover_fields(w, in.cover);
+    w.key("from").begin_array();
+    for (std::size_t i = 1; i < r.groups[g].size(); ++i) {
+      const std::int64_t id = r.groups[g][i];
+      // For real, only the merges that happened (a pair kept apart since is left).
+      if (!dry && (r.tokens[g].size() <= i || r.tokens[g][i] == 0)) continue;
+      const person_row& p = r.rows[id];
+      w.begin_object();
+      w.key("id").integer(id);
+      w.key("name").string(p.name);
+      w.key("faces").integer(p.faces);
+      cover_fields(w, p.cover);
+      w.key("undo").integer(dry ? 0 : r.tokens[g][i]);
+      w.end_object();
+    }
+    w.end_array();
+    w.end_object();
+  }
+  w.end_array();
+  w.end_object();
+  return w.take();
 }
 
 // "Re-analyse faces" (docs/design/17 "People model"): forget what the People pass
@@ -1928,15 +2219,14 @@ void engine::load_audio(const settings& s, std::uint32_t speech_quality, bool re
     if (!replacing) return;
     // The piece went: its models first (a worker holding one finishes its
     // clip with its own copy), then what they answered from.
-    {
-      std::lock_guard lock(models_m_);
+    // The Whisper and what it answers go together, in one section.
+    install_speech(std::string(), [&] {
       sound_ = {};
       speech_ = {};
       publish_pieces_locked();
-    }
+    });
     sounds_.reset(0);
-    std::lock_guard lock(speech_m_);
-    speech_rows_.clear();
+    if (deps_.after_speech_install) deps_.after_speech_install();
     return;
   }
   // The stored vectors and transcripts first, then the models: a job that
@@ -1947,18 +2237,17 @@ void engine::load_audio(const settings& s, std::uint32_t speech_quality, bool re
       sounds_.add(f.asset_id, f.pts_ms, f.generic, f.scale, f.emb);
     });
   }
-  if (speech.model) {
-    load_speech(speech.spec_key);
-  } else {
-    std::lock_guard lock(speech_m_);
-    speech_rows_.clear();
-  }
-  {
-    std::lock_guard lock(models_m_);
+  // With a Whisper: its transcript where it wrote one, else whichever Whisper
+  // did (Auto on the CPU picks the fast one; the high one may have written
+  // every transcript there is). Without one, no transcript answers. Read
+  // outside the locks; swapped in with the Whisper, in one section.
+  const std::string preferred = speech.model ? speech.spec_key : std::string();
+  install_speech(preferred, [&] {
     sound_ = std::move(sound);
     speech_ = std::move(speech);
     publish_pieces_locked();
-  }
+  });
+  if (deps_.after_speech_install) deps_.after_speech_install();
   {
     std::lock_guard lock(work_m_);
     queue_.clear();
@@ -2058,6 +2347,8 @@ void engine::load_labels() {
     }
   }
   if (vocab.empty()) {
+    // A reader writes nothing and embeds nothing: without the file every row passes.
+    if (options_.read_only) return;
     vocab.reserve(std::size_t{count} * dim);
     for (std::string_view w : words) {
       if (stopping_ || reload_models_) return;
@@ -2136,11 +2427,16 @@ expected engine::set_tier(const std::string& value_json) {
     }
   }
   save_settings();
+  if (deps_.set_tier) deps_.set_tier(v->s);
+  if (models_held()) {
+    // The choice is saved; the download and the towers wait for Start indexing.
+    post(MV_ADDON_EVENT_AI_STATUS);
+    return {};
+  }
   // A download for the old tier stops (its part files stay until pruned);
   // the pack switches; the new tier's files come, then its towers open and
   // re-index while the old index answers (load_models, open_clip_spec).
   dl_stop_ = true;
-  if (deps_.set_tier) deps_.set_tier(v->s);
   kick_.store(false);
   kick_download();
   reload_models_ = true;
@@ -2166,8 +2462,8 @@ void engine::download_loop() {
       dl_cv_.wait(lock, [this] { return dl_kick_ || stopping_.load(); });
       if (stopping_) return;
       dl_kick_ = false;
+      dl_stop_ = false;  // under dl_m_: stop() sets it there, and this must not undo that
     }
-    dl_stop_ = false;
     dl_running_ = true;
     auto last_post = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     const auto progress = [&](const fetch_progress& p) {
@@ -2251,11 +2547,30 @@ void engine::control_loop() {
     }
     if (any) (void)db_->reset_state(kDocTextSpec, work_state::unavailable);
   }
+  if (options_.defer_models && !models_requested_.load()) {
+    loading_ = false;
+    refresh_counts();
+    post(MV_ADDON_EVENT_AI_STATUS);
+    {
+      std::unique_lock lock(control_m_);
+      // Timed: stop() sets stopping_ without this lock, and it joins this thread.
+      while (!stopping_ && !models_requested_) control_cv_.wait_for(lock, std::chrono::milliseconds(200));
+    }
+    if (stopping_) return;
+    bool chosen = false;
+    {
+      std::lock_guard lock(settings_m_);
+      chosen = !settings_.tier.empty();
+    }
+    if (chosen) kick_download();
+    loading_ = true;
+  }
   load_models();
   const unsigned cores = std::max(1u, platform::hardware_threads());
   const unsigned n = std::max(1u, std::min(2u, cores / 4));
   for (unsigned i = 0; i < n; ++i) workers_.emplace_back([this, i] { worker_loop(i); });
   double last_full_scan = 0;
+  double last_watched_scan = 0;
   double last_photos_scan = 0;
   double last_consolidate = now_s();
   double last_resume_write = 0;
@@ -2296,26 +2611,41 @@ void engine::control_loop() {
       std::lock_guard lock(control_m_);
       rescan_roots_.insert(photos_root_);
     }
+    std::map<std::string, std::uint32_t> changes;  // the host's watch, once due
     {
       std::lock_guard lock(control_m_);
       all = rescan_all_;
       rescan_all_ = false;
       some.swap(rescan_roots_);
-      scanning_ = all || !some.empty();
+      if (!dirty_dirs_.empty() &&
+          (t - dirty_last_ >= deps_.tree_quiet_s || t - dirty_first_ >= deps_.tree_max_wait_s)) {
+        changes.swap(dirty_dirs_);
+      }
+      scanning_ = all || !some.empty() || !changes.empty();
       scanning_roots_ = some;
       if (all) scanning_roots_.insert(0);
     }
-    const bool walked = all || !some.empty();
+    const bool walked = all || !some.empty() || !changes.empty();
+    // docs/plans/index-watcher.md: the watch is set before any walk, so
+    // nothing that lands between a walk and the watch is missed; a root it
+    // could not watch is tried again with the backstop.
+    const bool backstop = all || (t - last_full_scan) > 15 * 60;
+    sync_watch(backstop, all || !some.empty() || backstop);
     if (walked) post(MV_ADDON_EVENT_AI_ROOTS);  // "Checking for changes…"
     if (all || some.count(photos_root_)) last_photos_scan = t;
-    if (all || (t - last_full_scan) > 15 * 60) {
-      scan_all();
+    if (backstop) {
+      // A root the host watches is walked whole once an hour, for what the
+      // OS may have dropped without saying (docs/plans/index-watcher.md).
+      const bool hourly = all || (t - last_watched_scan) > 60 * 60;
+      scan_all(hourly);
       last_full_scan = t;
+      if (hourly) last_watched_scan = t;
     } else {
       for (const root_row& r : db_->roots()) {
         if (some.count(r.id) && r.enabled && !held(r.id)) scan_root(r);
       }
     }
+    if (!changes.empty()) scan_changes(changes);
     {
       std::lock_guard lock(control_m_);
       scanning_roots_.clear();
@@ -2390,6 +2720,7 @@ void engine::control_loop() {
       last_state = state;
     }
     if (people_changed_.exchange(false)) post(MV_ADDON_EVENT_AI_PEOPLE);
+    phone_tick(walked || backstop);
     std::unique_lock lock(control_m_);
     control_cv_.wait_for(lock, std::chrono::milliseconds(more_tags ? 0 : 1000), [this] {
       if (stopping_.load() || reload_models_.load() || reload_pieces_.load() || rescan_all_ ||
@@ -2414,6 +2745,12 @@ void engine::reader_loop() {
   refresh_counts();
   post(MV_ADDON_EVENT_AI_STATUS);
   double last = now_s();
+  if (options_.immutable) {
+    // Nothing can have been committed: no timer, so an idle phone wakes for nothing.
+    std::unique_lock lock(control_m_);
+    control_cv_.wait(lock, [this] { return stopping_.load(); });
+    return;
+  }
   while (!stopping_) {
     {
       std::unique_lock lock(control_m_);
@@ -2450,6 +2787,32 @@ bool engine::load_reader() {
     std::lock_guard lock(settings_m_);
     s = settings_;
   }
+  // People and transcripts need no model: they go in first, so a search by
+  // name, date, place or words said answers while the tower is still loading
+  // (docs/plans/mobile.md §9, "Readiness"), or when it cannot load at all.
+  std::uint32_t quality = 0;
+  for (std::uint32_t q : deps_.qualities()) {
+    if (!deps_.clip_spec_key || deps_.clip_spec_key(q) == active) {
+      quality = q;
+      break;
+    }
+  }
+  // People: names and faces only (search, the query language). The reader
+  // clusters nothing, so the threshold and width it is opened with are unused.
+  std::unique_ptr<faces_db> people;
+  if (s.faces) {
+    if (auto f = faces_db::open_read_only(join(data_dir_, "faces.db"), 0.40f, 128, options_.immutable)) people = std::move(*f);
+  }
+  reader_speech_spec_ = deps_.speech_spec_key && quality != 0 ? deps_.speech_spec_key(quality) : std::string();
+  {
+    std::lock_guard lock(models_m_);
+    faces_ = std::move(people);
+    speech_ = {};
+    speech_.spec_key = reader_speech_spec_;
+  }
+  load_speech(reader_speech_spec_);  // "": no Whisper here, so no transcript answers
+  catalogue_ready_ = true;
+
   // The tower whose vectors are in the index answers; the reader never
   // changes which (the app decides, and a migration it finishes shows up as
   // a new active_spec).
@@ -2467,12 +2830,6 @@ bool engine::load_reader() {
   for (const std::string& p : answer.meta.generic_prompts) {
     if (auto v = answer.model->embed_text(p)) answer.generic.push_back(std::move(*v));
   }
-  // People: names and faces only (search, the query language). The reader
-  // clusters nothing, so the threshold and width it is opened with are unused.
-  std::unique_ptr<faces_db> people;
-  if (s.faces) {
-    if (auto f = faces_db::open_read_only(join(data_dir_, "faces.db"), 0.40f, 128)) people = std::move(*f);
-  }
   loaded_sound sound;
   if (deps_.open_sound_text) {
     if (auto so = deps_.open_sound_text()) {
@@ -2483,8 +2840,6 @@ bool engine::load_reader() {
       }
     }
   }
-  // Speech needs no model: the transcripts are rows, matched as words.
-  reader_speech_spec_ = deps_.speech_spec_key ? deps_.speech_spec_key(answer.meta.quality) : std::string();
   loaded_clip old;
   begin_answer_swap();
   {
@@ -2492,10 +2847,7 @@ bool engine::load_reader() {
     old = std::move(answer_);
     build_ = answer;  // what status reads; a reader builds nothing
     answer_ = std::move(answer);
-    faces_ = std::move(people);
     sound_ = std::move(sound);
-    speech_ = {};
-    speech_.spec_key = reader_speech_spec_;
     publish_pieces_locked();
   }
   reader_frame_ = 0;
@@ -2513,12 +2865,7 @@ bool engine::load_reader() {
     });
   }
   load_docs(true);  // #354 D3: the passage vectors, with the ai-docs piece
-  if (!reader_speech_spec_.empty()) {
-    load_speech(reader_speech_spec_);
-  } else {
-    std::lock_guard lock(speech_m_);
-    speech_rows_.clear();
-  }
+  load_labels();    // the label bar answers here as it does in the app
   end_answer_swap();
   old = {};
   return true;
@@ -2548,7 +2895,7 @@ void engine::catch_up_reader() {
     std::lock_guard lock(models_m_);
     sound_spec = sound_.model ? sound_.spec_key : std::string();
     if (faces_) {
-      if (auto f = faces_db::open_read_only(join(data_dir_, "faces.db"), 0.40f, 128)) faces_ = std::move(*f);
+      if (auto f = faces_db::open_read_only(join(data_dir_, "faces.db"), 0.40f, 128, options_.immutable)) faces_ = std::move(*f);
     }
   }
   begin_answer_swap();
@@ -2578,15 +2925,141 @@ void engine::catch_up_reader() {
       }, reader_meaning_);
     }
   }
-  if (!reader_speech_spec_.empty()) load_speech(reader_speech_spec_);
+  load_speech(reader_speech_spec_);
   load_cues();
   end_answer_swap();
 }
 
-void engine::scan_all() {
+void engine::scan_all(bool watched) {
+  std::set<std::int64_t> skip;
+  if (!watched) {
+    std::lock_guard lock(status_m_);
+    skip = watched_roots_;
+  }
   for (const root_row& r : db_->roots()) {
     if (stopping_) return;
+    // A share keeps its 15-minute walk: its server can stop telling without an error.
+    if (skip.count(r.id) && !network_roots_.count(r.id)) continue;
     if (r.enabled && !held(r.id)) scan_root(r);  // a held root waits for Resume (issue #299)
+  }
+}
+
+// ---- the host's watch (docs/plans/index-watcher.md) ---------------------------------------
+
+void engine::sync_watch(bool retry, bool fresh) {
+  if (options_.read_only || !host_.has_watch_tree()) return;
+  std::vector<root_row> roots;
+  if (fresh) {
+    roots = db_->roots();
+  } else {
+    // Idle: refresh_counts read them this pass already.
+    std::lock_guard lock(status_m_);
+    roots = roots_cache_;
+  }
+  std::vector<std::int64_t> ids;
+  std::vector<std::string> paths;
+  for (const root_row& r : roots) {
+    // A held root is not walked, so not watched either: Resume walks it whole.
+    if (!r.enabled || held(r.id) || is_photos_key(r.path)) continue;
+    ids.push_back(r.id);
+    paths.push_back(r.path);
+  }
+  bool missing = false;
+  {
+    std::lock_guard lock(status_m_);
+    for (std::int64_t id : ids) missing = missing || watched_roots_.count(id) == 0;
+  }
+  if (ids == watch_ids_ && paths == watch_paths_ && !(retry && missing)) return;
+  std::set<std::int64_t> on;
+  if (ids.empty()) {
+    if (watching_) (void)host_.watch_tree({}, nullptr, nullptr);
+    watching_ = false;
+  } else {
+    const auto ok = host_.watch_tree(paths, &engine::on_tree_change, this);
+    watching_ = true;  // even on an error: stop() still says "none"
+    if (ok) {
+      for (std::size_t i = 0; i < ids.size() && i < ok.value().size(); ++i) {
+        if (ok.value()[i]) on.insert(ids[i]);
+      }
+    }
+  }
+  network_roots_.clear();
+  if (host_.api()->volume_of) {
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      mv_addon_volume v{};
+      if (host_.api()->volume_of(host_.api()->host, paths[i].c_str(), &v) == MV_OK && v.network) {
+        network_roots_.insert(ids[i]);
+      }
+    }
+  }
+  watch_ids_ = std::move(ids);
+  watch_paths_ = std::move(paths);
+  bool moved = false;
+  {
+    std::lock_guard lock(status_m_);
+    moved = on != watched_roots_;
+    watched_roots_ = std::move(on);
+  }
+  if (moved) post(MV_ADDON_EVENT_AI_ROOTS);
+}
+
+void MV_CALL engine::on_tree_change(void* user, std::uint32_t, const char* dir, std::uint32_t flags) {
+  // The host's watcher thread: note it and go (the control thread walks it).
+  auto* self = static_cast<engine*>(user);
+  if (!self || !dir) return;
+  const double t = now_s();
+  {
+    std::lock_guard lock(self->control_m_);
+    if (self->dirty_dirs_.empty()) self->dirty_first_ = t;
+    self->dirty_last_ = t;
+    self->dirty_dirs_[dir] |= flags;
+  }
+  self->control_cv_.notify_all();
+}
+
+void engine::scan_changes(const std::map<std::string, std::uint32_t>& changes) {
+  // More folders than this in one root is a copy across the tree: one walk
+  // of the root is cheaper than a walk and a stat each. Names that may have
+  // been folders (MV_ADDON_TREE_SUBTREE, mostly files deleted) cost a stat
+  // and no walk, so many more of them are taken one by one.
+  constexpr std::size_t kWholeRootAt = 64;
+  constexpr std::size_t kWholeRootAtNames = 4096;
+  std::vector<std::string> keys;
+  keys.reserve(watch_paths_.size());
+  for (const std::string& p : watch_paths_) keys.push_back(path_key(p));
+  std::map<std::int64_t, std::map<std::string, std::uint32_t>> by_root;
+  for (const auto& [dir, flags] : changes) {
+    // The innermost watched root it is in (a root inside another is its own).
+    const std::string key = path_key(dir);
+    std::size_t best = keys.size();
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      if ((key == keys[i] || under(key, keys[i])) && (best == keys.size() || keys[i].size() > keys[best].size())) {
+        best = i;
+      }
+    }
+    if (best != keys.size()) by_root[watch_ids_[best]][dir] |= flags;
+  }
+  for (const root_row& r : db_->roots()) {
+    if (stopping_) return;
+    const auto it = by_root.find(r.id);
+    if (it == by_root.end() || !r.enabled || held(r.id)) continue;
+    {
+      std::lock_guard lock(control_m_);
+      scanning_roots_.insert(r.id);
+    }
+    post(MV_ADDON_EVENT_AI_ROOTS);  // "Checking for changes…"
+    std::size_t folders = 0;
+    bool whole = it->second.size() > kWholeRootAtNames;
+    for (const auto& [dir, flags] : it->second) {
+      whole = whole || (flags & MV_ADDON_TREE_OVERFLOW) != 0;
+      if ((flags & MV_ADDON_TREE_SUBTREE) == 0) ++folders;
+    }
+    whole = whole || folders > kWholeRootAt;
+    if (whole) {
+      scan_root(r);
+    } else {
+      scan_dirs(r, it->second);
+    }
   }
 }
 
@@ -2605,6 +3078,7 @@ bool engine::see_batch(const root_row& root, std::vector<index_db::seen_file>& b
     const index_db::upsert& u = (*r)[i];
     if (u.changed) changed.push_back(u.id);
     if (u.motion_changed && !u.changed) motion.push_back(u.id);
+    if (u.added && photos_note_new_ && root.id == photos_root_) photos_new_.insert(u.id);  // control thread
     asset_meta& m = assets_[u.id];
     if (u.changed || u.added) {
       m.tags = false;  // read again by the backfill (the index set tags = 0)
@@ -2671,36 +3145,27 @@ void engine::scan_root(const root_row& root) {
   const std::int64_t gen = db_->next_generation();
   // One value for the whole walk: a toggle mid-walk is the next walk's (on)
   // or drop_audio's (off).
-  const bool audio_files = audio_files_.load();
   // #354: documents while they are shown and this folder indexes them; off,
   // a walk no longer sees them, so end_scan drops them and their text.
-  const bool documents = document_files_.load() && docs_level(root.docs) >= 1;
+  const walk_kinds kinds{audio_files_.load(), document_files_.load() && docs_level(root.docs) >= 1};
   std::vector<index_db::seen_file> batch;
   std::vector<std::int64_t> changed;
   bool failed = false;
-  const auto flush = [&] {
-    if (!see_batch(root, batch, gen, changed)) failed = true;
-  };
-  // Live Photo / RAW+JPEG: one row per pair, on the still (docs/design/17 step 6).
-  // The host's own pairing decides, per directory.
-  std::map<std::string, std::vector<host::entry>> by_dir;
-  const expected walked = host_.walk(root.path, root.recursive ? 64 : 0, [&](const host::entry& e) {
-    if (stopping_) return false;
-    const std::string key = path_key(e.path);
-    const int k = media_kind_of_name(e.path);
-    // #355: audio only while the setting is on; off, it costs nothing past the name.
-    if (housekeeping(key) || k == 0 || (k == 3 && !audio_files) || (k == 4 && !documents)) return true;
-    by_dir[key_parent(key)].push_back(e);
-    return true;
-  });
+  std::uint64_t listed = 0;  // every file the walk saw, of any kind
+  const expected walked = walk_dir(root, root.path, root.recursive ? 64 : 0, kinds, gen, batch, changed, failed, &listed);
   if (!walked && walked.error() != status::cancelled) {
     // An unreachable root (a share offline, a card pulled) keeps its index:
     // deleting rows because a drive is absent would throw work away. Settings
     // says so on the folder's row (roots_json "error") instead of "Up to date".
+    // A walk that failed part way is the same, and what it did find is kept,
+    // and indexed now: its new and changed files go to the workers as after
+    // any walk (nothing is gone, and the root is not marked as checked).
+    (void)see_batch(root, batch, gen, changed);
     {
       std::lock_guard lock(status_m_);
       root_errors_.insert(root.id);
     }
+    after_scan(root, {}, changed, false);
     post(MV_ADDON_EVENT_AI_ROOTS, static_cast<std::uint64_t>(root.id));
     return;
   }
@@ -2710,8 +3175,51 @@ void engine::scan_root(const root_row& root) {
     was_error = root_errors_.erase(root.id) != 0;
   }
   if (was_error) post(MV_ADDON_EVENT_AI_ROOTS, static_cast<std::uint64_t>(root.id));
-  if (stopping_) return;
-  for (auto& [dir, files] : by_dir) {
+  if (stopping_ || !walked) return;
+  if (!see_batch(root, batch, gen, changed)) failed = true;
+  if (failed) return;
+  // A walk that found nothing at all where this root had files is more often a
+  // share that left its empty mount point behind than a folder emptied on
+  // purpose: the rows wait, and the folder's row says it cannot be read.
+  if (listed == 0) {
+    if (const auto unseen = db_->unseen_assets(root.id, gen); unseen && !unseen->empty()) {
+      {
+        std::lock_guard lock(status_m_);
+        root_errors_.insert(root.id);
+      }
+      post(MV_ADDON_EVENT_AI_ROOTS, static_cast<std::uint64_t>(root.id));
+      return;
+    }
+  }
+  keep_unlistable(root, gen);
+  end_root_scan(root, gen, changed);
+}
+
+expected engine::walk_dir(const root_row& root, const std::string& dir, int depth, walk_kinds kinds,
+                          std::int64_t gen, std::vector<index_db::seen_file>& batch,
+                          std::vector<std::int64_t>& changed, bool& failed, std::uint64_t* listed) {
+  const auto flush = [&] {
+    if (!see_batch(root, batch, gen, changed)) failed = true;
+  };
+  // Live Photo / RAW+JPEG: one row per pair, on the still (docs/design/17 step 6).
+  // The host's own pairing decides, per directory.
+  std::map<std::string, std::vector<host::entry>> by_dir;
+  const expected walked = host_.walk(dir, depth, [&](const host::entry& e) {
+    if (stopping_) return false;
+    if (listed) ++*listed;
+    const std::string key = path_key(e.path);
+    const int k = media_kind_of_name(e.path);
+    // #355: audio only while the setting is on; off, it costs nothing past the name.
+    if (housekeeping(key) || k == 0 || (k == 3 && !kinds.audio) || (k == 4 && !kinds.documents)) return true;
+    by_dir[key_parent(key)].push_back(e);
+    return true;
+  });
+  // A walk that failed part way (a share dropping) still listed what it
+  // listed: those files are real, so they count. The failure comes back at
+  // the end, and what the walk did not reach is not taken for gone.
+  if (!walked && walked.error() == status::cancelled) return walked;
+  if (stopping_) return err(status::cancelled);
+  for (auto& [parent, files] : by_dir) {
     std::vector<std::string> names;
     names.reserve(files.size());
     for (const host::entry& e : files) {
@@ -2767,9 +3275,69 @@ void engine::scan_root(const root_row& root) {
       if (batch.size() >= 512) flush();
     }
   }
-  flush();
-  if (failed) return;
-  end_root_scan(root, gen, changed);
+  return walked;
+}
+
+void engine::scan_dirs(const root_row& root, const std::map<std::string, std::uint32_t>& dirs) {
+  {
+    std::lock_guard lock(status_m_);
+    active_root_ = root.path;
+  }
+  const std::int64_t gen = db_->next_generation();
+  const walk_kinds kinds{audio_files_.load(), document_files_.load() && docs_level(root.docs) >= 1};
+  const std::string root_key = path_key(root.path);
+  std::vector<index_db::seen_file> batch;
+  std::vector<std::int64_t> changed;
+  std::vector<std::string> plain, trees;  // walked: their unseen rows are gone
+  bool failed = false;
+  bool root_checked = false;
+  // Cut short (the root stopped answering, the index could not take a batch):
+  // what was found is kept and indexed now, nothing is gone, and the root is
+  // not marked as checked; the next walk does the rest.
+  const auto partial = [&] {
+    if (!failed) (void)see_batch(root, batch, gen, changed);
+    after_scan(root, {}, changed, false);
+  };
+  for (const auto& [dir, flags] : dirs) {
+    if (stopping_) return;
+    if (failed) return partial();
+    const std::string key = path_key(dir);
+    if (key != root_key && !under(key, root_key)) continue;
+    // A root that is only its own folder: what happens below it is not ours
+    // (a name in it that changed is in the root's own listing, also reported).
+    if (!root.recursive && key != root_key) continue;
+    const bool deep = (flags & MV_ADDON_TREE_SUBTREE) != 0;
+    const auto st = host_.stat(dir);
+    if (!st) {
+      // Gone, or the whole root is (a card pulled): only when the root still
+      // answers is it gone, and everything that was under it with it.
+      if (!root_checked) {
+        const auto rs = host_.stat(root.path);
+        if (!rs || !rs->is_directory) return partial();  // the backstop's walk says "unreadable"
+        root_checked = true;
+      }
+      trees.push_back(dir);
+      continue;
+    }
+    // A file: the name was reported because it might have been a folder; its
+    // folder is reported (and walked) as well.
+    if (!st->is_directory) continue;
+    const int depth = deep && root.recursive ? 64 : 0;
+    const expected walked = walk_dir(root, dir, depth, kinds, gen, batch, changed, failed);
+    if (!walked) {
+      if (walked.error() == status::cancelled) return;
+      continue;  // not walked: nothing under it is taken for gone
+    }
+    (depth > 0 ? trees : plain).push_back(dir);
+  }
+  if (stopping_) return;
+  if (failed || !see_batch(root, batch, gen, changed)) {
+    failed = true;
+    return partial();
+  }
+  if (!trees.empty()) keep_unlistable(root, gen, &trees);
+  auto gone = db_->end_scan_dirs(root.id, gen, plain, trees);
+  after_scan(root, gone ? *gone : std::vector<std::int64_t>{}, changed);
 }
 
 // The Photos library (issue #72): PhotoKit's enumeration in place of the
@@ -2810,6 +3378,18 @@ void engine::scan_photos(const root_row& root) {
       if (photos_local(a)) again.push_back(a.id);
     }
     if (!again.empty() && db_->requeue_unavailable(again)) forget_vectors(again);
+  } else if (!photos_new_.empty()) {
+    // An asset that arrived this session only in iCloud (a photo taken on
+    // the phone): when Photos then brings it down, its date and size stay
+    // the same and the walk below would not re-queue it. Only these are
+    // asked at each change, so the thousands of old iCloud-only assets cost
+    // nothing (docs/plans/index-watcher.md).
+    std::vector<std::int64_t> again;
+    for (const asset_row& a : db_->unavailable_assets(root.id)) {
+      if (stopping_) return;
+      if (photos_new_.count(a.id) && photos_local(a)) again.push_back(a.id);
+    }
+    if (!again.empty() && db_->requeue_unavailable(again)) forget_vectors(again);
   }
   {
     std::lock_guard lock(status_m_);
@@ -2819,8 +3399,12 @@ void engine::scan_photos(const root_row& root) {
   std::vector<index_db::seen_file> batch;
   std::vector<std::int64_t> changed;
   bool failed = false;
+  // The library's first walk adds everything; only later walks add news.
+  photos_note_new_ = db_->assets_in_root(root.id) > 0;
+  std::uint64_t listed = 0;  // what the enumeration saw
   const expected walked = photos_->enumerate([&](const photos_item& it) {
     if (stopping_ || failed) return false;
+    ++listed;
     batch.push_back(index_db::seen_file{photos_key(it.id), it.mtime, it.size, it.kind});
     {
       std::lock_guard lock(photos_tags_m_);
@@ -2829,8 +3413,35 @@ void engine::scan_photos(const root_row& root) {
     if (batch.size() >= 512 && !see_batch(root, batch, gen, changed)) failed = true;
     return !failed;
   });
-  if (!walked || stopping_ || failed) return;  // keep what is indexed
-  if (!see_batch(root, batch, gen, changed)) return;
+  if (stopping_) return;
+  if (!walked || failed || !see_batch(root, batch, gen, changed)) {
+    // Keep what is indexed, and index what the enumeration did find (as a
+    // folder walk that failed part way does): nothing is gone.
+    if (walked && !failed) failed = true;  // the last batch did not go in
+    if (!walked && !failed) (void)see_batch(root, batch, gen, changed);
+    after_scan(root, {}, changed, false);
+    return;
+  }
+  // An enumeration that saw nothing where this library had assets is more
+  // often a library that is not there (its drive unmounted, the System Photo
+  // Library being switched) than one emptied on purpose: the rows wait, and
+  // the library's row says it cannot be read, as a folder's does. Otherwise
+  // every asset would be dropped, and embedded again when it came back.
+  if (listed == 0) {
+    if (const auto unseen = db_->unseen_assets(root.id, gen); unseen && !unseen->empty()) {
+      {
+        std::lock_guard lock(status_m_);
+        root_errors_.insert(root.id);
+      }
+      after_scan(root, {}, changed, false);
+      post(MV_ADDON_EVENT_AI_ROOTS, static_cast<std::uint64_t>(root.id));
+      return;
+    }
+  }
+  {
+    std::lock_guard lock(status_m_);
+    if (root_errors_.erase(root.id) != 0) post(MV_ADDON_EVENT_AI_ROOTS, static_cast<std::uint64_t>(root.id));
+  }
   end_root_scan(root, gen, changed);
 }
 
@@ -2923,6 +3534,7 @@ void engine::forget_vectors(const std::vector<std::int64_t>& ids) {
     speech_rows_.erase(std::remove_if(speech_rows_.begin(), speech_rows_.end(),
                                       [&](const speech_row& r) { return drop.count(r.asset) != 0; }),
                        speech_rows_.end());
+    forget_speech_locked(&drop);
     cue_rows_.erase(std::remove_if(cue_rows_.begin(), cue_rows_.end(),
                                    [&](const cue_row& r) { return drop.count(r.asset) != 0; }),
                     cue_rows_.end());
@@ -2935,31 +3547,84 @@ void engine::forget_vectors(const std::vector<std::int64_t>& ids) {
   work_cv_.notify_all();
 }
 
+// A folder refused to the walk is skipped, and the walk is complete without
+// it, but its files are not gone (a share remounted as another user refuses
+// folders it used to show; their embeddings took hours). Before the rows a
+// walk did not see are deleted, each one's folder is asked: the nearest folder
+// that still exists must list. Only unseen rows cost anything here, and only
+// one listing per folder. `trees`: a walk of only these folders, deep; without
+// it, of the whole root. Either way the folders it started from have listed.
+void engine::keep_unlistable(const root_row& root, std::int64_t gen, const std::vector<std::string>* trees) {
+  auto unseen = db_->unseen_assets(root.id, gen, trees);
+  if (!unseen || unseen->empty()) return;
+  std::map<std::string, bool> readable;  // folder -> can a listing of it be believed
+  if (trees) {
+    for (const std::string& t : *trees) readable[t] = true;
+  } else {
+    readable[root.path] = true;
+  }
+  const auto can_read = [&](const std::string& start) {
+    if (const auto it = readable.find(start); it != readable.end()) return it->second;
+    std::string dir = start;
+    bool ok = false;
+    for (;;) {
+      if (const auto known = readable.find(dir); known != readable.end()) {
+        ok = known->second;
+        break;
+      }
+      // A file where the folder was says the folder is gone, as no name at all does.
+      if (const auto st = host_.stat(dir); st && st->is_directory) {
+        ok = static_cast<bool>(host_.walk(dir, 0, [](const host::entry&) { return true; }));
+        readable.emplace(dir, ok);
+        break;
+      }
+      const std::size_t slash = dir.find_last_of("/\\");
+      if (dir.size() <= root.path.size() || slash == std::string::npos) break;  // not even the root answers
+      dir.resize(slash);
+    }
+    readable.emplace(start, ok);
+    return ok;
+  };
+  std::vector<std::int64_t> keep;
+  for (const auto& [id, path] : *unseen) {
+    if (stopping_) return;
+    const std::size_t slash = path.find_last_of("/\\");
+    if (slash != std::string::npos && !can_read(path.substr(0, slash))) keep.push_back(id);
+  }
+  if (!keep.empty()) (void)db_->mark_seen(keep, gen);
+}
+
 void engine::end_root_scan(const root_row& root, std::int64_t gen, const std::vector<std::int64_t>& changed) {
   auto gone = db_->end_scan(root.id, gen);
-  if (gone) {
+  after_scan(root, gone ? *gone : std::vector<std::int64_t>{}, changed);
+}
+
+void engine::after_scan(const root_row& root, const std::vector<std::int64_t>& gone,
+                        const std::vector<std::int64_t>& changed, bool walked_whole) {
+  if (!gone.empty()) {
     std::lock_guard lock(assets_m_);
-    for (std::int64_t id : *gone) erase_asset_locked(id);
-    store_.remove_assets(*gone);
-    sounds_.remove_assets(*gone);
-    meanings_.remove_assets(*gone);
+    for (std::int64_t id : gone) erase_asset_locked(id);
+    store_.remove_assets(gone);
+    sounds_.remove_assets(gone);
+    meanings_.remove_assets(gone);
   }
-  if (gone) {
+  if (!gone.empty()) {
     std::lock_guard lock(models_m_);
     if (faces_) {
-      for (std::int64_t id : *gone) {
+      for (std::int64_t id : gone) {
         (void)faces_->forget_asset(id);
         faces_scanned_.erase(id);
       }
     }
   }
-  if (gone || !changed.empty()) {
+  if (!gone.empty() || !changed.empty()) {
     std::set<std::int64_t> drop(changed.begin(), changed.end());
-    if (gone) drop.insert(gone->begin(), gone->end());
+    drop.insert(gone.begin(), gone.end());
     std::lock_guard lock(speech_m_);
     speech_rows_.erase(std::remove_if(speech_rows_.begin(), speech_rows_.end(),
                                       [&](const speech_row& r) { return drop.count(r.asset) != 0; }),
                        speech_rows_.end());
+    forget_speech_locked(&drop);
     cue_rows_.erase(std::remove_if(cue_rows_.begin(), cue_rows_.end(),
                                    [&](const cue_row& r) { return drop.count(r.asset) != 0; }),
                     cue_rows_.end());
@@ -2974,7 +3639,7 @@ void engine::end_root_scan(const root_row& root, std::int64_t gen, const std::ve
       faces_scanned_.erase(id);
     }
   }
-  (void)db_->touch_root(root.id, unix_now());
+  if (walked_whole) (void)db_->touch_root(root.id, unix_now());
   {
     std::lock_guard lock(work_m_);
     queue_.clear();
@@ -3429,10 +4094,32 @@ platform::power engine::power_state() const {
   return deps_.power ? deps_.power() : platform::power_state();
 }
 
+namespace {
+thread_local int g_busy_depth = 0;
+}
+
 bool engine::wait_turn(bool needs_models) {
   while (!stopping_) {
+    if (clearing_ || transferring_) {
+      // A worker inside a job parks here and stops counting as busy, so Clear
+      // need not wait for a job that is itself waiting for Clear. It stays
+      // parked until the wipe is over (the rows it would write to are going),
+      // then gives the job up: its assets may be gone.
+      std::unique_lock lock(work_m_);
+      const bool abandon = g_busy_depth > 0;
+      if (abandon) {
+        if (busy_workers_ > 0) --busy_workers_;
+        g_busy_depth = 0;
+        work_cv_.notify_all();
+      }
+      while (!stopping_ && (clearing_ || transferring_)) {
+        work_cv_.wait_for(lock, std::chrono::milliseconds(200));
+      }
+      if (stopping_ || abandon) return false;  // the worker thread stays
+      continue;
+    }
     const bool models_wait = needs_models && (!models_ready_ || loading_ || upgrading());
-    if (clearing_ || transferring_ || models_wait || paused_ || index_full_) {
+    if (models_wait || paused_ || index_full_) {
       std::unique_lock lock(work_m_);
       work_cv_.wait_for(lock, std::chrono::milliseconds(200));
       continue;
@@ -3680,6 +4367,7 @@ void engine::worker_loop(unsigned) {
       work_cv_.wait_for(lock, std::chrono::milliseconds(500));
       continue;
     }
+    ++g_busy_depth;
     loaded_clip clip;
     loaded_sound sound;
     loaded_speech speech;
@@ -3724,7 +4412,10 @@ void engine::worker_loop(unsigned) {
     {
       std::lock_guard lock(work_m_);
       for (const work_item& w : items) in_flight_.erase(w.asset.id);
-      if (busy_workers_ > 0) --busy_workers_;
+      if (g_busy_depth > 0) {
+        if (busy_workers_ > 0) --busy_workers_;
+        g_busy_depth = 0;
+      }
       // Another track of this asset (its speech after its sound) was passed
       // over while this ran: look again.
       queue_exhausted_ = false;
@@ -3990,12 +4681,15 @@ void engine::process_speech(const work_item& item, const loaded_speech& speech) 
                             next_ms)) {
       return;
     }
-    {
-      std::lock_guard lock(speech_m_);
-      for (const speech_in& r : rows) {
-        speech_rows_.push_back(speech_row{item.asset.id, r.start_ms, r.text, infer::speech_words(r.text)});
-      }
-    }
+    if (deps_.after_speech_commit) deps_.after_speech_commit();
+    // One rule for what memory holds of a clip: exactly what
+    // index_db::each_speech reads for it under the Whisper chosen now (not the
+    // one this worker started with). Every committed window, with or without a
+    // Whisper, marks the clip dirty; settling reads dirty clips outside the
+    // locks and installs each one unless it was marked again meanwhile.
+    note_speech_commit(item.asset.id);
+    settle_speech();
+    if (deps_.after_speech_settle) deps_.after_speech_settle();
     {
       std::lock_guard lock(status_m_);
       units_done_ += static_cast<double>(consumed) / 16000.0;
@@ -4015,12 +4709,67 @@ void engine::faces_of(std::int64_t asset, const std::string& path, std::int64_t 
   }
   if (!model || img.width == 0) return;
   auto found = model->analyze(img);
-  if (!found || found->empty()) return;
+  if (!found) return;
+  if (pts_ms < 0) faces_from_hints(*model, path, img, *found);
+  if (found->empty()) return;
   std::lock_guard lock(models_m_);
   if (faces_) {
     // Not one event per frame: each makes every chrome read the people again
     // (a full people_json at 36 k faces). The control loop posts it once a tick.
     if (faces_->add(asset, path, pts_ms, *found)) people_changed_ = true;
+  }
+}
+
+namespace {
+
+rgb_frame crop_of(const rgb_frame& img, const pixel_rect& c) {
+  rgb_frame out;
+  out.width = c.w;
+  out.height = c.h;
+  out.rgb.resize(static_cast<std::size_t>(c.w) * c.h * 3);
+  for (std::uint32_t row = 0; row < c.h; ++row) {
+    const std::size_t from = (static_cast<std::size_t>(c.y + row) * img.width + c.x) * 3;
+    std::memcpy(out.rgb.data() + static_cast<std::size_t>(row) * c.w * 3, img.rgb.data() + from,
+                static_cast<std::size_t>(c.w) * 3);
+  }
+  return out;
+}
+
+}  // namespace
+
+void engine::faces_from_hints(face_analyzer& model, const std::string& path, const rgb_frame& shown,
+                              std::vector<face_in>& found) const {
+  // The pass keeps the clearest dozen (pack.cpp); so do hints.
+  constexpr std::size_t kMaxFaces = 12;
+  // A crop smaller than this holds too little for the detector.
+  constexpr std::uint32_t kMinCrop = 48;
+  if (found.size() >= kMaxFaces || is_photos_key(path) || !host_.has_face_hints()) return;
+  auto hints = host_.face_hints(path);
+  if (!hints || hints->empty()) return;
+  const std::vector<face_rect> missed = unfound_hints(*hints, found);
+  if (missed.empty()) return;
+  // The faces it missed are small in People's picture: cut them from the
+  // photo at its own size, unless that picture already is the photo.
+  std::optional<rgb_frame> larger;
+  if (std::max(shown.width, shown.height) >= 1024) {
+    auto big = still_of(path, kHintEdge);
+    if (big && big->width > shown.width) larger = std::move(*big);
+  }
+  const rgb_frame& from = larger ? *larger : shown;
+  for (const face_rect& hint : missed) {
+    if (found.size() >= kMaxFaces) break;
+    const pixel_rect c = hint_crop(hint, from.width, from.height);
+    if (c.w < kMinCrop || c.h < kMinCrop) continue;
+    auto got = model.analyze(crop_of(from, c));
+    if (!got || got->empty()) continue;
+    for (face_in& f : *got) face_from_crop(f, c, from.width, from.height);
+    const int i = hint_match(*got, hint);
+    if (i < 0) continue;
+    face_in& f = (*got)[static_cast<std::size_t>(i)];
+    // Two YuNet boxes of one face: the full-frame pass had it after all.
+    const bool known = std::any_of(found.begin(), found.end(),
+                                   [&](const face_in& g) { return face_iou(rect_of(g), rect_of(f)) >= 0.4f; });
+    if (!known) found.push_back(std::move(f));
   }
 }
 
@@ -4033,6 +4782,29 @@ void engine::process_photos(std::vector<work_item>& items, const loaded_clip& cl
     if (faces_model_) face_spec = faces_model_->spec_key();
   }
   const std::uint32_t edge = faces_on ? 1024u : std::max<std::uint32_t>(448u, clip.meta.input_edge * 2);
+  // One read for the picture and text passes: a photo still owed its text
+  // is decoded once at kTextEdge, read here, and fitted to `edge` for the
+  // picture and People models. A library on a hard disk was read twice,
+  // once per pass, and the disk (not the GPU) set the pace.
+  text_reader* reader = nullptr;
+  std::string text_spec_now;
+  std::unordered_set<std::int64_t> text_owed;
+  if (!faces_only) {
+    text_spec_now = text_spec();
+    if (!text_spec_now.empty()) {
+      std::lock_guard lock(models_m_);
+      reader = text_.get();  // set once, never replaced (engine.h)
+    }
+    if (reader) {
+      std::vector<std::int64_t> ids;
+      for (const work_item& w : items) {
+        if (w.asset.kind == asset_kind::photo) ids.push_back(w.asset.id);
+      }
+      // The text pass's own filter (claim), so this reads what it would.
+      const track_filter f{true, 0, default_media(), skip_root(), held_list()};
+      for (const work_item& w : db_->pending_among(text_spec_now, ids, kMaxTries, f)) text_owed.insert(w.asset.id);
+    }
+  }
   // #407: each still's Live Photo movie ("" none).
   std::unordered_map<std::int64_t, std::pair<std::string, bool>> motion;
   {
@@ -4052,7 +4824,12 @@ void engine::process_photos(std::vector<work_item>& items, const loaded_clip& cl
       ok.push_back(&w);
       continue;
     }
-    auto img = still_of(w.asset.path, edge);
+    const bool with_text = text_owed.count(w.asset.id) != 0;
+    auto img = still_of(w.asset.path, with_text ? std::max(edge, kTextEdge) : edge);
+    if (img && with_text) {
+      read_photo_text(w, *img, *reader, text_spec_now);
+      fit_long_edge(*img, edge);
+    }
     if (!img && w.asset.kind == asset_kind::audio && !faces_only &&
         (img.error() == status::not_found || img.error() == status::unsupported_format)) {
       // #355: no cover art (or none that decodes). Its tags still find it:
@@ -4088,6 +4865,7 @@ void engine::process_photos(std::vector<work_item>& items, const loaded_clip& cl
     imgs.push_back(std::move(*img));
     ok.push_back(&w);
   }
+  if (!text_owed.empty()) text_counts_due_ = true;  // read, failed or not: the text counts moved
   if (imgs.empty()) return;
   if (!faces_only) {
     // A still whose movie alone is owed (#407: partial) is in the index already.
@@ -4499,7 +5277,7 @@ bool engine::wait_idle(int ms) {
       const bool reloading = reload_models_.load() || loading_.load();
       if (models_ready_ && !reloading && queue_exhausted_ && busy_workers_ == 0 && in_flight_.empty()) {
         std::lock_guard cl(control_m_);
-        idle = !rescan_all_ && rescan_roots_.empty() && !scanning_ &&
+        idle = !rescan_all_ && rescan_roots_.empty() && dirty_dirs_.empty() && !scanning_ &&
                (options_.read_only || !tags_pending_.load());  // #291: the tag backfill too
       }
     }
@@ -4577,10 +5355,16 @@ std::string engine::roots_json() {
     w.key("last_scan").integer(r.last_scan_at);
     if (!photos) w.key("cloud_only").integer(static_cast<std::int64_t>(db_->cloud_in_root(r.id)));
     bool unreadable = false;
+    bool watched = false;
     {
       std::lock_guard lock(status_m_);
       unreadable = root_errors_.count(r.id) != 0;
+      watched = watched_roots_.count(r.id) != 0;
     }
+    // docs/plans/index-watcher.md: new files are noticed as they land, or
+    // only by the 15-minute walk (no watch: an older host, a drive that
+    // refused it).
+    if (!photos) w.key("watching").boolean(watched);
     if (unreadable) w.key("error").string("unreadable");
     w.end_object();
   }
@@ -4714,6 +5498,7 @@ expected engine::root_set_documents(std::int64_t id, std::uint32_t docs) {
 expected engine::root_rescan(std::int64_t id) {
   if (options_.read_only) return err(status::unsupported_format);  // a reader changes nothing
   (void)unhold(id);  // asking for a walk is asking for the work (issue #299)
+  request_models();  // ... and for the towers Settings left closed
   {
     std::lock_guard lock(control_m_);
     rescan_roots_.insert(id);
@@ -4766,12 +5551,18 @@ expected engine::root_remove(std::int64_t id) {
     speech_rows_.erase(std::remove_if(speech_rows_.begin(), speech_rows_.end(),
                                       [&](const speech_row& r) { return drop.count(r.asset) != 0; }),
                        speech_rows_.end());
+    forget_speech_locked(&drop);
     cue_rows_.erase(std::remove_if(cue_rows_.begin(), cue_rows_.end(),
                                    [&](const cue_row& r) { return drop.count(r.asset) != 0; }),
                     cue_rows_.end());
   }
   {
     std::lock_guard lock(models_m_);
+    {
+      std::lock_guard q(unknown_m_);
+      unknown_.reset();
+      unknown_gen_ = 0;
+    }
     if (faces_) {
       for (std::int64_t a : gone) {
         (void)faces_->forget_asset(a);
@@ -4830,14 +5621,24 @@ void engine::note_folder_opened(const std::string& dir) {
 expected engine::clear_index() {
   if (options_.read_only) return err(status::unsupported_format);  // a reader changes nothing
   if (importing_elsewhere()) return err(status::busy);
-  clearing_ = true;
-  // Let in-flight work land (or fail) before the rows go.
-  for (int i = 0; i < 300; ++i) {
+  // Off the UI thread now, so a second Clear can arrive while one runs.
+  if (clearing_.exchange(true)) return err(status::busy);
+  work_cv_.notify_all();
+  bool idle = false;
+  for (int i = 0; i < 1500; ++i) {  // ~30 s: workers abandon in-job waits
     {
       std::lock_guard lock(work_m_);
-      if (busy_workers_ == 0) break;
+      if (busy_workers_ == 0) {
+        idle = true;
+        break;
+      }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  if (!idle) {
+    clearing_ = false;
+    work_cv_.notify_all();
+    return err(status::busy);
   }
   expected r = db_->clear();
   photos_root_ = 0;  // the roots went too
@@ -4854,6 +5655,7 @@ expected engine::clear_index() {
   {
     std::lock_guard lock(speech_m_);
     speech_rows_.clear();
+    forget_speech_locked(nullptr);
     cue_rows_.clear();
   }
   {
@@ -4865,6 +5667,11 @@ expected engine::clear_index() {
   {
     // The people index hangs off the assets that just went.
     std::lock_guard lock(models_m_);
+    {
+      std::lock_guard q(unknown_m_);
+      unknown_.reset();
+      unknown_gen_ = 0;
+    }
     if (faces_) {
       faces_.reset();
       faces_db::destroy(join(data_dir_, "faces.db"));
@@ -4879,6 +5686,8 @@ expected engine::clear_index() {
   }
   index_full_ = false;
   clearing_ = false;
+  work_cv_.notify_all();
+  control_cv_.notify_all();
   refresh_counts();
   post(MV_ADDON_EVENT_AI_ROOTS);
   post(MV_ADDON_EVENT_AI_PEOPLE);
@@ -4892,6 +5701,8 @@ namespace {
 std::string machine_label() {
 #if defined(_WIN32)
   std::string os = "Windows";
+#elif defined(__APPLE__) && !TARGET_OS_OSX
+  std::string os = "iOS";
 #elif defined(__APPLE__)
   std::string os = "macOS";
 #else
@@ -4910,6 +5721,9 @@ result<std::uint64_t> engine::export_index(const std::string& dest, std::vector<
                                            std::uint32_t flags) {
   if (options_.read_only) return err(status::unsupported_format);  // a reader runs no jobs
   if (dest.empty()) return err(status::invalid_arg);
+  // The control loop runs the job, and it sleeps while the towers are held.
+  // Before transfer_m_: the order is control_m_ -> transfer_m_.
+  request_models();
   std::lock_guard lock(transfer_m_);
   if (!transfer_queue_.empty() || (transfer_.running && !transfer_.done)) return err(status::busy);
   transfer_job job;
@@ -4939,6 +5753,7 @@ result<std::uint64_t> engine::import_index(const std::string& file, const std::s
     job.map.emplace_back(*id, *path);
   }
   if (job.map.empty()) return err(status::invalid_arg);
+  request_models();  // as export_index
   std::lock_guard lock(transfer_m_);
   if (!transfer_queue_.empty() || (transfer_.running && !transfer_.done)) return err(status::busy);
   job.id = next_transfer_++;
@@ -4975,6 +5790,981 @@ std::string engine::transfer_json() const {
 }
 
 void engine::transfer_cancel() noexcept { transfer_cancel_ = true; }
+
+// ---- Phone access (docs/plans/mobile.md §5, §6) ----------------------------------------
+
+namespace {
+
+std::string random_id() {
+  std::random_device rd;
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  for (int i = 0; i < 32; ++i) out.push_back(kHex[rd() & 15u]);
+  return out;
+}
+
+}  // namespace
+
+// Where each shared file of a built generation comes from, beside it, so a
+// generation that waits for the share can still be delivered after a restart.
+static bool write_shared_list(const std::string& file, const std::vector<catalog::shared_file>& list) {
+  json::writer w;
+  w.begin_array();
+  for (const catalog::shared_file& f : list) {
+    w.begin_object();
+    w.key("source").string(f.source);
+    w.key("rel").string(f.rel);
+    w.key("size").integer(static_cast<std::int64_t>(f.size));
+    w.end_object();
+  }
+  w.end_array();
+  std::ofstream out(fs_path(file), std::ios::binary | std::ios::trunc);
+  out << w.str();
+  out.flush();
+  return static_cast<bool>(out);
+}
+
+static double wall_now() {
+  return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+void engine::load_phone_state() {
+  std::ifstream in(fs_path(join(data_dir_, "phone/state.json")), std::ios::binary);
+  if (!in) return;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  const auto doc = json::parse(ss.str(), 4);
+  if (!doc || doc->k != json::kind::object) return;
+  std::lock_guard lock(phone_m_);
+  if (const std::string* s = doc->str("library_id")) phone_.library_id = *s;
+  if (const std::string* s = doc->str("destination")) phone_.destination = *s;
+  phone_.generation = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->integer("generation").value_or(0)));
+  phone_.high_water = std::max(phone_.generation,
+                               static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->integer("high_water").value_or(0))));
+  phone_.epoch = static_cast<std::uint64_t>(std::max<std::int64_t>(1, doc->integer("epoch").value_or(1)));
+  if (const std::string* s = doc->str("fingerprint")) phone_.fingerprint = *s;
+  phone_.published_unix = doc->integer("published").value_or(0);
+  phone_.assets = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->integer("assets").value_or(0)));
+  phone_.auto_on = doc->boolean("auto").value_or(true);
+  phone_.waiting = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->integer("waiting").value_or(0)));
+  phone_.waiting_assets = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->integer("waiting_assets").value_or(0)));
+  phone_.waiting_created = doc->integer("waiting_created").value_or(0);
+  if (const std::string* s = doc->str("stamp")) phone_.stamp = *s;
+  if (const std::string* s = doc->str("waiting_stamp")) phone_.waiting_stamp = *s;
+  if (const std::string* s = doc->str("share_device")) phone_.share_device = *s;
+  phone_.thumbs_left = doc->boolean("thumbs_left").value_or(false);
+  if (const json::value* v = doc->find("last_attempt"); v && v->k == json::kind::number) phone_.last_attempt = v->d;
+  if (const json::value* list = doc->find("kept_roots"); list && list->k == json::kind::array) {
+    for (const json::value& v : list->a) {
+      catalog::root_map m;
+      m.id = v.integer("id").value_or(0);
+      if (const std::string* x = v.str("path")) m.path = *x;
+      if (const std::string* x = v.str("uuid")) m.uuid = *x;
+      if (const std::string* x = v.str("share")) m.share = *x;
+      if (const std::string* x = v.str("sub")) m.sub = *x;
+      phone_.roots.push_back(std::move(m));
+    }
+  }
+  if (const json::value* roots = doc->find("roots"); roots && roots->k == json::kind::object) {
+    for (const auto& [key, v] : roots->o) {
+      if (v.k == json::kind::string) phone_.root_ids[key] = v.s;
+    }
+  }
+}
+
+bool engine::save_phone_state() const {
+  // One writer at a time, each writing what is current when it holds this: a
+  // run that just ended and the next one may both save, and the older
+  // snapshot must never land last (it could lower high_water).
+  std::lock_guard saving(phone_save_m_);
+  phone_view v;
+  {
+    std::lock_guard lock(phone_m_);
+    v = phone_;
+  }
+  return write_phone_state(v);
+}
+
+// A run's last step: its state is on disk before anyone can see the run has
+// ended, and the new state and the end appear together. Nothing of the run
+// happens after `running` reads false, so whoever starts the next one may
+// join this thread at once.
+void engine::finish_phone(const std::function<void(phone_view&)>& change, const std::string& error) {
+  std::lock_guard saving(phone_save_m_);
+  phone_view v;
+  {
+    std::lock_guard lock(phone_m_);
+    v = phone_;
+  }
+  change(v);
+  (void)write_phone_state(v);
+  std::lock_guard lock(phone_m_);
+  change(phone_);
+  phone_.running = false;
+  phone_.phase.clear();
+  phone_.error = error;
+}
+
+// The one way a publisher thread starts. The old thread is joined with no
+// lock held: it may still take phone_m_ on its way out.
+bool engine::start_phone_thread(const char* phase, const std::function<bool(const phone_view&)>& admit,
+                                std::function<void()> body) {
+  std::thread old;
+  {
+    std::lock_guard lock(phone_m_);
+    if (phone_.running || phone_stopped_ || stopping_) return false;
+    if (admit && !admit(phone_)) return false;
+    phone_.running = true;
+    phone_.fraction = 0;
+    phone_.phase = phase;
+    phone_.error.clear();
+    phone_cancel_ = false;
+    old = std::move(phone_thread_);
+  }
+  if (old.joinable()) old.join();  // it has ended: `running` was false
+  // Made and stored under one hold of phone_m_: the new thread cannot end
+  // (that takes phone_m_) before phone_thread_ owns it, so no other starter
+  // can see it ended and find an empty slot to fill.
+  std::lock_guard lock(phone_m_);
+  if (phone_stopped_ || stopping_) {  // stop() came between: nothing starts now
+    phone_.running = false;
+    phone_.phase.clear();
+    phone_.error = "cancelled";
+    return false;
+  }
+  phone_thread_ = std::thread([this, run = std::move(body)] {
+    if (options_.background_threads) platform::enter_background();  // §6: background only
+    // Off the ABI's guard: nothing may leave this thread, or the app goes with it.
+    try {
+      run();
+    } catch (...) {
+      std::lock_guard done(phone_m_);
+      phone_.running = false;
+      phone_.phase.clear();
+      phone_.error = "failed";
+    }
+    if (deps_.phone_thread_exit_hook) deps_.phone_thread_exit_hook();
+  });
+  if (deps_.phone_start_hook) deps_.phone_start_hook();  // tests: the thread exists, the slot is ours
+  return true;
+}
+
+bool engine::write_phone_state(const phone_view& v) const {
+  if (deps_.phone_save_hook) deps_.phone_save_hook();
+  json::writer w;
+  {
+    w.begin_object();
+    w.key("library_id").string(v.library_id);
+    w.key("destination").string(v.destination);
+    w.key("generation").integer(static_cast<std::int64_t>(v.generation));
+    w.key("high_water").integer(static_cast<std::int64_t>(v.high_water));
+    w.key("epoch").integer(static_cast<std::int64_t>(v.epoch));
+    w.key("fingerprint").string(v.fingerprint);
+    w.key("published").integer(v.published_unix);
+    w.key("assets").integer(static_cast<std::int64_t>(v.assets));
+    w.key("auto").boolean(v.auto_on);
+    w.key("waiting").integer(static_cast<std::int64_t>(v.waiting));
+    w.key("waiting_assets").integer(static_cast<std::int64_t>(v.waiting_assets));
+    w.key("waiting_created").integer(v.waiting_created);
+    w.key("stamp").string(v.stamp);
+    w.key("waiting_stamp").string(v.waiting_stamp);
+    w.key("thumbs_left").boolean(v.thumbs_left);
+    w.key("share_device").string(v.share_device);
+    w.key("last_attempt").number(v.last_attempt);
+    w.key("kept_roots").begin_array();
+    for (const catalog::root_map& m : v.roots) {
+      w.begin_object();
+      w.key("id").integer(m.id);
+      w.key("path").string(m.path);
+      w.key("uuid").string(m.uuid);
+      w.key("share").string(m.share);
+      w.key("sub").string(m.sub);
+      w.end_object();
+    }
+    w.end_array();
+    w.key("roots").begin_object();
+    for (const auto& [key, uuid] : v.root_ids) w.key(key).string(uuid);
+    w.end_object();
+    w.end_object();
+  }
+  const std::string dir = join(data_dir_, "phone");
+  std::error_code ec;
+  std::filesystem::create_directories(fs_path(dir), ec);
+  const std::string tmp = join(dir, "state.json.tmp");
+  {
+    std::ofstream out(fs_path(tmp), std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out << w.str();
+    out.flush();
+    if (!out) return false;
+  }
+  std::filesystem::rename(fs_path(tmp), fs_path(join(dir, "state.json")), ec);
+  return !ec;
+}
+
+expected engine::phone_publish(const std::string& destination) {
+  if (options_.read_only) return err(status::unsupported_format);
+  if (destination.empty()) return err(status::invalid_arg);
+  if (stopping_.load()) return err(status::cancelled);  // quitting: nothing new starts
+  const bool started = start_phone_thread(
+      "building",
+      [&](const phone_view&) {
+        phone_.destination = destination;  // under phone_m_, held by the caller
+        return true;
+      },
+      [this, destination] { run_phone_publish(destination, false); });
+  if (!started && stopping_.load()) return err(status::cancelled);
+  return started ? expected{} : err(status::busy);
+}
+
+void engine::phone_cancel() noexcept {
+  phone_cancel_ = true;
+  // The person said stop: neither the next poll nor the next quiet scan undoes it at once.
+  phone_cancelled_at_ =
+      std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string engine::phone_json() const {
+  // Local search's folders, for Phone access's "indexed" line on a backup folder
+  // (docs/plans/mobile.md §10b.1, B7). Taken first: status_m_ is never held with phone_m_.
+  std::vector<std::string> search_roots;
+  {
+    std::lock_guard roots(status_m_);
+    for (const auto& r : roots_cache_) {
+      if (r.enabled && r.recursive) search_roots.push_back(r.path);
+    }
+  }
+  json::writer w;
+  std::lock_guard lock(phone_m_);
+  w.begin_object();
+  w.key("running").boolean(phone_.running);
+  w.key("phase").string(phone_.phase);
+  w.key("fraction").number(phone_.fraction);
+  w.key("error").string(phone_.error);
+  w.key("destination").string(phone_.destination);
+  w.key("generation").integer(static_cast<std::int64_t>(phone_.generation));
+  w.key("fingerprint").string(phone_.fingerprint);
+  w.key("published").integer(phone_.published_unix);
+  w.key("assets").integer(static_cast<std::int64_t>(phone_.assets));
+  w.key("waiting").integer(static_cast<std::int64_t>(phone_.waiting));
+  w.key("auto").boolean(phone_.auto_on);
+  w.key("runs").integer(static_cast<std::int64_t>(phone_.runs));
+  w.key("thumbs_made").integer(static_cast<std::int64_t>(phone_.thumbs_made));
+  w.key("thumbs_left").boolean(phone_.thumbs_left);
+  w.key("needs_bytes").integer(static_cast<std::int64_t>(phone_.needs_bytes));
+  w.key("deliver_attempts").integer(static_cast<std::int64_t>(phone_.deliver_attempts));
+  // What the app's Phone access needs (docs/plans/phone-in-the-app.md): who
+  // this library is, and the newest generation built here, for the nearby copy.
+  w.key("library_id").string(phone_.library_id);
+  w.key("epoch").integer(static_cast<std::int64_t>(phone_.epoch));
+  if (const std::uint64_t newest = std::max(phone_.waiting, phone_.generation); newest != 0) {
+    w.key("gen_dir").string(data_dir_ + "/phone/gen/" + std::to_string(newest));
+  }
+  w.key("search_roots").begin_array();
+  for (const auto& p : search_roots) w.string(p);
+  w.end_array();
+  w.end_object();
+  return w.take();
+}
+
+void engine::phone_publish_auto() {
+  // The control thread: starting a thread is all it does here.
+  std::string destination;
+  {
+    std::lock_guard lock(phone_m_);
+    destination = phone_.destination;
+  }
+  (void)start_phone_thread("building", {}, [this, destination] { run_phone_publish(destination, true); });
+}
+
+void engine::phone_deliver_waiting() {
+  (void)start_phone_thread("sending", [](const phone_view& v) { return v.waiting != 0; },
+                           [this] { run_phone_deliver(); });
+}
+
+std::string engine::phone_stamp(std::span<const std::int64_t> roots) const {
+  // What a generation would carry: its folders' rows and the people in them,
+  // never `seen`, so a walk that finds nothing moves nothing here. Runs when a
+  // scan has just ended, never on a timer.
+  // "" while People is on and its database is not open yet: not comparable.
+  bool people = false;
+  {
+    std::lock_guard lock(settings_m_);
+    people = settings_.faces;
+  }
+  std::string names;
+  {
+    std::lock_guard lock(models_m_);
+    if (people && !faces_) return {};
+    if (faces_) names = faces_->people_stamp(db_->asset_ids_in(roots));
+  }
+  return db_->content_stamp(db_->meta("active_spec"), roots) + "|" + names;
+}
+
+std::vector<std::int64_t> engine::phone_carried_roots() {
+  std::vector<catalog::root_map> kept;
+  std::string device;
+  {
+    std::lock_guard lock(phone_m_);
+    kept = phone_.roots;
+    device = phone_.share_device;
+  }
+  std::vector<std::int64_t> out;
+  for (const root_row& r : db_->roots()) {
+    if (!r.enabled || is_photos_key(r.path)) continue;
+    bool on = std::any_of(kept.begin(), kept.end(), [&](const catalog::root_map& m) { return m.id == r.id; });
+    if (!on && !device.empty()) {
+      // A folder added since: asked once, and not at all while its volume is away.
+      const std::string key = device + '\n' + r.path;  // another share is another question
+      const auto known = phone_root_on_share_.find(key);
+      if (known != phone_root_on_share_.end()) {
+        on = known->second;
+      } else if (auto v = host_.volume_of(r.path)) {
+        on = device == std::string_view(v->device_key);
+        phone_root_on_share_[key] = on;
+      }
+    }
+    if (on) out.push_back(r.id);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// The control loop's tick. Nothing here waits, and it adds no wakeup: the loop
+// runs anyway. While nothing changed it is a lock and a few comparisons.
+void engine::phone_tick(bool walked) {
+  if (options_.read_only) return;
+  std::uint64_t waiting = 0;
+  std::string published_stamp;
+  bool thumbs_left = false;
+  double last_attempt = 0;
+  bool running = false;
+  {
+    std::lock_guard lock(phone_m_);
+    if (!phone_.auto_on || phone_.destination.empty()) return;
+    if (phone_.generation == 0 && phone_.waiting == 0) return;  // never turned on
+    running = phone_.running;
+    waiting = phone_.waiting;
+    // What is on its way counts: a change is against the newest generation built.
+    published_stamp = waiting != 0 ? phone_.waiting_stamp : phone_.stamp;
+    thumbs_left = phone_.thumbs_left;
+    last_attempt = phone_.last_attempt;
+  }
+  const double t = now_s();
+  bool idle = false;
+  {
+    std::lock_guard wl(work_m_);
+    idle = queue_exhausted_ && busy_workers_ == 0;
+  }
+  // Noted even while a publish runs: its stamp was taken before this scan.
+  if (walked) phone_check_ = true;
+  if (!idle) {
+    phone_was_busy_ = true;
+    phone_quiet_since_ = 0;
+    return;
+  }
+  if (phone_was_busy_) {
+    phone_was_busy_ = false;
+    phone_check_ = true;
+  }
+  if (running) return;
+  if (phone_recheck_.exchange(false)) phone_check_ = true;
+  if (phone_check_) {
+    const std::string stamp = phone_stamp(phone_carried_roots());
+    if (!stamp.empty()) {
+      phone_check_ = false;
+      phone_changed_ = stamp != published_stamp;
+      if (phone_changed_) phone_quiet_since_ = t;
+    }
+  }
+  const double now_wall = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+  if (now_wall - phone_cancelled_at_.load() < deps_.phone_min_interval_s) return;
+  // Anything newer goes first: what it builds is what should arrive.
+  const bool quiet = !phone_changed_ || (phone_quiet_since_ != 0 && t - phone_quiet_since_ >= deps_.phone_quiet_s);
+  if ((phone_changed_ || thumbs_left) && quiet && now_wall - last_attempt >= deps_.phone_min_interval_s &&
+      !power_state().on_battery) {  // as indexing: background work waits for power
+    phone_changed_ = false;
+    phone_publish_auto();
+    return;
+  }
+  if (waiting != 0 && t >= phone_next_poll_ && !power_state().on_battery) {
+    phone_next_poll_ = t + deps_.phone_share_poll_s;
+    phone_deliver_waiting();
+  }
+}
+
+result<std::vector<std::string>> engine::stored_place_matches(const std::string& place) {
+  const std::string want = text::fold(place);
+  if (want.size() < 2) return std::vector<std::string>{};
+  const bool prefix = want.size() >= 4;
+  std::unordered_map<std::string, bool> known;
+  std::vector<std::string> out;
+  db_->each_place([&](const std::string& path, const std::string& label) {
+    auto [it, fresh] = known.try_emplace(label, false);
+    if (fresh) {
+      // As Places rules: a whole name of the label, or the start of one from
+      // four letters; a point at sea is no place to look for.
+      const std::string folded = text::fold(label);
+      if (!folded.starts_with("at sea")) {
+        std::size_t i = 0;
+        while (i <= folded.size() && !it->second) {
+          std::size_t end = folded.find(',', i);
+          if (end == std::string::npos) end = folded.size();
+          std::size_t a = i, b = end;
+          while (a < b && folded[a] == ' ') ++a;
+          while (b > a && folded[b - 1] == ' ') --b;
+          const std::string_view part(folded.data() + a, b - a);
+          it->second = part == want || (prefix && part.starts_with(want));
+          i = end + 1;
+        }
+      }
+    }
+    if (it->second) out.push_back(path);
+  });
+  return out;
+}
+
+// A JPEG-512 for the catalogue: the viewer's when it has one, otherwise made
+// now and stored nowhere, so a publish does not fill the viewer's cache.
+result<std::vector<std::uint8_t>> engine::phone_thumb(const catalog::thumb_want& w) {
+  if (auto hit = host_.thumbnail_jpeg(w.path, -1)) return hit;
+  // A clip's tile is its poster, as export_thumb; a document's its first page.
+  const std::int64_t ms = w.kind == static_cast<int>(asset_kind::video)
+                              ? std::min<std::int64_t>(std::max<std::int64_t>(w.duration_ms, 0) / 10, 3000)
+                              : w.kind == static_cast<int>(asset_kind::document) ? 0 : -1;
+  if (ms >= 0) {
+    if (auto hit = host_.thumbnail_jpeg(w.path, ms)) return hit;
+  }
+  if (stopping_ || phone_cancel_) return err(status::cancelled);
+  if (host_.has_thumbnail_make()) return host_.thumbnail_make(w.path, ms);
+  transfer::thumb_want t;  // an older host: its cache is the only way
+  t.path = w.path;
+  t.video = w.kind == static_cast<int>(asset_kind::video);
+  t.duration_ms = w.duration_ms;
+  return export_thumb(t, phone_cancel_);
+}
+
+void engine::fill_phone_thumbs(catalog::thumb_store& store, const std::vector<std::int64_t>& roots,
+                               const std::string& destination, bool& left) {
+  left = false;
+  auto wants = store.missing(join(data_dir_, "index.db"), roots, host_.has_jpeg_shrink());
+  if (!wants || wants->empty()) return;
+  const auto cancelled = [this] { return stopping_.load() || phone_cancel_.load(); };
+  catalog::thumb_fill_io io;
+  io.jpeg512 = [this](const catalog::thumb_want& w) { return phone_thumb(w); };
+  if (host_.has_jpeg_shrink()) {
+    io.tiny = [this](std::span<const std::uint8_t> jpeg) {
+      return host_.jpeg_shrink(jpeg, catalog::kTinyEdge, catalog::kTinyQuality);
+    };
+  }
+  // As Import yields: for as long as the viewer wants the machine.
+  io.yield = [this, cancelled] {
+    while (!cancelled() && host_.should_yield()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  };
+  io.share_present = [&destination] {
+    std::error_code ec;
+    return std::filesystem::is_directory(fs_path(destination), ec);
+  };
+  const catalog::control c{cancelled, [this](double f) {
+                             std::lock_guard lock(phone_m_);
+                             phone_.phase = "thumbnails";
+                             phone_.fraction = f;
+                           },
+                           {}};
+  auto done = store.fill(*wants, io, c, deps_.phone_thumb_budget_s);
+  if (done) {
+    std::lock_guard lock(phone_m_);
+    phone_.thumbs_made += done->made;
+  }
+  left = !done || !done->complete;
+}
+
+result<std::vector<std::uint8_t>> engine::phone_key(bool make) {
+  if (deps_.key_store) {
+    auto store = deps_.key_store();
+    return catalog::publisher_key(store.get(), nullptr, make);
+  }
+  auto store = driftwire::secrets::os_store(catalog::kPublisherService);
+  auto legacy = driftwire::secrets::os_store(catalog::kLegacyService);
+  return catalog::publisher_key(store.get(), legacy.get(), make);
+}
+
+// The share's library.json is the app's (Phone access writes it when the
+// person chooses the folder, and follows a key's move). Signed with this key,
+// its id is the one to publish under while nothing has been, and its epoch
+// only ever goes forward. Whether anything changed (saved).
+bool engine::adopt_phone_library(const std::string& destination, std::span<const std::uint8_t> public_key) {
+  auto lib = catalog::read_library(destination);
+  if (!lib || lib->public_key != catalog::to_hex(public_key)) return false;
+  bool changed = false;
+  {
+    std::lock_guard lock(phone_m_);
+    const bool never_published = phone_.generation == 0 && phone_.waiting == 0;
+    if (lib->library_id == phone_.library_id) {
+      if (lib->epoch > phone_.epoch) {
+        phone_.epoch = lib->epoch;
+        changed = true;
+      }
+    } else if (never_published || phone_.library_id.empty()) {
+      phone_.library_id = lib->library_id;
+      phone_.epoch = lib->epoch;
+      changed = true;
+    }
+  }
+  if (changed) (void)save_phone_state();
+  return changed;
+}
+
+void engine::run_phone_publish(const std::string& destination, bool automatic) {
+  const auto finish = [&](const std::string& why) {
+    std::lock_guard lock(phone_m_);
+    phone_.running = false;
+    phone_.phase.clear();
+    phone_.error = why;
+  };
+  const auto set_progress = [this](const char* phase, double f) {
+    std::lock_guard lock(phone_m_);
+    phone_.phase = phase;
+    phone_.fraction = f;
+  };
+  std::string library_id;
+  std::map<std::string, std::string> ids;
+  std::vector<catalog::root_map> kept_roots;
+  {
+    std::lock_guard lock(phone_m_);
+    if (phone_.library_id.empty()) phone_.library_id = random_id();
+    library_id = phone_.library_id;
+    ids = phone_.root_ids;
+    kept_roots = phone_.roots;
+    phone_.last_attempt =
+        std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    ++phone_.runs;
+  }
+  const std::string active = db_->meta("active_spec");
+  if (active.empty()) return finish("no_index");
+
+  // The private key lives only in the OS's store. A build that has none (a
+  // development build without the entitlement) cannot publish: a key made for
+  // one run would be a new publisher to every phone next time.
+  // The key is the app's Phone access's (catalogue/publisher.h), shared with it.
+  auto signing = phone_key(true);
+  if (!signing) return finish("no_key_store");
+  const std::vector<std::uint8_t> secret = std::move(*signing);
+  const std::vector<std::uint8_t> public_key = catalog::public_of(secret);
+  if (public_key.empty()) return finish("no_key_store");
+  {
+    std::lock_guard lock(phone_m_);
+    phone_.fingerprint = catalog::fingerprint(public_key);
+  }
+  if (adopt_phone_library(destination, public_key)) {
+    std::lock_guard lock(phone_m_);
+    library_id = phone_.library_id;
+  }
+
+  // Away is not an error yet: the Mac is carried. A library that has reached
+  // the share before builds from what it knew then, and waits.
+  std::optional<mv_addon_volume> there;
+  if (auto v = host_.volume_of(destination)) there = *v;
+  auto published = there ? catalog::published_generation(destination, library_id, public_key)
+                         : result<std::uint64_t>(err(status::io));
+  if (!published && published.error() == status::permission_denied) return finish("other_library");
+  const bool reachable = there && published;
+  if (!reachable && kept_roots.empty()) return finish("unreachable");
+
+  std::vector<catalog::root_map> roots;
+  if (reachable) {
+    // Only what the NAS holds: a folder on this Mac's own disk, or the Photos
+    // library, is nothing a phone could ever open from the share.
+    for (const root_row& r : db_->roots()) {
+      if (!r.enabled || is_photos_key(r.path)) continue;
+      auto v = host_.volume_of(r.path);
+      if (!v || std::string_view(v->device_key) != std::string_view(there->device_key)) continue;
+      catalog::root_map m;
+      m.id = r.id;
+      m.path = r.path;
+      const std::string key = std::to_string(r.id);
+      auto it = ids.find(key);
+      if (it == ids.end()) it = ids.emplace(key, random_id()).first;
+      m.uuid = it->second;
+      // "dev://me@nas.local/Photos": the share's name and nothing about who mounted it.
+      std::string_view device(v->device_key);
+      while (!device.empty() && (device.back() == '/' || device.back() == '\\')) device.remove_suffix(1);
+      const std::size_t slash = device.find_last_of("/\\");
+      m.share = std::string(slash == std::string_view::npos ? device : device.substr(slash + 1));
+      std::string sub = r.path.substr(std::min(r.path.size(), std::string_view(v->root_utf8).size()));
+      std::replace(sub.begin(), sub.end(), '\\', '/');
+      while (!sub.empty() && sub.front() == '/') sub.erase(sub.begin());
+      m.sub = std::move(sub);
+      roots.push_back(std::move(m));
+    }
+  } else {
+    const auto rows = db_->roots();
+    for (const catalog::root_map& m : kept_roots) {
+      const bool still = std::any_of(rows.begin(), rows.end(), [&](const root_row& r) { return r.id == m.id && r.enabled; });
+      if (still) roots.push_back(m);
+    }
+  }
+  if (roots.empty()) return finish("no_folders");
+
+  // Stamped before the snapshot: what lands during the build is seen as a
+  // change by the next quiet scan, never lost.
+  std::vector<std::int64_t> carried;
+  for (const catalog::root_map& r : roots) carried.push_back(r.id);
+  std::sort(carried.begin(), carried.end());
+  const std::string stamp = phone_stamp(carried);  // "" (People still loading) never reads as "the same"
+  bool nothing_new = false;
+  {
+    std::lock_guard lock(phone_m_);
+    nothing_new = automatic && stamp == (phone_.waiting != 0 ? phone_.waiting_stamp : phone_.stamp);
+  }
+
+  const std::string local = join(data_dir_, "phone/gen");
+  std::uint64_t made_before = 0;
+  {
+    std::lock_guard lock(phone_m_);
+    made_before = phone_.thumbs_made;
+  }
+  std::unique_ptr<catalog::thumb_store> thumbs;
+  if (auto opened = catalog::thumb_store::open(join(data_dir_, "phone/thumbs"))) thumbs = std::move(*opened);
+  bool thumbs_left = false;
+  if (thumbs) {
+    std::vector<std::int64_t> root_ids;
+    for (const catalog::root_map& r : roots) root_ids.push_back(r.id);
+    if (reachable) {
+      (void)thumbs->reconcile(destination);
+      fill_phone_thumbs(*thumbs, root_ids, destination, thumbs_left);
+    }
+  }
+  std::uint64_t made_after = 0;
+  {
+    std::lock_guard lock(phone_m_);
+    made_after = phone_.thumbs_made;
+    if (reachable) phone_.thumbs_left = thumbs_left;  // away, nothing was tried: what was left still is
+  }
+  // An hourly run for thumbnails that made none has nothing to tell a phone.
+  if (nothing_new && made_after == made_before) return finish(reachable ? "" : "unreachable");
+  if (stopping_ || phone_cancel_) {
+    (void)save_phone_state();
+    return finish("cancelled");
+  }
+  if (thumbs) {
+    if (const expected sealed = thumbs->seal(); !sealed) return finish("failed");
+  }
+
+  std::uint64_t generation = 0;
+  std::uint64_t epoch = 1;
+  {
+    std::lock_guard lock(phone_m_);
+    phone_.root_ids = ids;
+    phone_.roots = roots;
+    if (there) phone_.share_device = there->device_key;
+    generation = std::max(phone_.high_water, published ? *published : 0) + 1;
+    phone_.high_water = generation;  // saved below, before the NAS sees it
+    epoch = phone_.epoch;
+  }
+  const catalog::control building{
+      [this] { return stopping_.load() || phone_cancel_.load(); },
+      [&](double f) { set_progress("building", f); },
+      [this] {
+        for (int i = 0; i < 500 && !stopping_ && !phone_cancel_ && host_.should_yield(); ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+      },
+  };
+  catalog::build_options b;
+  b.index_db = join(data_dir_, "index.db");
+  b.out_dir = join(local, std::to_string(generation));
+  b.library_id = library_id;
+  b.generation = generation;
+  b.epoch = epoch;
+  b.created_unix = static_cast<std::int64_t>(std::time(nullptr));
+  b.active_spec = active;
+  b.labels_file = join(data_dir_, "labels.f32");
+  bool people = false;
+  // The Whisper this Mac reads `said:` from first (load_speech), so a phone
+  // prefers the same transcript wherever a clip has two.
+  std::string speech_spec;
+  {
+    std::lock_guard lock(models_m_);
+    if (speech_.model) speech_spec = speech_.spec_key;
+  }
+  {
+    json::writer w;
+    std::lock_guard lock(settings_m_);
+    w.begin_object();
+    w.key("speech_spec").string(speech_spec);
+    w.key("audio_files").boolean(settings_.audio_files);
+    w.key("document_files").boolean(settings_.document_files);
+    w.key("tier").string(settings_.tier);
+    people = settings_.faces;
+    w.key("faces").boolean(people);
+    w.end_object();
+    b.settings_json = w.take();
+  }
+  b.roots = roots;
+  b.thumbs = thumbs.get();
+  if (people) b.faces_db = join(data_dir_, "faces.db");
+  if (people && host_.has_jpeg_face_crop()) {
+    // From the JPEG-512 the desktop cuts its own cover from (face_thumb): the
+    // viewer's, else one made now and stored nowhere. At most 320 px (a 104 pt
+    // People circle at 3x), never more than the tile holds.
+    b.face_cover = [this](const std::string& path, std::int64_t ms,
+                          const std::array<float, 4>& box) -> result<std::vector<std::uint8_t>> {
+      auto tile = host_.thumbnail_jpeg(path, ms);
+      if (!tile) {
+        if (stopping_ || phone_cancel_) return err(status::cancelled);
+        tile = host_.thumbnail_make(path, ms);
+      }
+      if (!tile) return err(tile.error());
+      return host_.jpeg_face_crop(*tile, box, 320, 85);
+    };
+  }
+  b.place_labels = [this](std::span<const std::pair<double, double>> points) -> result<std::vector<std::string>> {
+    std::vector<mv_addon_route_point> at;
+    at.reserve(points.size());
+    for (const auto& p : points) at.push_back({p.first, p.second});
+    return host_.place_labels(at);
+  };
+  b.model_spec = active;
+  if (deps_.text_tower_files) b.model_files = deps_.text_tower_files(active);
+  auto built = catalog::build(b, building);
+  if (!built) return finish(built.error() == status::cancelled ? "cancelled" : "failed");
+  if (!write_shared_list(b.out_dir + ".shared.json", built->shared)) return finish("failed");
+
+  // Only the newest waits: a phone gains nothing from an older one.
+  {
+    std::error_code ec;
+    const std::string keep = std::to_string(generation);
+    for (std::filesystem::directory_iterator it(fs_path(local), ec), end; !ec && it != end; it.increment(ec)) {
+      const auto name = it->path().filename();
+      if (name != fs_path(keep) && name != fs_path(keep + ".shared.json")) {
+        std::error_code e2;
+        std::filesystem::remove_all(it->path(), e2);
+      }
+    }
+  }
+  const auto waits = [&](phone_view& v) {
+    v.waiting = generation;
+    v.waiting_stamp = stamp;
+    v.waiting_assets = built->assets;
+    v.waiting_created = b.created_unix;
+    v.destination = destination;
+  };
+  // With the share away the run ends here: saved, then waiting and ended in one
+  // step, so nobody sees it waiting while a publish still says busy.
+  if (!reachable) return finish_phone(waits, "unreachable");
+  {
+    std::lock_guard lock(phone_m_);
+    waits(phone_);
+  }
+  // The library's identity reaches this disk before it can reach the NAS: a
+  // quit during the first delivery must not leave a folder this library no
+  // longer recognises as its own.
+  if (!save_phone_state()) return finish("failed");
+
+  thumbs.reset();  // no database stays open across the copy
+  deliver_phone_generation(secret, public_key, library_id, finish, set_progress);
+}
+
+void engine::run_phone_deliver() {
+  const auto finish = [&](const std::string& why) {
+    std::lock_guard lock(phone_m_);
+    phone_.running = false;
+    phone_.phase.clear();
+    if (!why.empty() || phone_.error.empty()) phone_.error = why;
+  };
+  const auto set_progress = [this](const char* phase, double f) {
+    std::lock_guard lock(phone_m_);
+    phone_.phase = phase;
+    phone_.fraction = f;
+  };
+  std::string library_id, destination, last_error;
+  bool was_seen = true;
+  std::uint64_t last_free = 0;
+  double retry_at = 0;
+  {
+    std::lock_guard lock(phone_m_);
+    library_id = phone_.library_id;
+    destination = phone_.destination;
+    was_seen = phone_.share_seen;
+    last_free = phone_.last_free;
+    retry_at = phone_.retry_at;
+    last_error = phone_.deliver_error;
+  }
+  // The cheap question first: nothing else happens while the share is away.
+  std::error_code ec;
+  if (!std::filesystem::is_directory(fs_path(destination), ec)) {
+    {
+      std::lock_guard lock(phone_m_);
+      phone_.share_seen = false;
+    }
+    return finish("unreachable");
+  }
+  auto v = host_.volume_of(destination);
+  if (!v) return finish("unreachable");
+  // The share came back, or room appeared: what stopped the last try may be gone.
+  static constexpr std::uint64_t kRoomWorthRetrying = 64u << 20;
+  const bool fresh = !was_seen || v->free_bytes >= last_free + kRoomWorthRetrying;
+  {
+    std::lock_guard lock(phone_m_);
+    phone_.share_seen = true;
+    phone_.last_free = v->free_bytes;
+    if (fresh) {
+      phone_.retry_at = 0;
+      phone_.retries = 0;
+      retry_at = 0;
+    }
+  }
+  if (wall_now() < retry_at) return finish(last_error);
+
+  auto secret = phone_key(false);
+  if (!secret) return finish("no_key_store");
+  const std::vector<std::uint8_t> public_key = catalog::public_of(*secret);
+  if (public_key.empty()) return finish("no_key_store");
+  if (adopt_phone_library(destination, public_key)) {
+    std::lock_guard lock(phone_m_);
+    library_id = phone_.library_id;
+  }
+  deliver_phone_generation(*secret, public_key, library_id, finish, set_progress);
+}
+
+void engine::note_phone_delivery_failed(const std::string& why) {
+  std::lock_guard lock(phone_m_);
+  phone_.deliver_error = why;
+  phone_.retries = std::min(phone_.retries + 1, 16);
+  phone_.retry_at = wall_now() + std::min(deps_.phone_retry_base_s * std::pow(2.0, phone_.retries - 1), 3600.0);
+}
+
+std::uint64_t engine::phone_bytes_needed(const std::string& gen_dir, const std::vector<catalog::shared_file>& shared,
+                                         const std::string& destination) const {
+  std::uint64_t need = 0;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(fs_path(gen_dir), ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code e;
+    const auto n = it->file_size(e);
+    if (!e) need += static_cast<std::uint64_t>(n);
+  }
+  for (const catalog::shared_file& f : shared) {
+    std::error_code e;
+    if (!std::filesystem::exists(fs_path(destination + "/.mediaviewer/" + f.rel), e)) need += f.size;
+  }
+  return need;
+}
+
+void engine::deliver_phone_generation(const std::vector<std::uint8_t>& secret, const std::vector<std::uint8_t>& public_key,
+                                      const std::string& library_id, const std::function<void(const std::string&)>& finish,
+                                      const std::function<void(const char*, double)>& set_progress) {
+  std::uint64_t generation = 0, epoch = 1, assets = 0;
+  std::int64_t created = 0;
+  std::string stamp, destination;
+  {
+    std::lock_guard lock(phone_m_);
+    generation = phone_.waiting;
+    epoch = phone_.epoch;
+    stamp = phone_.waiting_stamp;
+    assets = phone_.waiting_assets;
+    created = phone_.waiting_created;
+    destination = phone_.destination;
+    ++phone_.deliver_attempts;
+  }
+  const std::string local = join(data_dir_, "phone/gen");
+  const std::string gen_dir = join(local, std::to_string(generation));
+  catalog::deliver_options d;
+  d.gen_dir = gen_dir;
+  d.destination = destination;
+  d.library_id = library_id;
+  d.generation = generation;
+  d.epoch = epoch;
+  d.public_key = public_key;
+  d.secret_key = secret;
+  d.now_unix = static_cast<std::int64_t>(std::time(nullptr));
+  d.shared = catalog::read_shared_list(gen_dir + ".shared.json");
+  const auto out_of_room = [&]() {
+    auto v = host_.volume_of(destination);
+    if (!v) return false;
+    const std::uint64_t need = phone_bytes_needed(gen_dir, d.shared, destination);
+    // A dead run's part folder is ours and deliver() removes it first: its room counts.
+    std::uint64_t dead = 0;
+    std::error_code ec;
+    const std::string gen_root = destination + "/.mediaviewer/gen";
+    for (std::filesystem::directory_iterator it(fs_path(gen_root), ec), end; !ec && it != end; it.increment(ec)) {
+      if (it->path().extension() != ".part") continue;
+      std::error_code e;
+      for (std::filesystem::recursive_directory_iterator f(it->path(), e), stop; !e && f != stop; f.increment(e)) {
+        std::error_code e3;
+        if (!f->is_regular_file(e3) || e3) continue;
+        const auto size = f->file_size(e3);
+        if (!e3) dead += static_cast<std::uint64_t>(size);  // on error it is uintmax_t(-1)
+      }
+    }
+    const std::uint64_t room = v->free_bytes + dead;
+    {
+      std::lock_guard lock(phone_m_);
+      phone_.needs_bytes = room < need ? need : 0;
+      phone_.last_free = v->free_bytes;
+    }
+    return room < need;
+  };
+  if (out_of_room()) {
+    note_phone_delivery_failed("no_space");
+    return finish("no_space");
+  }
+  d.retention_file = join(data_dir_, "phone/unused.json");
+  d.arrivals_file = join(data_dir_, "phone/arrivals.json");
+  d.make_directories = [this](const std::string& dir) { return host_.make_directories(dir); };
+  d.copy = [this](const std::string& from, const std::string& to) {
+    return host_.copy_verified(from, to, [this] { return stopping_.load() || phone_cancel_.load(); });
+  };
+  const catalog::control sending{
+      [this] { return stopping_.load() || phone_cancel_.load(); },
+      [&](double f) { set_progress("sending", f); },
+      [this] {
+        for (int i = 0; i < 500 && !stopping_ && !phone_cancel_ && host_.should_yield(); ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+      },
+  };
+  if (const expected sent = catalog::deliver(d, sending); !sent) {
+    if (sent.error() == status::cancelled) return finish("cancelled");
+    if (out_of_room()) {
+      note_phone_delivery_failed("no_space");
+      return finish("no_space");
+    }
+    if (sent.error() == status::not_found || sent.error() == status::invalid_arg) {
+      // A pack on neither side, or the share is ahead of this number: this
+      // generation can never land. The next run builds another.
+      phone_recheck_ = true;  // the next tick compares, and a new build follows
+      return finish_phone(
+          [](phone_view& v) {
+            v.waiting = 0;
+            v.waiting_stamp.clear();
+            v.stamp.clear();
+          },
+          "unreachable");
+    }
+    const std::string why = sent.error() == status::permission_denied ? "other_library" : "unreachable";
+    note_phone_delivery_failed(why);
+    return finish(why);
+  }
+  if (auto store = catalog::thumb_store::open(join(data_dir_, "phone/thumbs"))) (void)(*store)->delivered();
+  // The share has it: saved, then the new generation and the end of the run
+  // appear together, so a publish asked for the moment it shows is never busy.
+  (void)finish;
+  finish_phone(
+      [&](phone_view& v) {
+        v.generation = generation;
+        v.published_unix = created;
+        v.assets = assets;
+        v.waiting = 0;
+        v.stamp = stamp;
+        v.waiting_stamp.clear();
+        v.retries = 0;
+        v.retry_at = 0;
+        v.deliver_error.clear();
+        v.needs_bytes = 0;
+      },
+      "");
+}
 
 void engine::set_transfer_progress(double f) {
   {
@@ -5139,7 +6929,7 @@ std::string engine::run_export(const transfer_job& job, mv::status& st) {
   if (o.picture_spec.empty()) o.picture_spec = db_->meta("active_spec");
   if (o.face_spec.empty()) o.faces = false;
   if (o.thumbs && host_.has_thumbnail_bytes()) {
-    o.thumb = [this](const transfer::thumb_want& w) { return export_thumb(w); };
+    o.thumb = [this](const transfer::thumb_want& w) { return export_thumb(w, transfer_cancel_); };
   }
   transfer::control c{&transfer_cancel_, [this](double f) { set_transfer_progress(f); }};
   auto r = transfer::write(job.file, o, c);
@@ -5166,14 +6956,14 @@ std::string engine::run_export(const transfer_job& job, mv::status& st) {
   return w.take();
 }
 
-result<std::vector<std::uint8_t>> engine::export_thumb(const transfer::thumb_want& w) {
+result<std::vector<std::uint8_t>> engine::export_thumb(const transfer::thumb_want& w, const std::atomic<bool>& cancel) {
   if (auto hit = host_.thumbnail_jpeg(w.path, w.pts_ms)) return hit;
   // Never made here (the file or moment was never on screen): made now, as
   // the viewer and a result tile would, between the viewer's busy spells.
-  for (int i = 0; i < 500 && !stopping_ && !transfer_cancel_ && host_.should_yield(); ++i) {
+  for (int i = 0; i < 500 && !stopping_ && !cancel && host_.should_yield(); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
-  if (stopping_ || transfer_cancel_) return err(status::cancelled);
+  if (stopping_ || cancel) return err(status::cancelled);
   if (w.pts_ms < 0 && !w.video) {
     if (auto made = host_.thumbnail(w.path); !made) return err(made.error());
     return host_.thumbnail_jpeg(w.path, -1);
@@ -5333,7 +7123,10 @@ std::string engine::run_import(const transfer_job& job, mv::status& st) {
           std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
       };
-      (void)transfer::import_thumbs(job.file, assets, io, n, c);
+      if (const expected thumbs = transfer::import_thumbs(job.file, assets, io, n, c);
+          !thumbs && thumbs.error() != status::cancelled) {
+        n.thumbs_damaged = true;
+      }
     }
   } else {
     st = r.error();
@@ -5368,6 +7161,7 @@ std::string engine::run_import(const transfer_job& job, mv::status& st) {
   w.key("people_why").string(people_why);
   w.key("thumbs").integer(static_cast<std::int64_t>(n.thumbs));
   w.key("thumbs_skipped").integer(static_cast<std::int64_t>(n.thumbs_skipped));
+  w.key("thumbs_damaged").boolean(n.thumbs_damaged);
   w.end_object();
   return w.take();
 }
@@ -5603,7 +7397,8 @@ void engine::finish(search_state& st) {
   // commit order, a reader's loads from the database, and the two must rank
   // alike (docs/design/23).
   std::sort(st.rows.begin(), st.rows.end(), [](const result_row& a, const result_row& b) {
-    return a.rank != b.rank ? a.rank > b.rank : a.asset < b.asset;
+    if (a.rank != b.rank) return a.rank > b.rank;
+    return a.asset != b.asset ? a.asset < b.asset : a.pts_ms < b.pts_ms;
   });
   st.row_of.clear();
   for (auto& [asset, list] : st.moments) std::sort(list.begin(), list.end());
@@ -5639,8 +7434,7 @@ void engine::newest_first(search_state& st, const std::set<std::int64_t>& allowe
   }
   std::sort(rows.begin(), rows.end(), [](const dated& a, const dated& b) {
     if (a.when != b.when) return a.when > b.when;
-    if (a.path != b.path) return a.path < b.path;
-    return a.asset < b.asset;
+    return a.asset < b.asset;  // not the path: a phone's are not this machine's
   });
   // A result list holds at most 1,000 rows (add_row).
   if (rows.size() > 1000) rows.resize(1000);
@@ -5675,11 +7469,6 @@ std::string engine::text_spec() const {
   std::lock_guard lock(models_m_);
   return text_ ? text_->spec_key() : std::string();
 }
-
-// Small text on a sign or a shirt needs pixels: a 2,048 px decode, not the
-// picture pass's 448. A clip's moment is decoded at the same edge (capped at
-// the clip's own size by the host).
-constexpr std::uint32_t kTextEdge = 2048;
 
 std::string engine::joined_text(const std::vector<std::string>& lines) {
   // A wall of text (a screenshot, a page) keeps its first 4,000 bytes.
@@ -5740,12 +7529,34 @@ void engine::process_text(std::vector<work_item>& items) {
   }
   if (!reader) return;
   const std::string spec = reader->spec_key();
+  // A photo whose picture is still owed is left to the picture pass, which
+  // reads its text from the same decode (process_photos). claim queues text
+  // only once no picture is pending, but a walk can add photos between those
+  // two looks, and reading them here would read each photo twice.
+  std::unordered_set<std::int64_t> picture_owed;
+  {
+    std::string picture_spec;
+    {
+      std::lock_guard lock(models_m_);
+      picture_spec = build_.meta.spec_key;
+    }
+    std::vector<std::int64_t> ids;
+    for (const work_item& w : items) {
+      if (w.asset.kind == asset_kind::photo) ids.push_back(w.asset.id);
+    }
+    if (!picture_spec.empty() && !ids.empty()) {
+      // claim's picture filter, so this skips only what the picture pass will take.
+      const track_filter f{true, MV_AI_MEDIA_PICTURES, default_media(), skip_root(), held_list()};
+      for (const work_item& w : db_->pending_among(picture_spec, ids, kMaxTries, f)) picture_owed.insert(w.asset.id);
+    }
+  }
   for (const work_item& w : items) {
     if (!wait_turn()) return;  // stopping: the rest stay pending
     if (w.asset.kind == asset_kind::video) {
       process_text_moments(w, *reader, spec + kMomentsSuffix);
       continue;
     }
+    if (picture_owed.count(w.asset.id)) continue;  // still pending: the picture pass reads it
     auto img = still_of(w.asset.path, kTextEdge);
     if (!img) {
       if (img.error() == status::permission_denied) {
@@ -5759,18 +7570,22 @@ void engine::process_text(std::vector<work_item>& items) {
       }
       continue;
     }
-    auto lines = reader->read(*img);
-    if (!lines) {
-      (void)db_->fail(w.asset.id, spec);
-      continue;
-    }
-    const std::string joined = joined_text(*lines);
-    std::vector<cue_in> rows;
-    if (!joined.empty()) rows.push_back(cue_in{-1, -1, cue_kind::picture, joined});
-    // Read again (a new reader, a Live Photo's movie changed): the old row goes.
-    if (!db_->commit_cues(w.asset.id, rows, work_state::done, 0, kAllCues, spec)) continue;
-    store_text(w.asset.id, kAllCues, rows);
+    read_photo_text(w, *img, *reader, spec);
   }
+}
+
+void engine::read_photo_text(const work_item& w, const rgb_frame& img, text_reader& reader, const std::string& spec) {
+  auto lines = reader.read(img);
+  if (!lines) {
+    (void)db_->fail(w.asset.id, spec);
+    return;
+  }
+  const std::string joined = joined_text(*lines);
+  std::vector<cue_in> rows;
+  if (!joined.empty()) rows.push_back(cue_in{-1, -1, cue_kind::picture, joined});
+  // Read again (a new reader, a Live Photo's movie changed): the old row goes.
+  if (!db_->commit_cues(w.asset.id, rows, work_state::done, 0, kAllCues, spec)) return;
+  store_text(w.asset.id, kAllCues, rows);
 }
 
 void engine::process_text_moments(const work_item& item, text_reader& reader, const std::string& spec) {
@@ -6223,13 +8038,149 @@ void engine::process_scan(const work_item& item) {
   (void)commit(work_state::done, pages ? std::int64_t{pages.value()} : std::int64_t{next_blank});
 }
 
-void engine::load_speech(const std::string& spec) {
-  std::vector<speech_row> rows;
-  (void)db_->each_speech(spec, [&](std::int64_t asset, std::int64_t start, std::int64_t, const std::string& text) {
-    rows.push_back(speech_row{asset, start, text, infer::speech_words(text)});
-  });
+void engine::load_speech(const std::string& preferred) {
+  // No Whisper chosen (""): no transcript answers, as when the audio piece is
+  // removed (2026-09-27: a removed piece clears what it answered; cues, in
+  // their own table, stay). Readers follow the app here.
+  install_speech(preferred, nullptr);
+}
+
+void engine::note_speech_commit(std::int64_t asset) {
   std::lock_guard lock(speech_m_);
-  speech_rows_ = std::move(rows);
+  const std::uint64_t mark = ++speech_mark_;
+  speech_dirty_[asset] = mark;
+  // Only a full install reading now needs to know (it re-reads what changed
+  // under its read); with none, nothing is kept, so this never grows.
+  if (!speech_installs_.empty()) speech_committed_[asset] = mark;
+}
+
+void engine::forget_speech_locked(const std::set<std::int64_t>* assets) {
+  // Rows just left memory and the index (assets dropped, the index cleared):
+  // a change like a commit. A settle that read one of these clips before must
+  // not put it back, so a dirty clip's mark moves (it stays dirty; the next
+  // settle reads what the index holds now), and a full install reading now
+  // must not put them back either: it re-reads the dropped clips, or after a
+  // clear installs nothing it read before it.
+  for (auto& [id, mark] : speech_dirty_) {
+    if (!assets || assets->count(id)) mark = ++speech_mark_;
+  }
+  if (speech_installs_.empty()) return;
+  if (!assets) {
+    speech_cleared_mark_ = ++speech_mark_;
+    speech_committed_.clear();  // what was committed before the clear is gone with it
+    speech_dropped_.clear();
+    return;
+  }
+  // Recorded apart from commits: an install filters these out of what it read
+  // in one pass, and never reads them again (a photo has no lines at all).
+  for (const std::int64_t id : *assets) speech_dropped_[id] = ++speech_mark_;
+}
+
+void engine::prune_speech_committed_locked() {
+  // Entries older than every full install still reading are no use to any.
+  if (speech_installs_.empty()) {
+    speech_committed_.clear();
+    speech_dropped_.clear();
+    return;
+  }
+  const std::uint64_t oldest = *speech_installs_.begin();
+  for (auto* record : {&speech_committed_, &speech_dropped_}) {
+    for (auto it = record->begin(); it != record->end();) {
+      it = it->second <= oldest ? record->erase(it) : std::next(it);
+    }
+  }
+}
+
+void engine::install_speech(const std::string& preferred, const std::function<void()>& with_locks) {
+  // Every full install, one way: read outside the locks, install with
+  // whatever must change with it (the Whisper), then settle the clips
+  // committed after the read began, which it may not hold.
+  std::uint64_t start = 0;
+  {
+    std::lock_guard lock(speech_m_);
+    start = speech_mark_;
+    speech_installs_.insert(start);  // from here, commits and drops are recorded for this read
+  }
+  std::vector<speech_row> rows = read_speech(preferred);  // no lock held: SQLite and tokenising
+  if (deps_.after_speech_read) deps_.after_speech_read();
+  {
+    std::lock_guard lock(models_m_);
+    std::lock_guard held(speech_m_);
+    // The index was cleared during the read: nothing read before the clear stands.
+    if (speech_cleared_mark_ > start) rows.clear();
+    // Assets dropped during the read: their lines leave what was read in one
+    // pass, never a read or an erase per asset under these locks.
+    const auto dropped_since = [&](std::int64_t id) {
+      auto d = speech_dropped_.find(id);
+      return d != speech_dropped_.end() && d->second > start ? d->second : std::uint64_t{0};
+    };
+    if (!speech_dropped_.empty()) {
+      rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const speech_row& r) { return dropped_since(r.asset) != 0; }),
+                 rows.end());
+    }
+    speech_rows_ = std::move(rows);
+    if (with_locks) with_locks();
+    for (auto it = speech_dirty_.begin(); it != speech_dirty_.end();) {
+      it = it->second <= start ? speech_dirty_.erase(it) : std::next(it);  // committed before the read: in it
+    }
+    for (const auto& [id, mark] : speech_committed_) {
+      // Committed during the read, and not dropped after: maybe not as the read saw it.
+      if (mark > start && dropped_since(id) < mark) speech_dirty_[id] = ++speech_mark_;
+    }
+    speech_installs_.erase(speech_installs_.find(start));
+    prune_speech_committed_locked();
+  }
+  settle_speech();
+}
+
+void engine::settle_speech() {
+  for (;;) {
+    std::string chosen;
+    std::vector<std::pair<std::int64_t, std::uint64_t>> dirty;
+    {
+      std::lock_guard lock(models_m_);
+      chosen = speech_.model ? speech_.spec_key : std::string();
+      std::lock_guard held(speech_m_);
+      if (speech_dirty_.empty()) return;
+      dirty.assign(speech_dirty_.begin(), speech_dirty_.end());
+    }
+    std::vector<std::vector<speech_row>> reads;
+    reads.reserve(dirty.size());
+    for (const auto& [id, mark] : dirty) reads.push_back(read_speech(chosen, id));  // O(clip) each, no lock held
+    std::lock_guard lock(models_m_);
+    std::lock_guard held(speech_m_);
+    if ((speech_.model ? speech_.spec_key : std::string()) != chosen) continue;  // another Whisper meanwhile
+    // The clips still as they were read: their old lines out in one pass, the new ones in.
+    std::unordered_set<std::int64_t> settled;
+    for (std::size_t i = 0; i < dirty.size(); ++i) {
+      auto it = speech_dirty_.find(dirty[i].first);
+      if (it == speech_dirty_.end() || it->second != dirty[i].second) continue;  // marked again: next pass
+      settled.insert(dirty[i].first);
+      speech_dirty_.erase(it);
+    }
+    if (settled.empty()) continue;
+    speech_rows_.erase(std::remove_if(speech_rows_.begin(), speech_rows_.end(),
+                                      [&](const speech_row& r) { return settled.count(r.asset) != 0; }),
+                       speech_rows_.end());
+    for (std::size_t i = 0; i < dirty.size(); ++i) {
+      if (!settled.count(dirty[i].first)) continue;
+      speech_rows_.insert(speech_rows_.end(), std::make_move_iterator(reads[i].begin()),
+                          std::make_move_iterator(reads[i].end()));
+    }
+  }
+}
+
+std::vector<engine::speech_row> engine::read_speech(const std::string& preferred, std::int64_t only_asset) {
+  std::vector<speech_row> rows;
+  if (preferred.empty()) return rows;
+  (void)db_->each_speech(
+      preferred,
+      [&](std::int64_t asset, std::int64_t start, std::int64_t, const std::string& text, bool chosen) {
+        (void)chosen;
+        rows.push_back(speech_row{asset, start, text, infer::speech_words(text)});
+      },
+      only_asset);
+  return rows;
 }
 
 namespace {
@@ -6320,15 +8271,29 @@ void engine::merge_audio(search_state& st, const std::string& query, const std::
   // What it sounds like: CLAP, with its own generic prompts and margins.
   if ((find & MV_AI_FIND_SOUNDS) && sound.model) {
     if (auto v = sound.model->embed_text(query)) {
-      // The margin rule alone (query_z 0: CLAP has no z calibration yet), its
-      // margins scaled by Precision as the picture tower's are.
+      // The stand-out rule (text_thresholds::stand_out); below kMinAssets the
+      // margin rule alone. Both scaled by Precision as the picture tower's are.
       text_thresholds t;
       t.query_margin = sound.query_margin;
       t.result_margin = sound.result_margin;
       t.query_z = 0;
-      t.result_z = 0;
-      const auto hits = find_text(sounds_, *v, allow, t, precision_scale::at(precision), true, 2000);
-      group(st, hits, true, -1.0f, MV_AI_MATCH_SOUND, true);
+      t.result_z = sound.result_z;
+      t.stand_out = sound.stand_out;
+      vector_store::scan_stats stats;
+      const auto hits = find_text(sounds_, *v, allow, t, precision_scale::at(precision), true, 2000, &stats);
+      if (stats.assets >= vector_store::scan_stats::kMinAssets && stats.sd > 0) {
+        // CLAP's margins run two to three times the picture tower's, so in
+        // group()'s margin units a so-so sound beat the best picture: "surfing"
+        // listed ski runs (wind) above every surf clip (2026-10-28). Its z
+        // instead, at about what a picture row ranks per SD (0.22 median of
+        // the owner's top ten over 21 queries), a tie going to the picture.
+        for (const vector_store::hit& h : hits) {
+          add_row(st, h.asset, h.pts_ms, h.score, (h.score - stats.mean) / stats.sd * sound.rank_per_sd,
+                  MV_AI_MATCH_SOUND, {});
+        }
+      } else {
+        group(st, hits, true, -1.0f, MV_AI_MATCH_SOUND, true);
+      }
     }
   }
   // What is said: the transcript's words. A result must hold most of the
@@ -6370,7 +8335,11 @@ void engine::merge_audio(search_state& st, const std::string& query, const std::
       if (rank >= 0) found.emplace_back(rank, r.asset, r.start_ms, cue_snippet(r), MV_AI_MATCH_TEXT);
     }
   }
-  std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+  std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
+    if (std::get<0>(a) != std::get<0>(b)) return std::get<0>(a) > std::get<0>(b);
+    if (std::get<1>(a) != std::get<1>(b)) return std::get<1>(a) < std::get<1>(b);
+    return std::get<2>(a) < std::get<2>(b);
+  });
   if (found.size() > 2000) found.resize(2000);
   for (auto& [rank, asset, start, text, match] : found) {
     std::string snippet = text.size() > 160 ? text.substr(0, 157) + "..." : text;
@@ -6402,7 +8371,10 @@ void engine::merge_documents(search_state& st, const std::string& query,
     if (rank >= 0) found.push_back(hit{rank, p.asset, p.page, p.text});
     return true;
   });
-  std::stable_sort(found.begin(), found.end(), [](const hit& a, const hit& b) { return a.rank > b.rank; });
+  std::stable_sort(found.begin(), found.end(), [](const hit& a, const hit& b) {
+    if (a.rank != b.rank) return a.rank > b.rank;
+    return a.asset != b.asset ? a.asset < b.asset : a.page < b.page;
+  });
   if (found.size() > 2000) found.resize(2000);
   for (hit& h : found) {
     add_row(st, h.asset, h.page, h.rank / 2.0f, h.rank, MV_AI_MATCH_TEXT, passage_snippet(h.text, want));
@@ -6496,7 +8468,7 @@ std::vector<float> engine::query_vector(const loaded_clip& answer, const std::st
 
 std::vector<vector_store::hit> engine::picture_hits(const std::string& text,
                                                    const std::function<bool(std::int64_t)>& allow, bool gate,
-                                                   std::uint32_t precision) {
+                                                   std::uint32_t precision, bool closest) {
   // The query is embedded by the tower whose vectors are in the matrix, and
   // both are read as one pair: a migration finishing (or a reload) meanwhile
   // runs the query again on the new pair.
@@ -6518,7 +8490,11 @@ std::vector<vector_store::hit> engine::picture_hits(const std::string& text,
       t.result_z = answer.meta.result_z;
       // The rule, its noise scaling and the Precision setting: find_text
       // (vectors.h), the same function the calibration runs (docs/design/17).
-      hits = find_text(store_, v, allow, t, precision_scale::at(precision), gate);
+      // Every allowed row (no k cut by raw score: a dark or blurred frame is
+      // close to every query), for group() to rank by margin over the generic
+      // prompts.
+      hits = closest ? store_.scan(v, allow, std::numeric_limits<std::size_t>::max(), true, -2.0f, -2.0f)
+                     : find_text(store_, v, allow, t, precision_scale::at(precision), gate);
     }
     if (answer_gen_.load() != gen) continue;
     return hits;
@@ -6526,10 +8502,25 @@ std::vector<vector_store::hit> engine::picture_hits(const std::string& text,
   return {};
 }
 
+bool engine::answerable_now(const std::string& query_text) {
+  if (models_ready_) return true;
+  if (!catalogue_ready_) return false;
+  std::vector<query::person_name> names;
+  {
+    std::lock_guard lock(models_m_);
+    if (faces_) {
+      for (auto& [id, name] : faces_->names()) names.push_back({id, std::move(name)});
+    }
+  }
+  const query::plan plan = query::resolve(query::parse(query_text), names);
+  return plan.text.empty() && plan.not_text.empty();
+}
+
 std::uint64_t engine::search_text(const std::string& query_text, const std::string& scope_dir,
                                   std::uint32_t scope, std::uint32_t kinds) {
   return submit([this, query_text, scope_dir, scope, kinds](search_state& st) {
-    if (!models_ready_) return;
+    if (options_.defer_models) wait_for_models();
+    if (!models_ready_ && !catalogue_ready_) return;
     std::uint32_t precision;
     {
       std::lock_guard lock(settings_m_);
@@ -6560,6 +8551,8 @@ std::uint64_t engine::search_text(const std::string& query_text, const std::stri
       }
     }
     if (plan.impossible) return;
+    // A reader whose tower is not in yet answers only what needs none.
+    if (!models_ready_ && (!plan.text.empty() || !plan.not_text.empty())) return;
     // #441: which place a place: / in: term names is the Places add-on's
     // answer (the host's place_matches, over the whole index), intersected
     // here with the rest of the query: in every place named, in none left
@@ -6576,6 +8569,8 @@ std::uint64_t engine::search_text(const std::string& query_text, const std::stri
       };
       const auto keys_in = [&](const std::string& place) -> std::optional<std::set<std::string>> {
         auto paths = host_.place_matches(place, keep_going);
+        // A phone has no Places: the labels the catalogue stores answer instead.
+        if (!paths && paths.error() == status::not_found && options_.read_only) paths = stored_place_matches(place);
         if (!paths) return std::nullopt;
         std::set<std::string> keys;
         for (const std::string& p : *paths) keys.insert(path_key(p));
@@ -6785,7 +8780,7 @@ std::uint64_t engine::search_text(const std::string& query_text, const std::stri
           if (allowed->count(f.asset)) hits.push_back(vector_store::hit{f.asset, f.pts_ms, f.score, 0});
         }
       }
-      std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
+      std::sort(hits.begin(), hits.end(), &vector_store::ranked_before);
       return hits;
     };
     // A lone word that starts a name: those people first ("Trist" while it is
@@ -6851,7 +8846,14 @@ std::uint64_t engine::search_text(const std::string& query_text, const std::stri
     }
     // #412: a description nothing answered (the "nothing found" rule held
     // every pass back) is not an empty page: what the rest of the query
-    // allows, newest first. An answered query keeps its best match.
+    // allows, newest first. An answered query keeps its best match. A phone
+    // (rank_when_unanswered) ranks every picture by how close it is instead:
+    // the gate holds back one-word subjects that rank correctly ("dog").
+    if (!plan.text.empty() && st.rows.empty() && options_.rank_when_unanswered && (find & MV_AI_FIND_PICTURES)) {
+      // Ranked by margin over the generic prompts, as an answered query is,
+      // with no "nothing found" rule (query_margin -1).
+      group(st, picture_hits(plan.text, allow, false, precision, true), true, -1.0f, MV_AI_MATCH_PICTURE, true);
+    }
     if (!plan.text.empty() && st.rows.empty()) newest_first(st, *allowed);
     // The phrase under a result that matched on something else too.
     for (said& r : said_rows) {
@@ -6864,6 +8866,7 @@ std::uint64_t engine::search_text(const std::string& query_text, const std::stri
 }
 
 std::string engine::suggest_json(const std::string& text) {
+  request_models();  // typing in the search field: the towers open before Enter
   std::vector<query::person_name> names;
   {
     std::lock_guard lock(models_m_);
@@ -6887,6 +8890,7 @@ std::string engine::suggest_json(const std::string& text) {
 std::uint64_t engine::search_similar(const std::string& path, std::int64_t pts_ms, const std::string& scope_dir,
                                      std::uint32_t scope, std::uint32_t kinds) {
   return submit([this, path, pts_ms, scope_dir, scope, kinds](search_state& st) {
+    if (options_.defer_models) wait_for_models();
     if (!models_ready_) return;
     std::vector<float> q;
     std::int64_t self = 0;
@@ -6944,6 +8948,7 @@ std::uint64_t engine::search_similar(const std::string& path, std::int64_t pts_m
 
 std::uint64_t engine::search_person(std::int64_t person, const std::string& scope_dir, std::uint32_t scope) {
   return submit([this, person, scope_dir, scope](search_state& st) {
+    if (options_.defer_models) wait_for_models();
     std::vector<face_row> faces;
     {
       std::lock_guard lock(models_m_);
@@ -6955,7 +8960,7 @@ std::uint64_t engine::search_person(std::int64_t person, const std::string& scop
     for (const face_row& f : faces) {
       if (allow(f.asset)) hits.push_back(vector_store::hit{f.asset, f.pts_ms, f.score, 0});
     }
-    std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
+    std::sort(hits.begin(), hits.end(), &vector_store::ranked_before);
     group(st, hits, false, 0);
     finish(st);
   });
@@ -6963,6 +8968,7 @@ std::uint64_t engine::search_person(std::int64_t person, const std::string& scop
 
 std::uint64_t engine::search_this_person(const std::string& path, std::int64_t pts_ms) {
   return submit([this, path, pts_ms](search_state& st) {
+    if (options_.defer_models) wait_for_models();
     std::shared_ptr<face_analyzer> model;
     {
       std::lock_guard lock(models_m_);
@@ -6986,10 +8992,263 @@ std::uint64_t engine::search_this_person(const std::string& path, std::int64_t p
     }
     std::vector<vector_store::hit> hits;
     for (const face_row& f : faces) hits.push_back(vector_store::hit{f.asset, f.pts_ms, f.score, 0});
-    std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
+    std::sort(hits.begin(), hits.end(), &vector_store::ranked_before);
     group(st, hits, false, 0);
     finish(st);
   });
+}
+
+namespace {
+// How differently two faces are turned (edit/eyes.h pose_distance, the same
+// measure: the pack links none of the core): nose and mouth corners in the
+// eyes' frame, eye distance 1, mean distance apart. Landmarks 0..1 of images
+// of the given sizes.
+float pose_apart(const std::array<float, 10>& a, float aw, float ah, const std::array<float, 10>& b, float bw,
+                 float bh) noexcept {
+  const auto frame = [](const std::array<float, 10>& lm, float w, float h) {
+    const float rx = lm[0] * w, ry = lm[1] * h, lx = lm[2] * w, ly = lm[3] * h;
+    const float cx = (rx + lx) * 0.5f, cy = (ry + ly) * 0.5f, dx = lx - rx, dy = ly - ry;
+    const float d = std::sqrt(dx * dx + dy * dy);
+    std::array<float, 6> out{};
+    if (d <= 0.0f) return out;
+    const float c = dx / d, s = dy / d;
+    for (int i = 0; i < 3; ++i) {
+      const float px = lm[4 + 2 * i] * w - cx, py = lm[5 + 2 * i] * h - cy;
+      out[2 * i] = (c * px + s * py) / d;
+      out[2 * i + 1] = (-s * px + c * py) / d;
+    }
+    return out;
+  };
+  const auto fa = frame(a, aw, ah), fb = frame(b, bw, bh);
+  float sum = 0.0f;
+  for (int i = 0; i < 3; ++i) sum += std::hypot(fa[2 * i] - fb[2 * i], fa[2 * i + 1] - fb[2 * i + 1]);
+  return sum / 3.0f;
+}
+// A first cut only, wider than edit/eyes.h kPoseMatch: YuNet's points on a
+// tilted face can be a quarter of an eye distance off, so the host reads each
+// donor again upright and judges the pose itself (addon_media.cpp
+// refine_landmarks). At 0.12 here a tilted face kept one donor in 64
+// (2026-11-07).
+constexpr float kPoseMatch = 0.22f;
+}  // namespace
+
+result<std::string> engine::eyes_json(const std::string& path, const std::vector<std::string>& candidates) {
+  request_models();  // an Edit tool needs People: the host reads again while it loads
+  std::shared_ptr<face_analyzer> model;
+  {
+    std::lock_guard lock(models_m_);
+    model = faces_model_;
+    if (!faces_ || !model) return err(status::invalid_arg);  // People is off
+  }
+  // The edge the People pass reads at: what faces.db's faces were found at.
+  constexpr std::uint32_t kEdge = 1024;
+  MV_TRY(rgb_frame img, still_of(path, kEdge));
+  MV_TRY(std::vector<face_in> found, model->analyze(img));
+  struct other {
+    std::string path;
+    std::vector<face_in> faces;
+    bool library = false;  // from People, not the same moment
+    float w = 0, h = 0;    // the frame the faces were found in
+  };
+  std::vector<other> others;
+  std::vector<std::int64_t> library_read;  // people whose other photos are in `others`
+  for (const std::string& c : candidates) {
+    if (c.empty() || c == path) continue;
+    auto frame = still_of(c, kEdge);
+    if (!frame) continue;  // a candidate that will not read is no donor
+    auto faces = model->analyze(*frame);
+    if (!faces) continue;
+    others.push_back({c, std::move(*faces), false, static_cast<float>(frame->width), static_cast<float>(frame->height)});
+  }
+  const float same = model->same_person();
+  auto cosine = [](const std::vector<float>& a, const std::vector<float>& b) {
+    double s = 0;
+    for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) s += static_cast<double>(a[i]) * b[i];
+    return static_cast<float>(s);
+  };
+  auto landmarks = [](json::writer& w, const face_in& f) {
+    w.key("lm").begin_array();
+    for (const float v : f.landmarks) w.number(v);
+    w.end_array();
+  };
+  // docs/plans/edit-refresh.md S8: who each face is, for the Faces panel's
+  // "from 37 photos of Anna": People's name ("" unnamed) and how many other
+  // photos (stills; not this one) People holds of them. Once a person.
+  struct who {
+    std::int64_t person = 0;
+    std::string name;
+    std::uint32_t photos = 0;
+  };
+  std::vector<who> known;
+  std::vector<std::pair<std::int64_t, std::string>> names;
+  bool names_read = false;
+  auto who_is = [&](std::int64_t person) -> const who& {
+    for (const who& k : known) {
+      if (k.person == person) return k;
+    }
+    who k;
+    k.person = person;
+    std::vector<face_row> rows;
+    {
+      std::lock_guard lock(models_m_);
+      if (faces_) {
+        if (!names_read) names = faces_->names();
+        rows = faces_->faces_of(person);
+      }
+    }
+    names_read = true;
+    for (const auto& [id, name] : names) {
+      if (id == person) k.name = name;
+    }
+    std::vector<std::string> seen;
+    for (const face_row& r : rows) {
+      if (r.pts_ms >= 0 || r.path == path || std::find(seen.begin(), seen.end(), r.path) != seen.end()) continue;
+      seen.push_back(r.path);
+    }
+    k.photos = static_cast<std::uint32_t>(seen.size());
+    known.push_back(std::move(k));
+    return known.back();
+  };
+  json::writer w;
+  w.begin_object().key("faces").begin_array();
+  for (const face_in& f : found) {
+    std::int64_t person = 0;
+    {
+      std::lock_guard lock(models_m_);
+      if (faces_) person = faces_->nearest_person(f.emb);
+    }
+    struct donor {
+      const std::string* path;
+      const face_in* face;
+      float sim;
+      bool library;
+    };
+    std::vector<donor> donors;
+    // Their other photos in People, from every indexed folder and the Photos
+    // library (owner 2026-11-04: all of the person's faces, not this folder):
+    // largest faces first, each read once, kept when the head is turned as
+    // this one is. Stops at kLibraryKeep such faces or kLibraryRead photos.
+    // The whole-face fix wants them even when a frame of the moment exists.
+    constexpr std::size_t kLibraryRead = 64, kLibraryKeep = 10;
+    if (person != 0 && std::find(library_read.begin(), library_read.end(), person) == library_read.end()) {
+      library_read.push_back(person);
+      std::vector<face_row> rows;
+      {
+        std::lock_guard lock(models_m_);
+        if (faces_) rows = faces_->faces_of(person);
+      }
+      std::erase_if(rows, [&](const face_row& r) {
+        return r.pts_ms >= 0 || r.path == path ||
+               std::find(candidates.begin(), candidates.end(), r.path) != candidates.end();
+      });
+      std::sort(rows.begin(), rows.end(), [](const face_row& a, const face_row& b) { return a.w * a.h > b.w * b.h; });
+      std::vector<std::string> seen;
+      std::size_t kept = 0;
+      for (const face_row& r : rows) {
+        if (seen.size() >= kLibraryRead || kept >= kLibraryKeep) break;
+        if (std::find(seen.begin(), seen.end(), r.path) != seen.end()) continue;
+        seen.push_back(r.path);
+        auto frame = still_of(r.path, kEdge);
+        if (!frame) continue;
+        auto faces = model->analyze(*frame);
+        if (!faces) continue;
+        const float fw = static_cast<float>(frame->width), fh = static_cast<float>(frame->height);
+        std::erase_if(*faces, [&](const face_in& g) {
+          return cosine(f.emb, g.emb) < same ||
+                 pose_apart(f.landmarks, static_cast<float>(img.width), static_cast<float>(img.height), g.landmarks,
+                            fw, fh) > kPoseMatch;
+        });
+        if (faces->empty()) continue;
+        ++kept;
+        others.push_back({r.path, std::move(*faces), true, fw, fh});
+      }
+    }
+    for (const other& o : others) {
+      const face_in* best = nullptr;
+      float best_sim = same;
+      for (const face_in& g : o.faces) {
+        const float s = cosine(f.emb, g.emb);
+        if (s >= best_sim) {
+          best_sim = s;
+          best = &g;
+        }
+      }
+      if (best) donors.push_back({&o.path, best, best_sim, o.library});
+    }
+    std::sort(donors.begin(), donors.end(), [](const donor& a, const donor& b) { return a.sim > b.sim; });
+    w.begin_object();
+    w.key("x").number(f.x).key("y").number(f.y).key("w").number(f.w).key("h").number(f.h);
+    landmarks(w, f);
+    if (f.quality >= 0) w.key("quality").number(f.quality);
+    w.key("person").integer(person);
+    if (person != 0) {
+      const who k = who_is(person);  // a copy: `known` may grow
+      if (!k.name.empty()) w.key("name").string(k.name);
+      w.key("photos").integer(k.photos);
+    }
+    w.key("donors").begin_array();
+    for (const donor& d : donors) {
+      // The host reads the donor's pixels: a Photos key goes as its file.
+      auto file = file_of(*d.path);
+      if (!file) continue;
+      w.begin_object().key("path").string(*file);
+      landmarks(w, *d.face);
+      if (d.face->quality >= 0) w.key("quality").number(d.face->quality);
+      w.key("sim").number(d.sim);
+      if (d.library) w.key("library").boolean(true);
+      w.end_object();
+    }
+    w.end_array().end_object();
+  }
+  w.end_array().end_object();
+  return w.take();
+}
+
+result<std::string> engine::faces_json(const rgb_frame& img, const rgb_frame* other) {
+  request_models();  // an Edit tool needs People: the host reads again while it loads
+  std::shared_ptr<face_analyzer> model;
+  {
+    std::lock_guard lock(models_m_);
+    model = faces_model_;
+    if (!faces_ || !model) return err(status::invalid_arg);  // People is off
+  }
+  if (img.width == 0 || img.height == 0 || img.rgb.size() != std::size_t{img.width} * img.height * 3) {
+    return err(status::invalid_arg);
+  }
+  MV_TRY(std::vector<face_in> found, model->analyze(img));
+  std::vector<face_in> theirs;
+  if (other) {
+    if (other->width != img.width || other->height != img.height) return err(status::invalid_arg);
+    MV_TRY(theirs, model->analyze(*other));
+  }
+  json::writer w;
+  w.begin_object().key("faces").begin_array();
+  for (const face_in& f : found) {
+    w.begin_object();
+    w.key("x").number(f.x).key("y").number(f.y).key("w").number(f.w).key("h").number(f.h);
+    w.key("score").number(f.score);
+    w.key("lm").begin_array();
+    for (const float v : f.landmarks) w.number(v);
+    w.end_array();
+    if (other) {
+      // The face of `other` whose centre is inside this face's box: the same
+      // face, changed. The most similar when several are.
+      float sim = -1.0f;
+      for (const face_in& g : theirs) {
+        const float cx = g.x + g.w * 0.5f, cy = g.y + g.h * 0.5f;
+        if (cx < f.x || cx > f.x + f.w || cy < f.y || cy > f.y + f.h) continue;
+        double s = 0;
+        for (std::size_t i = 0; i < std::min(f.emb.size(), g.emb.size()); ++i) {
+          s += static_cast<double>(f.emb[i]) * g.emb[i];
+        }
+        sim = std::max(sim, static_cast<float>(s));
+      }
+      w.key("sim").number(sim);
+    }
+    w.end_object();
+  }
+  w.end_array().end_object();
+  return w.take();
 }
 
 result<std::string> engine::tile_of(const std::string& path, std::int64_t ms) const {
@@ -7126,7 +9385,7 @@ expected engine::faces_enable(bool enable) {
     faces_scanned_.clear();
     publish_pieces_locked();
     faces_db::destroy(join(data_dir_, "faces.db"));
-  } else {
+  } else if (!models_held()) {
     reload_pieces_ = true;  // opens People; the picture towers stay
     control_cv_.notify_all();
   }
@@ -7194,22 +9453,229 @@ std::string engine::person_faces_json(std::int64_t person) {
   return w.take();
 }
 
-expected engine::person_rename(std::int64_t person, const std::string& name) {
+expected engine::person_rename(std::int64_t person, const std::string& name, std::int64_t cover) {
   if (options_.read_only) return err(status::unsupported_format);  // a reader changes nothing
   std::lock_guard lock(models_m_);
   if (!faces_) return err(status::invalid_arg);
-  MV_TRY_VOID(faces_->rename(person, name));
+  MV_TRY_VOID(faces_->rename(person, name, cover));
   post(MV_ADDON_EVENT_AI_PEOPLE);
   return {};
 }
 
 expected engine::person_merge(std::int64_t into, std::int64_t from) {
+  MV_TRY(std::int64_t token, person_merge(into, from, 0, 0));
+  (void)token;
+  return {};
+}
+
+result<std::int64_t> engine::person_merge(std::int64_t into, std::int64_t from, std::int64_t cover_into,
+                                          std::int64_t cover_from) {
   if (options_.read_only) return err(status::unsupported_format);  // a reader changes nothing
   std::lock_guard lock(models_m_);
   if (!faces_) return err(status::invalid_arg);
-  MV_TRY_VOID(faces_->merge(into, from));
+  MV_TRY(std::int64_t token, faces_->merge(into, from, cover_into, cover_from));
+  post(MV_ADDON_EVENT_AI_PEOPLE);
+  return token;
+}
+
+expected engine::person_merge_undo(std::int64_t token) {
+  if (options_.read_only) return err(status::unsupported_format);
+  std::lock_guard lock(models_m_);
+  if (!faces_) return err(status::invalid_arg);
+  MV_TRY_VOID(faces_->undo_merge(token));
   post(MV_ADDON_EVENT_AI_PEOPLE);
   return {};
+}
+
+expected engine::faces_assign(const std::vector<std::int64_t>& faces, std::int64_t person, bool pin, bool undo) {
+  if (options_.read_only) return err(status::unsupported_format);
+  std::lock_guard lock(models_m_);
+  if (!faces_) return err(status::invalid_arg);
+  MV_TRY_VOID(faces_->assign(faces, person, pin, undo));
+  post(MV_ADDON_EVENT_AI_PEOPLE);
+  return {};
+}
+
+expected engine::faces_pin(const std::vector<std::int64_t>& faces, bool pinned) {
+  if (options_.read_only) return err(status::unsupported_format);
+  std::lock_guard lock(models_m_);
+  if (!faces_) return err(status::invalid_arg);
+  MV_TRY_VOID(faces_->set_pinned(faces, pinned));
+  post(MV_ADDON_EVENT_AI_PEOPLE);
+  return {};
+}
+
+result<std::string> engine::faces_reject_json(const std::vector<std::int64_t>& faces) {
+  if (options_.read_only) return err(status::unsupported_format);
+  reject_result r;
+  std::map<std::int64_t, std::string> names;
+  {
+    std::lock_guard lock(models_m_);
+    if (!faces_) return err(status::invalid_arg);
+    MV_TRY(reject_result got, faces_->reject(faces));
+    r = std::move(got);
+    for (const auto& [id, name] : faces_->names()) names[id] = name;
+  }
+  post(MV_ADDON_EVENT_AI_PEOPLE);
+  json::writer w;
+  w.begin_object();
+  w.key("unassigned").integer(r.unassigned);
+  w.key("spread").integer(r.spread);
+  w.key("faces").begin_array();
+  for (const reject_result::moved& m : r.faces) {
+    w.begin_object();
+    w.key("face").integer(m.face);
+    w.key("from").integer(m.from);
+    w.key("to").integer(m.to);
+    w.key("pinned").boolean(m.pinned);
+    w.end_object();
+  }
+  w.end_array();
+  w.key("to").begin_array();
+  for (const auto& [person, n] : r.to) {
+    w.begin_object();
+    w.key("id").integer(person);
+    w.key("name").string(names.count(person) ? names[person] : std::string());
+    w.key("faces").integer(n);
+    w.end_object();
+  }
+  w.end_array();
+  w.end_object();
+  return w.take();
+}
+
+std::string engine::person_review_json(std::int64_t person) {
+  // The vectors are copied under the People lock; the scoring (~0.1 s for a
+  // person of 5 k faces) holds nothing, so a search or a rename never waits.
+  review_snapshot snap;
+  {
+    std::lock_guard lock(models_m_);
+    if (!faces_) return "[]";
+    snap = faces_->review_begin(person);
+  }
+  const std::vector<face_review> rows = faces_db::review_finish(snap);
+  json::writer w;
+  w.begin_array();
+  for (const face_review& r : rows) {
+    w.begin_object();
+    face_fields(w, r.face);
+    w.key("score").number(r.face.score);
+    w.key("pinned").boolean(r.face.pinned);
+    w.key("quality").number(r.quality);
+    w.key("support").number(r.support);
+    w.key("rival").number(r.rival);
+    w.key("rival_id").integer(r.rival_person);
+    w.key("rival_name").string(r.rival_name);
+    w.key("check").boolean(r.check);
+    w.key("doubtful_pin").boolean(r.doubtful_pin);
+    w.end_object();
+  }
+  w.end_array();
+  return w.take();
+}
+
+std::string engine::unknown_faces_json(std::uint32_t offset, std::uint32_t limit) {
+  // The queue in full, in answering order (faces_db::loose_finish), scored
+  // with no lock held and kept until a person's faces or the unknown faces
+  // change, so "Show more" pages it without scoring it again.
+  std::vector<loose_face> rows;
+  std::uint64_t total = 0;
+  std::map<std::int64_t, std::string> names;
+  loose_snapshot snap;
+  bool fresh = false;
+  {
+    std::lock_guard lock(models_m_);
+    if (faces_) {
+      for (const auto& [id, name] : faces_->names()) names[id] = name;
+      const std::uint64_t gen = faces_->generation() ^ (faces_->serial() << 1);
+      std::lock_guard q(unknown_m_);
+      if (unknown_gen_ != gen || !unknown_) {
+        snap = faces_->loose_begin();
+        snap.generation = gen;
+        fresh = true;
+      }
+    }
+  }
+  std::shared_ptr<const std::vector<loose_face>> order;
+  if (fresh) {
+    auto sorted = std::make_shared<const std::vector<loose_face>>(faces_db::loose_finish(snap));
+    std::lock_guard q(unknown_m_);
+    unknown_ = sorted;
+    unknown_gen_ = snap.generation;
+    order = sorted;
+  } else {
+    std::lock_guard q(unknown_m_);
+    order = unknown_;
+  }
+  if (order) {
+    total = order->size();
+    const std::size_t from = std::min<std::size_t>(offset, order->size());
+    const std::size_t n = std::min<std::size_t>(std::min<std::uint32_t>(limit, 200), order->size() - from);
+    rows.assign(order->begin() + static_cast<std::ptrdiff_t>(from),
+                order->begin() + static_cast<std::ptrdiff_t>(from + n));
+  }
+  json::writer w;
+  w.begin_object();
+  w.key("total").integer(static_cast<std::int64_t>(total));
+  w.key("faces").begin_array();
+  for (const loose_face& l : rows) {
+    w.begin_object();
+    face_fields(w, l.face);
+    w.key("quality").number(l.quality);
+    w.key("suggest").integer(l.suggest);
+    w.key("suggest_name").string(names.count(l.suggest) ? names[l.suggest] : std::string());
+    w.key("score").number(l.score);
+    w.end_object();
+  }
+  w.end_array();
+  w.end_object();
+  return w.take();
+}
+
+std::string engine::person_suggest_json(std::int64_t person, std::uint32_t limit) {
+  suggest_snapshot snap;
+  {
+    std::lock_guard lock(models_m_);
+    if (!faces_) return "{\"people\":[],\"faces\":[]}";
+    snap = faces_->suggest_begin(person);
+  }
+  const person_suggestions sug = faces_db::suggest_finish(snap, std::min<std::uint32_t>(limit, 200));
+  std::map<std::int64_t, person_row> rows;
+  if (!sug.people.empty()) {
+    std::lock_guard lock(models_m_);
+    if (faces_) {
+      for (person_row& p : faces_->people(0)) rows[p.id] = std::move(p);
+    }
+  }
+  json::writer w;
+  w.begin_object();
+  w.key("people").begin_array();
+  for (const auto& [id, score] : sug.people) {
+    const auto it = rows.find(id);
+    if (it == rows.end()) continue;
+    w.begin_object();
+    w.key("id").integer(id);
+    w.key("score").number(score);
+    w.key("faces").integer(it->second.faces);
+    w.key("cover_face").integer(it->second.cover.id);
+    w.key("cover_path").string(it->second.cover.path);
+    w.key("cover_ms").integer(it->second.cover.pts_ms);
+    w.key("cover_box").begin_array();
+    w.number(it->second.cover.x).number(it->second.cover.y).number(it->second.cover.w).number(it->second.cover.h);
+    w.end_array();
+    w.end_object();
+  }
+  w.end_array();
+  w.key("faces").begin_array();
+  for (const auto& [f, score] : sug.faces) {
+    w.begin_object();
+    face_fields(w, f);
+    w.key("score").number(score);
+    w.end_object();
+  }
+  w.end_array();
+  w.end_object();
+  return w.take();
 }
 
 expected engine::face_reject(std::int64_t face) {

@@ -28,9 +28,11 @@ internal sealed partial class ManagePanel
     private readonly AiApi _api;
     private readonly Look _look;
     private readonly StatusPill _status;
+    private readonly FrameworkElement _statusCard;
     private readonly TextBlock _compute;
     private readonly Button _pause;
     private readonly Button _indexAnyway;
+    private readonly FrameworkElement _heldRow;
     private readonly ComboBox _computeBox;
     // Shown only while a Fast or High from before is stored (no picker now).
     private readonly FrameworkElement _legacyQualityRow;
@@ -161,7 +163,19 @@ internal sealed partial class ManagePanel
         statusActions.Children.Add(_pause);
         Grid.SetColumn(statusActions, 1);
         statusRow.Children.Add(statusActions);
-        Root.Children.Add(Stroked(_look.Card(statusRow, 12)));
+        var heldText = _look.Text(
+            "Search and indexing have not started, so the models stay unloaded. Folders and these settings are saved.", 12);
+        heldText.TextWrapping = TextWrapping.Wrap;
+        Button startIndexing = _look.Button("Start indexing", () => Set("start", "1"));
+        startIndexing.HorizontalAlignment = HorizontalAlignment.Left;
+        var heldBody = new StackPanel { Spacing = 8 };
+        heldBody.Children.Add(heldText);
+        heldBody.Children.Add(startIndexing);
+        _heldRow = Stroked(_look.Card(heldBody, 12));
+        _heldRow.Visibility = Visibility.Collapsed;
+        Root.Children.Add(_heldRow);
+        _statusCard = Stroked(_look.Card(statusRow, 12));
+        Root.Children.Add(_statusCard);
 
         // Sections as on the Mac (ManagementView.section): a 15 semibold title
         // over one card with a hairline stroke, its rows inside.
@@ -400,6 +414,11 @@ internal sealed partial class ManagePanel
         // Import and export (docs/design/17 "Sharing an index"; ManagePanel.Transfer.cs).
         AddTransferSection();
 
+        // Phone access is the app's (docs/plans/phone-in-the-app.md): Settings,
+        // under its own heading. Here, where it used to be, one line says so.
+        Section("Phone access").Children.Add(Pad(_look.Text(
+            "Your phone searches this index once you publish it. Phone access is in Settings, under its own heading.", 12)));
+
         // People: a separate opt-in (PR 24; biometric data, stricter than the frame index).
         StackPanel people = Section("People");
         _faces = new ToggleSwitch { OnContent = "", OffContent = "", MinWidth = 0, Width = 48 };
@@ -533,7 +552,7 @@ internal sealed partial class ManagePanel
     /// confirmRow): an accent wash, the action in the critical red when it
     /// deletes, and Esc as Cancel so it does not close Settings.
     /// </summary>
-    private Grid ConfirmRow(string text, string action, Action perform, Action cancel, bool focus)
+    private Grid ConfirmRow(string text, string action, Action perform, Action cancel, bool focus, bool destructive = true)
     {
         var grid = new Grid { ColumnSpacing = 10, Padding = new Thickness(12), Background = _look.LiveTint(AddonColour.Accent, 20) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -542,7 +561,7 @@ internal sealed partial class ManagePanel
         TextBlock label = _look.Text(text, 12, AddonColour.Title);
         label.VerticalAlignment = VerticalAlignment.Center;
         grid.Children.Add(label);
-        Button go = _look.DestructiveButton(action, perform);
+        Button go = destructive ? _look.DestructiveButton(action, perform) : _look.Button(action, perform, accent: true);
         go.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(go, 1);
         grid.Children.Add(go);
@@ -649,11 +668,17 @@ internal sealed partial class ManagePanel
     {
         if (!_chrome.StatusValid)
         {
+            _heldRow.Visibility = Visibility.Collapsed;
+            _statusCard.Visibility = Visibility.Visible;
             _status.ShowNotRunning();
             _compute.Text = "";
             return;
         }
         MvAiStatus s = _chrome.Status;
+        bool held = (s.Flags & MvAiStatus.FlagModelsHeld) != 0;
+        _heldRow.Visibility = held ? Visibility.Visible : Visibility.Collapsed;
+        _statusCard.Visibility = held ? Visibility.Collapsed : Visibility.Visible;
+        _pause.Visibility = held ? Visibility.Collapsed : Visibility.Visible;
         _status.Show(s);
         string? why = Look.FallbackReason(s);
         string model = s.ModelText.Length > 0 ? " · " + s.ModelText : "";
@@ -963,10 +988,30 @@ internal sealed partial class ManagePanel
     private void ClearIndex()
     {
         _confirmClear = false;
-        ShowIndexConfirm();
-        try { _api.ClearIndex(); }
-        catch (MediaViewerException) { }
-        _chrome.ReadStatus();
+        // Drop the confirm row after this click returns: clearing the button's
+        // own parent from its click tears the WinUI tree down underneath it.
+        AiChrome chrome = _chrome;
+        chrome.Host.Post(() => ShowIndexConfirm());
+        _ = Task.Run(() =>
+        {
+            bool cleared = true;
+            try { _api.ClearIndex(); }
+            catch (MediaViewerException) { cleared = false; }
+            chrome.Host.Post(() =>
+            {
+                // Said, not swallowed: the indexer did not stop in time, or an
+                // import holds the index (the Mac's line, ManagementView).
+                if (!cleared && !_confirmClear)
+                {
+                    TextBlock note = _look.Text("The index could not be cleared. Try again in a moment.", 12);
+                    note.TextWrapping = TextWrapping.Wrap;
+                    note.Margin = new Thickness(12, 0, 12, 10);
+                    _indexConfirm.Children.Clear();
+                    _indexConfirm.Children.Add(note);
+                }
+                chrome.ReadStatus();
+            });
+        });
     }
 
     // ---- roots ----------------------------------------------------------------------
@@ -974,7 +1019,8 @@ internal sealed partial class ManagePanel
     // Held (issue #299): left unfinished last session, it waits for Resume.
     private sealed record RootRow(ulong Id, string Path, bool Recursive, bool Enabled, long Assets, long Done, long Bytes,
                                   MvAiMedia Media, bool Scanning, long CloudOnly, bool Unreadable, long LastScan,
-                                  bool Held, long Audio, MvAiDocs Docs, long Documents, long DocumentsDone);
+                                  bool Held, long Audio, MvAiDocs Docs, long Documents, long DocumentsDone,
+                                  bool Watching);
 
     // #355: the Settings line under "Audio files". Indexed only while File
     // types "Show audio files" is on; then by their tags and cover art.
@@ -1019,7 +1065,9 @@ internal sealed partial class ManagePanel
                         r.TryGetProperty("docs", out JsonElement ds) && ds.GetUInt32() <= 3
                             ? (MvAiDocs)ds.GetUInt32() : MvAiDocs.Default,
                         r.TryGetProperty("documents", out JsonElement dn) ? dn.GetInt64() : 0,
-                        r.TryGetProperty("documents_done", out JsonElement dd) ? dd.GetInt64() : 0));
+                        r.TryGetProperty("documents_done", out JsonElement dd) ? dd.GetInt64() : 0,
+                        // docs/plans/index-watcher.md: absent (an older pack) claims nothing.
+                        !r.TryGetProperty("watching", out JsonElement wt) || wt.ValueKind != JsonValueKind.False));
                 }
             }
             catch (Exception ex) when (ex is MediaViewerException or JsonException or KeyNotFoundException
@@ -1091,6 +1139,9 @@ internal sealed partial class ManagePanel
                 state += r.Documents == 1 ? " · 1 document" : $" · {r.Documents:N0} documents";
                 if (r.DocumentsDone < r.Documents) state += $" ({r.DocumentsDone:N0} read)";
             }
+            // docs/plans/index-watcher.md: no watch (the drive refused it), so
+            // only the 15-minute walk finds what lands here.
+            if (r.Enabled && !r.Held && !r.Watching && !r.Unreadable) state += " · new files found every 15 minutes";
             labels.Children.Add(_look.Text((r.Recursive ? "and subfolders · " : "") + state + " · " + MediaViewer.Shared.ByteSize.Text(r.Bytes), 12,
                 r.Unreadable ? AddonColour.Accent : AddonColour.Body));
             // Paused folders' bars are quiet (the Mac tints them secondary).
@@ -1253,24 +1304,32 @@ internal sealed partial class ManagePanel
     private void RootCall(Action call)
     {
         // Said, not swallowed (2026-10-05: a folder add that did nothing looked
-        // like indexing that never ran).
-        string? error = null;
-        try { call(); }
-        catch (MediaViewerException ex)
+        // like indexing that never ran). Native work is off the UI thread
+        // (rule 1): a remove or add can wait on the index.
+        AiChrome chrome = _chrome;
+        _ = Task.Run(() =>
         {
-            error = ex.Status switch
+            string? error = null;
+            try { call(); }
+            catch (MediaViewerException ex)
             {
-                MvStatus.Busy => "An import is running. Try again when it finishes.",
-                MvStatus.InvalidArg => "That isn't a folder on this PC.",
-                MvStatus.PermissionDenied => "MediaViewer isn't allowed to read that folder.",
-                _ => "That didn't work. Try again, or pick the folder another way.",
-            };
-        }
-        ShowRootError(error);
-        _rootsPressed = true;
-        RefreshRoots();
-        _chrome.RefreshCoverage();
-        _chrome.ReadStatus();
+                error = ex.Status switch
+                {
+                    MvStatus.Busy => "An import is running. Try again when it finishes.",
+                    MvStatus.InvalidArg => "That isn't a folder on this PC.",
+                    MvStatus.PermissionDenied => "MediaViewer isn't allowed to read that folder.",
+                    _ => "That didn't work. Try again, or pick the folder another way.",
+                };
+            }
+            chrome.Host.Post(() =>
+            {
+                ShowRootError(error);
+                _rootsPressed = true;
+                RefreshRoots();
+                chrome.RefreshCoverage();
+                chrome.ReadStatus();
+            });
+        });
     }
 
     private void ShowRootError(string? text)
@@ -1336,7 +1395,7 @@ internal sealed partial class ManagePanel
         return null;
     }
 
-    // "Index Pictures" / "Index Videos": the user's own folders, wherever
+    // "Add Pictures folder" / "Add Videos folder": the user's own folders, wherever
     // Windows keeps them, while no folder covers them (folder_coverage).
     private void ShowSuggestions()
     {
@@ -1353,9 +1412,11 @@ internal sealed partial class ManagePanel
             try { covered = _api.FolderCoverage(dir); }  // [no-block]
             catch (MediaViewerException) { continue; }
             if (covered != 0) continue;
-            Button b = _look.Button("Index " + name, () => RootCall(() => _api.IndexFolder(dir, recursive: true)));
-            ToolTipService.SetToolTip(b, dir);
-            AutomationProperties.SetName(b, $"Index your {name} folder and its subfolders");
+            // "Add Pictures folder", not "Index Pictures": the same verb as "Add a
+            // folder…" beside it, and plainly a folder, not a kind of file.
+            Button b = _look.Button($"Add {name} folder", () => RootCall(() => _api.IndexFolder(dir, recursive: true)));
+            ToolTipService.SetToolTip(b, $"Your {name} folder isn't indexed yet. Adds {dir} and its subfolders.");
+            AutomationProperties.SetName(b, $"Add your {name} folder and its subfolders");
             _suggest.Children.Add(b);
         }
     }
@@ -1412,7 +1473,10 @@ internal sealed partial class ManagePanel
         if (!_faces.IsOn) return;
         if (!ready)
         {
-            TextBlock notice = _look.Text(_chrome.Host.IsPieceInstalled("ai-faces")
+            bool held = (s.Flags & MvAiStatus.FlagModelsHeld) != 0;
+            TextBlock notice = _look.Text(held
+                ? "Faces already in the index stay put. They show here once you start indexing."
+                : _chrome.Host.IsPieceInstalled("ai-faces")
                 ? "People is loading. Faces are found once it is ready."
                 : "Install People above to find faces. Until then nothing about faces is computed.", 12);
             notice.Margin = new Thickness(12, 0, 12, 10);

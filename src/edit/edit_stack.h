@@ -25,6 +25,7 @@
 
 #include "codec/orientation.h"
 #include "edit/adjust.h"
+#include "edit/adjust_size.h"
 
 namespace mv::edit {
 
@@ -46,6 +47,13 @@ struct resize_spec {
   std::uint32_t a = 0;
   std::uint32_t b = 0;
   float percent = 100.0f;
+  // #288: the resolution the output states (JFIF density, PNG pHYs, EXIF
+  // X/YResolution). Not stated (the default) = the source's own, or none when
+  // it states none. Metadata only: it never changes a pixel, so a stack whose
+  // only change is this is still identity() and still takes the lossless
+  // JPEG path. Added last with a default, so every older stack and every
+  // `resize_spec{mode, a, b, percent}` means what it did.
+  resolution stated{};
   friend constexpr bool operator==(const resize_spec&, const resize_spec&) = default;
 };
 
@@ -59,6 +67,10 @@ enum class op_kind : std::uint8_t {
   resize,      // set the output size to `resize`
   adjust,      // PR 11: set colour parameter `param` to `value` (edit/adjust.h);
                // `param` == adjust_param::count resets every colour parameter
+  adjust_all,  // #289: set every colour parameter to `values` at once, so a
+               // change of several (auto tone, edit/auto_tone.h) is one undo step
+  curve,       // slice 2: set curve `channel` to `values.curves[channel]`
+  red_eye,     // slice 3: add `spot` (a red-eye fix); r 0 clears them all
 };
 
 // One parameter block. POD, so a stack copies, compares and serialises as
@@ -70,6 +82,9 @@ struct op {
   resize_spec resize{};
   adjust_param param = adjust_param::exposure;
   float value = 0.0f;
+  colour values{};  // adjust_all; curve (its channel's entry)
+  curve_channel channel = curve_channel::master;  // curve
+  red_eye_spot spot{};                             // red_eye
 };
 
 inline constexpr float kMaxStraighten = 45.0f;
@@ -100,6 +115,7 @@ struct geometry {
   rect crop{};               // in the straightened, uncropped frame
   resize_spec resize{};
 
+  // No pixel changes. A stated resolution alone (resize.stated) is not one.
   [[nodiscard]] bool identity() const noexcept {
     return orient.identity() && straighten == 0.0f && crop == rect{} &&
            resize.mode == resize_mode::none;
@@ -131,11 +147,7 @@ struct affine {
 // comes back as the identity.
 [[nodiscard]] affine invert(const affine& a) noexcept;
 
-struct size2 {
-  std::uint32_t w = 0;
-  std::uint32_t h = 0;
-  friend constexpr bool operator==(const size2&, const size2&) = default;
-};
+// size2 is edit/adjust_size.h's.
 
 // The geometry applied to a `source` of the given size, through `base` first
 // (the file's EXIF orientation when the source is the file's stored pixels;
@@ -169,5 +181,21 @@ struct placement {
 // The largest rect of the frame's own aspect that fits `straighten` —
 // the default crop the moment an angle is set.
 [[nodiscard]] rect auto_crop(float straighten, size2 frame) noexcept;
+
+// #288: the resize op an Adjust Size sheet commits, as one undo step.
+// `current` is the stack's resize now (fold(stack).resize); `sheet` was opened
+// on that stack's output. Resample on with new pixels → exact w × h of the
+// sheet's output (a crop made afterwards keeps that size, as exact does).
+// Otherwise the pixel part of `current` is kept unchanged (so a resample-off
+// change keeps following the crop). The resolution becomes the sheet's when
+// it changed, else stays what `current` stated (not stated stays not stated:
+// the source's resolution, which the sheet only showed).
+[[nodiscard]] resize_spec adjust_size_spec(const resize_spec& current,
+                                           const adjust_size& sheet) noexcept;
+[[nodiscard]] inline op adjust_size_op(const resize_spec& current, const adjust_size& sheet) noexcept {
+  op o{op_kind::resize};
+  o.resize = adjust_size_spec(current, sheet);
+  return o;
+}
 
 }  // namespace mv::edit

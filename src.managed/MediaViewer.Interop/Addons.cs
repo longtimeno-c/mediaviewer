@@ -311,6 +311,10 @@ public static unsafe partial class AddonNative
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void mv_ai_hold_models(uint hold);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static partial MvStatus mv_addon_load(IntPtr session, byte* id, byte* iface, IntPtr* outIface,
         byte* chrome, uint chromeCap);
 
@@ -635,6 +639,14 @@ public static unsafe partial class AddonNative
         fixed (byte* p = Z(id)) Check(mv_addon_remove(p, keepData ? 1u : 0u), "mv_addon_remove");
     }
 
+    /// <summary>Removed to install again at once (Remove and install again): its
+    /// data kept, and nothing it set up outside the app undone (mv_addon_remove's
+    /// keep_data 2; a Phone access host keeps running).</summary>
+    public static void RemoveForReinstall(string id)
+    {
+        fixed (byte* p = Z(id)) Check(mv_addon_remove(p, 2u), "mv_addon_remove");
+    }
+
     /// <summary>Milestone H: a family's installed bytes and its ceiling (0 = none).
     /// An older core without the export reports (0, 0).</summary>
     public static (ulong Used, ulong Ceiling) FamilyUsage(string family)
@@ -650,6 +662,10 @@ public static unsafe partial class AddonNative
         }
         return (used, ceiling);
     }
+
+    /// <summary>Next <see cref="Load"/> of Local search through the host door
+    /// attaches without opening the towers (Settings). Consumed by that load.</summary>
+    public static void HoldAiModels(bool hold) => mv_ai_hold_models(hold ? 1u : 0u);
 
     /// <summary>Loads (or returns the loaded) add-on; the interface table and the chrome path.</summary>
     /// <remarks><paramref name="reader"/>: through the add-on's read-only door, for a window whose
@@ -869,6 +885,7 @@ public static class SearchCommand
     public const int NextMatch = 2;   // N on a clip
     public const int PrevMatch = 3;   // Shift+N
     public const int IndexAnyway = 4; // the pill's menu, on battery (#200); an older chrome returns false
+    public const int ThisPerson = 5;  // Ctrl+Shift+P: the person whose face is on screen; an older chrome returns false
 }
 
 /// <summary>

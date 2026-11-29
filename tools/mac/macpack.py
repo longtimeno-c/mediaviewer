@@ -10,6 +10,11 @@
                             notarize + staple the image, the Sparkle update
                             archive, and (given Sparkle's bin/) the signed
                             appcast
+  macpack.py addon ...      sign (and notarize) an add-on folder
+  macpack.py cli ...        the driftwire command line (docs/design/28
+                            "Installing"): sign the bare program, notarize it
+                            in a zip, and pack driftwire-<version>-macos-
+                            <universal|arm64>.tar.gz for the Homebrew tap
 
 Only macOS tools are used (otool, install_name_tool, codesign, sips,
 iconutil, ditto, hdiutil, xcrun notarytool/stapler) plus dmgbuild
@@ -23,6 +28,10 @@ the executable.
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import gzip
+import hashlib
+import io
 import json
 import os
 import plistlib
@@ -30,7 +39,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -42,6 +54,28 @@ MDIMPORTER_NAME = "MediaViewerSpotlight"
 # launchd job and the extension are separate files.
 FCP_APPEX_NAME = "MediaViewerSearch"
 REPO_ROOT = Path(__file__).resolve().parents[2]
+# Driftwire VPN (the Tunnel's slice 5): the packet tunnel provider, a system
+# extension in Contents/Library/SystemExtensions, embedded only from a build
+# with -DMV_DRIFTWIRE_PACKET_TUNNEL=ON. Its Network Extension entitlement must
+# be granted by the extension's Developer ID profile (the team ticks it on the
+# App ID): a release embeds that profile and signs with TUNNEL_ENTITLEMENTS; an
+# ad hoc assemble cannot carry that restricted entitlement, so its copy is
+# signed without it and macOS will not load it.
+TUNNEL_SYSEXT_NAME = "DriftwireTunnel"
+TUNNEL_ENTITLEMENTS = REPO_ROOT / "src" / "addons" / "vpn" / "mac_tunnel" / "DriftwireTunnel.entitlements"
+SYSEXT_INSTALL = "com.apple.developer.system-extension.install"
+NETWORK_EXTENSION = "com.apple.developer.networking.networkextension"
+PACKET_TUNNEL = "packet-tunnel-provider-systemextension"
+# Outside the App Store, macOS runs a bundle that claims a restricted
+# entitlement (the two above) only with a Developer ID provisioning profile
+# embedded that grants it: one for the app, one for the extension, each made
+# for its own explicit App ID (docs/DEVELOPMENT.md, "The VPN's provisioning
+# profiles"). A release with the extension inside refuses to sign without them.
+PROVISION_NAME = "embedded.provisionprofile"
+APP_ID_KEY = "com.apple.application-identifier"
+TEAM_ID_KEY = "com.apple.developer.team-identifier"
+APP_PROFILE_NEEDS = {SYSEXT_INSTALL: True, NETWORK_EXTENSION: [PACKET_TUNNEL]}
+TUNNEL_PROFILE_NEEDS = {NETWORK_EXTENSION: [PACKET_TUNNEL]}
 
 # ---------------------------------------------------------------------------
 # Pure helpers (no macOS needed): tested by tools/mac/test_macpack.py.
@@ -69,6 +103,51 @@ def universal_feed_problem(feed: str, archs: Iterable[str]) -> str | None:
         return ("the app is universal but appcast.xml has sparkle:hardwareRequirements, "
                 "which would hide the update from some Macs")
     return None
+
+
+def release_notes_problem(feed: str, notes: str | None) -> str | None:
+    """#620: "What's new" rides in the signed appcast as the item's plain-text
+    description. A release-notes link would be a second request (and an
+    unsigned page), so the feed never carries one; given notes, the feed
+    must hold them."""
+    if "releaseNotesLink" in feed:
+        return "appcast.xml links release notes; the app must make no request beyond the feed"
+    if notes:
+        texts = plain_text_descriptions(feed)
+        if not texts:
+            return "appcast.xml has no plain-text description for What's new"
+        if notes.strip() not in texts:
+            return "appcast.xml's description is not the What's new it was given"
+    return None
+
+
+_DESCRIPTION = re.compile(r"<description\b([^>]*)>(.*?)</description>", re.DOTALL)
+_CDATA = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.DOTALL)
+
+
+def plain_text_descriptions(feed: str) -> list[str]:
+    """The text of each plain-text <description> in the feed, as the app reads
+    it: CDATA taken as is, anything else with its XML escapes undone, so notes
+    such as "Fix A & B" match however generate_appcast wrote them."""
+    import html
+    out = []
+    for attrs, body in _DESCRIPTION.findall(feed):
+        if not re.search(r'format\s*=\s*["\']plain-text["\']', attrs):
+            continue
+        text = "".join(_CDATA.findall(body)) if "<![CDATA[" in body else html.unescape(body)
+        out.append(text.strip())
+    return out
+
+
+def read_release_notes(path: str) -> str:
+    """The run's "What's new" (tools/package/whats_new.py), held to the rule the
+    Windows manifest applies, so both apps show the same bounded text."""
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "package"))
+    import whats_new  # noqa: E402
+    notes = Path(path).read_text(encoding="utf-8").replace("\r\n", "\n").rstrip("\n")
+    if notes and not whats_new.valid(notes):
+        raise SystemExit("macpack: What's new does not meet the rule in tools/package/whats_new.py")
+    return notes
 
 
 def parse_otool_rpaths(output: str) -> list[str]:
@@ -158,6 +237,26 @@ def run(cmd: list[str], *, capture: bool = False, check: bool = True, stdin: str
             print(proc.stdout, file=sys.stderr)
         raise SystemExit(f"macpack: command failed ({proc.returncode}): {cmd[0]}")
     return proc.stdout or ""
+
+
+def staple(path: Path, *, attempts: int = 5, wait: float = 30.0,
+           sleep: Callable[[float], None] = time.sleep) -> None:
+    """Staple the notarization ticket, retrying: stapler fetches it from Apple's
+    CloudKit, whose connection drops now and then (error 68, NSURLError -1005;
+    release run 42389957973 lost it twice in a row). The ticket is already issued,
+    so a retry is safe; the last failure still fails the build."""
+    cmd = ["xcrun", "stapler", "staple", str(path)]
+    for attempt in range(1, attempts + 1):
+        if attempt == attempts:
+            run(cmd)
+            return
+        print("+", " ".join(cmd), flush=True)
+        if subprocess.run(cmd, check=False).returncode == 0:
+            return
+        delay = wait * attempt
+        print(f"macpack: stapler failed (attempt {attempt}/{attempts}); retrying in {delay:.0f}s",
+              file=sys.stderr, flush=True)
+        sleep(delay)
 
 
 def otool_id(path: Path) -> str | None:
@@ -367,6 +466,12 @@ def cmd_assemble(args: argparse.Namespace) -> None:
         shutil.copyfile(args.fcp_appex_plist, fcp / "Info.plist")
         roots.append((fcp_exe, "@executable_path/../../../../Frameworks"))
 
+    # The Tunnel's slice 5: the VPN's packet tunnel provider (links the system only).
+    if args.tunnel_sysext_exe:
+        if not args.tunnel_sysext_plist:
+            raise SystemExit("macpack: --tunnel-sysext-exe needs --tunnel-sysext-plist")
+        embed_tunnel(contents, Path(args.tunnel_sysext_exe), Path(args.tunnel_sysext_plist))
+
     bundle_dylibs(app, roots, [args.dylib_dir])
 
     sign_app(app, identity="-", appex_entitlements=Path(args.appex_entitlements), hardened=False,
@@ -379,7 +484,7 @@ def cmd_assemble(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 def codesign(path: Path, identity: str, hardened: bool, entitlements: Path | None = None,
-             preserve_entitlements: bool = False) -> None:
+             preserve_entitlements: bool = False, identifier: str | None = None) -> None:
     cmd = ["codesign", "--force", "--sign", identity]
     if identity == "-":
         cmd.append("--timestamp=none")
@@ -387,6 +492,10 @@ def codesign(path: Path, identity: str, hardened: bool, entitlements: Path | Non
         cmd.append("--timestamp")  # notarization requires a secure timestamp
     if hardened:
         cmd += ["--options", "runtime"]
+    if identifier:
+        # A bare program has no Info.plist to name it; without this codesign
+        # takes the file name, which is no stable identity.
+        cmd += ["--identifier", identifier]
     if entitlements:
         cmd += ["--entitlements", str(entitlements)]
     elif preserve_entitlements:
@@ -398,18 +507,151 @@ def codesign(path: Path, identity: str, hardened: bool, entitlements: Path | Non
 # The app's own entitlements (hardened runtime): Photos library access for
 # Local search (issue #72). The file says why.
 APP_ENTITLEMENTS = REPO_ROOT / "packaging" / "macos" / "MediaViewer.entitlements"
-# Driftwire keeps this Mac's identity and its remembered devices in the data
-# protection keychain, under an app group of the signing team (#501, owner
-# 2026-10-20): "<team>.<bundle id>.driftwire". A team-prefixed app group needs
-# no provisioning profile; it is added at signing, since the team is CI's
-# secret (APPLE_TEAM_ID), not the repo's.
+# Driftwire keeps this Mac's identity, its remembered devices and a desktop's
+# paired servers in the data protection keychain, under a group of the signing
+# team (#501, owner 2026-10-20): "<team>.<bundle id>.driftwire". It is added at
+# signing, since the team is CI's secret (APPLE_TEAM_ID), not the repo's. The
+# app group alone does not open the keychain: SecItemAdd answers -34018
+# (errSecMissingEntitlement) with or without a profile, measured 2026-11-15 on
+# a copy signed as v0.1.43 was. The same name as keychain-access-groups does,
+# and that entitlement is restricted: only with a profile that grants it
+# (Apple's Developer ID profiles grant "<team>.*"), so app_entitlements claims
+# it only when one is embedded.
 DRIFTWIRE_GROUP_SUFFIX = ".driftwire"
 APP_GROUPS = "com.apple.security.application-groups"
+KEYCHAIN_GROUPS = "keychain-access-groups"
 
 
-def app_entitlements(app: Path, team_id: str | None, into: Path) -> Path:
+def driftwire_group(team_id: str, bundle_id: str) -> str:
+    return f"{team_id}.{bundle_id}{DRIFTWIRE_GROUP_SUFFIX}"
+
+
+def keychain_group_problem(profile: dict, group: str) -> str | None:
+    """Why `profile` does not let the app claim `group` as a keychain access
+    group, or None. A profile's list may hold wildcards ("<team>.*"). Pure; tested."""
+    name = repr(profile.get("Name", "the profile"))
+    granted = (profile.get("Entitlements") or {}).get(KEYCHAIN_GROUPS)
+    if isinstance(granted, list) and any(isinstance(g, str) and fnmatch.fnmatchcase(group, g) for g in granted):
+        return None
+    return f"{name} does not grant {KEYCHAIN_GROUPS} {group}: remake the profile for the App ID"
+
+
+def tunnel_sysexts(app: Path) -> list[Path]:
+    """The Driftwire VPN's system extension(s) assembled into `app`."""
+    folder = app / "Contents" / "Library" / "SystemExtensions"
+    return sorted(folder.glob("*.systemextension")) if folder.is_dir() else []
+
+
+def embed_tunnel(contents: Path, exe: Path, plist: Path) -> Path:
+    """Puts the packet tunnel provider at Contents/Library/SystemExtensions/
+    <its bundle id>.systemextension (the name macOS looks it up by)."""
+    with open(plist, "rb") as f:
+        bundle_id = plistlib.load(f)["CFBundleIdentifier"]
+    sysext = contents / "Library" / "SystemExtensions" / f"{bundle_id}.systemextension" / "Contents"
+    (sysext / "MacOS").mkdir(parents=True)
+    target = sysext / "MacOS" / TUNNEL_SYSEXT_NAME
+    shutil.copyfile(exe, target)
+    target.chmod(0o755)
+    shutil.copyfile(plist, sysext / "Info.plist")
+    return target
+
+
+def read_profile(path: Path) -> dict:
+    """A provisioning profile's plist, from inside its CMS signature."""
+    # Not run(): `security` may warn on stderr, which must not reach the plist.
+    proc = subprocess.run(["security", "cms", "-D", "-i", str(path)], check=False,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if proc.returncode != 0 or not proc.stdout:
+        raise SystemExit(f"macpack: {path.name} is not a provisioning profile")
+    try:
+        return plistlib.loads(proc.stdout)
+    except plistlib.InvalidFileException:
+        raise SystemExit(f"macpack: {path.name} is not a provisioning profile") from None
+
+
+def profile_problem(profile: dict, team_id: str, bundle_id: str, needs: dict,
+                    now: datetime | None = None) -> str | None:
+    """Why `profile` cannot sign `bundle_id` for `team_id` with the
+    entitlements in `needs` (a value, or a list the profile's list must
+    hold), or None. Pure; tested."""
+    name = repr(profile.get("Name", "the profile"))
+    teams = profile.get("TeamIdentifier") or []
+    if team_id not in teams:
+        return f"{name} belongs to team {', '.join(teams) or '(none)'}, not {team_id}"
+    if not profile.get("ProvisionsAllDevices"):
+        return f"{name} lists devices: make a Developer ID profile (Distribution > Developer ID)"
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)  # plistlib dates are naive UTC
+    expires = profile.get("ExpirationDate")
+    if not isinstance(expires, datetime) or expires <= now:
+        return f"{name} has expired: download a new one"
+    ent = profile.get("Entitlements") or {}
+    want_id = f"{team_id}.{bundle_id}"
+    if ent.get(APP_ID_KEY) != want_id:
+        return f"{name} is for {ent.get(APP_ID_KEY)!r}, not {want_id!r} (an explicit App ID, no wildcard)"
+    for key, want in needs.items():
+        have = ent.get(key)
+        if isinstance(want, list):
+            missing = [w for w in want if not isinstance(have, list) or w not in have]
+            if missing:
+                return f"{name} does not grant {key} {', '.join(missing)}: tick it on the App ID, then remake the profile"
+        elif have != want:
+            return f"{name} does not grant {key}: tick it on the App ID, then remake the profile"
+    return None
+
+
+def bundle_id_of(bundle: Path) -> str:
+    with open(bundle / "Contents" / "Info.plist", "rb") as f:
+        return plistlib.load(f)["CFBundleIdentifier"]
+
+
+def check_profiles(app: Path, team_id: str | None, app_profile: Path | None,
+                   tunnel_profile: Path | None,
+                   read: Callable[[Path], dict] = read_profile) -> None:
+    """A Developer ID release with the VPN's extension inside needs both
+    profiles, each right for its bundle; one without the extension takes
+    none. Stops the release with the reason, before anything is signed."""
+    sysexts = tunnel_sysexts(app)
+    if not sysexts:
+        if app_profile or tunnel_profile:
+            raise SystemExit("macpack: provisioning profiles given, but this build has no VPN extension "
+                             "(configure with -DMV_DRIFTWIRE_PACKET_TUNNEL=ON)")
+        return
+    if not team_id or not app_profile or not tunnel_profile:
+        raise SystemExit("macpack: this build carries the VPN's system extension, which macOS loads only "
+                         "with Developer ID provisioning profiles: pass --team-id, --app-profile and "
+                         "--tunnel-profile (docs/DEVELOPMENT.md, \"The VPN's provisioning profiles\"), "
+                         "or build without -DMV_DRIFTWIRE_PACKET_TUNNEL")
+    for path, bundle, needs in ((app_profile, app, APP_PROFILE_NEEDS),
+                                (tunnel_profile, sysexts[0], TUNNEL_PROFILE_NEEDS)):
+        if not path.is_file():
+            raise SystemExit(f"macpack: {path} not found")
+        profile = read(path)
+        problem = profile_problem(profile, team_id, bundle_id_of(bundle), needs)
+        if not problem and bundle == app:
+            problem = keychain_group_problem(profile, driftwire_group(team_id, bundle_id_of(app)))
+        if problem:
+            raise SystemExit(f"macpack: {path.name}: {problem}")
+
+
+def tunnel_entitlements(sysext: Path, team_id: str, into: Path) -> Path:
+    """TUNNEL_ENTITLEMENTS plus the extension's App ID and team, as its
+    profile grants them (written to `into`)."""
+    with open(TUNNEL_ENTITLEMENTS, "rb") as f:
+        ent = plistlib.load(f)
+    ent[APP_ID_KEY] = f"{team_id}.{bundle_id_of(sysext)}"
+    ent[TEAM_ID_KEY] = team_id
+    with open(into, "wb") as f:
+        plistlib.dump(ent, f)
+    return into
+
+
+def app_entitlements(app: Path, team_id: str | None, into: Path, profiled: bool = False) -> Path:
     """The app's entitlements file to sign with: APP_ENTITLEMENTS, plus
-    Driftwire's app group when the team is known (written to `into`)."""
+    Driftwire's app group when the team is known (written to `into`), and
+    with the VPN's system extension inside, the right to install it and the
+    packet tunnel's Network Extension value. `profiled`: a profile is embedded,
+    so the App ID and team it grants are claimed too, and Driftwire's group as
+    a keychain group (a restricted entitlement: only with a profile)."""
     if not team_id:
         return APP_ENTITLEMENTS
     if not re.fullmatch(r"[A-Z0-9]{10}", team_id):
@@ -418,14 +660,25 @@ def app_entitlements(app: Path, team_id: str | None, into: Path) -> Path:
         bundle_id = plistlib.load(f)["CFBundleIdentifier"]
     with open(APP_ENTITLEMENTS, "rb") as f:
         ent = plistlib.load(f)
-    ent[APP_GROUPS] = [f"{team_id}.{bundle_id}{DRIFTWIRE_GROUP_SUFFIX}"]
+    ent[APP_GROUPS] = [driftwire_group(team_id, bundle_id)]
+    if tunnel_sysexts(app):
+        ent[SYSEXT_INSTALL] = True
+        ent[NETWORK_EXTENSION] = [PACKET_TUNNEL]
+    if profiled:
+        ent[APP_ID_KEY] = f"{team_id}.{bundle_id}"
+        ent[TEAM_ID_KEY] = team_id
+        # The same group, claimed as a keychain group: the data protection
+        # keychain refuses an app group as an access group (-34018), and
+        # secrets_mac.cpp takes keychain-access-groups first.
+        ent[KEYCHAIN_GROUPS] = [driftwire_group(team_id, bundle_id)]
     with open(into, "wb") as f:
         plistlib.dump(ent, f)
     return into
 
 
 def sign_app(app: Path, identity: str, appex_entitlements: Path, hardened: bool,
-             fcp_appex_entitlements: Path | None = None, team_id: str | None = None) -> None:
+             fcp_appex_entitlements: Path | None = None, team_id: str | None = None,
+             app_profile: Path | None = None, tunnel_profile: Path | None = None) -> None:
     """Inside out: every nested binary before the bundle that seals it. No
     --deep: it signs everything with one set of options, which is wrong for
     the sandboxed extension.
@@ -435,7 +688,10 @@ def sign_app(app: Path, identity: str, appex_entitlements: Path, hardened: bool,
     keeps the ones it already carries. lipo_merge copies it untouched (arm64
     only), so the assemble signature and its entitlements survive to the
     release. The search agent is the app's own executable, signed with it.
-    `team_id`: the app also gets Driftwire's app group (app_entitlements)."""
+    `team_id`: the app also gets Driftwire's app group (app_entitlements), and
+    with `app_profile` the same group as its keychain access group.
+    `app_profile` / `tunnel_profile` (checked by check_profiles first): each is
+    embedded in its bundle before that bundle is signed, with its App ID."""
     frameworks = app / "Contents" / "Frameworks"
     for dylib in sorted(frameworks.glob("*.dylib")):
         codesign(dylib, identity, hardened)
@@ -461,8 +717,19 @@ def sign_app(app: Path, identity: str, appex_entitlements: Path, hardened: bool,
     appex = app / "Contents" / "PlugIns" / f"{APPEX_NAME}.appex"
     codesign(appex, identity, hardened, entitlements=appex_entitlements)
     with tempfile.TemporaryDirectory() as tmp:
+        for sysext in tunnel_sysexts(app):
+            # The Network Extension entitlement only with the team that holds it.
+            ent = TUNNEL_ENTITLEMENTS if team_id else None
+            if tunnel_profile and team_id:
+                shutil.copyfile(tunnel_profile, sysext / "Contents" / PROVISION_NAME)
+                ent = tunnel_entitlements(sysext, team_id, Path(tmp) / "DriftwireTunnel.entitlements")
+            codesign(sysext, identity, hardened, entitlements=ent)
+        profiled = bool(app_profile and team_id)
+        if profiled:
+            shutil.copyfile(app_profile, app / "Contents" / PROVISION_NAME)
         codesign(app, identity, hardened,
-                 entitlements=app_entitlements(app, team_id, Path(tmp) / "MediaViewer.entitlements"))
+                 entitlements=app_entitlements(app, team_id, Path(tmp) / "MediaViewer.entitlements",
+                                               profiled=profiled))
     run(["codesign", "--verify", "--strict", "--deep", "--verbose=2", str(app)])
 
 
@@ -526,6 +793,115 @@ def cmd_addon(args: argparse.Namespace) -> None:
     print(f"macpack: add-on signed and notarized: {addon}")
 
 
+# ---------------------------------------------------------------------------
+# cli: the driftwire command line (docs/design/28 "Installing")
+# ---------------------------------------------------------------------------
+
+CLI_NAME = "driftwire"
+# Its code-signing identity: stable across releases, so the system's records
+# of it (the firewall's, for one) follow it from one version to the next.
+CLI_IDENTIFIER = "io.github.longtimeno-c.driftwire"
+_CLI_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+
+
+def cli_arch_label(archs: Iterable[str]) -> str:
+    """What the archive's name says the program runs on: universal when it
+    holds both slices, arm64 when the Intel leg of the release did not build
+    (release.yml's macos-build x64 leg may fail without failing the run)."""
+    have = set(archs)
+    if {"arm64", "x86_64"} <= have:
+        return "universal"
+    if have == {"arm64"}:
+        return "arm64"
+    raise SystemExit(f"macpack: the command line holds {sorted(have)}; it needs arm64 (and x86_64 for universal)")
+
+
+def cli_archive_top(version: str, label: str) -> str:
+    return f"{CLI_NAME}-{version}-macos-{label}"
+
+
+def stage_cli(binary: Path, version: str, label: str, into: Path) -> Path:
+    """The archive's one folder: the program, its manual page, the GPL, NOTICE
+    and the notices of what it links (packaging/linux/copyright, as the Linux
+    packages and the Windows zip carry them)."""
+    top = into / cli_archive_top(version, label)
+    if top.exists():
+        shutil.rmtree(top)
+    top.mkdir(parents=True)
+    shutil.copyfile(binary, top / CLI_NAME)
+    (top / CLI_NAME).chmod(0o755)
+    for src, name in ((REPO_ROOT / "LICENSE", "LICENSE"), (REPO_ROOT / "NOTICE", "NOTICE"),
+                      (REPO_ROOT / "packaging" / "linux" / "copyright", "COPYRIGHT.txt"),
+                      (REPO_ROOT / "packaging" / "linux" / "driftwire.1", "driftwire.1")):
+        shutil.copyfile(src, top / name)
+        (top / name).chmod(0o644)
+    return top
+
+
+def pack_cli_archive(top: Path, out: Path, mtime: int | None = None) -> str:
+    """A gzipped tar of `top` (one folder, as Homebrew unpacks and enters it):
+    entries sorted, owned by root, the program 0755 and the rest 0644, so the
+    same files pack the same. The code signature is inside the Mach-O, so a
+    plain tar keeps it. Returns the archive's SHA-256."""
+    if mtime is None:
+        mtime = int(os.environ.get("SOURCE_DATE_EPOCH") or time.time())
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        def add(path: Path, name: str) -> None:
+            info = tarfile.TarInfo(name)
+            info.mtime, info.uid, info.gid, info.uname, info.gname = mtime, 0, 0, "root", "wheel"
+            if path.is_dir():
+                info.type, info.mode = tarfile.DIRTYPE, 0o755
+                tar.addfile(info)
+            else:
+                info.size, info.mode = path.stat().st_size, 0o755 if path.name == CLI_NAME else 0o644
+                with path.open("rb") as f:
+                    tar.addfile(info, f)
+        add(top, top.name)
+        for path in sorted(top.rglob("*")):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise SystemExit(f"macpack: {path} is not a plain file")
+            add(path, f"{top.name}/{path.relative_to(top).as_posix()}")
+    data = gzip.compress(raw.getvalue(), compresslevel=9, mtime=0)
+    out.write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def cmd_cli(args: argparse.Namespace) -> None:
+    """Sign the command line (Developer ID, hardened runtime, a secure
+    timestamp, CLI_IDENTIFIER; ad hoc with --identity -), check it runs and
+    says its version, notarize it in a zip, and pack the archive. No
+    entitlements: it keeps nothing in the keychain (Remember does not show on
+    macOS, #501), so it needs no access group. A bare Mach-O cannot be stapled
+    (stapler takes bundles, disk images and installer packages): Gatekeeper
+    looks its ticket up online the first time a quarantined copy runs, and a
+    copy Homebrew installed is not quarantined."""
+    binary = Path(args.binary)
+    if not binary.is_file():
+        raise SystemExit(f"macpack: {binary} not found; build the driftwire target first")
+    if not _CLI_VERSION.fullmatch(args.version):
+        raise SystemExit(f"macpack: {args.version!r} is not an x.y.z version")
+    label = cli_arch_label(run(["lipo", "-archs", str(binary)], capture=True).split())
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        top = stage_cli(binary, args.version, label, Path(tmp))
+        program = top / CLI_NAME
+        codesign(program, args.identity, hardened=True, identifier=CLI_IDENTIFIER)
+        run(["codesign", "--verify", "--strict", "--verbose=2", str(program)])
+        said = run([str(program), "--version"], capture=True).strip()
+        if said != f"{CLI_NAME} {args.version}":
+            raise SystemExit(f"macpack: the program says {said!r}, not {CLI_NAME} {args.version}")
+        if not args.skip_notarize:
+            zipped = Path(tmp) / f"{top.name}.zip"
+            run(["ditto", "-c", "-k", "--keepParent", str(top), str(zipped)])
+            notarize(zipped, args.notary_profile)
+            print("macpack: notarized (a bare program cannot be stapled; Gatekeeper finds its ticket online)")
+        archive = out / f"{top.name}.tar.gz"
+        digest = pack_cli_archive(top, archive)
+    print(f"macpack: {archive} ({label}) sha256 {digest}")
+
+
 def make_dmg(app: Path, out: Path, volume_name: str) -> None:
     settings = REPO_ROOT / "packaging" / "macos" / "dmg_settings.py"
     run([sys.executable, "-m", "dmgbuild", "-s", str(settings),
@@ -541,7 +917,7 @@ def cmd_release(args: argparse.Namespace) -> None:
     team_id = getattr(args, "team_id", None)
     if args.identity != "-" and not team_id:
         raise SystemExit("macpack: a Developer ID build needs --team-id (or $APPLE_TEAM_ID): without "
-                         "Driftwire's app group it has no keychain, and cannot remember devices (#501)")
+                         "Driftwire's keychain group it has no keychain, and cannot remember devices (#501)")
     app = Path(args.app)
     if not app.exists():
         raise SystemExit(f"macpack: {app} not found; build the mediaviewer_app target first")
@@ -555,12 +931,20 @@ def cmd_release(args: argparse.Namespace) -> None:
                          "anyone else's machine must be able to update. --allow-no-updater "
                          "overrides for a private test build.")
 
+    app_profile = Path(args.app_profile) if getattr(args, "app_profile", None) else None
+    tunnel_profile = Path(args.tunnel_profile) if getattr(args, "tunnel_profile", None) else None
+    if args.identity != "-":
+        check_profiles(app, team_id, app_profile, tunnel_profile)
+    elif app_profile or tunnel_profile:
+        raise SystemExit("macpack: an ad hoc build cannot use provisioning profiles; sign with Developer ID")
+
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     entitlements = REPO_ROOT / "packaging" / "macos" / "QuickLook.entitlements"
 
     # 1. Developer ID + hardened runtime, inside out.
-    sign_app(app, identity=args.identity, appex_entitlements=entitlements, hardened=True, team_id=team_id)
+    sign_app(app, identity=args.identity, appex_entitlements=entitlements, hardened=True, team_id=team_id,
+             app_profile=app_profile, tunnel_profile=tunnel_profile)
 
     # 2. Notarize and staple the app itself, so a copy dragged out of the image
     #    opens offline too.
@@ -569,7 +953,7 @@ def cmd_release(args: argparse.Namespace) -> None:
             zipped = Path(tmp) / f"{APP_NAME}.zip"
             run(["ditto", "-c", "-k", "--keepParent", str(app), str(zipped)])
             notarize(zipped, args.notary_profile)
-        run(["xcrun", "stapler", "staple", str(app)])
+        staple(app)
         run(["spctl", "--assess", "--type", "execute", "--verbose=2", str(app)])
 
     # 3. First install: the branded disk image, GPL on mount (docs/design/13).
@@ -580,7 +964,7 @@ def cmd_release(args: argparse.Namespace) -> None:
     codesign(dmg, args.identity, hardened=False)
     if not args.skip_notarize:
         notarize(dmg, args.notary_profile)
-        run(["xcrun", "stapler", "staple", str(dmg)])
+        staple(dmg)
         run(["spctl", "--assess", "--type", "open", "--context", "context:primary-signature",
              "--verbose=2", str(dmg)])
 
@@ -592,6 +976,16 @@ def cmd_release(args: argparse.Namespace) -> None:
     if archive.exists():
         archive.unlink()
     run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(archive)])
+    # #620: generate_appcast takes <archive>.txt as plain-text release notes;
+    # --embed-release-notes puts them in the item's <description>, which the
+    # feed signature covers, instead of a releaseNotesLink the app would fetch.
+    notes_path = getattr(args, "release_notes_file", None)
+    notes = read_release_notes(notes_path) if notes_path else ""
+    notes_file = archive.with_suffix(".txt")
+    if notes_file.exists():
+        notes_file.unlink()
+    if notes:
+        notes_file.write_text(notes, encoding="utf-8")
 
     # 5. The signed appcast. generate_appcast signs the enclosure and embeds a
     #    feed signature with the private key from a file (CI) or keychain (local);
@@ -604,6 +998,8 @@ def cmd_release(args: argparse.Namespace) -> None:
             cmd += ["--download-url-prefix", args.download_url_prefix]
         if args.phased_rollout_seconds:
             cmd += ["--phased-rollout-interval", str(args.phased_rollout_seconds)]
+        if notes:
+            cmd.append("--embed-release-notes")
         cmd.append(str(updates))
         run(cmd, timeout=300)
         feed = (updates / "appcast.xml").read_text()
@@ -612,7 +1008,7 @@ def cmd_release(args: argparse.Namespace) -> None:
                              "the app (SURequireSignedFeed) would reject it")
         archs = run(["lipo", "-archs", str(app / "Contents" / "MacOS" / APP_NAME)],
                     capture=True).split()
-        problem = universal_feed_problem(feed, archs)
+        problem = universal_feed_problem(feed, archs) or release_notes_problem(feed, notes)
         if problem:
             raise SystemExit(f"macpack: {problem}")
     print(f"macpack: first install {dmg}\nmacpack: update archive {archive}")
@@ -642,6 +1038,8 @@ def main(argv: list[str]) -> None:
                    help="the search agent's launchd job, <Mach service>.plist (runs MediaViewer --search-agent)")
     a.add_argument("--fcp-appex-plist", help="its Info.plist")
     a.add_argument("--fcp-appex-entitlements", help="its sandbox and app group")
+    a.add_argument("--tunnel-sysext-exe", help="DriftwireTunnel, the VPN's packet tunnel provider (slice 5)")
+    a.add_argument("--tunnel-sysext-plist", help="its Info.plist")
     a.set_defaults(func=cmd_assemble)
 
     r = sub.add_parser("release", help="sign, notarize, disk image, update archive, appcast")
@@ -652,6 +1050,12 @@ def main(argv: list[str]) -> None:
                    help="`xcrun notarytool store-credentials` profile (or $MV_NOTARY_PROFILE)")
     r.add_argument("--team-id", default=os.environ.get("APPLE_TEAM_ID") or None,
                    help="the signing team (or $APPLE_TEAM_ID): prefixes Driftwire's app group")
+    r.add_argument("--app-profile", default=os.environ.get("MV_APP_PROVISION_PROFILE") or None,
+                   help="the app's Developer ID provisioning profile, needed when the VPN's extension "
+                        "is inside (or $MV_APP_PROVISION_PROFILE)")
+    r.add_argument("--tunnel-profile", default=os.environ.get("MV_TUNNEL_PROVISION_PROFILE") or None,
+                   help="the extension's (<bundle id>.DriftwireTunnel) Developer ID provisioning profile "
+                        "(or $MV_TUNNEL_PROVISION_PROFILE)")
     r.add_argument("--out-dir", default="build/release")
     r.add_argument("--skip-notarize", action="store_true", help="local dry run only")
     r.add_argument("--allow-no-updater", action="store_true")
@@ -661,6 +1065,8 @@ def main(argv: list[str]) -> None:
                    help="where the update zips are served, e.g. a GitHub release URL")
     r.add_argument("--phased-rollout-seconds", type=int, default=0,
                    help="Sparkle phased rollout interval (docs/design/13 staged rollout)")
+    r.add_argument("--release-notes-file",
+                   help="#620: the update's What's new (tools/package/whats_new.py), embedded in the appcast")
     r.set_defaults(func=cmd_release)
 
     d = sub.add_parser("addon", help="sign (and notarize) an add-on folder before addon-pack.py packs it")
@@ -673,8 +1079,18 @@ def main(argv: list[str]) -> None:
                    help="a family piece that may carry no code (the AI pack's ai-faces models)")
     d.set_defaults(func=cmd_addon)
 
+    c = sub.add_parser("cli", help="sign, notarize and pack the driftwire command line")
+    c.add_argument("--binary", required=True, help="the (universal) driftwire program")
+    c.add_argument("--version", required=True, help="the release's x.y.z; the program must say it")
+    c.add_argument("--out-dir", default="build/release/cli")
+    c.add_argument("--identity", default=os.environ.get("MV_SIGN_IDENTITY"),
+                   help='"Developer ID Application: …" (or $MV_SIGN_IDENTITY); - signs ad hoc')
+    c.add_argument("--notary-profile", default=os.environ.get("MV_NOTARY_PROFILE"))
+    c.add_argument("--skip-notarize", action="store_true", help="an unsigned (ad hoc) test build")
+    c.set_defaults(func=cmd_cli)
+
     args = parser.parse_args(argv)
-    if args.command in ("release", "addon"):
+    if args.command in ("release", "addon", "cli"):
         if not args.identity:
             parser.error("--identity (or MV_SIGN_IDENTITY) is required")
         if not args.skip_notarize and not args.notary_profile:

@@ -44,17 +44,30 @@
 #include "addons/driftwire/dht.h"
 #include "addons/driftwire/invite.h"
 #include "addons/driftwire/mapping.h"
-#include "addons/driftwire/net.h"
+#include "wire/net.h"
+#include "wire/relay_field.h"
 #include "addons/driftwire/race.h"
 
 namespace mv::driftwire {
+
+namespace relay {
+class waiting;
+}
 
 inline constexpr int kCodeLifetimeMs = 10 * 60 * 1000;
 // A router lease (#499): short, renewed while held (mapping::keeper), so a
 // crash leaves a forward or pinhole open two minutes at most.
 inline constexpr int kMapLifetimeS = 120;
-inline constexpr int kReachConnectMs = 5000;  // each TCP connect of a round
+// kReachConnectMs, each TCP connect of a round: wire/relay_field.h.
 inline constexpr int kHappyEyeballsMs = 250;
+
+// #496: a link from the internet, and where it came from (source_of; "":
+// not known, as through a relay or over a punched path), for the engine's
+// per-source limits.
+using internet_link_fn = std::function<void(std::unique_ptr<link>, std::string source)>;
+// The source a connection from `a` counts against: the address, or for IPv6
+// its /64 (one subscriber's prefix: a machine there has every address in it).
+[[nodiscard]] std::string source_of(const net::address& a);
 
 class internet_receiver {
  public:
@@ -95,15 +108,15 @@ class internet_receiver {
     std::string ledger;
     std::vector<std::string> leftovers;
   };
-  using link_fn = std::function<void(std::unique_ptr<link>)>;
+  using link_fn = internet_link_fn;
 
   internet_receiver(options o, link_fn on_link, std::function<void()> changed);
   ~internet_receiver();  // the code, the listener, every mapping: gone
   internet_receiver(const internet_receiver&) = delete;
   internet_receiver& operator=(const internet_receiver&) = delete;
 
-  // Any thread: a new code (the old one, if any, dies); the work is on this
-  // object's own thread.
+  // Any thread: a new code (the old one, if any, dies) unless one is being
+  // made or waits, which stays; the work is on this object's own thread.
   void make_code();
   void drop_code();
   // The DHT toggle, for the next code.
@@ -129,7 +142,8 @@ class internet_receiver {
   void notify();
   // #472 relays: waits at the relay server while the code does, handing on
   // each sender it is paired with (once that sender has spoken).
-  void relay_loop(net::endpoint at, std::array<std::uint8_t, 16> token, std::string key, std::unique_ptr<link> first);
+  void relay_loop(net::endpoint at, std::array<std::uint8_t, 16> token, std::string key,
+                  std::unique_ptr<relay::waiting> first);
 
   options opts_;
   link_fn on_link_;
@@ -170,7 +184,7 @@ class internet_receiver {
 // removes every mapping.
 class way_in {
  public:
-  using link_fn = std::function<void(std::unique_ptr<link>)>;
+  using link_fn = internet_link_fn;
   ~way_in();
   way_in(const way_in&) = delete;
   way_in& operator=(const way_in&) = delete;
@@ -189,16 +203,7 @@ class way_in {
   std::thread accept_thread_;
 };
 
-// "<address>:<port>", or "<name>:<port>" resolved (the relay server only:
-// the person typed it). nullopt: neither.
-[[nodiscard]] std::optional<net::endpoint> relay_endpoint(const std::string& text);
-// The relay field, "<address or name>:<port>#<key>", split (not resolved);
-// nullopt with `why` (the window's words) when it is not one.
-struct relay_server_field {
-  std::string at;   // "<address or name>:<port>"
-  std::string key;  // what only a waiter there proves (splice.h)
-};
-[[nodiscard]] std::optional<relay_server_field> relay_server_of(const std::string& text, std::string& why);
+// relay_endpoint, relay_addresses and relay_server_of: wire/relay_field.h (the VPN add-on uses them too).
 // How long a code waits for its relay server to answer before it is shown without it.
 inline constexpr int kRelaySetupMs = 3000;
 
@@ -210,7 +215,6 @@ inline constexpr int kRelaySetupMs = 3000;
                                           const std::vector<link_race::outcome>& outcomes, bool here_has_ipv6);
 // One round: a race over `places` (IPv6 first). The caller keeps `race` and
 // joins it when it is done with the winner.
-using connect_fn = std::function<result<std::unique_ptr<link>>(const net::endpoint&, int timeout_ms)>;
 void start_round(link_race& race, const std::vector<net::endpoint>& places, const connect_fn& connect);
 
 }  // namespace mv::driftwire

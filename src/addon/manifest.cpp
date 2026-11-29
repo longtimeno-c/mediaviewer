@@ -132,6 +132,7 @@ std::uint32_t slot_point_api(std::string_view key) noexcept {
       key == "tile_badges") {
     return kSlotsApi;
   }
+  if (key == "editor_items") return kEditorItemsApi;
   return 0;
 }
 
@@ -158,19 +159,23 @@ bool read_slot_point(std::string_view key, const json::value& value, contributio
       if (!only_keys(e, {"id", "title", "place", "width", "height"})) return false;
       const std::string* title = required_text(e, "title", 48);
       const std::string* place = e.str("place");
-      if (!title || !place || !one_of(*place, {"window", "pane", "sheet", "settings"})) return false;
+      if (!title || !place || !one_of(*place, {"window", "pane", "sheet", "settings", "edit"})) return false;
       screen_contrib s;
       s.id = *id;
       s.title = *title;
-      s.place = *place == "window"   ? screen_place::window
-                : *place == "pane"   ? screen_place::pane
-                : *place == "sheet"  ? screen_place::sheet
-                                     : screen_place::settings;
-      // A settings page asks for contribution API 8, and an add-on has one.
-      if (s.place == screen_place::settings &&
-          (c.api_min < kSettingsScreenApi ||
-           std::any_of(c.screens.begin(), c.screens.end(),
-                       [](const screen_contrib& o) { return o.place == screen_place::settings; }))) {
+      s.place = *place == "window"     ? screen_place::window
+                : *place == "pane"     ? screen_place::pane
+                : *place == "sheet"    ? screen_place::sheet
+                : *place == "settings" ? screen_place::settings
+                                       : screen_place::edit;
+      // A settings page asks for contribution API 8, a docked Edit screen for
+      // 13 (docs/plans/edit-refresh.md S5); an add-on has at most one of each.
+      const std::uint32_t needs = s.place == screen_place::settings ? kSettingsScreenApi
+                                  : s.place == screen_place::edit   ? kEditScreenApi
+                                                                    : 0;
+      if (needs != 0 && (c.api_min < needs || std::any_of(c.screens.begin(), c.screens.end(), [&](const screen_contrib& o) {
+                           return o.place == s.place;
+                         }))) {
         return false;
       }
       std::int64_t w = 0;
@@ -236,11 +241,12 @@ bool read_slot_point(std::string_view key, const json::value& value, contributio
       }
       c.badges.push_back(badge_contrib{*id, *label, *symbol});
     } else {
-      // bar_items, path_items, context_menu, status_items
+      // bar_items, path_items, context_menu, status_items, editor_items
       item_contrib item;
       item.slot = key == "bar_items"      ? item_slot::bar
                   : key == "path_items"   ? item_slot::path
                   : key == "context_menu" ? item_slot::context
+                  : key == "editor_items" ? item_slot::editor
                                           : item_slot::status;
       if (!only_keys(e, {"id", "label", "symbol", "opens", "target"})) return false;
       const std::string* label = required_text(e, "label", 48);
@@ -249,7 +255,7 @@ bool read_slot_point(std::string_view key, const json::value& value, contributio
       item.label = *label;
       if (const json::value* sym = e.find("symbol")) {
         if (sym->k != json::kind::string || !known_symbol(sym->s) || item.slot == item_slot::context ||
-            item.slot == item_slot::status) {
+            item.slot == item_slot::status || item.slot == item_slot::editor) {
           return false;
         }
         item.symbol = sym->s;
@@ -264,6 +270,15 @@ bool read_slot_point(std::string_view key, const json::value& value, contributio
           return false;
         }
         item.opens = opens->s;
+      }
+      if (item.slot == item_slot::editor) {
+        // A Video Editor button: a labelled text button that always gets the
+        // clip and its kept ranges, never opens a screen by itself.
+        if (e.find("opens") || e.find("target")) return false;
+        item.target = item_target::file;
+        if (!item_ids.insert(item.id).second) return false;
+        c.items.push_back(std::move(item));
+        continue;
       }
       if (const json::value* target = e.find("target")) {
         if (target->k != json::kind::string || !one_of(target->s, {"none", "file", "files", "folder"})) {
@@ -372,10 +387,11 @@ bool read_contributions(const json::value& doc, manifest& m) {
   }
   if (m.slots.api_max != 0 && !any) return false;  // a range with nothing under it is a typo
   // An item that opens a screen names one of this add-on's own, never its
-  // settings page (only Settings opens that).
+  // settings page (only Settings opens that) nor a docked Edit screen (only
+  // the Edit workspace does).
   for (const item_contrib& i : m.slots.items) {
     if (!i.opens.empty() && std::none_of(m.slots.screens.begin(), m.slots.screens.end(), [&](const screen_contrib& s) {
-          return s.id == i.opens && s.place != screen_place::settings;
+          return s.id == i.opens && s.place != screen_place::settings && s.place != screen_place::edit;
         })) {
       return false;
     }

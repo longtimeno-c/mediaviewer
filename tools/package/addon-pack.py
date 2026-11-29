@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pack and sign an add-on (docs/design/18 "Add-ons: how Import is installed").
 
-    addon-pack.py pack [--addon import|places|driftwire|ai|ai-audio|ai-docs|ai-faces|ai-cuda] --platform win-x64|macos \
+    addon-pack.py pack [--addon import|places|driftwire|phone-access|vpn|ai|ai-audio|ai-docs|ai-faces|ai-cuda] --platform win-x64|macos \
         --src build/addons/<addon> --version 1.0.0 --key <ed25519-private-key-hex-file> --out dist/
     addon-pack.py ceiling dist/mediaviewer-addon-ai*-<platform>.json
     addon-pack.py stage-places --src build/addons/places [--downloads <cache> | --blob <places.mvgeo>]
@@ -60,6 +60,11 @@ import zipfile
 ALLOWED_LICENCES = {"GPL-3.0-or-later", "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause",
                     "Zlib", "ISC", "CC0-1.0", "CC-BY-4.0", "LicenseRef-PublicDomain",
                     "FTL", "IJG", "Unicode-3.0", "libpng-2.0", "LicenseRef-AGG-2.3"}
+# Weights a pack only points to (`remote`, fetched on request, never in the zip),
+# not code it ships: Enhance's Restyle (InstructPix2Pix) is CreativeML OpenRAIL-M,
+# accepted by the owner 2026-11-03 (docs/plans/edit-adjust.md owner call 2). Its
+# use restrictions are passed on with the model's credit.
+REMOTE_ONLY_LICENCES = {"CreativeML-OpenRAIL-M"}
 # PDFium as bblanchon/pdfium-binaries builds it (cmake/ai.cmake): PDFium itself
 # (BSD-3-Clause) and its licenses/ folder's parts, shipped in LICENSES/pdfium.
 PDFIUM_LICENCE = ("BSD-3-Clause AND BSD-2-Clause AND Apache-2.0 AND MIT AND Zlib AND FTL AND IJG"
@@ -148,8 +153,87 @@ ADDONS = {
         "notice": ("Driftwire add-on for MediaViewer. GPL-3.0-or-later.\n"
                    "Its link is encrypted with libsodium (ISC) and files are checked with BLAKE3 (CC0-1.0):\n"
                    "linked in on macOS, the app's own copies on Windows.\n"
+                   "Its TLS is BoringSSL (Apache-2.0), linked in on both.\n"
                    "Files move only to a MediaViewer the person there accepted, over the local network\n"
                    "or Bluetooth. No account, no cloud, no internet relay.\n"),
+    },
+    # Phone access (docs/plans/phone-access-addon.md, owner 2026-11-14): the
+    # Synology path, this computer as the server and their setup, out of the base
+    # app. Code only, no chrome: the hosts draw its card in Settings -> Phone
+    # access from src/addons/phone/manifest.json, which the tests read too.
+    "phone-access": {
+        "name": "Phone access",
+        "host_api": {"min": 3, "max": 3},  # table v3: screens and slots
+        "manifest_json": "src/addons/phone/manifest.json",
+        "files": {
+            # host/: the driftwire program (and on Windows the DLLs it loads), which the
+            # add-on installs for "This computer" (docs/plans/phone-access-addon.md §8).
+            "win-x64": {"native": "mv_phone_access.dll", "chrome": "", "include": ["mv_phone_access.dll", "host"]},
+            "macos": {"native": "libmv_phone_access.dylib", "chrome": "",
+                      "include": ["libmv_phone_access.dylib", "host"]},
+        },
+        "licences": [],
+        "notice": ("Phone access add-on for MediaViewer. GPL-3.0-or-later.\n"
+                   "Its link is encrypted with libsodium (ISC) and files are checked with BLAKE3 (CC0-1.0),\n"
+                   "linked in on both. Its pairing QR follows Project Nayuki's QR Code generator (MIT).\n"
+                   "host/ carries the driftwire program (GPL-3.0-or-later), which links libsodium (ISC),\n"
+                   "BLAKE3 (CC0-1.0), BoringSSL (Apache-2.0) and FTXUI (MIT); on Windows the Visual C++\n"
+                   "runtime beside it is Microsoft's redistributable.\n"
+                   "It talks only to the server you set up (a Synology, this computer, another computer you\n"
+                   "run) and to phones you paired. No account, no cloud.\n"),
+    },
+    # The VPN (docs/plans/vpn-addon.md, owner 2026-11-19): the Tunnel, All traffic,
+    # Connect to a VPN host and hosting through Phone access, on one settings page.
+    # Code only, no chrome: the hosts draw its page from src/addons/vpn/manifest.json.
+    # The Mac's packet tunnel provider is in the app's bundle, not here.
+    "vpn": {
+        "name": "VPN",
+        "host_api": {"min": 3, "max": 3},  # table v3: screens and slots
+        "manifest_json": "src/addons/vpn/manifest.json",
+        "files": {
+            "win-x64": {"native": "mv_vpn.dll", "chrome": "", "include": ["mv_vpn.dll"]},
+            "macos": {"native": "libmv_vpn.dylib", "chrome": "", "include": ["libmv_vpn.dylib"]},
+        },
+        "licences": [],
+        "notice": ("VPN add-on for MediaViewer. GPL-3.0-or-later.\n"
+                   "Its link is encrypted with libsodium (ISC); its TLS is BoringSSL (Apache-2.0),\n"
+                   "linked in on both.\n"
+                   "Your traffic goes only through a server you run: your own computer, your NAS or\n"
+                   "your relay server. No VPN company, no account.\n"),
+    },
+    # Enhance (#297): a restored copy of the photo, clip or audio file on screen. Code
+    # and each kind's models/<kind>/model.json; the weights are never in the zip: the
+    # staged remote.json pins them (Hugging Face URL, size, SHA-256, licence) and the
+    # add-on fetches a kind's on the person's click. No chrome: the hosts render its
+    # sheet and its settings page, from src/addons/enhance/manifest.json.
+    "enhance": {
+        "name": "Enhance",
+        "host_api": {"min": 3, "max": 3},  # table v3: screens and slots
+        "manifest_json": "src/addons/enhance/manifest.json",
+        "files": {
+            "win-x64": {"native": "mv_enhance.dll", "chrome": "",
+                        "include": ["mv_enhance.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll"],
+                        "optional": ["models"]},
+            "macos": {"native": "libmv_enhance.dylib", "chrome": "",
+                      "arch": "arm64",  # ONNX Runtime 1.30 ships no x86_64 macOS build
+                      "include": ["libmv_enhance.dylib", "libonnxruntime.dylib"],
+                      "optional": ["models"]},
+        },
+        "licences": [("onnxruntime", "MIT"), ("libonnxruntime", "MIT")],
+        "ship_notices": ["ThirdPartyNotices.txt"],
+        # One weights file is at most 5 GB (#297, owner 2026-10-10); the add-on
+        # refuses a bigger pin before any request, and so does packing.
+        "max_remote_bytes": 5_000_000_000,
+        "notice": ("Enhance add-on for MediaViewer. GPL-3.0-or-later. ONNX Runtime (MIT, Microsoft).\n"
+                   "Its models are not in this package: each is downloaded from Hugging Face, at the\n"
+                   "pinned revision and checked against its SHA-256, only when the person asks for it.\n"
+                   "Each model's licence is listed with it in the signed manifest.\n"
+                   "Enhance image's models, credited: Real-HAT-GAN SRx4 sharper (HAT, Xiangyu Chen et al.,\n"
+                   "XPixelGroup; ONNX by MahoCommerce; Apache-2.0); 4xRealWebPhoto v4 (DAT-2) by Philip Hofmann\n"
+                   "(CC-BY-4.0, https://huggingface.co/Phips/4xRealWebPhoto_v4_dat2, unmodified);\n"
+                   "SCUNet real-PSNR (Kai Zhang et al., KAIR; ONNX by deepghs; Apache-2.0);\n"
+                   "NAFNet-REDS-width64 and NAFNet-GoPro-width64 (Liangyu Chen et al., MEGVII; ONNX by deepghs; MIT).\n"
+                   "Files are enhanced on this computer; nothing about them is sent anywhere.\n"),
     },
     "ai": {
         "name": "AI",
@@ -348,7 +432,7 @@ def collect(src: Path, platform: str, stage: Path, addon_id: str = "import") -> 
     addon = ADDONS[addon_id]
     spec = addon["files"][platform]
     stage.mkdir(parents=True, exist_ok=True)
-    for name in spec["include"]:
+    for name in spec["include"] + [o for o in spec.get("optional", []) if (src / o).exists()]:
         item = src / name
         if not item.exists():
             raise FileNotFoundError(f"{name} is missing from {src}")
@@ -394,7 +478,7 @@ def make_archive(stage: Path, archive: Path, platform: str):
                 z.write(p, p.relative_to(stage).as_posix())
 
 
-def read_remote(src: Path) -> list:
+def read_remote(src: Path, max_bytes: int = 0) -> list:
     """ai-models.py --upstream remote's list: files the add-on fetches on install
     (docs/plans/model-tiers.md T3). Signed into the manifest, never shipped."""
     path = src / "remote.json"
@@ -409,7 +493,9 @@ def read_remote(src: Path) -> list:
             raise ValueError(f"{r['path']}: only plain Hugging Face URLs are fetched")
         if not re.fullmatch(r"[0-9a-f]{64}", r["sha256"]) or not isinstance(r["size"], int) or r["size"] <= 0:
             raise ValueError(f"{r['path']}: needs a size and a SHA-256")
-        if not licence_allowed(r["licence"]):
+        if max_bytes and r["size"] > max_bytes:
+            raise ValueError(f"{r['path']}: {r['size']} bytes is over the add-on's {max_bytes}-byte cap per file")
+        if not licence_allowed(r["licence"]) and r["licence"] not in REMOTE_ONLY_LICENCES:
             raise ValueError(f"{r['path']} is licensed {r['licence']}: not one the pack may point to")
         if r["path"].startswith("/") or ".." in r["path"].split("/") or "\\" in r["path"] or r["path"].lower() in seen:
             raise ValueError(f"{r['path']}: not a safe relative path, or listed twice")
@@ -463,7 +549,7 @@ def pack(args) -> Path:
     if stage.exists():
         shutil.rmtree(stage)
     files = collect(Path(args.src), args.platform, stage, addon_id)
-    remote = read_remote(Path(args.src))
+    remote = read_remote(Path(args.src), ADDONS[addon_id].get("max_remote_bytes", 0))
     shipped = {f["path"].lower() for f in files}
     clash = [r["path"] for r in remote if r["path"].lower() in shipped]
     if clash:

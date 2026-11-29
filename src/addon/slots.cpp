@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "addon/index_locations.h"
 #include "addon/settings_values.h"
 #include "core/json.h"
 
@@ -28,6 +29,7 @@ const char* place_name(screen_place p) noexcept {
     case screen_place::pane: return "pane";
     case screen_place::sheet: return "sheet";
     case screen_place::settings: return "settings";
+    case screen_place::edit: return "edit";
   }
   return "window";
 }
@@ -39,6 +41,7 @@ std::uint32_t place_code(screen_place p) noexcept {
     case screen_place::pane: return MV_SLOT_PLACE_PANE;
     case screen_place::sheet: return MV_SLOT_PLACE_SHEET;
     case screen_place::settings: return MV_SLOT_PLACE_SETTINGS;
+    case screen_place::edit: return MV_SLOT_PLACE_EDIT;
   }
   return MV_SLOT_PLACE_WINDOW;
 }
@@ -49,6 +52,7 @@ const char* slot_name(item_slot s) noexcept {
     case item_slot::path: return "path";
     case item_slot::context: return "context";
     case item_slot::status: return "status";
+    case item_slot::editor: return "editor";
   }
   return "bar";
 }
@@ -65,7 +69,9 @@ const char* target_name(item_target t) noexcept {
 
 class native_client final : public slot_client {
  public:
-  native_client(void* addon, const mv_addon_slots* t) : addon_(addon), t_(t) {}
+  native_client(void* addon, const mv_addon_slots* t, const mv_addon_place_labels* labels,
+                const mv_addon_request_api* requests)
+      : addon_(addon), t_(t), labels_(labels), requests_(requests) {}
   status info_section(const mv_slot_info_request& r) override {
     return has(offsetof(mv_addon_slots, info_section), t_->info_section)
                ? static_cast<status>(t_->info_section(addon_, &r))
@@ -87,6 +93,32 @@ class native_client final : public slot_client {
   void event(const mv_slot_event& e) override {
     if (has(offsetof(mv_addon_slots, event), t_->event)) t_->event(addon_, &e);
   }
+  status place_label(double lat, double lon, std::string& out) override {
+    if (!labels_ || labels_->struct_size < offsetof(mv_addon_place_labels, place_label) + sizeof(labels_->place_label) ||
+        !labels_->place_label) {
+      return status::unsupported_format;
+    }
+    out.resize(256);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      std::uint32_t needed = 0;
+      const mv_status s = labels_->place_label(addon_, lat, lon, out.data(), static_cast<std::uint32_t>(out.size()), &needed);
+      if (s == MV_OK) {
+        out.resize(needed > 0 ? needed - 1 : 0);
+        return status::ok;
+      }
+      if (s != MV_ERR_INVALID_ARG || needed <= out.size()) return static_cast<status>(s);
+      out.resize(needed);
+    }
+    return status::internal;
+  }
+  status request(const char* caller, const char* method, const char* json, std::string& out) override {
+    if (!requests_ || requests_->struct_size < offsetof(mv_addon_request_api, handle) + sizeof(requests_->handle) ||
+        !requests_->handle) {
+      return status::unsupported_format;
+    }
+    const auto reply = [](void* user, const char* text) { *static_cast<std::string*>(user) = text ? text : ""; };
+    return static_cast<status>(requests_->handle(addon_, caller, method, json, reply, &out));
+  }
 
  private:
   template <typename F>
@@ -95,6 +127,8 @@ class native_client final : public slot_client {
   }
   void* addon_;
   const mv_addon_slots* t_;
+  const mv_addon_place_labels* labels_;
+  const mv_addon_request_api* requests_;
 };
 
 // Latin-1 Supplement and Latin Extended-A letters to their base letter, for
@@ -107,8 +141,10 @@ static_assert(sizeof(kFoldLatin) == 0x180 - 0xC0 + 1, "one letter per code point
 
 }  // namespace
 
-std::unique_ptr<slot_client> native_slot_client(void* addon, const mv_addon_slots* table) {
-  return std::make_unique<native_client>(addon, table);
+std::unique_ptr<slot_client> native_slot_client(void* addon, const mv_addon_slots* table,
+                                                const mv_addon_place_labels* labels,
+                                                const mv_addon_request_api* requests) {
+  return std::make_unique<native_client>(addon, table, labels, requests);
 }
 
 std::optional<mv_addon_location> parse_location_text(std::string_view text) noexcept {
@@ -392,6 +428,7 @@ void slot_registry::detach(const std::string& addon_id) {
       i = i->first.first == addon_id ? notices_.erase(i) : std::next(i);
     }
     keep_.erase(addon_id);
+    keep_menu_.erase(addon_id);
     busy_.erase(addon_id);
     private_cv_.notify_all();  // a provider_paths waiting on it returns not_found
   }
@@ -471,6 +508,7 @@ std::uint64_t slot_registry::request_info(const std::string& path, const std::st
     info_.clear();
     info_generation_ = g;
     info_path_ = path;
+    open_path_.clear();
     info_location_text_ = location_text;
     info_theme_ = theme;
     info_width_pt_ = width_pt;
@@ -552,6 +590,7 @@ void slot_registry::clear_info() {
     info_generation_ = 0;
     info_path_.clear();
     info_location_text_.clear();
+    open_path_.clear();
   }
   if (had) notify(slot_changed_info);
 }
@@ -722,6 +761,87 @@ result<std::vector<std::string>> slot_registry::provider_paths(const std::string
   }
 }
 
+result<std::string> slot_registry::addon_request(const std::string& target, const std::string& caller,
+                                                 const std::string& method, const std::string& json) {
+  // Shared with the task: it may still run after the add-on detached and this
+  // wait gave up.
+  struct call {
+    std::string caller, method, json, out;
+    status st = status::ok;
+    bool done = false;
+  };
+  auto c = std::make_shared<call>();
+  c->caller = caller;
+  c->method = method;
+  c->json = json;
+  if (target == caller) return err(status::invalid_arg);  // its own worker would wait on itself
+  std::unique_lock lock(m_);
+  const auto it = addons_.find(target);
+  if (it == addons_.end()) return err(status::not_found);
+  enqueue(*it->second, "request:" + std::to_string(next_generation()), [this, c](slot_client& client) {
+    const status st = client.request(c->caller.c_str(), c->method.c_str(), c->json.c_str(), c->out);
+    std::lock_guard done_lock(m_);
+    c->st = st;
+    c->done = true;
+    private_cv_.notify_all();
+  });
+  // Bounded, so a caller stopping (an add-on unloading) never waits on a
+  // network that hangs; the answer, if it comes later, goes nowhere.
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (!c->done && addons_.count(target) != 0 && std::chrono::steady_clock::now() < until) {
+    private_cv_.wait_for(lock, std::chrono::milliseconds(50));
+  }
+  if (!c->done && addons_.count(target) != 0) return err(status::timeout);
+  if (!c->done || c->st == status::unsupported_format) return err(status::not_found);
+  if (c->st != status::ok) return err(c->st);
+  return std::move(c->out);
+}
+
+expected slot_registry::provider_labels(const std::string& prefix, std::span<const std::pair<double, double>> points,
+                                         std::vector<std::string>& out) {
+  out.assign(points.size(), {});
+  if (points.empty()) return {};
+  // Shared with the task: it may still run after the add-on detached and this
+  // wait gave up.
+  struct batch {
+    std::vector<std::pair<double, double>> points;
+    std::vector<std::string> labels;
+    status st = status::ok;
+    bool done = false;
+  };
+  auto b = std::make_shared<batch>();
+  b->points.assign(points.begin(), points.end());
+  b->labels.resize(points.size());
+  std::string addon;
+  std::unique_lock lock(m_);
+  addon_entry* found = nullptr;
+  for (auto& [id, e] : addons_) {
+    for (const search_provider_contrib& p : e->c.search_providers) {
+      if (p.local && std::find(p.prefixes.begin(), p.prefixes.end(), prefix) != p.prefixes.end()) found = e.get();
+    }
+    if (found) break;
+  }
+  if (!found) return err(status::not_found);
+  addon = found->id;
+  enqueue(*found, "labels:" + std::to_string(next_generation()), [this, b](slot_client& c) {
+    status st = status::ok;
+    for (std::size_t i = 0; i < b->points.size() && st == status::ok; ++i) {
+      st = c.place_label(b->points[i].first, b->points[i].second, b->labels[i]);
+    }
+    std::lock_guard done_lock(m_);
+    b->st = st;
+    b->done = true;
+    private_cv_.notify_all();
+  });
+  // Notified when an add-on detaches too (the walk in detach above).
+  while (!b->done && addons_.count(addon) != 0) private_cv_.wait_for(lock, std::chrono::milliseconds(50));
+  if (!b->done) return err(status::not_found);
+  if (b->st == status::unsupported_format) return err(status::not_found);
+  if (b->st != status::ok) return err(b->st);
+  out = std::move(b->labels);
+  return {};
+}
+
 std::uint64_t slot_registry::request_badges(const std::string& folder) {
   std::uint64_t g = 0;
   bool had = false;
@@ -840,7 +960,10 @@ status slot_registry::send_event(const std::string& addon_id, const std::string&
   if (!st) return status::not_found;
   if (st->tree.check_event(node_id, kind, value_json) != screen::error::none) return status::invalid_arg;
   const std::uint64_t g = st->generation;
-  enqueue(*it->second, {}, [g, screen_id, node_id, kind, value_json](slot_client& c) {
+  // A run of resizes (a window dragged, then let go twice) costs one answer:
+  // the newest replaces one still queued.
+  std::string key = kind == screen::ev_resize ? "resize:" + screen_id + "/" + node_id : std::string{};
+  enqueue(*it->second, std::move(key), [g, screen_id, node_id, kind, value_json](slot_client& c) {
     mv_slot_event e{};
     e.struct_size = sizeof e;
     e.kind = kind;
@@ -875,6 +998,82 @@ status slot_registry::run_command(const std::string& addon_id, const std::string
     ev.screen_id = "";
     ev.node_id = command_id.c_str();
     ev.value_json = paths_json.c_str();
+    c.event(ev);
+  });
+  return status::ok;
+}
+
+status slot_registry::screen_command(const std::string& addon_id, const std::string& screen_id,
+                                     const std::string& path, const std::string& value_json, float width_pt,
+                                     float scale) {
+  // The chrome's own words, but checked before an add-on sees them: one JSON
+  // object, small and shallow.
+  if (value_json.size() > kMaxScreenCommand) return status::invalid_arg;
+  const auto v = json::parse(value_json, 4);
+  if (!v || v->k != json::kind::object) return status::invalid_arg;
+  bool opened = false;
+  {
+    std::lock_guard lock(m_);
+    auto it = addons_.find(addon_id);
+    if (it == addons_.end()) return status::not_found;
+    addon_entry& e = *it->second;
+    const screen_contrib* def = nullptr;
+    for (const screen_contrib& s : e.c.screens) {
+      if (s.id == screen_id && s.place == screen_place::edit) def = &s;
+    }
+    if (!def) return status::not_found;
+    if (!screens_.count(std::make_pair(addon_id, screen_id))) {
+      const status st = open_screen_locked(e, *def, path, last_theme_, width_pt, 0, scale > 0 ? scale : last_scale_);
+      if (st != status::ok) return st;
+      opened = true;
+    }
+    const std::uint64_t g = screens_.at(std::make_pair(addon_id, screen_id)).generation;
+    // After the open on the same worker: the add-on has its item when the
+    // command arrives.
+    enqueue(e, {}, [g, screen_id, value_json](slot_client& c) {
+      mv_slot_event ev{};
+      ev.struct_size = sizeof ev;
+      ev.kind = MV_SLOT_EVENT_COMMAND;
+      ev.generation = g;
+      ev.screen_id = screen_id.c_str();
+      ev.node_id = screen_id.c_str();
+      ev.value_json = value_json.c_str();
+      c.event(ev);
+    });
+  }
+  if (opened) notify(slot_changed_screens);
+  return status::ok;
+}
+
+status slot_registry::invoke_editor_item(const std::string& addon_id, const std::string& item_id,
+                                         const std::string& path, std::span<const std::int64_t> ranges_ns) {
+  if (path.empty() || ranges_ns.size() % 2 != 0 || ranges_ns.size() / 2 > kMaxEditorRanges) {
+    return status::invalid_arg;
+  }
+  for (std::size_t i = 0; i < ranges_ns.size(); i += 2) {
+    if (ranges_ns[i] < 0 || ranges_ns[i + 1] <= ranges_ns[i]) return status::invalid_arg;
+    if (i > 0 && ranges_ns[i] < ranges_ns[i - 1]) return status::invalid_arg;  // pieces in source order
+  }
+  json::writer w;
+  w.begin_object().key("path").string(path).key("ranges_ns").begin_array();
+  for (const std::int64_t t : ranges_ns) w.integer(t);
+  w.end_array().end_object();
+  std::string value = w.str();
+  std::lock_guard lock(m_);
+  auto it = addons_.find(addon_id);
+  if (it == addons_.end()) return status::not_found;
+  addon_entry& e = *it->second;
+  const bool has = std::any_of(e.c.items.begin(), e.c.items.end(), [&](const item_contrib& i) {
+    return i.slot == item_slot::editor && i.id == item_id;
+  });
+  if (!has) return status::not_found;
+  enqueue(e, {}, [item_id, value = std::move(value)](slot_client& c) {
+    mv_slot_event ev{};
+    ev.struct_size = sizeof ev;
+    ev.kind = MV_SLOT_EVENT_COMMAND;
+    ev.screen_id = "";
+    ev.node_id = item_id.c_str();
+    ev.value_json = value.c_str();
     c.event(ev);
   });
   return status::ok;
@@ -1056,6 +1255,12 @@ std::string slot_registry::info_json() const {
         .end_object();
   }
   w.end_array();
+  if (!open_path_.empty()) {
+    w.key("open").begin_object();
+    w.key("path").string(open_path_);
+    w.key("revision").integer(static_cast<std::int64_t>(open_revision_));
+    w.end_object();
+  }
   w.end_object();
   return w.take();
 }
@@ -1218,7 +1423,10 @@ std::string status_opens(const contributions& c, const item_contrib& item) {
   if (!item.opens.empty()) return item.opens;
   const screen_contrib* only = nullptr;
   for (const screen_contrib& s : c.screens) {
-    if (s.place == screen_place::info_section || s.place == screen_place::settings) continue;
+    if (s.place == screen_place::info_section || s.place == screen_place::settings ||
+        s.place == screen_place::edit) {
+      continue;
+    }
     if (only) return {};
     only = &s;
   }
@@ -1476,8 +1684,11 @@ status slot_registry::show_screen(const std::string& addon_id, const std::string
     auto it = addons_.find(addon_id);
     if (it == addons_.end()) return status::not_found;
     for (const screen_contrib& s : it->second->c.screens) {
-      // A settings page shows only while its page in Settings does.
-      if (s.id == screen_id && s.place == screen_place::settings) return status::invalid_arg;
+      // A settings page shows only while its page in Settings does; a docked
+      // Edit screen only when the Edit workspace asks (screen_command).
+      if (s.id == screen_id && (s.place == screen_place::settings || s.place == screen_place::edit)) {
+        return status::invalid_arg;
+      }
       if (s.id == screen_id) {
         st = open_screen_locked(*it->second, s, info_path_, last_theme_, 0, 0, last_scale_);
       }
@@ -1485,6 +1696,117 @@ status slot_registry::show_screen(const std::string& addon_id, const std::string
   }
   if (st == status::ok) notify(slot_changed_screens);
   return st;
+}
+
+// ---- #601: select this path ------------------------------------------------------------
+
+namespace {
+// The folder part of a path, either separator (Windows hosts hand over both).
+std::string_view folder_of(std::string_view path) {
+  const auto cut = path.find_last_of("/\\");
+  return cut == std::string_view::npos ? std::string_view{} : path.substr(0, cut);
+}
+bool same_folder(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const char x = a[i] == '\\' ? '/' : a[i];
+    const char y = b[i] == '\\' ? '/' : b[i];
+    if (x != y) return false;
+  }
+  return true;
+}
+}  // namespace
+
+status slot_registry::open_item(const std::string& addon_id, const std::string& screen_id, std::uint64_t generation,
+                                const std::string& path) {
+  {
+    std::lock_guard lock(m_);
+    status why = status::ok;
+    screen_state* st = addressed(addon_id, screen_id, generation, why);
+    if (!st) return why;
+    if (st->place != screen_place::info_section) return status::invalid_arg;
+    // A file of the folder of the file on screen, by name: never a folder
+    // itself, a parent, a relative step or a Photos library key.
+    const std::string_view dir = folder_of(path);
+    const std::string_view name = path.size() > dir.size() ? std::string_view(path).substr(dir.size() + 1) : "";
+    if (dir.empty() || name.empty() || name == "." || name == ".." || path.size() > 4096 ||
+        !json::detail::valid_utf8(path) || path.find('\0') != std::string::npos ||
+        !same_folder(dir, folder_of(info_path_))) {
+      return status::invalid_arg;
+    }
+    open_path_ = path;
+    ++open_revision_;
+  }
+  notify(slot_changed_info);
+  return status::ok;
+}
+
+// ---- 0.38: show files as a list (the Places world map) -------------------------------
+
+namespace {
+// An absolute file path (POSIX "/..." or Windows "X:\\..." / "\\\\server\\...") or a
+// Photos library key; never a relative step.
+bool list_path_ok(const std::string& p) {
+  if (p.empty() || p.size() > 4096 || p.find('\0') != std::string::npos || !json::detail::valid_utf8(p)) {
+    return false;
+  }
+  if (p.rfind("photos:", 0) == 0) return p.size() > 7;
+  const bool posix = p[0] == '/';
+  const bool drive = p.size() >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+                     p[1] == ':' && (p[2] == '\\' || p[2] == '/');
+  const bool unc = p.size() > 2 && p[0] == '\\' && p[1] == '\\';
+  if (!posix && !drive && !unc) return false;
+  // No "." or ".." segment.
+  std::size_t i = 0;
+  while (i <= p.size()) {
+    std::size_t j = p.find_first_of("/\\", i);
+    if (j == std::string::npos) j = p.size();
+    const std::string_view seg(p.data() + i, j - i);
+    if (seg == "." || seg == "..") return false;
+    i = j + 1;
+  }
+  return true;
+}
+}  // namespace
+
+status slot_registry::open_list(const std::string& addon_id, const std::string& screen_id, std::uint64_t generation,
+                                std::string title, std::vector<std::string> paths, std::uint32_t select) {
+  if (paths.empty() || paths.size() > 10000 || select >= paths.size() || title.size() > 200 ||
+      !json::detail::valid_utf8(title) || title.find('\0') != std::string::npos) {
+    return status::invalid_arg;
+  }
+  for (const std::string& p : paths) {
+    if (!list_path_ok(p)) return status::invalid_arg;
+  }
+  {
+    std::lock_guard lock(m_);
+    status why = status::ok;
+    screen_state* st = addressed(addon_id, screen_id, generation, why);
+    if (!st) return why;
+    if (st->place == screen_place::info_section || st->place == screen_place::settings) return status::invalid_arg;
+    ++open_list_.revision;
+    open_list_.addon = addon_id;
+    open_list_.title = std::move(title);
+    open_list_.paths = std::move(paths);
+    open_list_.select = select;
+  }
+  notify(slot_changed_screens);
+  return status::ok;
+}
+
+std::string slot_registry::open_list_json() const {
+  std::lock_guard lock(m_);
+  json::writer w;
+  w.begin_object().key("revision").integer(static_cast<std::int64_t>(open_list_.revision));
+  if (open_list_.revision != 0) {
+    w.key("addon").string(open_list_.addon).key("title").string(open_list_.title);
+    w.key("paths").begin_array();
+    for (const std::string& p : open_list_.paths) w.string(p);
+    w.end_array();
+    w.key("select").integer(open_list_.select);
+  }
+  w.end_object();
+  return w.take();
 }
 
 // ---- #452: notices and keep-alive ---------------------------------------------------
@@ -1551,6 +1873,115 @@ status slot_registry::keep_alive(const std::string& addon_id, bool on, const std
   return status::ok;
 }
 
+namespace {
+bool menu_id_ok(const std::string& id) {
+  return !id.empty() && id.size() <= 64 &&
+         std::all_of(id.begin(), id.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
+}
+}  // namespace
+
+status slot_registry::keep_menu(const std::string& addon_id, std::string_view menu_json) {
+  constexpr std::size_t kMaxRows = 16;
+  std::vector<menu_row> rows;
+  if (!menu_json.empty()) {
+    const auto doc = json::parse(menu_json, 4);
+    if (!doc || doc->k != json::kind::object) return status::invalid_arg;
+    const json::value* items = doc->find("items");
+    if (!items || items->k != json::kind::array || items->a.size() > kMaxRows) return status::invalid_arg;
+    for (const json::value& it : items->a) {
+      const std::string* kind = it.str("kind");
+      if (!kind) return status::invalid_arg;
+      menu_row r;
+      r.kind = *kind;
+      if (r.kind == "separator") {
+        rows.push_back(std::move(r));
+        continue;
+      }
+      if (r.kind != "text" && r.kind != "toggle" && r.kind != "button" && r.kind != "files") return status::invalid_arg;
+      const std::string* label = it.str("label");
+      if (!label || label->empty() || !notice_text_ok(*label, 120)) return status::invalid_arg;
+      r.label = *label;
+      if (r.kind != "text") {
+        const std::string* id = it.str("id");
+        if (!id || !menu_id_ok(*id)) return status::invalid_arg;
+        r.id = *id;
+      }
+      if (r.kind == "toggle") {
+        const json::value* v = it.find("value");
+        if (!v || v->k != json::kind::boolean) return status::invalid_arg;
+        r.value = v->b;
+      }
+      rows.push_back(std::move(r));
+    }
+  }
+  {
+    std::lock_guard lock(m_);
+    if (addons_.find(addon_id) == addons_.end()) return status::not_found;
+    if (rows.empty()) {
+      if (keep_menu_.erase(addon_id) == 0) return status::ok;
+    } else {
+      auto k = keep_menu_.find(addon_id);
+      if (k != keep_menu_.end() && k->second == rows) return status::ok;
+      keep_menu_[addon_id] = std::move(rows);
+    }
+  }
+  notify(slot_changed_notices);
+  return status::ok;
+}
+
+status slot_registry::menu_action(const std::string& addon_id, const std::string& item_id,
+                                  const std::string& value_json) {
+  {
+    // The app's own entry ("Tray"): its handler, called outside the lock.
+    std::function<void(const std::string&, const std::string&)> run;
+    {
+      std::lock_guard lock(m_);
+      if (auto sk = shell_keep_.find(addon_id); sk != shell_keep_.end()) {
+        const auto& rows = sk->second.menu;
+        const bool has = std::any_of(rows.begin(), rows.end(), [&](const menu_row& r) {
+          return !r.id.empty() && r.id == item_id;
+        });
+        if (!sk->second.kept || !has || !sk->second.on_menu) return status::not_found;
+        run = sk->second.on_menu;
+      }
+    }
+    if (run) {
+      run(item_id, value_json.empty() ? std::string("null") : value_json);
+      return status::ok;
+    }
+  }
+  std::lock_guard lock(m_);
+  auto it = addons_.find(addon_id);
+  if (it == addons_.end()) return status::not_found;
+  auto keep = keep_.find(addon_id);
+  auto menu = keep_menu_.find(addon_id);
+  if (keep == keep_.end() || menu == keep_menu_.end()) return status::not_found;
+  const auto row = std::find_if(menu->second.begin(), menu->second.end(),
+                                [&](const menu_row& r) { return !r.id.empty() && r.id == item_id; });
+  if (row == menu->second.end()) return status::not_found;
+  std::string value = value_json.empty() ? std::string("null") : value_json;
+  if (row->kind == "toggle" || row->kind == "files") {
+    const auto v = json::parse(value, 4);
+    if (!v) return status::invalid_arg;
+    if (row->kind == "toggle" && v->k != json::kind::boolean) return status::invalid_arg;
+    if (row->kind == "files" &&
+        (v->k != json::kind::array || v->a.empty() || v->a.size() > screen::kMaxItems ||
+         !std::all_of(v->a.begin(), v->a.end(), [](const json::value& p) { return p.k == json::kind::string; }))) {
+      return status::invalid_arg;
+    }
+  }
+  enqueue(*it->second, {}, [screen = keep->second.first, item_id, value = std::move(value)](slot_client& c) {
+    mv_slot_event ev{};
+    ev.struct_size = sizeof ev;
+    ev.kind = MV_SLOT_EVENT_MENU;
+    ev.screen_id = screen.c_str();
+    ev.node_id = item_id.c_str();
+    ev.value_json = value.c_str();
+    c.event(ev);
+  });
+  return status::ok;
+}
+
 status slot_registry::post_busy(const std::string& addon_id, std::string what) {
   if (!what.empty() && !notice_text_ok(what, 120)) return status::invalid_arg;
   {
@@ -1570,7 +2001,48 @@ status slot_registry::post_busy(const std::string& addon_id, std::string what) {
 
 bool slot_registry::keeping_alive() const {
   std::lock_guard lock(m_);
-  return !keep_.empty();
+  return !keep_.empty() ||
+         std::any_of(shell_keep_.begin(), shell_keep_.end(), [](const auto& k) { return k.second.kept; });
+}
+
+bool slot_registry::wants_login_item() const {
+  std::lock_guard lock(m_);
+  return !keep_.empty() ||
+         std::any_of(shell_keep_.begin(), shell_keep_.end(), [](const auto& k) { return k.second.login; });
+}
+
+status slot_registry::set_shell_keep(const std::string& id, std::optional<shell_keep> k) {
+  if (id.empty() || id.size() > 64 || !json::detail::valid_utf8(id)) return status::invalid_arg;
+  if (k) {
+    if (k->menu.size() > 16 || !notice_text_ok(k->label, 120) || !notice_text_ok(k->title, 120) ||
+        !notice_text_ok(k->screen, 64)) {
+      return status::invalid_arg;
+    }
+    for (const menu_row& r : k->menu) {
+      if (r.kind == "separator") continue;
+      if (r.kind != "text" && r.kind != "toggle" && r.kind != "button") return status::invalid_arg;
+      if (r.label.empty() || !notice_text_ok(r.label, 120)) return status::invalid_arg;
+      if (r.kind != "text" && !menu_id_ok(r.id)) return status::invalid_arg;
+    }
+  }
+  {
+    std::lock_guard lock(m_);
+    auto it = shell_keep_.find(id);
+    if (!k) {
+      if (it == shell_keep_.end()) return status::ok;
+      shell_keep_.erase(it);
+    } else {
+      if (it != shell_keep_.end() && it->second.kept == k->kept && it->second.login == k->login &&
+          it->second.screen == k->screen && it->second.title == k->title && it->second.label == k->label &&
+          it->second.menu == k->menu) {
+        it->second.on_menu = std::move(k->on_menu);
+        return status::ok;  // nothing a host draws changed
+      }
+      shell_keep_[id] = std::move(*k);
+    }
+  }
+  notify(slot_changed_notices);
+  return status::ok;
 }
 
 std::string slot_registry::busy_what() const {
@@ -1590,9 +2062,40 @@ std::string slot_registry::notices_json() const {
       }
     }
     w.begin_object().key("addon").string(addon).key("screen").string(k.first).key("title").string(title);
-    w.key("label").string(k.second).end_object();
+    w.key("label").string(k.second);
+    if (auto m = keep_menu_.find(addon); m != keep_menu_.end()) {
+      w.key("menu").begin_array();
+      for (const menu_row& r : m->second) {
+        w.begin_object().key("kind").string(r.kind);
+        if (!r.id.empty()) w.key("id").string(r.id);
+        if (!r.label.empty()) w.key("label").string(r.label);
+        if (r.kind == "toggle") w.key("value").boolean(r.value);
+        w.end_object();
+      }
+      w.end_array();
+    }
+    w.end_object();
   }
-  w.end_array().key("busy").begin_array();
+  for (const auto& [id, k] : shell_keep_) {
+    if (!k.kept) continue;
+    w.begin_object().key("addon").string(id).key("screen").string(k.screen).key("title").string(k.title);
+    w.key("label").string(k.label).key("shell").boolean(true);
+    if (!k.menu.empty()) {
+      w.key("menu").begin_array();
+      for (const menu_row& r : k.menu) {
+        w.begin_object().key("kind").string(r.kind);
+        if (!r.id.empty()) w.key("id").string(r.id);
+        if (!r.label.empty()) w.key("label").string(r.label);
+        if (r.kind == "toggle") w.key("value").boolean(r.value);
+        w.end_object();
+      }
+      w.end_array();
+    }
+    w.end_object();
+  }
+  const bool login = !keep_.empty() ||
+                     std::any_of(shell_keep_.begin(), shell_keep_.end(), [](const auto& e) { return e.second.login; });
+  w.end_array().key("login").boolean(login).key("busy").begin_array();
   for (const auto& [addon, what] : busy_) w.begin_object().key("addon").string(addon).key("what").string(what).end_object();
   w.end_array().key("notices").begin_array();
   for (const auto& [key, n] : notices_) {
@@ -1634,6 +2137,13 @@ status slot_registry::notice_action(const std::string& addon_id, const std::stri
 
 slot_registry& default_slots() {
   static slot_registry r;
+  // An add-on's locations_of_index with no index attached asks the host,
+  // through this registry's listener, to start the pack.
+  static const bool wired = [] {
+    set_index_wanted_listener([] { r.index_wanted(); });
+    return true;
+  }();
+  (void)wired;
   return r;
 }
 

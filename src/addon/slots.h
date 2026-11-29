@@ -39,6 +39,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,10 +62,24 @@ class slot_client {
   virtual status screen_open(const mv_slot_screen_request& request) = 0;
   virtual status badges(const mv_slot_badges_request& request) = 0;
   virtual void event(const mv_slot_event& event) = 0;
+  // The label of a GPS point (mv.place_labels.1); unsupported_format when
+  // the add-on has none. "" is a point with no place.
+  virtual status place_label(double lat, double lon, std::string& out) {
+    (void)lat, (void)lon, (void)out;
+    return status::unsupported_format;
+  }
+  // A request from another add-on (mv.request.1); unsupported_format when this
+  // add-on takes none.
+  virtual status request(const char* caller, const char* method, const char* json, std::string& out) {
+    (void)caller, (void)method, (void)json, (void)out;
+    return status::unsupported_format;
+  }
 };
 
 // Over a native add-on's mv.slots.1 table (which lives until its shutdown).
-[[nodiscard]] std::unique_ptr<slot_client> native_slot_client(void* addon, const mv_addon_slots* table);
+[[nodiscard]] std::unique_ptr<slot_client> native_slot_client(void* addon, const mv_addon_slots* table,
+                                                              const mv_addon_place_labels* labels = nullptr,
+                                                              const mv_addon_request_api* requests = nullptr);
 
 // What changed, for the listener.
 enum slot_change : std::uint32_t {
@@ -75,6 +90,10 @@ enum slot_change : std::uint32_t {
   slot_changed_badges = 1u << 4,
   slot_changed_status = 1u << 5,
   slot_changed_notices = 1u << 6,  // #452: a notice, the keep-alive list or a permission ask
+  // An add-on asked for the Local search index and none is attached (the
+  // pack loads on demand): the host starts it, or calls
+  // decline_index_request (addon/index_locations.h). Places' world map.
+  slot_changed_index_wanted = 1u << 7,
 };
 
 struct surface_pixels {
@@ -155,6 +174,17 @@ class slot_registry {
   // meanwhile.
   [[nodiscard]] result<std::vector<std::string>> provider_paths(const std::string& prefix, const std::string& query,
                                                                 const std::function<bool()>& keep_going);
+  // The labels of `points` (lat, lon pairs) from the add-on that declares the
+  // prefix, one request on its worker for the whole batch: `out[i]` is
+  // points[i]'s, "" for none. not_found when none declares it, it detaches
+  // meanwhile, or it has no labels to give.
+  // One add-on asking another, on the answering add-on's worker (docs/design/18
+  // "Add-ons calling add-ons"). status::not_found when `target` is not attached,
+  // detaches before answering, or takes no requests.
+  [[nodiscard]] result<std::string> addon_request(const std::string& target, const std::string& caller,
+                                                  const std::string& method, const std::string& json);
+  [[nodiscard]] expected provider_labels(const std::string& prefix, std::span<const std::pair<double, double>> points,
+                                         std::vector<std::string>& out);
   // The gallery shows `folder`: one badges request per add-on with badges.
   std::uint64_t request_badges(const std::string& folder);
   status open_screen(const std::string& addon_id, const std::string& screen_id,
@@ -169,12 +199,32 @@ class slot_registry {
   // array of the files it targets ("[]" for none).
   status invoke_item(const std::string& addon_id, const std::string& item_id,
                      const std::string& paths_json);
+  // A Video Editor button (`editor_items`, contribution API 11) was chosen for
+  // the clip at `path`. `ranges_ns` are the edit's kept source ranges as
+  // (in, out) pairs in program order, empty when nothing is cut. The add-on
+  // gets a command event (node = the item id, value =
+  // {"path": "...", "ranges_ns": [in, out, ...]}). invalid_arg for an odd
+  // count, a range that is empty, negative or out of order, or more than
+  // kMaxEditorRanges pieces.
+  static constexpr std::size_t kMaxEditorRanges = 4096;
+  status invoke_editor_item(const std::string& addon_id, const std::string& item_id, const std::string& path,
+                            std::span<const std::int64_t> ranges_ns);
   // One of the add-on's manifest commands ran (the palette, a key, Settings'
   // Open). The add-on gets a command event (node = the command id, value =
   // `paths_json`, the files its payload names: the marks, or the marks or
   // the current file). not_found for an add-on or command it does not have.
   status run_command(const std::string& addon_id, const std::string& command_id,
                      const std::string& paths_json);
+  // docs/plans/edit-refresh.md S5: the Edit workspace hands a docked screen
+  // (place "edit", contribution API 13) a command: opened first when it is
+  // not open (on `path`, the file on screen, with the last theme a chrome
+  // gave), then the add-on gets a command event (screen = node = `screen_id`,
+  // value = `value_json`, one JSON object of at most kMaxScreenCommand bytes:
+  // Enhance's {"photo": "remove", "run": true}). not_found for an add-on
+  // without such a screen; invalid_arg for a value that is not an object.
+  static constexpr std::size_t kMaxScreenCommand = 4096;
+  status screen_command(const std::string& addon_id, const std::string& screen_id, const std::string& path,
+                        const std::string& value_json, float width_pt, float scale);
 
   // ---- the chrome reads (any thread; copies) -----------------------------------
   // {"addons":[{"id","name","dir"}],"sections":[{"addon","id","title","location"}],
@@ -183,8 +233,10 @@ class slot_registry {
   //  "items":[{"addon","id","slot":"bar|path|context|status","label","symbol","opens","target"}],
   //  "badges":[{"addon","id","key","label","symbol"}],"local_search":bool}
   [[nodiscard]] std::string contributions_json() const;
-  // {"generation","path","sections":[{"addon","id","title","revision","tree":{..}}]}
-  // -- only the sections that have answered for the current file, in order.
+  // {"generation","path","sections":[{"addon","id","title","revision","tree":{..}}],
+  //  "open":{"path","revision"}?}
+  // -- only the sections that have answered for the current file, in order;
+  // "open" while a section's open_item is waiting (#601).
   [[nodiscard]] std::string info_json() const;
   // [{"addon","id","title","place","width","height","generation","revision","pixels","tree":{..}|null}]
   [[nodiscard]] std::string screens_json() const;
@@ -207,7 +259,7 @@ class slot_registry {
   // (#512): the screen a click opens, the item's own or the add-on's only
   // window / pane / sheet; absent when there is none (the item stays text).
   [[nodiscard]] std::string status_json() const;
-  // #452: {"ask": n, "keep": [{"addon","screen","title","label"}],
+  // #452: {"ask": n, "keep": [{"addon","screen","title","label","menu"?:[rows]}],
   //  "notices": [{"addon","id","screen","title","body","action","action_label","revision"}]}.
   [[nodiscard]] std::string notices_json() const;
   // #452: some add-on asks to keep the process with every window closed.
@@ -217,6 +269,11 @@ class slot_registry {
   [[nodiscard]] std::string busy_what() const;
   // #452: a notice's button was clicked: MV_SLOT_EVENT_NOTICE to its add-on.
   status notice_action(const std::string& addon_id, const std::string& notice_id, const std::string& action_id);
+  // docs/plans/driftwire-menu-and-tunnel.md slice 1: a row of a kept add-on's
+  // menu was picked: MV_SLOT_EVENT_MENU to it, after checking the row exists
+  // with that kind (a toggle's value a boolean, a files row's an array of
+  // strings, a button's anything). not_found for an unknown row or add-on.
+  status menu_action(const std::string& addon_id, const std::string& item_id, const std::string& value_json);
 
   // ---- the add-on answers (host table v3; any thread) ---------------------------
   status post_screen(const std::string& addon_id, const std::string& screen_id,
@@ -244,6 +301,25 @@ class slot_registry {
                      std::uint64_t generation, std::vector<std::string> paths, bool replace);
   status post_status(const std::string& addon_id, const std::string& item_id, std::string text);
   status show_screen(const std::string& addon_id, const std::string& screen_id, bool show);
+  // #601 (host table open_item): `addon_id`'s info section `screen_id`, asked
+  // under `generation` for the file on screen, asks the viewer to show `path`,
+  // a file of that file's own folder (a Places folder-map dot). The request
+  // rides in info_json's "open" ({"path","revision"}; the revision only grows)
+  // until the next file is asked for; the chrome opens it once, and only if
+  // its listing holds it. cancelled for a stale generation, invalid_arg for a
+  // path outside the folder or a screen that is not an info section.
+  status open_item(const std::string& addon_id, const std::string& screen_id, std::uint64_t generation,
+                   const std::string& path);
+  // 0.38 (host table open_list, docs/plans/places-world-map.md): one of
+  // `addon_id`'s open windows, panes or sheets (`screen_id`, under its
+  // `generation`) asks the viewer to show `paths` as a result list titled
+  // `title`, item `select` first. Kept with a growing revision in
+  // open_list_json; the chrome acts on each once. cancelled for a stale
+  // generation, invalid_arg for an info section, a bad path, count or title.
+  status open_list(const std::string& addon_id, const std::string& screen_id, std::uint64_t generation,
+                   std::string title, std::vector<std::string> paths, std::uint32_t select);
+  // {"revision","addon","title","paths":[..],"select"}, or {"revision":0}.
+  [[nodiscard]] std::string open_list_json() const;
   // #452 (host table notice_post / notice_authorize / keep_alive).
   struct notice_fields {
     std::string screen, title, body, action, action_label;
@@ -252,8 +328,38 @@ class slot_registry {
                      std::optional<notice_fields> notice);
   status ask_notice_permission(const std::string& addon_id);
   status keep_alive(const std::string& addon_id, bool on, const std::string& screen_id, std::string label);
+  // Host table keep_menu: the kept menu's own rows ({"items":[..]}; "" or an
+  // empty list removes them). invalid_arg for a bad list (more than 16 rows,
+  // an unknown kind, a bad id or label).
+  struct menu_row {
+    std::string kind, id, label;
+    bool value = false;
+    bool operator==(const menu_row&) const = default;
+  };
+  status keep_menu(const std::string& addon_id, std::string_view menu_json);
+  // docs/plans/self-hosted.md "Tray": a kept entry that is the app's own, not
+  // an add-on's: the host's section of the menu-bar / notification-area menu
+  // while `driftwire host` runs (until Phone access is an add-on, which then
+  // calls keep_alive / keep_menu itself). In notices_json's "keep" after the
+  // add-ons', with "shell": true: the hosts' Open <title> row opens the app's
+  // own Settings at `screen` (not an add-on screen). A row picked goes to
+  // `on_menu` (any thread; it must not block). nullopt removes it.
+  struct shell_keep {
+    bool kept = false;   // the process is kept and the entry drawn (the host runs)
+    bool login = false;  // the app's login item is wanted (the host starts at login)
+    std::string screen, title, label;
+    std::vector<menu_row> menu;  // keep_menu's kinds and limits
+    std::function<void(const std::string& item_id, const std::string& value_json)> on_menu;
+  };
+  status set_shell_keep(const std::string& id, std::optional<shell_keep> k);
+  // The app's login item is wanted (#452's, `--background`): an add-on keeps
+  // the process, or a shell keep starts at login. notices_json's "login".
+  [[nodiscard]] bool wants_login_item() const;
   // #510 (host table busy_post): "" ends it. In notices_json's "busy".
   status post_busy(const std::string& addon_id, std::string what);
+
+  // Tells the listener slot_changed_index_wanted (addon/index_locations.h).
+  void index_wanted() { notify(slot_changed_index_wanted); }
 
   // ---- for tests and the PR 59 verify --------------------------------------
   // Every call made into any add-on's client since construction.
@@ -312,6 +418,17 @@ class slot_registry {
   float info_width_pt_ = 0;
   float info_scale_ = 1.0f;
   std::map<std::pair<std::string, std::string>, screen_state> info_;  // (addon, section)
+  // #601: the file an info section asked the viewer to show; cleared when the
+  // next file is asked for. The revision only grows, so a chrome opens it once.
+  std::string open_path_;
+  std::uint64_t open_revision_ = 0;
+  // 0.38: the last list a window asked the viewer to show (open_list).
+  struct open_list_state {
+    std::uint64_t revision = 0;
+    std::string addon, title;
+    std::vector<std::string> paths;
+    std::uint32_t select = 0;
+  } open_list_;
   // Windows, panes and sheets that are open.
   std::map<std::pair<std::string, std::string>, screen_state> screens_;
   search_state search_[2];  // [0] files, [1] local
@@ -333,6 +450,8 @@ class slot_registry {
   };
   std::map<std::pair<std::string, std::string>, notice_state> notices_;  // (addon, notice)
   std::map<std::string, std::pair<std::string, std::string>> keep_;    // addon -> (screen, label)
+  std::map<std::string, std::vector<menu_row>> keep_menu_;              // addon -> its menu rows
+  std::map<std::string, shell_keep> shell_keep_;                        // id -> the app's own entry ("Tray")
   std::map<std::string, std::string> busy_;                            // addon -> what (#510)
   std::uint64_t notice_asks_ = 0;
   std::uint64_t notice_revision_ = 0;

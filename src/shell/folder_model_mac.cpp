@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "shell/folder_model_mac.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "abi/addon_media.h"
+#include "core/trace.h"
 #include "image/page_thumbs.h"
 #include "image/thumb.h"
 #include "io/file.h"
@@ -56,7 +58,7 @@ expected folder_model::open(std::string_view dir_utf8, job_system& jobs) noexcep
 }
 
 expected folder_model::open_list(std::string title_utf8, std::vector<list_entry> entries,
-                                 job_system& jobs) noexcept {
+                                 job_system& jobs, std::vector<io::subdir_entry> subfolders) noexcept {
   std::lock_guard<std::mutex> ops(ops_mutex_);
   jobs_ = &jobs;
   // Nothing to watch: a result list changes only when the user searches again.
@@ -106,11 +108,37 @@ expected folder_model::open_list(std::string title_utf8, std::vector<list_entry>
     state_->list_title = std::move(title_utf8);
     state_->items = std::move(items);
     state_->moments = std::move(moments);
-    state_->subdirs.clear();
+    state_->subdirs = std::move(subfolders);
   }
   state_->changed.store(true, std::memory_order_release);
   if (state_->notify) state_->notify(state_->notify_user);
   return {};
+}
+
+bool folder_model::insert_virtual(std::string_view after_path, list_entry entry) {
+  if (!entry.is_virtual || entry.path_utf8.empty() || entry.name_utf8.empty()) return false;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (!state_->is_list) return false;
+    std::vector<io::dir_entry>& items = state_->items;
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (items[i].path_utf8 == entry.path_utf8) return false;
+      if (at == 0 && items[i].path_utf8 == after_path) at = i + 1;
+    }
+    if (at == 0) return false;
+    io::dir_entry d;
+    d.path_utf8 = std::move(entry.path_utf8);
+    d.name_utf8 = std::move(entry.name_utf8);
+    d.size = entry.size;
+    d.mtime_unix = entry.mtime_unix;
+    items.insert(items.begin() + static_cast<std::ptrdiff_t>(at), std::move(d));
+    std::vector<std::int64_t>& moments = state_->moments;  // one per item
+    moments.insert(moments.begin() + static_cast<std::ptrdiff_t>(std::min(at, moments.size())), entry.moment_ms);
+  }
+  state_->changed.store(true, std::memory_order_release);
+  if (state_->notify) state_->notify(state_->notify_user);
+  return true;
 }
 
 folder_model::listing folder_model::snapshot() const {
@@ -134,14 +162,25 @@ void folder_model::set_changed_notify(changed_fn fn, void* user) noexcept {
 
 void folder_model::set_virtual_items(std::string prefix, virtual_thumb_fn thumb) noexcept {
   std::lock_guard<std::mutex> lock(state_->mutex);
-  state_->virtual_prefix = std::move(prefix);
-  state_->virtual_thumb = std::move(thumb);
+  auto& v = state_->virtual_providers;
+  if (prefix.empty()) {
+    v.clear();
+    return;
+  }
+  std::erase_if(v, [&](const auto& p) { return p.first == prefix; });
+  if (thumb) v.emplace_back(std::move(prefix), std::move(thumb));
+}
+
+const folder_model::virtual_thumb_fn* folder_model::shared_state::provider_of(std::string_view path) const noexcept {
+  for (const auto& [prefix, fn] : virtual_providers) {
+    if (path.size() > prefix.size() && path.compare(0, prefix.size(), prefix) == 0) return &fn;
+  }
+  return nullptr;
 }
 
 bool folder_model::is_virtual_path(std::string_view path_utf8) const noexcept {
   std::lock_guard<std::mutex> lock(state_->mutex);
-  const std::string& p = state_->virtual_prefix;
-  return !p.empty() && path_utf8.size() > p.size() && path_utf8.substr(0, p.size()) == p;
+  return state_->provider_of(path_utf8) != nullptr;
 }
 
 status folder_model::relist_now(shared_state& state, const std::string& dir) {
@@ -181,6 +220,47 @@ void folder_model::close() noexcept {
   // Jobs already submitted to `jobs_` (relist/thumb) keep their own
   // std::shared_ptr<shared_state> and finish safely against it; this object
   // is free to be destroyed without waiting for them.
+}
+
+void folder_model::start_thumb_sweep(job_system& jobs, std::uint64_t cap_bytes, std::function<bool()> busy) {
+  std::shared_ptr<shared_state> state = state_;
+  job_system* pool = &jobs;
+  (void)jobs.submit_at(
+      background_generation,
+      [state, pool, cap_bytes, busy = std::move(busy)](const job_context&) -> status {
+        if (!state->thumbs.is_open()) {
+          auto cache = io::thumb_cache_dir();
+          if (!cache) return cache.error();
+          if (auto opened = state->thumbs.open(cache.value()); !opened) return opened.error();
+        }
+        (void)state->thumbs.submit_sweep(
+            *pool, cap_bytes, busy,
+            [](result<image::thumb_sweep_stats> r) {
+              if (!r) return;
+              const image::thumb_sweep_stats& s = r.value();
+              // Counts only: never a path or a name (rule 6).
+              MV_LOG_INFO("thumb sweep: %llu rows and %llu files (%llu bytes) removed; %llu files "
+                          "(%llu bytes) kept",
+                          static_cast<unsigned long long>(s.rows_removed),
+                          static_cast<unsigned long long>(s.files_removed),
+                          static_cast<unsigned long long>(s.bytes_removed),
+                          static_cast<unsigned long long>(s.files_kept),
+                          static_cast<unsigned long long>(s.bytes_kept));
+            },
+            state);  // the pass keeps the cache alive, as a thumb job does
+        return status::ok;
+      });
+}
+
+void folder_model::stop_thumb_sweep() noexcept { state_->thumbs.stop_sweep(); }
+
+expected folder_model::clear_thumb_cache() {
+  if (!state_->thumbs.is_open()) {
+    auto cache = io::thumb_cache_dir();
+    if (!cache) return err(cache.error());
+    if (auto opened = state_->thumbs.open(cache.value()); !opened) return opened;
+  }
+  return state_->thumbs.clear();
 }
 
 std::vector<io::dir_entry> folder_model::items() const {
@@ -312,9 +392,10 @@ void folder_model::request_thumb(std::string path_utf8, std::int64_t mtime_unix,
                      virtual_thumb_fn virtual_thumb;
                      {
                        std::lock_guard<std::mutex> lock(state->mutex);
-                       const std::string& p = state->virtual_prefix;
-                       is_virtual = !p.empty() && path.size() > p.size() && path.compare(0, p.size(), p) == 0;
-                       if (is_virtual) virtual_thumb = state->virtual_thumb;
+                       if (const virtual_thumb_fn* fn = state->provider_of(path)) {
+                         is_virtual = true;
+                         virtual_thumb = *fn;
+                       }
                      }
                      if (is_virtual) {
                        if (moment_ms >= 0) {

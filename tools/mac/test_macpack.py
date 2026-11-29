@@ -8,8 +8,10 @@ from __future__ import annotations
 import os
 import sys
 import argparse
+import plistlib
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -55,6 +57,33 @@ class NotarizationTests(unittest.TestCase):
                 macpack.notarize(Path("app.zip"), "profile")
 
 
+class StapleRetryTests(unittest.TestCase):
+    """stapler's CloudKit lookup drops now and then (release run 42389957973)."""
+
+    def _codes(self, codes):
+        calls = []
+        def fake(cmd, check=False, **_):
+            calls.append(cmd)
+            return type("P", (), {"returncode": codes[len(calls) - 1], "stdout": ""})()
+        return calls, fake
+
+    def test_a_dropped_connection_is_retried(self):
+        calls, fake = self._codes([68, 68, 0])
+        waits = []
+        with patch.object(macpack.subprocess, "run", side_effect=fake):
+            macpack.staple(Path("A.app"), sleep=waits.append)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0], ["xcrun", "stapler", "staple", "A.app"])
+        self.assertEqual(waits, [30.0, 60.0])
+
+    def test_the_last_failure_still_fails(self):
+        calls, fake = self._codes([68] * 3)
+        with patch.object(macpack.subprocess, "run", side_effect=fake):
+            with self.assertRaises(SystemExit):
+                macpack.staple(Path("A.dmg"), attempts=3, sleep=lambda _: None)
+        self.assertEqual(len(calls), 3)
+
+
 class ReleaseSigningTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -80,6 +109,9 @@ class ReleaseSigningTests(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index("--ed-key-file") + 1], self.args.sparkle_key_file)
                 self.assertNotIn("test-key", cmd)
                 self.assertEqual(kwargs["timeout"], 300)
+                self.appcast_cmd = cmd
+                notes = Path(cmd[-1]) / "MediaViewer-0.1.1.txt"
+                self.notes_beside_archive = notes.read_text(encoding="utf-8") if notes.exists() else None
                 (Path(cmd[-1]) / "appcast.xml").write_text(feed, encoding="utf-8")
             return ""
         with patch.object(macpack, "run", side_effect=fake_run), \
@@ -89,6 +121,26 @@ class ReleaseSigningTests(unittest.TestCase):
 
     def test_ci_key_file_signs_feed_without_keychain(self):
         self.release_with_feed("<!-- sparkle-signatures -->\n<rss/>")
+
+    def test_whats_new_is_embedded_not_linked(self):
+        """#620: <archive>.txt plus --embed-release-notes: a plain-text description."""
+        notes = Path(self.temp.name) / "whats-new.txt"
+        notes.write_text("Faster pans\nHEIC fix", encoding="utf-8")
+        self.args.release_notes_file = str(notes)
+        self.release_with_feed('<!-- sparkle-signatures -->\n<rss><item><description sparkle:format="plain-text">'
+                               '<![CDATA[Faster pans\nHEIC fix]]></description></item></rss>')
+        self.assertIn("--embed-release-notes", self.appcast_cmd)
+        self.assertEqual(self.notes_beside_archive, "Faster pans\nHEIC fix")
+        with self.assertRaisesRegex(SystemExit, "plain-text description"):
+            self.release_with_feed("<!-- sparkle-signatures -->\n<rss/>")
+
+    def test_no_whats_new_leaves_no_stale_notes(self):
+        updates = Path(self.args.out_dir) / "updates"
+        updates.mkdir(parents=True)
+        (updates / "MediaViewer-0.1.1.txt").write_text("old", encoding="utf-8")
+        self.release_with_feed("<!-- sparkle-signatures -->\n<rss/>")
+        self.assertNotIn("--embed-release-notes", self.appcast_cmd)
+        self.assertIsNone(self.notes_beside_archive)
 
     def test_developer_id_release_without_a_team_fails_before_signing(self):
         """#501: without the team there is no Driftwire app group, so no keychain."""
@@ -320,6 +372,8 @@ class CrashpadHandlerTests(unittest.TestCase):
             with open(out, "rb") as f:
                 ent = plistlib.load(f)
             self.assertEqual(ent[macpack.APP_GROUPS], ["ABCDE12345.io.github.longtimeno-c.mediaviewer.driftwire"])
+            # A restricted entitlement: never without a profile (macOS would not run the app).
+            self.assertNotIn(macpack.KEYCHAIN_GROUPS, ent)
             self.assertIs(ent.get("com.apple.security.personal-information.photos-library"), True)
             with self.assertRaisesRegex(SystemExit, "Team ID"):
                 macpack.app_entitlements(app, "not a team", Path(tmp) / "e.plist")
@@ -341,6 +395,53 @@ class CrashpadHandlerTests(unittest.TestCase):
                           "--icon-png", "c", "--font", "f", "--dylib-dir", "d",
                           "--crashpad-handler", "h"])
         self.assertEqual(assemble.call_args[0][0].crashpad_handler, "h")
+class ReleaseNotesFeedTests(unittest.TestCase):
+    """#620: What's new is the signed feed's plain-text description, never a link."""
+    EMBEDDED = ('<item><description sparkle:format="plain-text"><![CDATA[Faster pans\nHEIC fix]]>'
+                '</description></item>')
+
+    def test_embedded_notes_pass(self):
+        self.assertIsNone(macpack.release_notes_problem(self.EMBEDDED, "Faster pans\nHEIC fix"))
+
+    def test_no_notes_needs_no_description(self):
+        self.assertIsNone(macpack.release_notes_problem("<item/>", ""))
+
+    def test_a_release_notes_link_fails(self):
+        feed = "<item><sparkle:releaseNotesLink>https://x/notes.html</sparkle:releaseNotesLink></item>"
+        self.assertIsNotNone(macpack.release_notes_problem(feed, ""))
+        self.assertIsNotNone(macpack.release_notes_problem(feed + self.EMBEDDED, "Faster pans\nHEIC fix"))
+
+    def test_missing_or_other_notes_fail(self):
+        self.assertIsNotNone(macpack.release_notes_problem("<item/>", "Faster pans"))
+        self.assertIsNotNone(macpack.release_notes_problem(self.EMBEDDED, "Something else"))
+        html = "<item><description><![CDATA[Faster pans\nHEIC fix]]></description></item>"
+        self.assertIsNotNone(macpack.release_notes_problem(html, "Faster pans\nHEIC fix"))
+
+    def test_escaped_notes_pass(self):
+        # generate_appcast may write a text node rather than CDATA.
+        feed = ('<item><description sparkle:format="plain-text">Fix A &amp; B &lt;fast&gt;\nHEIC fix'
+                '</description></item>')
+        self.assertIsNone(macpack.release_notes_problem(feed, "Fix A & B <fast>\nHEIC fix"))
+        cdata = '<item><description sparkle:format="plain-text"><![CDATA[Fix A & B]]></description></item>'
+        self.assertIsNone(macpack.release_notes_problem(cdata, "Fix A & B"))
+        self.assertIsNotNone(macpack.release_notes_problem(feed, "Fix A &amp; B"))
+
+    def test_notes_file_is_held_to_the_manifest_rule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "good.txt"
+            good.write_text("Faster pans\r\nHEIC fix\n", encoding="utf-8")
+            self.assertEqual(macpack.read_release_notes(str(good)), "Faster pans\nHEIC fix")
+            bad = Path(tmp) / "bad.txt"
+            bad.write_text("see https://example.com", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                macpack.read_release_notes(str(bad))
+
+    def test_release_accepts_the_notes_option(self):
+        with patch.object(macpack, "cmd_release") as release:
+            macpack.main(["release", "--identity", "-", "--skip-notarize", "--release-notes-file", "n.txt"])
+        self.assertEqual(release.call_args[0][0].release_notes_file, "n.txt")
+
+
 class UniversalFeedTests(unittest.TestCase):
     def test_universal_app_with_arch_restriction_fails(self):
         self.assertIsNotNone(macpack.universal_feed_problem(
@@ -406,6 +507,12 @@ class LipoMergeTests(unittest.TestCase):
 
     def _archs_of_bytes(self, data: bytes) -> set[str]:
         return set(data[4:].decode().split())
+
+    def test_a_folder_with_the_command_line_alone_is_joined(self):
+        # release.yml's macos job joins the two driftwire programs this way.
+        warnings, out = self._merge({"driftwire": self._macho("arm64")}, {"driftwire": self._macho("x86_64")})
+        self.assertEqual(warnings, [])
+        self.assertEqual(self._archs_of_bytes(out["driftwire"]), {"arm64", "x86_64"})
 
     def test_layout_mismatch_fails(self):
         with self.assertRaises(SystemExit):
@@ -493,6 +600,292 @@ class FinalCutProPackTests(unittest.TestCase):
                               "--icon-png", str(t / "c"), "--font", str(t / "f"), "--dylib-dir", tmp,
                               "--fcp-appex-exe", str(t / "appex")])
             self.assertIn("--fcp-agent-plist", str(cm.exception))
+
+class DriftwireTunnelPackTests(unittest.TestCase):
+    """The Tunnel's slice 5: the VPN's system extension, embedded by its bundle
+    id, signed before the app (with the Network Extension entitlement only for
+    a team), and the app's right to install it."""
+
+    def _assembled(self, root: Path) -> Path:
+        app = root / "MediaViewer.app"
+        contents = app / "Contents"
+        (contents / "Frameworks").mkdir(parents=True)
+        (contents / "PlugIns" / f"{macpack.APPEX_NAME}.appex").mkdir(parents=True)
+        exe = root / "DriftwireTunnel"
+        exe.write_bytes(b"\xcf\xfa\xed\xfe")
+        plist = root / "Info.plist"
+        with open(plist, "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": "com.example.MediaViewer.DriftwireTunnel"}, f)
+        with open(contents / "Info.plist", "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": "com.example.MediaViewer"}, f)
+        macpack.embed_tunnel(contents, exe, plist)
+        return app
+
+    def test_embedded_by_its_bundle_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._assembled(Path(tmp))
+            sysext = app / "Contents/Library/SystemExtensions/com.example.MediaViewer.DriftwireTunnel.systemextension"
+            self.assertTrue((sysext / "Contents/MacOS/DriftwireTunnel").is_file())
+            self.assertTrue((sysext / "Contents/Info.plist").is_file())
+            self.assertEqual(macpack.tunnel_sysexts(app), [sysext])
+
+    def _sign(self, app: Path, team_id):
+        calls = []
+        with patch.object(macpack, "codesign", side_effect=lambda p, *a, **k: calls.append((p, k))), \
+             patch.object(macpack, "run"):
+            macpack.sign_app(app, "-", Path("QuickLook.entitlements"), hardened=True, team_id=team_id)
+        return calls
+
+    def test_signed_before_the_app_with_the_entitlement_only_for_a_team(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._assembled(Path(tmp))
+            sysext = macpack.tunnel_sysexts(app)[0]
+            for team, want in ((None, None), ("ABCDE12345", macpack.TUNNEL_ENTITLEMENTS)):
+                calls = self._sign(app, team)
+                paths = [p for p, _ in calls]
+                self.assertEqual(calls[paths.index(sysext)][1]["entitlements"], want)
+                self.assertLess(paths.index(sysext), paths.index(app))
+
+    def test_the_app_may_install_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._assembled(Path(tmp))
+            out = macpack.app_entitlements(app, "ABCDE12345", Path(tmp) / "app.entitlements")
+            with open(out, "rb") as f:
+                ent = plistlib.load(f)
+            self.assertTrue(ent[macpack.SYSEXT_INSTALL])
+            self.assertEqual(ent[macpack.NETWORK_EXTENSION], ["packet-tunnel-provider-systemextension"])
+
+
+class ProvisioningProfileTests(unittest.TestCase):
+    """The VPN's Developer ID provisioning profiles: checked against the team,
+    the bundle and the entitlements before anything is signed, then embedded
+    in the app and the extension, each signed with the App ID it grants."""
+
+    TEAM = "ABCDE12345"
+    NOW = datetime(2026, 11, 14)
+
+    def profile(self, bundle_id, needs, **change):
+        # Apple's Developer ID profiles grant every keychain group of the team.
+        ent = {macpack.APP_ID_KEY: f"{self.TEAM}.{bundle_id}", macpack.TEAM_ID_KEY: self.TEAM,
+               macpack.KEYCHAIN_GROUPS: [f"{self.TEAM}.*"]}
+        ent.update(needs)
+        p = {"Name": "MediaViewer Developer ID", "TeamIdentifier": [self.TEAM],
+             "ProvisionsAllDevices": True, "ExpirationDate": datetime(2027, 1, 1), "Entitlements": ent}
+        p.update(change)
+        return p
+
+    def test_a_right_profile_passes(self):
+        # Apple's Developer ID profiles list every system-extension value.
+        tunnel = {macpack.NETWORK_EXTENSION: ["app-proxy-provider-systemextension",
+                                              "packet-tunnel-provider-systemextension"]}
+        p = self.profile("com.example.MediaViewer.DriftwireTunnel", tunnel)
+        self.assertIsNone(macpack.profile_problem(p, self.TEAM, "com.example.MediaViewer.DriftwireTunnel",
+                                                  macpack.TUNNEL_PROFILE_NEEDS, self.NOW))
+        app = self.profile("com.example.MediaViewer", macpack.APP_PROFILE_NEEDS)
+        self.assertIsNone(macpack.profile_problem(app, self.TEAM, "com.example.MediaViewer",
+                                                  macpack.APP_PROFILE_NEEDS, self.NOW))
+
+    def test_each_wrong_profile_says_why(self):
+        bid, needs = "com.example.MediaViewer", macpack.APP_PROFILE_NEEDS
+        cases = {
+            "team ZZZZZ99999": self.profile(bid, needs, TeamIdentifier=["ZZZZZ99999"]),
+            "lists devices": self.profile(bid, needs, ProvisionsAllDevices=False),
+            "expired": self.profile(bid, needs, ExpirationDate=datetime(2026, 1, 1)),
+            "no wildcard": self.profile("*", needs),
+            "packet-tunnel-provider-systemextension": self.profile(bid, {macpack.SYSEXT_INSTALL: True}),
+            macpack.SYSEXT_INSTALL: self.profile(bid, {macpack.NETWORK_EXTENSION: [macpack.PACKET_TUNNEL]}),
+        }
+        for why, p in cases.items():
+            problem = macpack.profile_problem(p, self.TEAM, bid, needs, self.NOW)
+            self.assertIsNotNone(problem, why)
+            self.assertIn(why, problem)
+        # The extension's profile on the app is the wrong App ID.
+        p = self.profile(bid + ".DriftwireTunnel", needs)
+        self.assertIn("not 'ABCDE12345.com.example.MediaViewer'",
+                      macpack.profile_problem(p, self.TEAM, bid, needs, self.NOW))
+
+    def _app(self, root: Path) -> Path:
+        return DriftwireTunnelPackTests._assembled(None, root)
+
+    def test_a_release_with_the_extension_needs_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self._app(root)
+            a, t = root / "app.provisionprofile", root / "tunnel.provisionprofile"
+            a.write_bytes(b"x")
+            t.write_bytes(b"x")
+            for team, ap, tp in ((self.TEAM, None, t), (self.TEAM, a, None), (None, a, t)):
+                with self.assertRaises(SystemExit):
+                    macpack.check_profiles(app, team, ap, tp, read=lambda p: {})
+            good = {a: self.profile("com.example.MediaViewer", macpack.APP_PROFILE_NEEDS),
+                    t: self.profile("com.example.MediaViewer.DriftwireTunnel", macpack.TUNNEL_PROFILE_NEEDS)}
+            macpack.check_profiles(app, self.TEAM, a, t, read=good.__getitem__)
+            swapped = {a: good[t], t: good[a]}
+            with self.assertRaises(SystemExit) as e:
+                macpack.check_profiles(app, self.TEAM, a, t, read=swapped.__getitem__)
+            self.assertIn("app.provisionprofile", str(e.exception))
+            # The app's profile must let it claim Driftwire's keychain group.
+            no_keychain = dict(good)
+            no_keychain[a] = self.profile("com.example.MediaViewer", macpack.APP_PROFILE_NEEDS)
+            no_keychain[a]["Entitlements"][macpack.KEYCHAIN_GROUPS] = [f"{self.TEAM}.com.example.Other"]
+            with self.assertRaises(SystemExit) as e:
+                macpack.check_profiles(app, self.TEAM, a, t, read=no_keychain.__getitem__)
+            self.assertIn(f"{self.TEAM}.com.example.MediaViewer.driftwire", str(e.exception))
+
+    def test_keychain_group_problem(self):
+        group = f"{self.TEAM}.com.example.MediaViewer.driftwire"
+        for granted in ([f"{self.TEAM}.*"], [group]):
+            p = self.profile("com.example.MediaViewer", {macpack.KEYCHAIN_GROUPS: granted})
+            self.assertIsNone(macpack.keychain_group_problem(p, group), granted)
+        for granted in (None, [], ["ZZZZZ99999.*"], [f"{self.TEAM}.com.example.MediaViewer"]):
+            p = self.profile("com.example.MediaViewer", {})
+            p["Entitlements"][macpack.KEYCHAIN_GROUPS] = granted
+            self.assertIn(group, macpack.keychain_group_problem(p, group), granted)
+
+    def test_a_release_without_the_extension_takes_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "MediaViewer.app"
+            (app / "Contents").mkdir(parents=True)
+            macpack.check_profiles(app, self.TEAM, None, None)
+            with self.assertRaises(SystemExit):
+                macpack.check_profiles(app, self.TEAM, root / "a.provisionprofile", None)
+
+    def test_embedded_and_signed_with_its_app_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self._app(root)
+            sysext = macpack.tunnel_sysexts(app)[0]
+            a, t = root / "app.provisionprofile", root / "tunnel.provisionprofile"
+            a.write_bytes(b"app profile")
+            t.write_bytes(b"tunnel profile")
+            seen = {}
+
+            def fake_codesign(path, *args, **kw):
+                if path not in (app, sysext):
+                    return
+                with open(kw["entitlements"], "rb") as f:
+                    seen[path] = plistlib.load(f)
+                # Embedded before its bundle is signed (the signature seals it).
+                self.assertTrue((path / "Contents" / macpack.PROVISION_NAME).is_file())
+
+            with patch.object(macpack, "codesign", side_effect=fake_codesign), patch.object(macpack, "run"):
+                macpack.sign_app(app, "Developer ID Application: X", Path("QuickLook.entitlements"),
+                                 hardened=True, team_id=self.TEAM, app_profile=a, tunnel_profile=t)
+            self.assertEqual((app / "Contents" / macpack.PROVISION_NAME).read_bytes(), b"app profile")
+            self.assertEqual((sysext / "Contents" / macpack.PROVISION_NAME).read_bytes(), b"tunnel profile")
+            self.assertEqual(seen[app][macpack.APP_ID_KEY], f"{self.TEAM}.com.example.MediaViewer")
+            self.assertEqual(seen[sysext][macpack.APP_ID_KEY], f"{self.TEAM}.com.example.MediaViewer.DriftwireTunnel")
+            self.assertEqual(seen[sysext][macpack.NETWORK_EXTENSION], [macpack.PACKET_TUNNEL])
+            self.assertEqual(seen[app][macpack.TEAM_ID_KEY], self.TEAM)
+            # Driftwire's group, as an app group and as the keychain's (-34018 without it).
+            group = f"{self.TEAM}.com.example.MediaViewer.driftwire"
+            self.assertEqual(seen[app][macpack.APP_GROUPS], [group])
+            self.assertEqual(seen[app][macpack.KEYCHAIN_GROUPS], [group])
+
+
+class CommandLineTests(unittest.TestCase):
+    """docs/design/28 "Installing": the driftwire program, signed bare (no
+    entitlements: no keychain on macOS, #501), notarized in a zip (it cannot
+    be stapled), and packed for the Homebrew tap."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.binary = self.root / "driftwire"
+        self.binary.write_bytes(b"\xca\xfe\xba\xbe universal program")
+
+    def test_the_archive_says_what_the_program_runs_on(self):
+        self.assertEqual(macpack.cli_arch_label(["x86_64", "arm64"]), "universal")
+        self.assertEqual(macpack.cli_arch_label(["arm64"]), "arm64")
+        for archs in (["x86_64"], [], ["arm64e"]):
+            with self.assertRaises(SystemExit):
+                macpack.cli_arch_label(archs)
+
+    def test_archive_layout_modes_and_repeatability(self):
+        import tarfile
+        top = macpack.stage_cli(self.binary, "1.2.3", "universal", self.root / "stage")
+        self.assertEqual(top.name, "driftwire-1.2.3-macos-universal")
+        out = self.root / "a.tar.gz"
+        digest = macpack.pack_cli_archive(top, out, mtime=1700000000)
+        with tarfile.open(out) as tar:
+            members = {m.name: m for m in tar.getmembers()}
+        top_name = "driftwire-1.2.3-macos-universal"
+        self.assertEqual(sorted(members), [top_name] + sorted(
+            f"{top_name}/{n}" for n in ("COPYRIGHT.txt", "LICENSE", "NOTICE", "driftwire", "driftwire.1")))
+        self.assertEqual(members[f"{top_name}/driftwire"].mode, 0o755)
+        self.assertEqual(members[f"{top_name}/driftwire.1"].mode, 0o644)
+        self.assertTrue(all(m.uid == 0 and m.gid == 0 for m in members.values()))
+        with tarfile.open(out) as tar:
+            self.assertEqual(tar.extractfile(f"{top_name}/driftwire").read(), self.binary.read_bytes())
+            copyright_text = tar.extractfile(f"{top_name}/COPYRIGHT.txt").read().decode()
+        self.assertIn("License: ISC", copyright_text)   # libsodium's notice goes with the program
+        again = self.root / "b.tar.gz"
+        self.assertEqual(macpack.pack_cli_archive(top, again, mtime=1700000000), digest)
+        self.assertEqual(out.read_bytes(), again.read_bytes())
+
+    def cli(self, *extra, archs="x86_64 arm64", says="driftwire 1.2.3"):
+        ran, signed = [], []
+
+        def fake_run(cmd, **kwargs):
+            ran.append(cmd)
+            if cmd[:2] == ["lipo", "-archs"]:
+                return archs
+            if cmd[-1] == "--version":
+                return says + "\n"
+            if cmd[0] == "ditto":
+                Path(cmd[-1]).write_bytes(b"zip")
+            return ""
+        with patch.object(macpack, "run", side_effect=fake_run), \
+             patch.object(macpack, "codesign", side_effect=lambda p, *a, **k: signed.append((p, a, k))), \
+             patch.object(macpack, "notarize") as notarize:
+            macpack.main(["cli", "--binary", str(self.binary), "--version", "1.2.3",
+                          "--out-dir", str(self.root / "out"), *extra])
+        return ran, signed, notarize
+
+    def test_signed_with_a_stable_identifier_and_the_hardened_runtime_then_notarized(self):
+        ran, signed, notarize = self.cli("--identity", "Developer ID Application: T (TEAM)",
+                                         "--notary-profile", "p")
+        (path, args, kwargs), = signed
+        self.assertEqual(path.name, "driftwire")
+        self.assertEqual(args, ("Developer ID Application: T (TEAM)",))
+        self.assertEqual(kwargs, {"hardened": True, "identifier": "io.github.longtimeno-c.driftwire"})
+        self.assertIn(["codesign", "--verify", "--strict", "--verbose=2", str(path)], ran)
+        notarize.assert_called_once()
+        self.assertTrue(str(notarize.call_args.args[0]).endswith("driftwire-1.2.3-macos-universal.zip"))
+        self.assertEqual(notarize.call_args.args[1], "p")
+        self.assertTrue((self.root / "out" / "driftwire-1.2.3-macos-universal.tar.gz").is_file())
+
+    def test_an_ad_hoc_build_is_packed_unnotarized_and_an_arm64_one_says_so(self):
+        _, signed, notarize = self.cli("--identity", "-", "--skip-notarize", archs="arm64")
+        self.assertEqual(signed[0][1], ("-",))
+        notarize.assert_not_called()
+        self.assertTrue((self.root / "out" / "driftwire-1.2.3-macos-arm64.tar.gz").is_file())
+
+    def test_a_program_of_another_version_is_refused_before_notarizing(self):
+        with self.assertRaisesRegex(SystemExit, "driftwire 1.2.2"):
+            self.cli("--identity", "-", "--notary-profile", "p", says="driftwire 1.2.2")
+        self.assertFalse((self.root / "out" / "driftwire-1.2.3-macos-universal.tar.gz").exists())
+
+    def test_codesign_names_the_identifier(self):
+        with patch.object(macpack, "run") as runner:
+            macpack.codesign(Path("driftwire"), "I", hardened=True, identifier="io.example.x")
+        cmd = runner.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--identifier") + 1], "io.example.x")
+        self.assertIn("--timestamp", cmd)
+        self.assertEqual(cmd[cmd.index("--options") + 1], "runtime")
+
+    def test_cli_requires_identity_and_profile(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MV_SIGN_IDENTITY", None)
+            os.environ.pop("MV_NOTARY_PROFILE", None)
+            for argv in (["cli", "--binary", "x", "--version", "1.2.3"],
+                         ["cli", "--binary", "x", "--version", "1.2.3", "--identity", "I"]):
+                with self.assertRaises(SystemExit):
+                    macpack.main(argv)
+
+
 
 if __name__ == "__main__":
     unittest.main()

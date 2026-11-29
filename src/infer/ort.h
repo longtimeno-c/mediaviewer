@@ -64,8 +64,9 @@ class runtime {
   runtime& operator=(const runtime&) = delete;
 
   // Loads onnxruntime from `dir` (the folder holding onnxruntime.dll /
-  // libonnxruntime.dylib), creates the environment with telemetry off
-  // (rule 6: ORT's own ETW events never fire for us).
+  // libonnxruntime.dylib) and creates the environment with ORT's telemetry
+  // off (rule 6). Outside Windows dylib::open keeps its uploader from being
+  // created at all; see docs/design/17, "Runtime".
   [[nodiscard]] static result<std::unique_ptr<runtime>> load(const std::string& dir_utf8);
 
   [[nodiscard]] bool has_provider(backend b) const noexcept;
@@ -126,6 +127,12 @@ class session {
     std::size_t count = 0;
   };
   [[nodiscard]] result<std::vector<tensor_f32>> run_named(std::span<const named_input> inputs) const;
+  // Only the outputs `outputs` names, in that order (the rest are not
+  // computed past what those need): a graph whose other heads are large or
+  // not float (RestoreFormer++'s codebook indices; docs/plans/edit-refresh.md
+  // S10). An unknown name is invalid_arg.
+  [[nodiscard]] result<std::vector<tensor_f32>> run_named(std::span<const named_input> inputs,
+                                                          std::span<const std::string> outputs) const;
   [[nodiscard]] const std::vector<std::string>& input_names() const noexcept;
   [[nodiscard]] const std::vector<std::string>& output_names() const noexcept;
   // ORT's message for this thread's last failed open or run, with paths

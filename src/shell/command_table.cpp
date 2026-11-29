@@ -332,6 +332,47 @@ constexpr binding kBindings[] = {
     // Issue #429. Appended. Shift+T beside T (the filmstrip): browse and the
     // islands, as the page keys; the gallery types ahead.
     row(C('T'), mod_shift, kBrowse | kIsland, edge, toggle_page_sidebar),
+    // Issue #614. Appended. Ctrl+P was free; plain P stays trim preview (kTrim
+    // only). Viewing modes: the photo on screen, or the marks from the gallery.
+    row(C('P'), mod_ctrl, kViewing, edge, print),
+    // docs/design/17 (2026-11-02): this person's photos, beside Find similar. Appended.
+    row(C('P'), mod_ctrl | mod_shift, kViewing, edge, search_this_person),
+    // docs/plans/edit-refresh.md S1. Appended, unbound: the right column one
+    // step (40) wider or narrower, from the View menu or a key the user gives
+    // them in Settings. The panes' own islands too, where the column has focus.
+    row(key::none, mod_none, kViewing, edge, pane_wider),
+    row(key::none, mod_none, kViewing, edge, pane_narrower),
+    // docs/plans/edit-refresh.md S2. Appended, unbound: one-click auto enhance
+    // on a still (the Edit header's ✦ Auto), from the Edit menu or a key the
+    // user gives it in Settings.
+    row(key::none, mod_none, kBrowse, edge, auto_enhance),
+    // docs/plans/edit-refresh.md S3 (shell/canvas_tool.h). Appended. Tool mode
+    // layers over browse (key_router.cpp), so only what a tool changes is
+    // here: `[` `]` size it (the rotate rows are kBrowse | kCrop, so a tool
+    // never turns the photo), the undo pair is one stroke or spot, Backspace
+    // and Delete clear the strokes (never the Bin), Enter applies, and Space
+    // held pans instead of walking. Plain `B` (owner call D) arms the brush
+    // on a still; Ctrl+B stays the clip split. The other tools ship unbound.
+    row(C('['), mod_none, kTool, repeat, tool_smaller),
+    row(C(']'), mod_none, kTool, repeat, tool_bigger),
+    row(C('Z'), mod_ctrl, kTool, edge, tool_undo),
+    row(C('Z'), mod_ctrl | mod_shift, kTool, edge, tool_redo),
+    row(key::backspace, mod_none, kTool, edge, tool_clear),
+    row(key::del, mod_none, kTool, edge, tool_clear),
+    row(key::enter, mod_none, kTool, edge, tool_apply),
+    // Extend's portrait / landscape turn, as X is in Crop (other tools: Reject).
+    row(C('X'), mod_none, kTool, edge, crop_aspect_swap),
+    row(key::space, mod_none, kTool, momentary, tool_pan, none, tool_pan_release),
+    row(C('B'), mod_none, kBrowse | kTool, edge, tool_brush),
+    row(key::none, mod_none, kBrowse, edge, tool_red_eye),
+    row(key::none, mod_none, kBrowse, edge, tool_extend),
+    row(key::none, mod_none, kBrowse, edge, tool_faces),
+    // docs/design/16 "Folder navigation": Finder's and Explorer's Back / Forward,
+    // and the keyboard's twins of a drop (New Folder, Paste files here).
+    row(C('['), mod_ctrl, kViewing, edge, folder_back),
+    row(C(']'), mod_ctrl, kViewing, edge, folder_forward),
+    row(C('N'), mod_ctrl | mod_shift, kViewing, edge, new_folder),
+    row(C('V'), mod_ctrl, kViewing, edge, paste_files),
 };
 
 // The router's index stores row + 1 in a byte.
@@ -523,6 +564,54 @@ constexpr command_info kCommands[] = {
     {zoom_af_point, "Zoom to AF point"},
     {compare_two_up, "Compare with previous"},
     {toggle_page_sidebar, "Page sidebar"},
+    {print, "Print…"},
+    {adjust_highlights, "Adjust: highlights", true},
+    {adjust_shadows, "Adjust: shadows", true},
+    {adjust_whites, "Adjust: whites", true},
+    {adjust_blacks, "Adjust: blacks", true},
+    {adjust_vibrance, "Adjust: vibrance", true},
+    {adjust_mono, "Adjust: black & white", true},
+    {adjust_mono_filter, "Adjust: black & white filter", true},
+    {adjust_mono_tone, "Adjust: black & white tone", true},
+    {adjust_vignette, "Adjust: vignette", true},
+    {adjust_vignette_radius, "Adjust: vignette radius", true},
+    {adjust_vignette_softness, "Adjust: vignette softness", true},
+    {adjust_auto, "Adjust: auto", true},
+    {adjust_reset_section, "Adjust: reset section", true},
+    {adjust_levels_black, "Adjust: levels black", true},
+    {adjust_levels_mid, "Adjust: levels mid-tones", true},
+    {adjust_levels_white, "Adjust: levels white", true},
+    {adjust_levels_red_black, "Adjust: levels red black", true},
+    {adjust_levels_red_mid, "Adjust: levels red mid-tones", true},
+    {adjust_levels_red_white, "Adjust: levels red white", true},
+    {adjust_levels_green_black, "Adjust: levels green black", true},
+    {adjust_levels_green_mid, "Adjust: levels green mid-tones", true},
+    {adjust_levels_green_white, "Adjust: levels green white", true},
+    {adjust_levels_blue_black, "Adjust: levels blue black", true},
+    {adjust_levels_blue_mid, "Adjust: levels blue mid-tones", true},
+    {adjust_levels_blue_white, "Adjust: levels blue white", true},
+    {adjust_pick, "Adjust: pick on the photo", true},
+    {adjust_open_eyes, "Open closed eyes", true},
+    {search_this_person, "Find this person"},
+    {pane_wider, "Wider side pane"},
+    {pane_narrower, "Narrower side pane"},
+    {auto_enhance, "Auto enhance"},
+    {tool_smaller, "Smaller brush"},
+    {tool_bigger, "Bigger brush"},
+    {tool_undo, "Undo stroke"},
+    {tool_redo, "Redo stroke"},
+    {tool_clear, "Clear strokes"},
+    {tool_apply, "Apply tool"},
+    {tool_pan, "Pan while brushing"},
+    {tool_pan_release, "Stop panning"},
+    {tool_brush, "Remove brush"},
+    {tool_red_eye, "Red-eye tool"},
+    {tool_extend, "Extend edges"},
+    {tool_faces, "Faces tool"},
+    {folder_back, "Go back"},
+    {folder_forward, "Go forward"},
+    {new_folder, "New folder"},
+    {paste_files, "Paste files here"},
 };
 
 const char* named_key(key k) noexcept {
@@ -592,6 +681,14 @@ addon_slots& addon_store() {
   return *s;
 }
 
+// live_addon_key_remaps: what the person gave contributed rows, by name.
+std::vector<addon_key_remap>& addon_remap_store() {
+  static auto* const s = new std::vector<addon_key_remap>;
+  return *s;
+}
+
+std::string addon_row_name(const addon_command_row& r) { return r.addon + "/" + r.id; }
+
 int addon_slot_of(command_id id) noexcept {
   const int n = static_cast<int>(id) - static_cast<int>(addon_cmd_0);
   return n >= 0 && n < kAddonCommandSlots ? n : -1;
@@ -599,9 +696,20 @@ int addon_slot_of(command_id id) noexcept {
 
 void append_addon_rows(std::vector<binding>& live) {
   const addon_slots& s = addon_store();
+  const auto& kept = addon_remap_store();
   for (std::size_t i = 0; i < s.rows.size(); ++i) {
     const addon_command_row& r = s.rows[i];
-    live.push_back(row(r.k, r.mods, r.modes, edge,
+    key k = r.k;
+    std::uint8_t mods = r.mods;
+    const std::string name = addon_row_name(r);
+    for (const addon_key_remap& m : kept) {
+      if (m.command == name) {
+        k = m.k;
+        mods = m.k == key::none ? static_cast<std::uint8_t>(mod_none) : m.mods;
+        break;
+      }
+    }
+    live.push_back(row(k, mods, r.modes, edge,
                        static_cast<command_id>(static_cast<int>(addon_cmd_0) + static_cast<int>(i))));
   }
 }
@@ -640,6 +748,7 @@ static void apply_superseded(std::vector<binding>& table) {
 }
 
 void reset_live_bindings() noexcept {
+  addon_remap_store().clear();  // Reset is the defaults, contributed rows' too
   live_store().assign(std::begin(kBindings), std::end(kBindings));
   // Reset is the defaults as they stand with these add-ons loaded: a
   // superseded built-in row stays without its key (PR 56 found it came back).
@@ -659,6 +768,8 @@ bool set_live_key(int index, key k, std::uint8_t mods) noexcept {
 }
 
 void set_addon_commands(std::span<const addon_command_row> rows) {
+  // The rows going take their remaps with them only into the kept list.
+  (void)live_addon_key_remaps();
   addon_slots& s = addon_store();
   const std::size_t kept = std::min<std::size_t>(rows.size(), kAddonCommandSlots);
   s.rows.assign(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(kept));
@@ -725,6 +836,16 @@ const addon_command_row* addon_command(command_id id) noexcept {
   const addon_slots& s = addon_store();
   return n >= 0 && static_cast<std::size_t>(n) < s.rows.size() ? &s.rows[static_cast<std::size_t>(n)]
                                                                : nullptr;
+}
+
+command_id find_addon_command(std::string_view addon, std::string_view id) noexcept {
+  const addon_slots& s = addon_store();
+  for (std::size_t i = 0; i < s.rows.size() && i < static_cast<std::size_t>(kAddonCommandSlots); ++i) {
+    if (s.rows[i].addon == addon && s.rows[i].id == id) {
+      return static_cast<command_id>(static_cast<int>(command_id::addon_cmd_0) + static_cast<int>(i));
+    }
+  }
+  return command_id::none;
 }
 
 mode_mask parse_modes(std::string_view modes) noexcept {
@@ -835,6 +956,40 @@ void apply_key_remaps(std::span<const key_remap> remaps) noexcept {
   // or hand-edited file that shares one is routed by the same row order.
 }
 
+std::vector<addon_key_remap> live_addon_key_remaps() {
+  const addon_slots& s = addon_store();
+  const auto live = live_bindings();
+  auto& kept = addon_remap_store();
+  std::vector<addon_key_remap> out;
+  // An add-on not loaded now keeps what it had.
+  for (const addon_key_remap& m : kept) {
+    const bool loaded = std::any_of(s.rows.begin(), s.rows.end(),
+                                    [&m](const addon_command_row& r) { return addon_row_name(r) == m.command; });
+    if (!loaded) out.push_back(m);
+  }
+  for (std::size_t i = 0; i < s.rows.size(); ++i) {
+    const std::size_t at = std::size(kBindings) + i;
+    if (at >= live.size()) break;
+    const addon_command_row& r = s.rows[i];
+    if (live[at].k == r.k && live[at].mods == r.mods) continue;
+    out.push_back(addon_key_remap{addon_row_name(r), live[at].k, live[at].mods});
+  }
+  kept = out;
+  return out;
+}
+
+void apply_addon_key_remaps(std::span<const addon_key_remap> remaps) {
+  auto& kept = addon_remap_store();
+  kept.clear();
+  for (const addon_key_remap& m : remaps) {
+    if (m.command.empty() || static_cast<int>(m.k) >= kKeyCount || m.mods >= kModCombos) continue;
+    kept.push_back(m);
+  }
+  auto& table = live_store();
+  table.resize(std::size(kBindings));
+  append_addon_rows(table);
+}
+
 std::span<const command_info> command_infos() noexcept { return kCommands; }
 
 // Every bound command is handled by run_command as of PR 6 (6f emptied this;
@@ -854,6 +1009,7 @@ addon_family addon_family_of(command_id id) noexcept {
     case search_similar:
     case search_next_match:
     case search_prev_match:
+    case search_this_person:
       return addon_family::ai;
     default:
       return addon_family::none;

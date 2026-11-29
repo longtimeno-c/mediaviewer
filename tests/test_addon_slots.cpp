@@ -15,6 +15,7 @@
 #include <sodium.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "addon/host.h"
+#include "addon/index_locations.h"
 #include "addon/manifest.h"
 #include "addon/open_json.h"
 #include "addon/open_manifest.h"
@@ -377,6 +379,87 @@ TEST_CASE("an info section that needs a location is never asked for a file witho
   REQUIRE(mv::json::parse(r.info_json())->find("sections")->a.empty());
 }
 
+TEST_CASE("an info section asks the viewer to show a file of the same folder (#601)", "[addon][slots]") {
+  slot_registry r;
+  auto client = std::make_unique<fake_client>(r, "slotstest");
+  REQUIRE(r.attach("slotstest", "Slots test", every_point(), std::move(client)) == status::ok);
+  const auto theme = test_theme();
+  r.request_info("/f/sintra.jpg", "", theme, 280, 2);
+  r.drain();
+  auto info = mv::json::parse(r.info_json());
+  REQUIRE(info);
+  const auto g = static_cast<std::uint64_t>(*info->integer("generation"));
+  CHECK_FALSE(info->find("open"));
+  // Only a file of the folder of the file on screen, for the current request.
+  CHECK(r.open_item("slotstest", "always", g, "/elsewhere/a.jpg") == status::invalid_arg);
+  CHECK(r.open_item("slotstest", "always", g, "/f/sub/a.jpg") == status::invalid_arg);
+  CHECK(r.open_item("slotstest", "always", g, "/f/..") == status::invalid_arg);
+  CHECK(r.open_item("slotstest", "always", g, "/f/") == status::invalid_arg);
+  CHECK(r.open_item("slotstest", "always", g, "photos:ABC") == status::invalid_arg);
+  CHECK(r.open_item("slotstest", "always", g + 1000, "/f/b.jpg") == status::cancelled);
+  CHECK(r.open_item("slotstest", "nosuch", g, "/f/b.jpg") == status::cancelled);
+  CHECK(mv::json::parse(r.info_json())->find("open") == nullptr);
+  REQUIRE(r.open_item("slotstest", "always", g, "/f/b.jpg") == status::ok);
+  info = mv::json::parse(r.info_json());
+  REQUIRE(info->find("open"));
+  CHECK(*info->find("open")->str("path") == "/f/b.jpg");
+  const auto first = *info->find("open")->integer("revision");
+  // Either separator: a Windows host hands over both.
+  REQUIRE(r.open_item("slotstest", "always", g, "\\f\\c.jpg") == status::ok);
+  info = mv::json::parse(r.info_json());
+  CHECK(*info->find("open")->integer("revision") > first);
+  // The viewer shows the next file: the request is done with.
+  r.request_info("/f/c.jpg", "", theme, 280, 2);
+  r.drain();
+  CHECK(mv::json::parse(r.info_json())->find("open") == nullptr);
+  r.clear_info();
+}
+
+TEST_CASE("a window asks the viewer to show files as a list (0.38)", "[addon][slots]") {
+  slot_registry r;
+  auto client = std::make_unique<fake_client>(r, "slotstest");
+  REQUIRE(r.attach("slotstest", "Slots test", every_point(), std::move(client)) == status::ok);
+  const auto theme = test_theme();
+  CHECK(*mv::json::parse(r.open_list_json())->integer("revision") == 0);
+  r.request_info("/f/sintra.jpg", "", theme, 280, 2);
+  REQUIRE(r.open_screen("slotstest", "explorer", "/f/sintra.jpg", theme, 0, 0, 2) == status::ok);
+  r.drain();
+  const auto screens = mv::json::parse(r.screens_json());
+  REQUIRE(screens);
+  const auto g = static_cast<std::uint64_t>(*screens->a[0].integer("generation"));
+  const auto info_g = static_cast<std::uint64_t>(*mv::json::parse(r.info_json())->integer("generation"));
+  using paths = std::vector<std::string>;
+  // Never from an info section; never a stale or unknown window.
+  CHECK(r.open_list("slotstest", "always", info_g, "Sintra", paths{"/f/a.jpg"}, 0) == status::invalid_arg);
+  CHECK(r.open_list("slotstest", "explorer", g + 1000, "Sintra", paths{"/f/a.jpg"}, 0) == status::cancelled);
+  // Absolute paths or Photos keys only, 1..10 000, select within them.
+  CHECK(r.open_list("slotstest", "explorer", g, "Sintra", paths{}, 0) == status::invalid_arg);
+  CHECK(r.open_list("slotstest", "explorer", g, "Sintra", paths{"a.jpg"}, 0) == status::invalid_arg);
+  CHECK(r.open_list("slotstest", "explorer", g, "Sintra", paths{"/f/../etc/a"}, 0) == status::invalid_arg);
+  CHECK(r.open_list("slotstest", "explorer", g, "Sintra", paths{"/f/./a.jpg"}, 0) == status::invalid_arg);
+  CHECK(r.open_list("slotstest", "explorer", g, "Sintra", paths{"photos:"}, 0) == status::invalid_arg);
+  CHECK(r.open_list("slotstest", "explorer", g, "Sintra", paths{"/f/a.jpg"}, 1) == status::invalid_arg);
+  CHECK(r.open_list("slotstest", "explorer", g, std::string(201, 'x'), paths{"/f/a.jpg"}, 0) == status::invalid_arg);
+  CHECK(r.open_list("slotstest", "explorer", g, "Sintra", paths(10001, "/f/a.jpg"), 0) == status::invalid_arg);
+  CHECK(*mv::json::parse(r.open_list_json())->integer("revision") == 0);
+  // Any folder, either separator, and the Photos library.
+  REQUIRE(r.open_list("slotstest", "explorer", g, "Sintra, Lisbon, Portugal (3)",
+                      paths{"/f/a.jpg", "/elsewhere/b.mov", "C:\\Photos\\c.heic", "photos:ABC/L0/001"},
+                      1) == status::ok);
+  auto doc = mv::json::parse(r.open_list_json());
+  REQUIRE(doc);
+  const auto first = *doc->integer("revision");
+  CHECK(first > 0);
+  CHECK(*doc->str("addon") == "slotstest");
+  CHECK(*doc->str("title") == "Sintra, Lisbon, Portugal (3)");
+  REQUIRE(doc->find("paths")->a.size() == 4);
+  CHECK(doc->find("paths")->a[2].s == "C:\\Photos\\c.heic");
+  CHECK(*doc->integer("select") == 1);
+  REQUIRE(r.open_list("slotstest", "explorer", g, "Lisbon", paths{"/f/a.jpg"}, 0) == status::ok);
+  CHECK(*mv::json::parse(r.open_list_json())->integer("revision") > first);
+  r.clear_info();
+}
+
 TEST_CASE("a slow provider never delays typing; a stale answer is dropped", "[addon][slots]") {
   slot_registry r;
   auto client = std::make_unique<fake_client>(r, "slotstest");
@@ -456,6 +539,22 @@ namespace {
 // waits for release(); "fail" returns an error having posted nothing.
 class place_client final : public mv::addon::slot_client {
  public:
+  std::atomic<int> labelled_off_caller{0};
+  std::atomic<int> requests_off_caller{0};
+  status request(const char* caller_id, const char* method, const char* json, std::string& out) override {
+    if (std::this_thread::get_id() != caller) ++requests_off_caller;
+    if (std::string_view(method) == "unsupported") return status::unsupported_format;
+    out = std::string(caller_id) + "/" + method + "/" + json;
+    return status::ok;
+  }
+  std::thread::id caller = std::this_thread::get_id();
+  status place_label(double lat, double, std::string& out) override {
+    if (std::this_thread::get_id() != caller) ++labelled_off_caller;
+    char b[32];
+    std::snprintf(b, sizeof b, "%g", lat);
+    out = lat == 0 ? std::string() : std::string(b);
+    return status::ok;
+  }
   explicit place_client(slot_registry& r) : r_(r) {}
   status info_section(const mv_slot_info_request&) override { return status::ok; }
   status search(const mv_slot_search_request& q) override {
@@ -587,6 +686,27 @@ TEST_CASE("a place term's assets come from the provider that declares place:, or
     // Nothing of it reached the chrome's results.
     CHECK(mv::json::parse(r.search_json(MV_SLOT_SCOPE_LOCAL))->find("rows")->a.empty());
   }
+  SECTION("one add-on asks another, on the answering add-on's worker") {
+    auto got = r.addon_request("places", "ai", "ping", "{\"a\":1}");
+    REQUIRE(got);
+    CHECK(*got == "ai/ping/{\"a\":1}");
+    CHECK(pc->requests_off_caller.load() == 1);
+  }
+  SECTION("asking an add-on that is not there, or takes no requests") {
+    auto missing = r.addon_request("not-installed", "ai", "ping", "{}");
+    REQUIRE_FALSE(missing);
+    CHECK(missing.error() == status::not_found);
+    auto unknown = r.addon_request("places", "ai", "unsupported", "{}");
+    REQUIRE_FALSE(unknown);
+    CHECK(unknown.error() == status::not_found);
+  }
+  SECTION("place labels for a catalogue, one call on the add-on's worker per point") {
+    const std::vector<std::pair<double, double>> points{{38.8, -9.4}, {51.5, -0.1}, {0.0, 0.0}};
+    std::vector<std::string> out;
+    REQUIRE(r.provider_labels("place:", points, out));
+    CHECK(out == std::vector<std::string>{"38.8", "51.5", ""});
+    CHECK(pc->labelled_off_caller.load() == 3);
+  }
   SECTION("a provider that fails says nothing: done, no rows") {
     auto paths = r.provider_paths("place:", "fail", keep_going);
     REQUIRE(paths);
@@ -613,6 +733,55 @@ TEST_CASE("a place term's assets come from the provider that declares place:, or
     if (!paths) CHECK(paths.error() == status::not_found);
     CHECK(mv::addon::place_terms(r, "") == 0u);
   }
+}
+
+TEST_CASE("the host table tells the AI pack when Settings wants its models held", "[addon][ai]") {
+  // Issue #292: mv_ai_hold_models sets the service for one load; the pack reads it here.
+  for (const bool hold : {false, true}) {
+    mv::addon::host_services svc;
+    svc.ai_hold_models = hold;
+    mv::addon::host_table t(svc);
+    const mv_host_api* api = t.api();
+    REQUIRE(api->struct_size >= offsetof(mv_host_api, ai_models_held) + sizeof(api->ai_models_held));
+    REQUIRE(api->ai_models_held);
+    CHECK(api->ai_models_held(api->host) == (hold ? 1u : 0u));
+  }
+}
+
+// The phone's People covers (2026-11-27): the host cuts a face out for Local search's publisher.
+TEST_CASE("the host table's jpeg_face_crop passes the box through and asks again for room", "[addon][slots]") {
+  slot_registry r;
+  {
+    mv::addon::host_services none;
+    none.slots = &r;
+    mv::addon::host_table t(none);
+    CHECK(t.api()->jpeg_face_crop == nullptr);  // an older host's: the publisher sends no faces
+  }
+  mv::addon::host_services svc;
+  svc.slots = &r;
+  std::array<float, 4> seen{};
+  svc.jpeg_face_crop = [&](std::span<const std::uint8_t> jpeg, std::array<float, 4> box, std::uint32_t edge,
+                           std::uint32_t) -> mv::result<std::vector<std::uint8_t>> {
+    seen = box;
+    std::vector<std::uint8_t> out(jpeg.begin(), jpeg.end());
+    out.push_back(static_cast<std::uint8_t>(edge));
+    return out;
+  };
+  mv::addon::host_table t(svc);
+  const mv_host_api* api = t.api();
+  REQUIRE(api->struct_size >= offsetof(mv_host_api, jpeg_face_crop) + sizeof(api->jpeg_face_crop));
+  REQUIRE(api->jpeg_face_crop);
+  const std::uint8_t jpeg[] = {0xFF, 0xD8, 1};
+  const float box[4] = {0.7f, 0.05f, 0.2f, 0.25f};
+  std::uint8_t out[8] = {};
+  std::uint64_t n = 0;
+  CHECK(api->jpeg_face_crop(api->host, jpeg, sizeof jpeg, box, 64, 85, out, 2, &n) == MV_ERR_INVALID_ARG);
+  CHECK(n == 4);  // what it needs
+  REQUIRE(api->jpeg_face_crop(api->host, jpeg, sizeof jpeg, box, 64, 85, out, sizeof out, &n) == MV_OK);
+  CHECK(std::vector<std::uint8_t>(out, out + n) == std::vector<std::uint8_t>{0xFF, 0xD8, 1, 64});
+  CHECK(seen == std::array<float, 4>{0.7f, 0.05f, 0.2f, 0.25f});
+  CHECK(api->jpeg_face_crop(api->host, jpeg, sizeof jpeg, nullptr, 64, 85, out, sizeof out, &n) == MV_ERR_INVALID_ARG);
+  CHECK(api->jpeg_face_crop(api->host, jpeg, sizeof jpeg, box, 4, 85, out, sizeof out, &n) == MV_ERR_INVALID_ARG);
 }
 
 TEST_CASE("the host table's place_matches serves the AI pack the provider's paths", "[addon][slots][places]") {
@@ -746,6 +915,68 @@ TEST_CASE("locations_of_index streams the index's coordinates, generation-tagged
   }
 }
 
+TEST_CASE("an add-on asking for the index starts the pack, or stops waiting when there is none (0.38)",
+          "[addon][slots]") {
+  slot_registry r;
+  REQUIRE(r.attach("slotstest", "Slots test", every_point(), std::make_unique<fake_client>(r, "slotstest")) ==
+          status::ok);
+  const std::uint64_t g = r.search(MV_SLOT_SCOPE_LOCAL, "test: portugal", "");
+  r.drain();
+  mv::addon::host_services svc;
+  svc.slots = &r;
+  mv::addon::host_table t(svc);
+  t.set_addon_id("slotstest");
+  const mv_host_api* api = t.api();
+  mv::addon::retract_index_locations();
+
+  // The host starts its pack, which attaches a moment later: the walk waits
+  // for it and then reads it.
+  std::atomic<int> asked{0};
+  std::thread loader;
+  mv::addon::set_index_wanted_listener([&] {
+    ++asked;
+    loader = std::thread([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      mv::addon::publish_index_locations([](const mv::addon::index_location_visit& visit) -> mv::expected {
+        mv_addon_location_entry e{};
+        e.path_utf8 = "/index/late.jpg";
+        e.location.has = 1;
+        e.location.lat = 38.7;
+        e.location.lon = -9.1;
+        if (!visit(e)) return mv::err(status::cancelled);
+        return {};
+      });
+    });
+  });
+  index_walk w;
+  CHECK(api->locations_of_index(api->host, g, &collect_index_location, &w) == MV_OK);
+  loader.join();
+  CHECK(asked == 1);
+  REQUIRE(w.paths.size() == 1);
+  CHECK(w.paths[0] == "/index/late.jpg");
+
+  // No pack to start: the host declines and the walk stops at once.
+  mv::addon::retract_index_locations();
+  mv::addon::set_index_wanted_listener([] { mv::addon::decline_index_request(); });
+  const auto t0 = std::chrono::steady_clock::now();
+  index_walk w2;
+  CHECK(api->locations_of_index(api->host, g, &collect_index_location, &w2) == MV_ERR_NOT_FOUND);
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+  CHECK(w2.paths.empty());
+
+  // The request goes stale while it waits (the window closed): cancelled.
+  mv::addon::set_index_wanted_listener([] {});
+  std::thread later([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    (void)r.search(MV_SLOT_SCOPE_LOCAL, "test: spain", "");
+  });
+  index_walk w3;
+  CHECK(api->locations_of_index(api->host, g, &collect_index_location, &w3) == MV_ERR_CANCELLED);
+  later.join();
+  mv::addon::set_index_wanted_listener({});
+  r.drain();
+}
+
 TEST_CASE("the index's coordinates come from the AI pack while it is published, and stop when it goes",
           "[addon][slots]") {
   slot_registry r;
@@ -759,7 +990,9 @@ TEST_CASE("the index's coordinates come from the AI pack while it is published, 
   t.set_addon_id("slotstest");
   const mv_host_api* api = t.api();
 
-  // Nothing published (the AI pack not loaded): not found, nothing visited.
+  // Nothing published (the AI pack not loaded) and no host to ask: not
+  // found at once, nothing visited.
+  mv::addon::set_index_wanted_listener({});
   mv::addon::retract_index_locations();
   index_walk w;
   CHECK(api->locations_of_index(api->host, g, &collect_index_location, &w) == MV_ERR_NOT_FOUND);
@@ -1008,6 +1241,77 @@ TEST_CASE("notices and keep-alive are tables the hosts read; a notice's button r
   CHECK(mv::json::parse(r.notices_json())->find("busy")->a.empty());
 }
 
+TEST_CASE("a kept add-on's menu rows are checked, shown with its keep, and picked rows reach it",
+          "[addon][slots][screens]") {
+  slot_registry r;
+  std::atomic<std::uint32_t> bits{0};
+  r.set_listener([&](std::uint32_t b) { bits |= b; });
+  const std::string rows =
+      R"({"items":[{"kind":"text","label":"Sending to Ann · 42%"},{"kind":"button","id":"out_cancel","label":"Cancel"},)"
+      R"({"kind":"separator"},{"kind":"files","id":"send_files","label":"Send Files"},)"
+      R"({"kind":"toggle","id":"internet","label":"Over the internet","value":true}]})";
+  CHECK(r.keep_menu("slotstest", rows) == status::not_found);  // before attach: retry
+  auto client = std::make_unique<fake_client>(r, "slotstest");
+  fake_client* fc = client.get();
+  REQUIRE(r.attach("slotstest", "Slots test", every_point(), std::move(client)) == status::ok);
+
+  // Bounds: an unknown kind, a bad id, no label, a toggle without a value, 17 rows, not JSON.
+  CHECK(r.keep_menu("slotstest", R"({"items":[{"kind":"slider","id":"a","label":"A"}]})") == status::invalid_arg);
+  CHECK(r.keep_menu("slotstest", R"({"items":[{"kind":"button","id":"Bad-Id","label":"A"}]})") == status::invalid_arg);
+  CHECK(r.keep_menu("slotstest", R"({"items":[{"kind":"button","id":"a"}]})") == status::invalid_arg);
+  CHECK(r.keep_menu("slotstest", R"({"items":[{"kind":"toggle","id":"a","label":"A"}]})") == status::invalid_arg);
+  std::string many = R"({"items":[)";
+  for (int i = 0; i < 17; ++i) many += std::string(i ? "," : "") + R"({"kind":"separator"})";
+  CHECK(r.keep_menu("slotstest", many + "]}") == status::invalid_arg);
+  CHECK(r.keep_menu("slotstest", "{") == status::invalid_arg);
+
+  // Kept, but shown only inside a keep entry; picking needs the keep too.
+  bits = 0;
+  REQUIRE(r.keep_menu("slotstest", rows) == status::ok);
+  CHECK((bits & mv::addon::slot_changed_notices) != 0);
+  CHECK(r.menu_action("slotstest", "internet", "false") == status::not_found);
+  REQUIRE(r.keep_alive("slotstest", true, "explorer", "Slots: on") == status::ok);
+  auto doc = mv::json::parse(r.notices_json());
+  const auto* menu = doc->find("keep")->a[0].find("menu");
+  REQUIRE(menu);
+  REQUIRE(menu->a.size() == 5);
+  CHECK(*menu->a[0].str("kind") == "text");
+  CHECK(menu->a[0].find("id") == nullptr);
+  CHECK(*menu->a[4].str("id") == "internet");
+  CHECK(menu->a[4].find("value")->b);
+  bits = 0;
+  REQUIRE(r.keep_menu("slotstest", rows) == status::ok);
+  CHECK(bits == 0);  // unchanged: no wake
+
+  // Picked rows: each value must fit its kind; text and unknown rows are not rows to pick.
+  CHECK(r.menu_action("slotstest", "internet", "1") == status::invalid_arg);
+  CHECK(r.menu_action("slotstest", "send_files", "[]") == status::invalid_arg);
+  CHECK(r.menu_action("slotstest", "send_files", R"(["a",1])") == status::invalid_arg);
+  CHECK(r.menu_action("slotstest", "nothing", "") == status::not_found);
+  CHECK(r.menu_action("ghost", "internet", "true") == status::not_found);
+  REQUIRE(r.menu_action("slotstest", "internet", "false") == status::ok);
+  REQUIRE(r.menu_action("slotstest", "send_files", R"(["/a.jpg"])") == status::ok);
+  REQUIRE(r.menu_action("slotstest", "out_cancel", "") == status::ok);
+  r.drain();
+  {
+    std::lock_guard lock(fc->m);
+    REQUIRE(fc->events.size() == 3);
+    CHECK(fc->events[0] == "16:internet:false");
+    CHECK(fc->events[1] == "16:send_files:[\"/a.jpg\"]");
+    CHECK(fc->events[2] == "16:out_cancel:null");
+  }
+
+  // An empty list takes the rows away; detach takes them too.
+  REQUIRE(r.keep_menu("slotstest", "") == status::ok);
+  CHECK(mv::json::parse(r.notices_json())->find("keep")->a[0].find("menu") == nullptr);
+  REQUIRE(r.keep_menu("slotstest", rows) == status::ok);
+  r.detach("slotstest");
+  REQUIRE(r.attach("slotstest", "Slots test", every_point(), std::make_unique<fake_client>(r, "slotstest")) ==
+          status::ok);
+  REQUIRE(r.keep_alive("slotstest", true, "explorer", "Slots: on") == status::ok);
+  CHECK(mv::json::parse(r.notices_json())->find("keep")->a[0].find("menu") == nullptr);
+}
+
 TEST_CASE("surfaces are copied, bounded, and go with their tree", "[addon][slots][screens]") {
   slot_registry r;
   auto client = std::make_unique<fake_client>(r, "slotstest");
@@ -1139,7 +1443,26 @@ TEST_CASE("a first-party manifest names its screens and slots under a contributi
   REQUIRE(c.badges[0].symbol == "check");
 
   // Outside the range: "needs a newer MediaViewer", never half-loaded.
-  REQUIRE(check(k, with(R"("min": 4, "max": 5)", R"("min": 9, "max": 10)")) == rejection::needs_update);
+  REQUIRE(check(k, with(R"("min": 4, "max": 5)", R"("min": 17, "max": 18)")) == rejection::needs_update);
+  // editor_items (API 11): a labelled button with no symbol, target or opens,
+  // and only under a range that reaches 11.
+  {
+    const std::string badge = R"("tile_badges": [{"id": "geotagged", "label": "Slots test badge", "symbol": "check"}])";
+    const auto editor = [&](const std::string& range, const std::string& item) {
+      std::string c = kContributes;
+      const std::string from = R"("min": 4, "max": 5)";
+      c.replace(c.find(from), from.size(), range);
+      c.replace(c.find(badge), badge.size(), badge + ", " + item);
+      return c;
+    };
+    const std::string go = R"("editor_items": [{"id": "go", "label": "Go…"}])";
+    REQUIRE(check(k, editor(R"("min": 4, "max": 11)", go)) == rejection::none);
+    REQUIRE(check(k, editor(R"("min": 4, "max": 5)", go)) == rejection::malformed);  // before editor_items
+    REQUIRE(check(k, editor(R"("min": 4, "max": 11)", R"("editor_items": [{"id": "go", "label": "Go…", "symbol": "bolt"}])")) ==
+            rejection::malformed);
+    REQUIRE(check(k, editor(R"("min": 4, "max": 11)", R"("editor_items": [{"id": "go", "label": "Go…", "target": "files"}])")) ==
+            rejection::malformed);
+  }
   // Malformed, each a mistake an author should hear about.
   REQUIRE(check(k, kContributes, 2, 3) == rejection::malformed);                       // table v3 needed
   REQUIRE(check(k, with(R"("min": 4, "max": 5)", R"("min": 4, "max": 4)")) == rejection::malformed);  // slots are 5
@@ -1192,14 +1515,97 @@ TEST_CASE("a first-party manifest names its screens and slots under a contributi
     s.replace(s.find(R"("opens": "explorer")"), 19, R"("opens": "prefs")");
     CHECK(check(k, s) == rejection::malformed);
   }
+  // docs/plans/edit-refresh.md S5: a screen docked in the Edit workspace
+  // (place "edit", contribution API 13): one, never opened by an item, never
+  // asked for by an add-on written for less. Unknown places stay refused.
+  const std::string docked = R"({"id": "explorer", "title": "Explorer", "place": "window", "width": 640, "height": 480},
+    {"id": "tool", "title": "Explorer", "place": "edit"})";
+  const auto at12 = [&](std::string s) {
+    s.replace(s.find(R"("min": 4, "max": 5)"), 18, R"("min": 13, "max": 13)");
+    return s;
+  };
+  CHECK(check(k, with(screen, docked)) == rejection::malformed);  // API 4-5
+  {
+    std::string s = with(screen, docked);
+    s.replace(s.find(R"("min": 4, "max": 5)"), 18, R"("min": 12, "max": 13)");
+    CHECK(check(k, s) == rejection::malformed);  // a range that starts before 13
+  }
+  {
+    const std::string m12 = slots_manifest("lib.bin", bytes, at12(with(screen, docked)));
+    const auto d12 = mv::addon::check_manifest(bytes_of(m12), k.sign(m12), k.pub, MV_ADDON_HOST_API);
+    REQUIRE(d12.trusted());
+    REQUIRE(d12.m.slots.screens.size() == 2);
+    CHECK(d12.m.slots.screens[1].place == mv::addon::screen_place::edit);
+  }
+  CHECK(check(k, at12(with(screen, docked + R"(, {"id": "more", "title": "More", "place": "edit"})"))) ==
+        rejection::malformed);  // two
+  {
+    std::string s = at12(with(screen, docked));
+    s.replace(s.find(R"("opens": "explorer")"), 19, R"("opens": "tool")");
+    CHECK(check(k, s) == rejection::malformed);  // an item cannot open it
+  }
+  CHECK(check(k, at12(with(R"("place": "window")", R"("place": "Edit")"))) == rejection::malformed);
+  CHECK(check(k, at12(with(R"("place": "window")", R"("place": "inspector")"))) == rejection::malformed);
   // An add-on with no screens or slots is unaffected.
   REQUIRE(check(k, "", 1, 1) == rejection::none);
+}
+
+TEST_CASE("a docked Edit screen opens only by the workspace's command, which follows its open",
+          "[addon][slots][screens]") {
+  using namespace mv::addon;
+  contributions c;
+  c.api_min = c.api_max = 12;
+  c.screens.push_back({"explorer", "Explorer", screen_place::window, 0, 0});
+  c.screens.push_back({"tool", "Tool", screen_place::edit, 0, 0});
+  slot_registry r;
+  auto client = std::make_unique<fake_client>(r, "docked");
+  fake_client* fc = client.get();
+  REQUIRE(r.attach("docked", "Docked", c, std::move(client)) == status::ok);
+  // Listed as place edit; never a status item's screen (it is not a window).
+  const auto contrib = mv::json::parse(r.contributions_json());
+  REQUIRE(contrib);
+  bool listed = false;
+  for (const auto& s : contrib->find("screens")->a) listed = listed || (*s.str("place") == "edit");
+  CHECK(listed);
+  // Neither the add-on nor a window command puts it up.
+  CHECK(r.show_screen("docked", "tool", true) == status::invalid_arg);
+  CHECK(mv::json::parse(r.screens_json())->a.empty());
+  // Only an object, only for a docked screen the add-on has.
+  CHECK(r.screen_command("docked", "tool", "/p/a.jpg", "[]", 340, 2) == status::invalid_arg);
+  CHECK(r.screen_command("docked", "tool", "/p/a.jpg", "not json", 340, 2) == status::invalid_arg);
+  CHECK(r.screen_command("docked", "tool", "/p/a.jpg", std::string(5000, ' ') + "{}", 340, 2) == status::invalid_arg);
+  CHECK(r.screen_command("docked", "explorer", "/p/a.jpg", "{}", 340, 2) == status::not_found);
+  CHECK(r.screen_command("nobody", "tool", "/p/a.jpg", "{}", 340, 2) == status::not_found);
+  CHECK(fc->opens == 0);
+  // The first command opens it (asked as MV_SLOT_PLACE_EDIT), then arrives.
+  REQUIRE(r.screen_command("docked", "tool", "/p/a.jpg", R"({"photo":"remove"})", 340, 2) == status::ok);
+  r.drain();
+  CHECK(fc->opens == 1);
+  const auto open = mv::json::parse(r.screens_json());
+  REQUIRE(open->a.size() == 1);
+  CHECK(*open->a[0].str("place") == "edit");
+  {
+    std::lock_guard lock(fc->m);
+    REQUIRE(fc->events.size() == 1);
+    CHECK(fc->events[0] == std::to_string(MV_SLOT_EVENT_COMMAND) + ":tool:{\"photo\":\"remove\"}");
+  }
+  // While open, a command does not open it again.
+  REQUIRE(r.screen_command("docked", "tool", "/p/a.jpg", R"({"photo":"remove","run":true})", 340, 2) == status::ok);
+  r.drain();
+  CHECK(fc->opens == 1);
+  // Its controls answer as a window's do; closing tells the add-on.
+  REQUIRE(r.send_event("docked", "tool", "sw", MV_SLOT_EVENT_CHANGE, "true") == status::ok);
+  REQUIRE(r.close_screen("docked", "tool") == status::ok);
+  r.drain();
+  CHECK(mv::json::parse(r.screens_json())->a.empty());
+  std::lock_guard lock(fc->m);
+  CHECK(fc->events.size() == 4);  // two commands, the change, the close
 }
 
 TEST_CASE("an open add-on cannot fill screens or slots until scripts can (PR 57)",
           "[addon][slots][manifest]") {
   // The contribution API this host serves names them...
-  REQUIRE(mv::addon::kContributionApi == 8);
+  REQUIRE(mv::addon::kContributionApi == 16);
   REQUIRE(MV_ADDON_CONTRIBUTION_API == mv::addon::kContributionApi);
   REQUIRE(mv::addon::contribution_api("info_sections") == 5);
   REQUIRE(mv::addon::contribution_api("screens") == 4);

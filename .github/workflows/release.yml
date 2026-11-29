@@ -1,6 +1,7 @@
 # Copyright (C) 2026 longtimeno-c
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Deliberate releases only. CI validates pushes/PRs; this builds both installers.
+# Deliberate releases only. CI validates pushes/PRs; this builds both installers,
+# and the driftwire command line for all three systems (docs/design/28 "Installing").
 # See RELEASING.md for the three modes and credentials.
 name: Release
 run-name: Release ${{ inputs.mode }} from ${{ github.ref_name }}
@@ -19,6 +20,10 @@ on:
         default: '0.0.0'
       blocklist:
         description: 'Windows versions to withdraw, comma separated (normally empty)'
+        type: string
+        default: ''
+      whats_new:
+        description: "What's new in the update notice, up to 3 lines (\\n between them), 400 bytes, no links. Empty: the commit subjects since the last release"
         type: string
         default: ''
 
@@ -47,8 +52,13 @@ jobs:
     outputs:
       version: ${{ steps.prepare.outputs.version }}
       tag: ${{ steps.prepare.outputs.tag }}
+      # #620: the update's "What's new", base64 (tools/package/whats_new.py).
+      whats_new: ${{ steps.prepare.outputs.whats_new }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The release tags and commit subjects that "What's new" is made from.
+          fetch-depth: 0
       - name: Preflight (before either expensive build)
         id: prepare
         shell: bash
@@ -56,6 +66,8 @@ jobs:
           MODE: ${{ inputs.mode }}
           MIN_VERSION: ${{ inputs.min_version }}
           BLOCKLIST: ${{ inputs.blocklist }}
+          # Literal \n in the input separates lines (a dispatch input is one line).
+          WHATS_NEW: ${{ inputs.whats_new }}
           MV_MANIFEST_SIGNING_KEY: ${{ secrets.MV_MANIFEST_SIGNING_KEY }}
           MV_MAC_CERT_P12_BASE64: ${{ secrets.MV_MAC_CERT_P12_BASE64 }}
           MV_MAC_CERT_PASSWORD: ${{ secrets.MV_MAC_CERT_PASSWORD }}
@@ -69,6 +81,14 @@ jobs:
           TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
           TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
           TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+          MV_DRIFTWIRE_REPO: ${{ vars.MV_DRIFTWIRE_REPO }}
+          # Whether the driftwire repository's signing key and the Homebrew tap's
+          # token are set, never what they hold: only driftwire-repo's signing step
+          # is given the key, and only driftwire-homebrew the token.
+          DRIFTWIRE_REPO_KEY_SET: ${{ secrets.DRIFTWIRE_REPO_GPG_KEY != '' && '1' || '' }}
+          HOMEBREW_TAP_TOKEN_SET: ${{ secrets.HOMEBREW_TAP_TOKEN != '' && '1' || '' }}
+          # Lists the published releases: a version already used fails here, not after the builds.
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/package/github-release.py prepare
 
   windows:
@@ -116,7 +136,10 @@ jobs:
         run: ./tools/install-windows-app-runtime.ps1
 
       - name: Unit tests
-        timeout-minutes: 20
+        # 35, as CI's Release legs (ci.yml). The 0.1.42 release timed out at 20
+        # (2026-11-14) and 0.1.48's at 25 (2026-11-29: 2722 of 2740 done, the
+        # PDF sweep 130 s; no test hung). The job's 240 has room.
+        timeout-minutes: 35
         # The corpus-gated cases are CI's Build job (tests/corpus.h); a release
         # does not regenerate 1.5 GB of clips. Saying '0' out loud is what
         # test_corpus.cpp's CI guard accepts as a decision rather than an oversight.
@@ -125,7 +148,7 @@ jobs:
           # Scratch on the runner's local disk, as CI's Unit tests (ci.yml).
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release --output-on-failure --repeat until-pass:2
 
       - name: Licence policy (manifest + vcpkg tree)
         run: ./tools/licence-check.ps1 -VcpkgInstalledRoot build/vcpkg_installed
@@ -170,6 +193,7 @@ jobs:
           MANIFEST_KEY: ${{ steps.sign.outputs.key }}
           MIN_VERSION: ${{ inputs.min_version }}
           BLOCKLIST: ${{ inputs.blocklist }}
+          WHATS_NEW_B64: ${{ needs.prepare.outputs.whats_new }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -177,6 +201,12 @@ jobs:
           $a = @{ BuildDir = 'build'; Version = $env:VERSION; MinVersion = $env:MIN_VERSION; Blocklist = $env:BLOCKLIST }
           if ($env:SIGNING_METADATA) { $a.SigningMetadata = $env:SIGNING_METADATA }
           if ($env:MANIFEST_KEY) { $a.ManifestKey = $env:MANIFEST_KEY }
+          # #620: "What's new", signed into the manifest's notes.
+          if ($env:WHATS_NEW_B64) {
+            $notes = Join-Path $env:RUNNER_TEMP 'whats-new.txt'
+            [IO.File]::WriteAllBytes($notes, [Convert]::FromBase64String($env:WHATS_NEW_B64))
+            $a.NotesFile = $notes
+          }
           ./tools/package/build-release.ps1 @a
 
       # Velopack signs the payload and its setup bundle; ISCC's outer wizard
@@ -340,6 +370,95 @@ jobs:
             --version $env:VERSION --key $env:MANIFEST_KEY --out dist/addon --require-pinned-key
           if ($LASTEXITCODE) { throw 'packing driftwire failed' }
 
+      # The VPN (docs/plans/vpn-addon.md): code only; signed like Driftwire's DLL.
+      - name: Find the VPN add-on build
+        id: vpnaddon
+        if: inputs.mode == 'stable'
+        run: |
+          $dll = Get-ChildItem build/addons/vpn -Recurse -Filter mv_vpn.dll | Select-Object -First 1
+          if (-not $dll) { throw 'mv_vpn.dll was not built' }
+          "dir=$($dll.DirectoryName)" >> $env:GITHUB_OUTPUT
+
+      - name: Sign the VPN add-on's binary
+        if: inputs.mode == 'stable' && steps.sign.outputs.meta != ''
+        uses: azure/artifact-signing-action@v1
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+          files-folder: ${{ steps.vpnaddon.outputs.dir }}
+          files-folder-filter: dll
+          files-folder-recurse: false
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Pack the VPN add-on
+        if: inputs.mode == 'stable'
+        env:
+          MANIFEST_KEY: ${{ steps.sign.outputs.key }}
+          VPN_DIR: ${{ steps.vpnaddon.outputs.dir }}
+        run: |
+          python tools/package/addon-pack.py pack --addon vpn --platform win-x64 --src $env:VPN_DIR `
+            --version $env:VERSION --key $env:MANIFEST_KEY --out dist/addon --require-pinned-key
+          if ($LASTEXITCODE) { throw 'packing vpn failed' }
+
+      # Enhance (#297): preferred, not required, like Places. Our DLL is signed
+      # on its own (ONNX Runtime's carry Microsoft's signature); each kind's
+      # weights are pins in the signed manifest, fetched on the person's click.
+      - name: Pack the Enhance add-on
+        id: enhance
+        if: inputs.mode == 'stable'
+        run: |
+          $dll = Get-ChildItem build/addons/enhance -Recurse -Filter mv_enhance.dll | Select-Object -First 1
+          if (-not $dll) {
+            Write-Warning 'mv_enhance.dll was not built; this release will not carry Enhance.'
+            "sign=" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $sign = Join-Path $env:RUNNER_TEMP 'enhance-sign'
+          New-Item -ItemType Directory -Force -Path $sign | Out-Null
+          Copy-Item $dll.FullName $sign
+          "src=$($dll.DirectoryName)" >> $env:GITHUB_OUTPUT
+          "sign=$sign" >> $env:GITHUB_OUTPUT
+
+      - name: Sign the Enhance add-on's binary
+        if: inputs.mode == 'stable' && steps.sign.outputs.meta != '' && steps.enhance.outputs.sign != ''
+        uses: azure/artifact-signing-action@v1
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+          files-folder: ${{ steps.enhance.outputs.sign }}
+          files-folder-filter: dll
+          files-folder-recurse: false
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Pack the Enhance add-on (signed)
+        if: inputs.mode == 'stable' && steps.enhance.outputs.sign != ''
+        env:
+          MANIFEST_KEY: ${{ steps.sign.outputs.key }}
+          ENHANCE_SRC: ${{ steps.enhance.outputs.src }}
+          ENHANCE_SIGNED: ${{ steps.enhance.outputs.sign }}
+        run: |
+          try {
+            Copy-Item (Join-Path $env:ENHANCE_SIGNED 'mv_enhance.dll') $env:ENHANCE_SRC -Force
+            python tools/package/addon-pack.py pack --addon enhance --platform win-x64 --src $env:ENHANCE_SRC `
+              --version $env:VERSION --key $env:MANIFEST_KEY --out dist/addon --require-pinned-key
+            if ($LASTEXITCODE) { throw 'packing enhance failed' }
+          } catch {
+            Write-Warning "Enhance was not packed ($_). This release will not carry it."
+            Remove-Item -Force -ErrorAction SilentlyContinue dist/addon/mediaviewer-addon-enhance-win-x64.*
+          }
+
       # Local search (docs/design/17): the Core pack and its Sound and People pieces,
       # each its own signed download on the same release, like Import. Our own
       # two DLLs and PDFium (#354; unsigned as bblanchon/pdfium-binaries ships it,
@@ -407,10 +526,88 @@ jobs:
             --version $env:VERSION --key $env:MANIFEST_KEY --out dist/addon --require-pinned-key
           if ($LASTEXITCODE) { throw 'packing ai-cuda failed' }
 
+      # The driftwire command line (docs/design/28 "Installing"), in every mode:
+      # driftwire.exe and every DLL it loads (libsodium and BLAKE3 from the
+      # build, the Visual C++ runtime from Visual Studio's redistributable,
+      # found from the import tables), staged by driftwire-windows.ps1; ours
+      # signed like the add-ons' binaries (Microsoft's runtime keeps its own
+      # signature); then zipped. A stable release carries the zip once the
+      # command line is published (MV_DRIFTWIRE_REPO, publish below), and the
+      # package repository's site serves it to the PowerShell one-liner. Never
+      # in the app's payload (build-release.ps1).
+      - name: Stage the driftwire command line
+        run: ./tools/package/driftwire-windows.ps1 -Action Stage -BuildDir build -Config Release -Version $env:VERSION -OutDir dist/driftwire-cli
+
+      - name: Sign the driftwire command line
+        if: steps.sign.outputs.meta != ''
+        uses: azure/artifact-signing-action@v1
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}/dist/driftwire-cli/sign
+          files-folder-filter: exe,dll
+          files-folder-recurse: false
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Pack the driftwire command line
+        run: ./tools/package/driftwire-windows.ps1 -Action Pack -Version $env:VERSION -OutDir dist/driftwire-cli
+
+      # Phone access (docs/plans/phone-access-addon.md): its DLL, and in host/ the
+      # signed driftwire command line staged above (driftwire.exe and the DLLs it
+      # loads), which the add-on installs for "This computer" (§8). After the
+      # command line's own signing, so it carries that signature.
+      - name: Find the Phone access add-on build
+        id: phoneaccess
+        if: inputs.mode == 'stable'
+        run: |
+          $dll = Get-ChildItem build/addons/phone-access -Recurse -Filter mv_phone_access.dll | Select-Object -First 1
+          if (-not $dll) { throw 'mv_phone_access.dll was not built' }
+          $host_dir = Join-Path $dll.DirectoryName 'host'
+          if (Test-Path $host_dir) { Remove-Item -Recurse -Force $host_dir }
+          New-Item -ItemType Directory -Force $host_dir | Out-Null
+          Copy-Item dist/driftwire-cli/sign/*.exe, dist/driftwire-cli/sign/*.dll $host_dir
+          if (-not (Test-Path (Join-Path $host_dir 'driftwire.exe'))) { throw 'driftwire.exe was not staged for Phone access' }
+          "dir=$($dll.DirectoryName)" >> $env:GITHUB_OUTPUT
+
+      - name: Sign the Phone access add-on's binary
+        if: inputs.mode == 'stable' && steps.sign.outputs.meta != ''
+        uses: azure/artifact-signing-action@v1
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+          files-folder: ${{ steps.phoneaccess.outputs.dir }}
+          files-folder-filter: dll
+          files-folder-recurse: false
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Pack the Phone access add-on
+        if: inputs.mode == 'stable'
+        env:
+          MANIFEST_KEY: ${{ steps.sign.outputs.key }}
+          PHONE_ACCESS_DIR: ${{ steps.phoneaccess.outputs.dir }}
+        run: |
+          python tools/package/addon-pack.py pack --addon phone-access --platform win-x64 --src $env:PHONE_ACCESS_DIR `
+            --version $env:VERSION --key $env:MANIFEST_KEY --out dist/addon --require-pinned-key
+          if ($LASTEXITCODE) { throw 'packing phone-access failed' }
+
       - name: Collect release assets
         run: |
           New-Item -ItemType Directory -Force upload | Out-Null
           Copy-Item "dist/MediaViewer-$env:VERSION-Setup.exe" upload
+          # Publish uploads it only when the command line is published.
+          Copy-Item "dist/driftwire-cli/driftwire-$env:VERSION-windows-x64.zip" upload
           if ($env:MODE -ne 'artifacts') {
             Copy-Item dist/releases/*.nupkg upload
             Copy-Item dist/releases/RELEASES, dist/releases/releases.win.json, dist/releases/assets.win.json upload
@@ -418,7 +615,7 @@ jobs:
           }
           # Add-ons stay on the stable feed (docs/design/18): previews carry none.
           if ($env:MODE -eq 'stable') {
-            foreach ($addon in 'import', 'driftwire', 'ai', 'ai-audio', 'ai-docs', 'ai-faces', 'ai-large', 'ai-cuda') {
+            foreach ($addon in 'import', 'driftwire', 'phone-access', 'vpn', 'ai', 'ai-audio', 'ai-docs', 'ai-faces', 'ai-large', 'ai-cuda') {
               Copy-Item "dist/addon/mediaviewer-addon-$addon-win-x64.zip", "dist/addon/mediaviewer-addon-$addon-win-x64.json", "dist/addon/mediaviewer-addon-$addon-win-x64.json.sig" upload
             }
             # Places is preferred: upload a complete pack, and publish without it
@@ -435,6 +632,18 @@ jobs:
               throw 'Places add-on pack is incomplete'
             } else {
               Write-Warning 'Places add-on was not packed; this release will not carry it.'
+            }
+            # Enhance (#297) is preferred too.
+            $enhance = @(
+              'dist/addon/mediaviewer-addon-enhance-win-x64.zip',
+              'dist/addon/mediaviewer-addon-enhance-win-x64.json',
+              'dist/addon/mediaviewer-addon-enhance-win-x64.json.sig'
+            )
+            $have = @($enhance | Where-Object { Test-Path -LiteralPath $_ })
+            if ($have.Count -eq 3) {
+              Copy-Item -LiteralPath $enhance upload
+            } elseif ($have.Count -gt 0) {
+              throw 'Enhance add-on pack is incomplete'
             }
           }
 
@@ -478,6 +687,9 @@ jobs:
       # docs/design/23: the Final Cut Pro agent's Mach service and the extension's app
       # group are named under the team that signs the app.
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      # Driftwire VPN: its system extension is built only when both Developer ID
+      # provisioning profiles are secrets (macOS loads it only with them).
+      MV_VPN_PROFILES: ${{ secrets.MV_APP_PROVISION_PROFILE_B64 != '' && secrets.MV_TUNNEL_PROVISION_PROFILE_B64 != '' && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -519,7 +731,7 @@ jobs:
       - name: Install macOS dynamic codec libraries
         run: |
           # libsodium (Import add-on) builds through autoreconf in vcpkg.
-          brew install nasm ninja autoconf autoconf-archive automake libtool
+          brew install nasm go ninja autoconf autoconf-archive automake libtool
           "$VCPKG_ROOT/vcpkg" install --triplet "$TRIPLET-dynamic" \
             --overlay-triplets="$GITHUB_WORKSPACE/tools/mac/triplets" \
             --x-manifest-root="$GITHUB_WORKSPACE/tools/mac/dependencies" \
@@ -556,6 +768,9 @@ jobs:
           if [ -n "${APPLE_TEAM_ID:-}" ]; then
             args+=(-DMV_FCP_TEAM_ID="$APPLE_TEAM_ID")
           fi
+          if [ "$MODE" != "artifacts" ] && [ -n "$MV_VPN_PROFILES" ]; then
+            args+=(-DMV_DRIFTWIRE_PACKET_TUNNEL=ON)
+          fi
           cmake -S . -B build "${args[@]}"
 
       - name: Save dependencies before packaging can fail
@@ -580,8 +795,14 @@ jobs:
           cmake --build build --config Release --target mediaviewer_app
 
       - name: Unit tests
-        timeout-minutes: 20
-        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+        # 30, as CI's macOS core (ci.yml): the 0.1.42 release timed out at 20
+        # (2026-11-14) with no test hung.
+        # A failing test runs once more: a timing test that loses to a busy
+        # runner (2026-11-14: the Driftwire cancel on x64, the audio clock on
+        # arm64) does not cost the release; one that fails twice still does.
+        # CI (ci.yml) runs each once.
+        timeout-minutes: 30
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error --repeat until-pass:2
 
       - name: Bundle policy
         run: |
@@ -590,8 +811,9 @@ jobs:
           python3 tools/mac/test_check_minos.py -v
           # Nothing shipped may need a newer macOS than LSMinimumSystemVersion.
           python3 tools/mac/check_minos.py build/MediaViewer.app build/addons/import build/addons/places \
-            build/addons/driftwire \
-            $([[ -d build/addons/ai ]] && echo build/addons/ai)
+            build/addons/driftwire build/addons/phone-access build/addons/vpn \
+            $([[ -d build/addons/ai ]] && echo build/addons/ai) \
+            $([[ -d build/addons/enhance ]] && echo build/addons/enhance)
 
       # upload-artifact zips drop symlinks and modes; Sparkle.framework needs both.
       - name: Archive the app
@@ -604,6 +826,18 @@ jobs:
           tar -C build/addons/places -cf "upload/PlacesAddon-${{ matrix.arch }}.tar" libmv_places.dylib
           # Driftwire (docs/design/28): the dylib, joined and signed in `macos`.
           tar -C build/addons/driftwire -cf "upload/DriftwireAddon-${{ matrix.arch }}.tar" libmv_driftwire.dylib
+          # Phone access (docs/plans/phone-access-addon.md): the dylib, joined and signed in `macos`.
+          tar -C build/addons/phone-access -cf "upload/PhoneAccessAddon-${{ matrix.arch }}.tar" libmv_phone_access.dylib
+          # The VPN (docs/plans/vpn-addon.md): the dylib, joined and signed in `macos`.
+          tar -C build/addons/vpn -cf "upload/VpnAddon-${{ matrix.arch }}.tar" libmv_vpn.dylib
+          # The driftwire command line (docs/design/28 "Installing"), joined, signed and packed in `macos`.
+          tar -C build/bin -cf "upload/DriftwireCli-${{ matrix.arch }}.tar" driftwire
+          # Enhance (#297) is arm64 only too: its models run on ORT. The
+          # models' specs and the weights' pins (remote.json) ride along.
+          if [[ -d build/addons/enhance ]]; then
+            tar -C build/addons/enhance -cf "upload/EnhanceAddon-${{ matrix.arch }}.tar" \
+              libmv_enhance.dylib libonnxruntime.dylib ThirdPartyNotices.txt models remote.json
+          fi
           # Local search is arm64 only (ORT ships no x86_64 macOS build).
           if [[ -d build/addons/ai ]]; then
             cp build/_ort/*/ThirdPartyNotices.txt build/addons/ai/
@@ -622,7 +856,7 @@ jobs:
   macos:
     name: macOS universal disk image
     needs: [prepare, macos-build]
-    runs-on: macos-14
+    runs-on: macos-15  # GitHub retired macos-14 (2026-11: "not supported")
     timeout-minutes: 120
     defaults:
       run:
@@ -709,6 +943,12 @@ jobs:
             done
           fi
 
+      # The venv's Python is pinned: the runner's Homebrew python3 moved to 3.15
+      # (image 20261104), which the pinned torch has no wheel for.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
       # A job-local venv: the runner's Homebrew Python owns packages such as
       # cryptography that pip cannot uninstall, so pinned versions go here.
       # requirements-export.txt: staging re-exports our own models (People embedder, #482 towers)
@@ -727,14 +967,31 @@ jobs:
         env:
           # #501: Driftwire's keychain app group is "<team>.<bundle id>.driftwire".
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WHATS_NEW_B64: ${{ needs.prepare.outputs.whats_new }}
+          # Driftwire VPN: the app's and the extension's Developer ID profiles
+          # (docs/DEVELOPMENT.md, "The VPN's provisioning profiles").
+          APP_PROFILE_B64: ${{ secrets.MV_APP_PROVISION_PROFILE_B64 }}
+          TUNNEL_PROFILE_B64: ${{ secrets.MV_TUNNEL_PROVISION_PROFILE_B64 }}
         run: |
           args=(--app build/universal/MediaViewer.app --out-dir build/release)
+          # #620: "What's new", embedded in the signed appcast as the item's
+          # plain-text description (no release-notes link, no extra request).
+          if [ -n "$WHATS_NEW_B64" ]; then
+            printf '%s' "$WHATS_NEW_B64" | base64 --decode > "$RUNNER_TEMP/whats-new.txt"
+            args+=(--release-notes-file "$RUNNER_TEMP/whats-new.txt")
+          fi
           if [ "$MODE" != "artifacts" ]; then
             args+=(--identity "$MV_MAC_SIGN_IDENTITY" --notary-profile mediaviewer-notary
                    --team-id "$APPLE_TEAM_ID"
                    --sparkle-bin "$RUNNER_TEMP/sparkle/bin"
                    --sparkle-key-file "$RUNNER_TEMP/sparkle.key"
                    --download-url-prefix "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/")
+            if [ -n "$APP_PROFILE_B64" ] && [ -n "$TUNNEL_PROFILE_B64" ]; then
+              printf '%s' "$APP_PROFILE_B64" | base64 --decode > "$RUNNER_TEMP/app.provisionprofile"
+              printf '%s' "$TUNNEL_PROFILE_B64" | base64 --decode > "$RUNNER_TEMP/tunnel.provisionprofile"
+              args+=(--app-profile "$RUNNER_TEMP/app.provisionprofile"
+                     --tunnel-profile "$RUNNER_TEMP/tunnel.provisionprofile")
+            fi
           else
             args+=(--identity - --skip-notarize --allow-no-updater)
           fi
@@ -744,6 +1001,37 @@ jobs:
           if [ "$MODE" != "artifacts" ]; then
             cp "build/release/updates/MediaViewer-$VERSION.zip" build/release/updates/appcast.xml upload/
           fi
+
+      # The driftwire command line (docs/design/28 "Installing"), in every mode:
+      # the two programs joined, signed by macpack.py cli (Developer ID, the
+      # hardened runtime, a stable identifier, no entitlements: it keeps nothing
+      # in the keychain, #501; ad hoc in artifacts mode), notarized on a stable
+      # release, and packed as driftwire-<version>-macos-universal.tar.gz, or
+      # -arm64 when the Intel leg did not build. A stable release carries it
+      # once the command line is published (MV_DRIFTWIRE_REPO), and the Homebrew
+      # tap's formula installs it from there (driftwire-homebrew below).
+      - name: driftwire command line (join, sign, notarize, pack)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          mkdir -p cli/arm64
+          tar -xf apps/DriftwireCli-arm64.tar -C cli/arm64
+          if [[ -f apps/DriftwireCli-x64.tar ]]; then
+            mkdir -p cli/x86_64
+            tar -xf apps/DriftwireCli-x64.tar -C cli/x86_64
+            python3 tools/mac/lipo_merge.py --arm64 cli/arm64 --x86_64 cli/x86_64 --out build/cli
+          else
+            echo "::warning::No Intel build: the command line's macOS archive is arm64 only."
+            cp -R cli/arm64 build/cli
+          fi
+          args=(--binary build/cli/driftwire --version "$VERSION" --out-dir build/release/cli)
+          case "$MODE" in
+            artifacts) args+=(--identity - --skip-notarize) ;;
+            stable) args+=(--identity "$MV_MAC_SIGN_IDENTITY" --notary-profile mediaviewer-notary) ;;
+            *) args+=(--identity "$MV_MAC_SIGN_IDENTITY" --skip-notarize) ;;
+          esac
+          python3 tools/mac/macpack.py cli "${args[@]}"
+          cp build/release/cli/driftwire-"$VERSION"-macos-*.tar.gz upload/
 
       - name: Import add-on (join, sign, notarize, pack)
         if: inputs.mode == 'stable'
@@ -825,6 +1113,86 @@ jobs:
              build/release/addon/mediaviewer-addon-driftwire-macos.json \
              build/release/addon/mediaviewer-addon-driftwire-macos.json.sig upload/
 
+      # The VPN (docs/plans/vpn-addon.md): joined and signed like Driftwire, code only.
+      - name: VPN add-on (join, sign, notarize, pack)
+        if: inputs.mode == 'stable'
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          mkdir -p vpnaddon/arm64 build/addons
+          tar -xf apps/VpnAddon-arm64.tar -C vpnaddon/arm64
+          if [[ -f apps/VpnAddon-x64.tar ]]; then
+            mkdir -p vpnaddon/x86_64
+            tar -xf apps/VpnAddon-x64.tar -C vpnaddon/x86_64
+            python3 tools/mac/lipo_merge.py --arm64 vpnaddon/arm64 --x86_64 vpnaddon/x86_64 --out build/addons/vpn
+          else
+            cp -R vpnaddon/arm64 build/addons/vpn
+          fi
+          python3 tools/mac/macpack.py addon --dir build/addons/vpn \
+            --identity "$MV_MAC_SIGN_IDENTITY" --notary-profile mediaviewer-notary
+          python3 tools/package/addon-pack.py pack --addon vpn --platform macos --src build/addons/vpn \
+            --version "$VERSION" --key "$RUNNER_TEMP/release.key" --out build/release/addon --require-pinned-key
+          cp build/release/addon/mediaviewer-addon-vpn-macos.zip \
+             build/release/addon/mediaviewer-addon-vpn-macos.json \
+             build/release/addon/mediaviewer-addon-vpn-macos.json.sig upload/
+
+      # Phone access (docs/plans/phone-access-addon.md): joined and signed like Driftwire, code only.
+      - name: Phone access add-on (join, sign, notarize, pack)
+        if: inputs.mode == 'stable'
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          mkdir -p phoneaccess/arm64 build/addons
+          tar -xf apps/PhoneAccessAddon-arm64.tar -C phoneaccess/arm64
+          if [[ -f apps/PhoneAccessAddon-x64.tar ]]; then
+            mkdir -p phoneaccess/x86_64
+            tar -xf apps/PhoneAccessAddon-x64.tar -C phoneaccess/x86_64
+            python3 tools/mac/lipo_merge.py --arm64 phoneaccess/arm64 --x86_64 phoneaccess/x86_64 --out build/addons/phone-access
+          else
+            cp -R phoneaccess/arm64 build/addons/phone-access
+          fi
+          # host/driftwire: the command line signed and notarized above (§8).
+          mkdir -p "$RUNNER_TEMP/pa-cli" build/addons/phone-access/host
+          tar -xzf build/release/cli/driftwire-"$VERSION"-macos-*.tar.gz -C "$RUNNER_TEMP/pa-cli"
+          cp "$RUNNER_TEMP"/pa-cli/driftwire-*/driftwire build/addons/phone-access/host/driftwire
+          python3 tools/mac/macpack.py addon --dir build/addons/phone-access \
+            --identity "$MV_MAC_SIGN_IDENTITY" --notary-profile mediaviewer-notary
+          python3 tools/package/addon-pack.py pack --addon phone-access --platform macos --src build/addons/phone-access \
+            --version "$VERSION" --key "$RUNNER_TEMP/release.key" --out build/release/addon --require-pinned-key
+          cp build/release/addon/mediaviewer-addon-phone-access-macos.zip \
+             build/release/addon/mediaviewer-addon-phone-access-macos.json \
+             build/release/addon/mediaviewer-addon-phone-access-macos.json.sig upload/
+
+      # Enhance (#297): preferred, arm64 only (no x86_64 join); signed and
+      # notarized like Places. Its weights are never packed: remote.json pins
+      # them into the manifest. Any failure, the copy into upload/ included,
+      # warns and leaves no partial pack there (publish refuses a half pack).
+      - name: Enhance add-on (sign, notarize, pack)
+        if: inputs.mode == 'stable'
+        timeout-minutes: 30
+        run: |
+          if [[ ! -f apps/EnhanceAddon-arm64.tar ]]; then
+            echo "::warning::Enhance was not built; this release will not carry it."
+            exit 0
+          fi
+          if ! (
+            set -euo pipefail
+            mkdir -p build/addons/enhance
+            tar -xf apps/EnhanceAddon-arm64.tar -C build/addons/enhance
+            python3 tools/mac/macpack.py addon --dir build/addons/enhance \
+              --identity "$MV_MAC_SIGN_IDENTITY" --notary-profile mediaviewer-notary
+            python3 tools/package/addon-pack.py pack --addon enhance --platform macos --src build/addons/enhance \
+              --version "$VERSION" --key "$RUNNER_TEMP/release.key" --out build/release/addon --require-pinned-key
+            cp build/release/addon/mediaviewer-addon-enhance-macos.zip \
+               build/release/addon/mediaviewer-addon-enhance-macos.json \
+               build/release/addon/mediaviewer-addon-enhance-macos.json.sig upload/
+          ); then
+            echo "::warning::Enhance add-on was not packed; this release will not carry it."
+            rm -f upload/mediaviewer-addon-enhance-macos.zip \
+                  upload/mediaviewer-addon-enhance-macos.json \
+                  upload/mediaviewer-addon-enhance-macos.json.sig
+          fi
+
       - name: Local search pack (sign, notarize, stage models, pack)
         if: inputs.mode == 'stable'
         timeout-minutes: 60
@@ -859,6 +1227,51 @@ jobs:
           security delete-keychain "$RUNNER_TEMP/mv-signing.keychain-db" || true
           rm -f "$RUNNER_TEMP/id.p12" "$RUNNER_TEMP/sparkle.key" "$RUNNER_TEMP/release.key"
 
+  # The driftwire command line's Linux packages (docs/design/28 "From a
+  # terminal"), x64 and arm64, built and tested as CI's driftwire-cli-linux
+  # job builds them (.github/actions/driftwire-cli-linux): Ubuntu 22.04 and
+  # GCC 12, so glibc 2.35 up. Each must carry the release's version. They
+  # leave this machine through the package repository (driftwire-repo, below,
+  # on a stable release once it is turned on), which is how they are updated
+  # (docs/design/12, 2026-10-24); otherwise they are this run's artefacts.
+  # Publish does not wait for this job, so it never holds up the installers.
+  linux-cli:
+    name: driftwire Linux ${{ matrix.arch }} packages
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    defaults:
+      run:
+        shell: bash
+    env:
+      CC: gcc-12
+      CXX: g++-12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build, test and package
+        uses: ./.github/actions/driftwire-cli-linux
+        with:
+          arch: ${{ matrix.arch }}
+          version: ${{ needs.prepare.outputs.version }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driftwire-linux-${{ matrix.arch }}-${{ needs.prepare.outputs.version }}
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
   publish:
     name: Publish both installers together
     needs: [prepare, windows, macos]
@@ -885,6 +1298,228 @@ jobs:
           # ...and the Local search pack with its Sound and People pieces (and,
           # on Windows, NVIDIA acceleration).
           MV_RELEASE_AI: '1'
+          # The driftwire command line is published by one repository
+          # variable, MV_DRIFTWIRE_REPO (docs/design/12, 2026-10-24): on a
+          # stable release it makes this job require and upload the macOS
+          # archive and the Windows zip the jobs above packed, and turns on
+          # driftwire-repo (the package repository and both one-line
+          # installers on GitHub Pages) and driftwire-homebrew (the tap's
+          # formula), below. Off, or on a preview, the archives are ignored.
+          MV_RELEASE_CLI: ${{ vars.MV_DRIFTWIRE_REPO == '1' && '1' || '0' }}
+          # The driftwire Linux packages (linux-cli) reach people through the
+          # package repository (driftwire-repo), their update channel, and are
+          # not attached here: a .deb from the release page would install
+          # without the source that updates it. '1' attaches them too, with
+          # every preview and stable release then requiring all six
+          # (github-release.py); add linux-cli to this job's needs with it.
+          MV_RELEASE_LINUX_CLI: '0'
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          # #620: the release page opens with the same "What's new" the apps show.
+          WHATS_NEW_B64: ${{ needs.prepare.outputs.whats_new }}
         run: python3 tools/package/github-release.py publish release-assets
+
+  # The driftwire package repository (docs/design/28 "Installing",
+  # tools/package/driftwire_repo.py): signed apt and dnf repositories, the
+  # tarballs, the macOS archive, the Windows zip and the one-line installers
+  # for Linux and macOS without Homebrew (install.sh) and Windows
+  # (install.ps1), built from this release's linux-cli packages and the macOS
+  # archive and Windows zip as the release published them, and
+  # deployed to this repository's GitHub Pages under <Pages URL>/driftwire/
+  # once the release is published. It is the command line's update channel
+  # on Linux and Windows (docs/design/12, 2026-10-24), so it follows stable
+  # releases only, and only once the owner has set it up (DEVELOPMENT
+  # "Publishing the command line"): Pages with GitHub Actions as its source,
+  # a v* tag rule on the github-pages environment (its own rule allows main
+  # only, and a release may run from its tag), the signing key in the
+  # repository secret DRIFTWIRE_REPO_GPG_KEY (armored; a passphrase, if any,
+  # in DRIFTWIRE_REPO_GPG_PASSPHRASE), and the repository variable
+  # MV_DRIFTWIRE_REPO=1. Each run replaces the whole Pages site. The
+  # installers' publish does not wait for it.
+  driftwire-repo:
+    name: driftwire package repository and installers (GitHub Pages)
+    needs: [prepare, linux-cli, publish]
+    if: inputs.mode == 'stable' && vars.MV_DRIFTWIRE_REPO == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}driftwire/
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: driftwire-linux-*-${{ needs.prepare.outputs.version }}
+          path: driftwire-packages
+          merge-multiple: true
+
+      # As published (publish required them): the site serves these very
+      # files, and install.sh takes the macOS archive on a Mac without Homebrew.
+      - name: The Windows zip and the macOS archive from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "driftwire-$VERSION-windows-x64.zip" --pattern "driftwire-$VERSION-macos-*.tar.gz" \
+            --dir driftwire-packages
+
+      - name: Tools
+        run: |
+          # A mirror that answers 503 for a moment (2026-11-29, #787) is asked again.
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c rpm gnupg shellcheck
+          ls -l driftwire-packages
+
+      # Its base_url output is the site's address. It fails, saying so, when
+      # Pages is not enabled with GitHub Actions as its source.
+      - name: Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      # Into a GnuPG home of this job's own, outside the site; every secret key
+      # in the secret signs (two during a key change, the old one first).
+      - name: Signing key
+        env:
+          DRIFTWIRE_REPO_GPG_KEY: ${{ secrets.DRIFTWIRE_REPO_GPG_KEY }}
+        run: |
+          if [ -z "$DRIFTWIRE_REPO_GPG_KEY" ]; then
+            echo "::error::MV_DRIFTWIRE_REPO is 1 but the secret DRIFTWIRE_REPO_GPG_KEY is not set. Add the armored private signing key (docs/DEVELOPMENT.md, Linux package repository), or set MV_DRIFTWIRE_REPO to 0."
+            exit 1
+          fi
+          export GNUPGHOME="$RUNNER_TEMP/driftwire-gnupg"
+          install -d -m 0700 "$GNUPGHOME"
+          printf '%s\n' "$DRIFTWIRE_REPO_GPG_KEY" | gpg --batch --import
+          gpg --batch --with-colons --list-secret-keys |
+            awk -F: '$1 == "sec" { primary = 1; next } $1 == "fpr" && primary { print $10; primary = 0 }' \
+            > "$RUNNER_TEMP/driftwire-keys"
+          if [ ! -s "$RUNNER_TEMP/driftwire-keys" ]; then
+            echo "::error::The secret DRIFTWIRE_REPO_GPG_KEY holds no secret key."
+            exit 1
+          fi
+          echo "Signing with: $(tr '\n' ' ' < "$RUNNER_TEMP/driftwire-keys")"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+
+      # A release signed with Trusted Signing must carry a signed driftwire.exe;
+      # install.ps1 then insists on valid signatures (driftwire_repo.py reads
+      # whether the file is signed). Whether the secret is set, not what it holds.
+      - name: Build the site
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+          DRIFTWIRE_REPO_GPG_PASSPHRASE: ${{ secrets.DRIFTWIRE_REPO_GPG_PASSPHRASE }}
+          WINDOWS_SIGNED: ${{ secrets.TRUSTED_SIGNING_ENDPOINT != '' && '1' || '' }}
+        run: |
+          keys=()
+          while read -r fpr; do keys+=(--key-id "$fpr"); done < "$RUNNER_TEMP/driftwire-keys"
+          if [ -n "$WINDOWS_SIGNED" ]; then keys+=(--require-windows-signature); fi
+          python3 tools/package/driftwire_repo.py build --packages driftwire-packages --out site \
+            --base-url "${BASE_URL%/}/driftwire" --github-repo "$GITHUB_REPOSITORY" "${keys[@]}"
+          shellcheck site/driftwire/install.sh
+
+      # The site as it will be served, with the real key, before it goes live:
+      # installed with apt from localhost, an index changed by one byte
+      # refused, removed; the tarball route too.
+      - name: Check the site
+        run: python3 tools/package/driftwire_repo.py smoke --site site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy
+        id: deploy
+        uses: actions/deploy-pages@v4
+
+      - name: Forget the signing key
+        if: always()
+        run: |
+          gpgconf --homedir "$RUNNER_TEMP/driftwire-gnupg" --kill all 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/driftwire-gnupg" "$RUNNER_TEMP/driftwire-keys"
+
+  # The Homebrew tap (docs/design/28 "Installing"): `brew install
+  # <owner>/tap/driftwire` reads Formula/driftwire.rb in the public repository
+  # <owner>/homebrew-tap, which this job rewrites for each stable release once
+  # the command line is published (MV_DRIFTWIRE_REPO=1): the formula points at
+  # the macOS archive as the release published it, with that file's SHA-256
+  # (tools/package/homebrew_formula.py). The owner creates the tap repository
+  # and the secret HOMEBREW_TAP_TOKEN, a fine-grained token with Contents:
+  # write on that repository only (DEVELOPMENT "Publishing the command line").
+  # A tap without a README about driftwire gets packaging/macos's. The
+  # installers' publish does not wait for it.
+  driftwire-homebrew:
+    name: driftwire Homebrew tap
+    needs: [prepare, macos, publish]
+    if: inputs.mode == 'stable' && vars.MV_DRIFTWIRE_REPO == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tap's token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::error::MV_DRIFTWIRE_REPO is 1 but the secret HOMEBREW_TAP_TOKEN is not set. Add a fine-grained token with Contents: write on ${GITHUB_REPOSITORY_OWNER}/homebrew-tap (docs/DEVELOPMENT.md, Publishing the command line), or set MV_DRIFTWIRE_REPO to 0."
+            exit 1
+          fi
+
+      # As published: the formula's checksum is that of the file people download.
+      - name: The macOS archive from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p cli
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "driftwire-$VERSION-macos-*.tar.gz" --dir cli
+          ls -l cli
+          archives=(cli/driftwire-"$VERSION"-macos-*.tar.gz)
+          if [ "${#archives[@]}" != 1 ] || [ ! -f "${archives[0]}" ]; then
+            echo "::error::$TAG should carry one macOS archive of driftwire."
+            exit 1
+          fi
+          echo "ARCHIVE=${archives[0]}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Write the formula and push it
+        run: |
+          python3 tools/package/homebrew_formula.py render --version "$VERSION" --archive "$ARCHIVE" \
+            --url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$(basename "$ARCHIVE")" \
+            --homepage "https://github.com/$GITHUB_REPOSITORY" --out tap/Formula/driftwire.rb
+          ruby -c tap/Formula/driftwire.rb
+          if ! grep -qs driftwire tap/README.md; then
+            python3 tools/package/homebrew_formula.py readme --github-repo "$GITHUB_REPOSITORY" --out tap/README.md
+          fi
+          cd tap
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Formula/driftwire.rb README.md
+          if git diff --cached --quiet; then
+            echo "The tap already has driftwire $VERSION."
+            exit 0
+          fi
+          git commit -q -m "driftwire $VERSION" -m "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          git push
+          echo "Pushed driftwire $VERSION to ${GITHUB_REPOSITORY_OWNER}/homebrew-tap." >> "$GITHUB_STEP_SUMMARY"

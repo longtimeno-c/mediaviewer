@@ -33,15 +33,19 @@
 #include "codec/decode.h"
 #include "image/colour.h"
 #include "abi/guard.h"
+#include "abi/remote_source.h"
+#include "remote/key.h"
 #include "abi/native.h"
 #include "abi/video_session.h"
 #include "player/container_probe.h"
 #include "player/poster.h"
 #include "core/job_system.h"
 #include "core/result.h"
+#include "core/sound_envelope.h"
 #include "core/spsc_ring.h"
 #include "core/status.h"
 #include "core/trace.h"
+#include "edit/clip.h"
 #include "gfx/device.h"
 #include "image/page_thumbs.h"
 #include "image/pipeline.h"
@@ -58,6 +62,7 @@
 #include "meta/tag_index.h"
 #include "core/json.h"
 #include "io/paths.h"
+#include "io/storage.h"
 
 // The enum values on both sides of the line must stay numerically identical.
 // If someone reorders mv::status, this stops the build rather than shipping a
@@ -91,7 +96,10 @@ static_assert(offsetof(mv_folder_entry, moment_ms) == 32, "mv_folder_entry layou
 static_assert(sizeof(mv_folder_summary) == 16, "mv_folder_summary layout is part of the ABI");
 // ABI 0.13 appended ranges_ns / range_count (PR 30); a 0.10 caller's struct is
 // the first 40 bytes and is still accepted (clip_session::to_request).
-static_assert(sizeof(mv_clip_request) == 56, "mv_clip_request layout is part of the ABI");
+static_assert(sizeof(mv_clip_request) == 64, "mv_clip_request layout is part of the ABI");
+static_assert(offsetof(mv_clip_request, look) == 56, "mv_clip_request 0.13 prefix is part of the ABI");
+static_assert(sizeof(mv_clip_look) == 56, "mv_clip_look layout is part of the ABI");
+static_assert(offsetof(mv_clip_look, volume) == 36, "mv_clip_look layout is part of the ABI");
 static_assert(offsetof(mv_clip_request, in_ns) == 8, "mv_clip_request layout is part of the ABI");
 static_assert(offsetof(mv_clip_request, ranges_ns) == 40, "mv_clip_request 0.10 prefix is part of the ABI");
 static_assert(sizeof(mv_clip_progress) == 368, "mv_clip_progress layout is part of the ABI");
@@ -178,6 +186,14 @@ struct mv_session {
 
   std::mutex image_mutex;
   std::atomic<mv::image::gpu_image*> ready{nullptr};
+  // docs/design/20 "Compare": a second still the render thread draws as the
+  // before of a split (an Enhance result's source), with the token of the
+  // request it answers. The same one-way hand-off as `ready`.
+  struct side_still {
+    std::unique_ptr<mv::image::gpu_image> gpu;
+    std::uint64_t token = 0;
+  };
+  std::atomic<side_still*> side_ready{nullptr};
   std::shared_ptr<mv::image::display_image> cpu;
   // The CPU pyramid of `cpu` when it is a tiled image, so a device rebuild
   // re-creates the overview without rebuilding the pyramid.
@@ -238,6 +254,10 @@ struct mv_session {
   // The listing changed; its tag pass waits for the selected stop's first image.
   std::atomic<bool> tag_pass_due{false};
   std::atomic<std::uint64_t> tag_generation{0};
+  // 0.34 (#612): the thumbnail cache's sweep runs once a session, after the
+  // first image is on screen (never ahead of the view), and again on
+  // mv_thumb_cache_sweep.
+  std::atomic<bool> thumb_sweep_due{true};
   // 0.19: io::kHideAudio / kHideDocuments. `folder_listing` stays unfiltered,
   // so turning a kind back on re-applies without another scan.
   std::atomic<std::uint32_t> hidden_kinds{0};
@@ -283,7 +303,8 @@ struct mv_session {
     bool loaded = false;
     bool photos_inside = false;
     bool search_incomplete = false;
-    std::string cover_thumb;
+    // Up to io::kFolderCovers JPEG-512 paths, the tile's big photo first.
+    std::vector<std::string> cover_thumbs;
   };
   std::vector<folder_card> folder_subdirs;
   std::string folder_dir;
@@ -419,9 +440,11 @@ struct mv_session {
     if (completion_event) ::SetEvent(completion_event);
     // #291: the first image is on its way to the screen: the folder's tag
     // pass may start now (never ahead of the view, CLAUDE.md).
+    // #612: and, once a session, the thumbnail cache's sweep.
     if (c.kind == static_cast<uint32_t>(MV_COMPLETION_IMAGE_OPENED) && c.status == static_cast<uint32_t>(MV_OK) &&
         image_shown_hook &&
-        tag_pass_due.load(std::memory_order_relaxed)) {
+        (tag_pass_due.load(std::memory_order_relaxed) ||
+         thumb_sweep_due.load(std::memory_order_relaxed))) {
       try {
         image_shown_hook();
       } catch (...) {
@@ -595,7 +618,11 @@ void publish_clip_placeholder(mv_session* session, const std::string& path, std:
   publish_locked(session, key_for(path), session->info, nullptr, std::move(gpu));
 }
 
-status open_video_worker(mv_session* session, const std::string& path, const mv::job_context& ctx) {
+// `media`: the file to play when it is not `path` itself (a remote folder's
+// clip, fetched into the cache: docs/plans/desktop-client.md). `path` stays
+// the item's key for the selection and the listing.
+status open_video_worker(mv_session* session, const std::string& path, const mv::job_context& ctx,
+                         const std::string* media = nullptr) {
   auto device = session->copy_device();
   if (!device) return status::device_lost;
   // Milestone H: a clip opened from search results lands paused on its moment
@@ -614,7 +641,7 @@ status open_video_worker(mv_session* session, const std::string& path, const mv:
     }
   }
   if (moment_ms >= 0) publish_clip_placeholder(session, path, moment_ms, item_mtime, item_size, ctx);
-  auto result = mv::player::open_media(path.c_str(), device.Get());
+  auto result = mv::player::open_media((media ? *media : path).c_str(), device.Get());
   if (!result) return result.error();
   auto* source = result.value();
   if (ctx.cancelled()) { mv::player::close_media(source); return status::cancelled; }
@@ -843,7 +870,16 @@ void submit_thumb_at(mv_session* session, uint32_t index) {
         // The poster frame is a one-shot software decode on this pool thread —
         // it never touches the D3D11VA session the playing clip is using.
         std::vector<std::uint8_t> jpeg_bytes;
-        if (video_path(item.path)) {
+        if (mv::remote::is_key(item.path)) {
+          // 0.44: another computer's file: its tile (whole for a small still,
+          // its head for a large one, a clip's poster by range reads).
+          auto tile = mv::abi::remote_source::tile(item.path, &ctx);
+          if (!tile) return tile.error();
+          if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
+            return status::cancelled;
+          }
+          jpeg_bytes = std::move(tile).value();
+        } else if (video_path(item.path)) {
           auto poster = mv::player::poster_frame(item.path.c_str(), mv::image::kThumbLongEdge, &ctx);
           if (!poster) return poster.error();
           if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
@@ -1110,13 +1146,52 @@ void submit_decode_to_lru(mv_session* session, std::string path, mv::generation 
         if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
           return status::cancelled;
         }
+        // 0.44 (docs/plans/desktop-client.md): another computer's file. Its
+        // tile first, on screen at once (rule 3 over the network), then its
+        // original fetched into the cache; everything below reads that file.
+        const std::string* media = &path;
+        std::string fetched;  // a remote item's original, once here
+        if (mv::remote::is_key(path)) {
+          const bool selected = path_is_selected(session, path);
+          if (!selected) {
+            // The ±2 prefetch fetches a still of a modest size only; a clip, or
+            // anything large, waits to be landed on (the Mac's kRemotePrefetchMax).
+            const auto st = mv::abi::remote_source::stamp(path);
+            if (video_path(path) || !st || st->first > mv::abi::remote_source::kPrefetchMaxBytes) return status::ok;
+          } else {
+            std::optional<std::vector<std::uint8_t>> tile = mv::abi::remote_source::cached_tile(path);
+            if (!tile) {
+              if (auto made = mv::abi::remote_source::tile(path, &ctx)) tile = std::move(made).value();
+            }
+            if (ctx.cancelled()) return status::cancelled;
+            if (tile) {
+              if (auto preview = mv::image::decode_first_pixel(*tile, &ctx)) {
+                if (auto dev = session->copy_device()) {
+                  if (auto up = mv::image::upload(dev.Get(), preview.value(), ctx.gen(), &ctx, 1)) {
+                    auto gpu = std::make_unique<mv::image::gpu_image>(std::move(up).value());
+                    gpu->quality = mv::image::gpu_quality::preview;
+                    if (path_is_selected(session, path)) {
+                      publish_ready(session, key_for(path), info_from(preview.value()), nullptr, std::move(gpu));
+                      push_image_opened(session, correlation, ctx.gen(), status::ok);
+                    }
+                  }
+                }
+              }
+            }
+          }
+          auto local = mv::abi::remote_source::fetch(path, &ctx);
+          if (!local) return local.error();
+          if (ctx.cancelled()) return status::cancelled;
+          fetched = std::move(local).value();
+          media = &fetched;
+        }
         if (video_path(path)) {
           if (!path_is_selected(session, path)) return status::ok;
-          const status opened = open_video_worker(session, path, ctx);
+          const status opened = open_video_worker(session, path, ctx, media == &path ? nullptr : media);
           if (opened == status::ok) ticket->shown.store(true, std::memory_order_relaxed);
           return opened;
         }
-        auto bytes = mv::io::read_all(path);
+        auto bytes = mv::io::read_all(*media);
         if (!bytes) return bytes.error();
         if (ctx.cancelled()) return status::cancelled;
 
@@ -1289,7 +1364,7 @@ void refresh_subdirs(mv_session* session) {
         card.subdir_count = old.subdir_count;
         card.requested = old.requested;
         card.loaded = old.loaded;
-        card.cover_thumb = old.cover_thumb;
+        card.cover_thumbs = old.cover_thumbs;
         break;
       }
     }
@@ -1344,13 +1419,16 @@ void submit_folder_summary(mv_session* session, uint32_t index) {
     auto& card = session->folder_subdirs[index];
     if (card.requested || card.loaded) return;
     card.requested = true;
+    // Another computer's folder: no count or cover (each a listing over the
+    // network); the tile stays a plain folder, asked for once.
+    if (mv::remote::is_key(card.path)) return;
     path = card.path;
     folder_gen = session->folder_generation.load(std::memory_order_relaxed);
   }
   const auto correlation = mv::abi::current_correlation_id();
   (void)session->jobs.submit_at(
       mv::background_generation,
-      [session, path, folder_gen](const mv::job_context& ctx) -> status {
+      [session, path, folder_gen, correlation, index](const mv::job_context& ctx) -> status {
         const auto stale = [&] {
           return session->folder_generation.load(std::memory_order_relaxed) != folder_gen;
         };
@@ -1370,23 +1448,40 @@ void submit_folder_summary(mv_session* session, uint32_t index) {
           return summary.error();
         }
         const auto value = std::move(summary).value();
-        std::string cover_thumb;
-        if (value.has_cover) {
-          auto thumb = cached_thumb_path(session, value.cover.path_utf8, value.cover.mtime_unix,
-                                         value.cover.size, ctx, folder_gen);
-          if (thumb) cover_thumb = std::move(thumb).value();
+        // The big photo publishes as soon as it exists (the tile's first pixel
+        // is never behind the small ones); the rest follow, one completion more.
+        const auto publish = [&](std::vector<std::string> thumbs) {
+          std::lock_guard lock(session->folder_mutex);
+          for (auto& card : session->folder_subdirs) {
+            if (card.path != path) continue;
+            card.media_count = value.media_count;
+            card.subdir_count = value.subdir_count;
+            card.photos_inside = value.photos_inside;
+            card.search_incomplete = value.search_incomplete;
+            card.loaded = true;
+            card.cover_thumbs = std::move(thumbs);
+            break;
+          }
+        };
+        std::vector<std::string> thumbs;
+        for (std::size_t i = 0; i < value.covers.size(); ++i) {
+          const auto& cover = value.covers[i];
+          auto thumb = cached_thumb_path(session, cover.path_utf8, cover.mtime_unix, cover.size, ctx,
+                                         folder_gen);
+          if (!thumb && thumb.error() == status::cancelled) break;
+          if (thumb) thumbs.push_back(std::move(thumb).value());
+          if (i == 0 && thumbs.size() == 1 && value.covers.size() > 1) {
+            publish(thumbs);
+            mv_completion early{};
+            early.kind = MV_COMPLETION_FOLDER_SUMMARY;
+            early.status = static_cast<uint32_t>(status::ok);
+            early.correlation_id = correlation;
+            early.generation = folder_gen;
+            early.payload = static_cast<int64_t>(index);
+            session->push_completion(early);
+          }
         }
-        std::lock_guard lock(session->folder_mutex);
-        for (auto& card : session->folder_subdirs) {
-          if (card.path != path) continue;
-          card.media_count = value.media_count;
-          card.subdir_count = value.subdir_count;
-          card.photos_inside = value.photos_inside;
-          card.search_incomplete = value.search_incomplete;
-          card.loaded = true;
-          card.cover_thumb = std::move(cover_thumb);
-          break;
-        }
+        publish(std::move(thumbs));
         return status::ok;
       },
       [session, correlation, index, folder_gen](mv::job_id id, mv::generation, status result) {
@@ -1454,6 +1549,42 @@ void start_tag_pass(mv_session* session) {
         }
       },
       [] { return mv::abi::present_busy(); });
+}
+
+// 0.34 (#612): Settings -> Storage's size cap for the thumbnail cache, in
+// bytes; 0 (the default) is no cap: a cap too small brings back cold
+// thumbnails. Process-wide; the next sweep applies it.
+std::atomic<std::uint64_t> g_thumb_cache_cap{0};
+
+// #612: the thumbnail cache's sweep (image/thumb.h thumb_store::sweep), on a
+// worker behind the view, paced like the tag pass. The store is opened there
+// if no thumbnail has opened it yet (opening is I/O).
+void start_thumb_sweep(mv_session* session) {
+  (void)session->jobs.submit_at(mv::background_generation, [session](const mv::job_context&) -> status {
+    if (session->closing.load(std::memory_order_acquire)) return status::cancelled;
+    if (!session->thumbs.is_open()) {
+      auto dir = mv::io::thumb_cache_dir();
+      if (!dir) return dir.error();
+      if (auto opened = session->thumbs.open(dir.value()); !opened) return opened.error();
+    }
+    (void)session->thumbs.submit_sweep(
+        session->jobs, g_thumb_cache_cap.load(std::memory_order_relaxed),
+        [] { return mv::abi::present_busy(); },
+        [](mv::result<mv::image::thumb_sweep_stats> r) {
+          if (!r) return;
+          const mv::image::thumb_sweep_stats& s = r.value();
+          // Counts only: never a path or a name (rule 6).
+          ::mv::log::write(::mv::log::level::info,
+                           "thumb sweep: %llu rows and %llu files (%llu bytes) removed; %llu files "
+                           "(%llu bytes) kept",
+                           static_cast<unsigned long long>(s.rows_removed),
+                           static_cast<unsigned long long>(s.files_removed),
+                           static_cast<unsigned long long>(s.bytes_removed),
+                           static_cast<unsigned long long>(s.files_kept),
+                           static_cast<unsigned long long>(s.bytes_kept));
+        });
+    return status::ok;
+  });
 }
 
 // Issue #207: the rating and label of `e` when its stamp is current, else null.
@@ -1713,6 +1844,7 @@ void apply_folder_list(mv_session* session, std::vector<mv::io::listed_item> lis
     if (i != selected) submit_thumb_at(session, i);
   }
   bool shown_early = false;
+  bool loading = false;
   const mv::generation gen = session->jobs.current_generation();
   if (!selected_path.empty()) {
     // A file appearing beside the current one is not a reason to decode it
@@ -1721,10 +1853,15 @@ void apply_folder_list(mv_session* session, std::vector<mv::io::listed_item> lis
     if (!(changed && selected_path == previous_path)) {
       shown_early = !changed && full_decode_shown(session, selected_path);
       if (!shown_early) submit_decode_to_lru(session, selected_path, gen);
+      loading = true;
     }
     submit_prefetch(session, selected, gen);
   }
-  push_folder_selected(session, selected);
+  // The host reads FOLDER_SELECTED as "loading" until an IMAGE/VIDEO_OPENED.
+  // A folder of only subfolders, or a watcher refresh that keeps the item on
+  // screen, opens nothing, so saying it left the pulse running for good
+  // (2026-11-14). The reload's item flags carry the selection either way.
+  if (loading) push_folder_selected(session, selected);
   // After the selection, which the host reads as "loading": the early decode
   // reported its image before there was a listing to select it in.
   if (shown_early) push_image_opened(session, mv::abi::current_correlation_id(), gen, status::ok);
@@ -1745,6 +1882,81 @@ void on_folder_watch(void* user) {
     apply_folder_list(session, mv::io::pair_listing(std::move(listed).value()), true);
     return status::ok;
   });
+}
+
+// 0.44 (docs/plans/desktop-client.md): a remote folder opens as a list (no
+// watcher, no stat): its files from the server, named and stamped by it.
+status open_remote_folder(mv_session* session, std::string key, uint64_t* out_job_id) {
+  session->watcher.stop();
+  const std::uint32_t folder_gen = session->folder_generation.fetch_add(1, std::memory_order_relaxed) + 1;
+  (void)session->jobs.bump_generation();
+  {
+    std::lock_guard lock(session->folder_mutex);
+    session->folder_dir.clear();
+    session->folder_is_list = true;
+    session->folder_list_title.clear();
+    session->folder_list_moments.clear();
+    session->folder_select_path.clear();
+    session->renamed_from.clear();
+    session->renamed_to.clear();
+    session->folder_listing.clear();
+    session->folder_items.clear();
+    session->folder_subdirs.clear();
+    session->folder_selected = 0;
+  }
+  if (!session->thumbs.is_open()) {
+    if (auto cache = mv::io::thumb_cache_dir()) (void)session->thumbs.open(cache.value());
+  }
+  const auto correlation = mv::abi::current_correlation_id();
+  const mv::job_id id = session->jobs.submit_at(
+      mv::background_generation,
+      [session, key, folder_gen](const mv::job_context&) -> status {
+        auto listed = mv::abi::remote_source::list(key);
+        if (!listed) return listed.error();
+        // A listing can take a connect timeout: the user may have opened
+        // another folder meanwhile, which this must not replace.
+        {
+          std::lock_guard lock(session->folder_mutex);
+          if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) return status::cancelled;
+          session->folder_list_title = listed->title;
+          // docs/design/16 "Folder navigation": its folders are gallery tiles, as
+          // a folder on this disk has (the Folders pane is not the only way in).
+          std::vector<mv_session::folder_card> cards;
+          cards.reserve(listed->folders.size());
+          for (const auto& f : listed->folders) {
+            mv_session::folder_card card;
+            card.name = f.name;
+            card.path = f.key;
+            cards.push_back(std::move(card));
+          }
+          session->folder_subdirs = std::move(cards);
+        }
+        std::vector<mv::io::listed_item> items;
+        items.reserve(listed->files.size());
+        for (const auto& f : listed->files) {
+          mv::io::listed_item item;
+          item.primary.path_utf8 = f.key;
+          item.primary.name_utf8 = f.name;
+          item.primary.size = f.size;
+          item.primary.mtime_unix = f.mtime;
+          items.push_back(std::move(item));
+        }
+        apply_folder_list(session, std::move(items), false);
+        return status::ok;
+      },
+      [session, correlation](mv::job_id id, mv::generation gen, status result) {
+        if (result == status::ok) return;
+        mv_completion c{};
+        c.kind = MV_COMPLETION_FOLDER_READY;
+        c.status = static_cast<uint32_t>(result);
+        c.job_id = id;
+        c.correlation_id = correlation;
+        c.generation = gen;
+        session->push_completion(c);
+      });
+  if (id == mv::invalid_job) return status::internal;
+  if (out_job_id) *out_job_id = id;
+  return status::ok;
 }
 
 }  // namespace
@@ -1777,11 +1989,14 @@ mv_status MV_CALL mv_session_create(const mv_session_config* config, mv_session_
     if (etw) mv::trace::provider_register();
 
     auto session = std::make_unique<mv_session>();
+    // 0.44: the remote folders' library loads off this thread (servers.json, DPAPI).
+    mv::abi::remote_source::start();
     // #291: the first image opened starts the folder's tag pass, on a worker
     // (push_completion may run under another lock; the pass takes folder_mutex).
     {
       mv_session* raw = session.get();
       session->image_shown_hook = [raw] {
+        if (raw->thumb_sweep_due.exchange(false, std::memory_order_relaxed)) start_thumb_sweep(raw);
         if (!raw->tag_pass_due.exchange(false, std::memory_order_relaxed)) return;
         (void)raw->jobs.submit_at(mv::background_generation, [raw](const mv::job_context&) -> status {
           start_tag_pass(raw);
@@ -1839,9 +2054,13 @@ mv_status MV_CALL mv_session_release(mv_session_t session) {
     // pool joins it.
     session->closing.store(true, std::memory_order_release);
     wake_upload_gates(session);
+    // #612: a sweep waiting out a busy viewer would hold a worker the join
+    // waits for.
+    session->thumbs.stop_sweep();
     session->jobs.shutdown();
     session->thumbs.close();
     delete session->ready.exchange(nullptr, std::memory_order_acq_rel);
+    delete session->side_ready.exchange(nullptr, std::memory_order_acq_rel);
     session->tile_service.reset();  // joins; reads jobs' generation until then
     if (session->completion_event) ::CloseHandle(session->completion_event);
     if (session->image_ready_event) ::CloseHandle(session->image_ready_event);
@@ -2082,6 +2301,7 @@ mv_status MV_CALL mv_folder_open(mv_session_t session, const char* utf8_dir,
 
     std::string dir(utf8_dir);
     std::string select = utf8_select_path ? std::string(utf8_select_path) : std::string{};
+    if (mv::remote::is_key(dir)) return open_remote_folder(session, std::move(dir), out_job_id);
     session->watcher.stop();
     session->folder_generation.fetch_add(1, std::memory_order_relaxed);
     {
@@ -2167,6 +2387,11 @@ mv_status MV_CALL mv_folder_open_list(mv_session_t session, const char* title_ut
     std::string select = select_index < count ? paths[select_index] : std::string{};
     session->watcher.stop();
     session->folder_generation.fetch_add(1, std::memory_order_relaxed);
+    // A result list is navigation: the clip on screen when the search ran is
+    // retired at the next tick. Without the bump video_session kept it as
+    // current (same generation), so a clip opened from the results stayed
+    // pending behind it until an arrow key bumped the generation.
+    (void)session->jobs.bump_generation();
     {
       std::lock_guard lock(session->folder_mutex);
       session->folder_dir.clear();
@@ -2505,12 +2730,66 @@ mv_status MV_CALL mv_folder_tag_generation(mv_session_t session, uint64_t* out_g
   }));
 }
 
+// 0.34 (#612): Settings -> Storage.
+mv_status MV_CALL mv_storage_report_json(const char* extra_utf8, char* utf8, uint32_t cap,
+                                         uint32_t* out_bytes) {
+  return static_cast<mv_status>(guard("mv_storage_report_json", [&]() -> status {
+    // Host-only places, one "id\tpath" a line (the crash database, the
+    // telemetry spool: the shell knows those, the core does not).
+    std::vector<mv::io::storage_place> extra;
+    if (extra_utf8 != nullptr) {
+      std::string_view rest(extra_utf8);
+      while (!rest.empty()) {
+        const auto nl = rest.find('\n');
+        const std::string_view line = rest.substr(0, nl);
+        rest = nl == std::string_view::npos ? std::string_view() : rest.substr(nl + 1);
+        const auto tab = line.find('\t');
+        if (tab == std::string_view::npos || tab == 0 || tab + 1 >= line.size()) continue;
+        extra.push_back({std::string(line.substr(0, tab)), std::string(line.substr(tab + 1))});
+      }
+    }
+    return copy_utf8(mv::io::storage_json(mv::io::measure_storage(extra)), utf8, cap, out_bytes);
+  }));
+}
+
+mv_status MV_CALL mv_thumb_cache_clear(mv_session_t session) {
+  return static_cast<mv_status>(guard("mv_thumb_cache_clear", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    if (!session->thumbs.is_open()) {
+      auto dir = mv::io::thumb_cache_dir();
+      if (!dir) return dir.error();
+      if (auto opened = session->thumbs.open(dir.value()); !opened) return opened.error();
+    }
+    if (auto cleared = session->thumbs.clear(); !cleared) return cleared.error();
+    // The open folder's tiles name files that are gone: forgotten, so the
+    // chrome's next request regenerates them rather than loading nothing.
+    std::lock_guard lock(session->folder_mutex);
+    for (auto& item : session->folder_items) item.thumb_path.clear();
+    for (auto& card : session->folder_subdirs) card.cover_thumbs.clear();
+    return status::ok;
+  }));
+}
+
+mv_status MV_CALL mv_thumb_cache_sweep(mv_session_t session) {
+  return static_cast<mv_status>(guard("mv_thumb_cache_sweep", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    session->thumb_sweep_due.store(false, std::memory_order_relaxed);
+    start_thumb_sweep(session);
+    return status::ok;
+  }));
+}
+
+mv_status MV_CALL mv_thumb_cache_set_cap(uint64_t cap_bytes) {
+  return static_cast<mv_status>(guard("mv_thumb_cache_set_cap", [&]() -> status {
+    g_thumb_cache_cap.store(cap_bytes, std::memory_order_relaxed);
+    return status::ok;
+  }));
+}
+
 mv_status MV_CALL mv_list_subdirectories(const char* utf8_dir, char* utf8, uint32_t cap,
                                          uint32_t* out_bytes) {
   return static_cast<mv_status>(guard("mv_list_subdirectories", [&]() -> status {
     MV_REQUIRE(utf8_dir != nullptr && utf8_dir[0] != '\0', "utf8_dir must not be empty");
-    auto dirs = mv::io::list_subdirectories(utf8_dir);
-    if (!dirs) return dirs.error();
     const auto flat = [](std::string v) {
       for (char& c : v) {
         if (c == '\t' || c == '\n' || c == '\r') c = ' ';
@@ -2518,6 +2797,15 @@ mv_status MV_CALL mv_list_subdirectories(const char* utf8_dir, char* utf8, uint3
       return v;
     };
     std::string out;
+    if (mv::remote::is_key(utf8_dir)) {
+      // 0.44: a remote folder's folders, from its server (a worker: the tree's own task).
+      auto listed = mv::abi::remote_source::list(utf8_dir);
+      if (!listed) return listed.error();
+      for (const auto& f : listed->folders) out += flat(f.name) + "\t" + f.key + "\n";
+      return copy_utf8(out, utf8, cap, out_bytes);
+    }
+    auto dirs = mv::io::list_subdirectories(utf8_dir);
+    if (!dirs) return dirs.error();
     for (const auto& d : dirs.value()) out += flat(d.name_utf8) + "\t" + d.path_utf8 + "\n";
     return copy_utf8(out, utf8, cap, out_bytes);
   }));
@@ -2926,9 +3214,10 @@ mv_status MV_CALL mv_folder_summary_at(mv_session_t session, uint32_t index,
     s.media_count = card.media_count;
     s.subdir_count = card.subdir_count;
     if (card.loaded) s.flags |= 1u;
-    if (!card.cover_thumb.empty()) s.flags |= 2u;
+    if (!card.cover_thumbs.empty()) s.flags |= 2u;
     if (card.photos_inside) s.flags |= 4u;
     if (card.search_incomplete) s.flags |= 8u;
+    s.cover_count = static_cast<uint32_t>(card.cover_thumbs.size());
     *out_summary = s;
     return status::ok;
   }));
@@ -2940,7 +3229,21 @@ mv_status MV_CALL mv_folder_summary_cover_thumb_path(mv_session_t session, uint3
     MV_REQUIRE(valid(session), "session must not be null");
     std::lock_guard lock(session->folder_mutex);
     MV_REQUIRE(index < session->folder_subdirs.size(), "index out of range");
-    return copy_utf8(session->folder_subdirs[index].cover_thumb, utf8, cap, out_bytes);
+    const auto& thumbs = session->folder_subdirs[index].cover_thumbs;
+    return copy_utf8(thumbs.empty() ? std::string{} : thumbs.front(), utf8, cap, out_bytes);
+  }));
+}
+
+mv_status MV_CALL mv_folder_summary_cover_thumb_path_at(mv_session_t session, uint32_t index,
+                                                        uint32_t slot, char* utf8, uint32_t cap,
+                                                        uint32_t* out_bytes) {
+  return static_cast<mv_status>(guard("mv_folder_summary_cover_thumb_path_at", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    std::lock_guard lock(session->folder_mutex);
+    MV_REQUIRE(index < session->folder_subdirs.size(), "index out of range");
+    const auto& thumbs = session->folder_subdirs[index].cover_thumbs;
+    MV_REQUIRE(slot < thumbs.size(), "slot out of range");
+    return copy_utf8(thumbs[slot], utf8, cap, out_bytes);
   }));
 }
 
@@ -3033,6 +3336,23 @@ mv_status MV_CALL mv_video_set_muted(mv_session_t session, int32_t muted) {
   return static_cast<mv_status>(guard("mv_video_set_muted", [&]() -> status {
     MV_REQUIRE(valid(session), "session must not be null");
     session->video.command([=](mv::player::media_source& s) { s.set_muted(muted != 0); });
+    if (session->image_ready_event) ::SetEvent(session->image_ready_event);
+    return status::ok;
+  }));
+}
+mv_status MV_CALL mv_video_set_sound_look(mv_session_t session, const int64_t* ranges_ns, uint32_t range_count,
+                                          float volume, int32_t fade_in_ms, int32_t fade_out_ms) {
+  return static_cast<mv_status>(guard("mv_video_set_sound_look", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    MV_REQUIRE(range_count == 0 || ranges_ns != nullptr, "ranges must not be null");
+    MV_REQUIRE(range_count <= mv::edit::clip::kMaxRanges, "too many ranges");
+    mv::sound_envelope e;
+    if (!e.set(std::span<const std::int64_t>(ranges_ns, static_cast<std::size_t>(range_count) * 2), volume,
+               static_cast<std::int64_t>(std::max(0, fade_in_ms)) * 1'000'000,
+               static_cast<std::int64_t>(std::max(0, fade_out_ms)) * 1'000'000)) {
+      return status::invalid_arg;
+    }
+    session->video.command([e](mv::player::media_source& s) { s.set_sound_envelope(e); });
     if (session->image_ready_event) ::SetEvent(session->image_ready_event);
     return status::ok;
   }));
@@ -3170,8 +3490,73 @@ void detach_device(mv_session_t session) {
   // next one (docs/design/12). CPU cache is kept; attach_device re-uploads.
   session->jobs.bump_generation();
   delete session->ready.exchange(nullptr, std::memory_order_acq_rel);
+  delete session->side_ready.exchange(nullptr, std::memory_order_acq_rel);
   std::lock_guard lock(session->device_mutex);
   session->device.Reset();
+}
+
+namespace {
+void post_side_still(mv_session* session, std::unique_ptr<mv::image::gpu_image> gpu, std::uint64_t token) {
+  auto* side = new (std::nothrow) mv_session::side_still{std::move(gpu), token};
+  if (!side) return;
+  delete session->side_ready.exchange(side, std::memory_order_acq_rel);
+  if (session->image_ready_event) ::SetEvent(session->image_ready_event);
+}
+}  // namespace
+
+void request_side_still(mv_session_t session, const char* utf8_path, std::uint64_t token) noexcept {
+  if (!session || !utf8_path || !*utf8_path) return;
+  try {
+    std::string path(utf8_path);
+    // The viewer LRU first: the source is usually the photo just left.
+    std::unique_ptr<mv::image::gpu_image> hit;
+    {
+      std::lock_guard lock(session->lru_mutex);
+      for (const auto& slot : session->lru) {
+        if (slot.path != path || !slot.gpu) continue;
+        hit = clone_gpu(*slot.gpu);
+        break;
+      }
+    }
+    if (hit) {
+      hit->quality = mv::image::gpu_quality::full;
+      post_side_still(session, std::move(hit), token);
+      return;
+    }
+    // Else one decode at the current view generation: a navigation abandons
+    // it, as it does a neighbour's.
+    (void)session->jobs.submit([session, path = std::move(path), token](const mv::job_context& ctx) -> status {
+      if (ctx.cancelled()) return status::cancelled;
+      auto bytes = mv::io::read_all(path);
+      if (!bytes) return bytes.error();
+      if (ctx.cancelled()) return status::cancelled;
+      auto decoded = mv::image::decode_bytes(bytes.value(), &ctx, mv::codec::raw_foreground_threads());
+      if (!decoded) return decoded.error();
+      if (ctx.cancelled()) return status::cancelled;
+      auto cpu = std::make_shared<mv::image::display_image>(std::move(decoded).value());
+      // One texture: a tiled pyramid belongs to the item on screen.
+      if (mv::image::needs_tiles(cpu->width, cpu->height)) return status::unsupported_format;
+      auto dev = session->copy_device();
+      if (!dev) return status::device_lost;
+      std::unique_ptr<mv::image::gpu_image> gpu;
+      const status up = upload_still(session, dev.Get(), cpu, ctx, 0, gpu);
+      if (up != status::ok) return up;
+      if (ctx.cancelled()) return status::cancelled;
+      lru_put(session, path, *gpu, info_from(*cpu));
+      post_side_still(session, std::move(gpu), token);
+      return status::ok;
+    });
+  } catch (...) {
+    // No memory for the request: the split shows no before.
+  }
+}
+
+image::gpu_image* take_side_still(mv_session_t session, std::uint64_t* token) noexcept {
+  if (!session) return nullptr;
+  std::unique_ptr<mv_session::side_still> side(session->side_ready.exchange(nullptr, std::memory_order_acq_rel));
+  if (!side) return nullptr;
+  if (token) *token = side->token;
+  return side->gpu.release();
 }
 
 image::gpu_image* take_ready_image(mv_session_t session) {

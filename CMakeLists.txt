@@ -34,14 +34,32 @@ foreach(candidate IN ITEMS "$ENV{VCPKG_ROOT}" "$ENV{VCPKG_INSTALLATION_ROOT}"
   endif()
 endforeach()
 
-if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+# iOS (docs/plans/mobile.md 8.1; cmake/ios.cmake): its own small manifest, and
+# the triplet that matches the SDK. Both are read when project() loads vcpkg.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  set(VCPKG_MANIFEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/ios" CACHE PATH "iOS vcpkg manifest")
+  set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "iOS: Apple silicon only")
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "18.0" CACHE STRING
+      "Keep in step with tools/vcpkg/triplets/arm64-ios*.cmake")
+  if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+    set(VCPKG_TARGET_TRIPLET "arm64-ios-simulator" CACHE STRING "vcpkg triplet")
+  else()
+    set(VCPKG_TARGET_TRIPLET "arm64-ios" CACHE STRING "vcpkg triplet")
+  endif()
+endif()
+
+# Linux PR 1 needs two packages (imgui, Catch2) and builds without vcpkg too:
+# cmake/linux.cmake finds them as CONFIG packages first (vcpkg, CI) and falls
+# back to a source tree (MV_IMGUI_SOURCE_DIR) and the system. Windows and
+# macOS need the manifest.
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
   message(FATAL_ERROR
     "No vcpkg toolchain found. Set VCPKG_ROOT, or pass "
     "-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake. See README.md.")
 endif()
 
 project(mediaviewer
-  VERSION 0.1.37
+  VERSION 0.1.48
   DESCRIPTION "Media viewer for a real camera dump"
   LANGUAGES CXX)
 
@@ -55,15 +73,38 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 option(MV_BUILD_TESTS "Build the core test suite" ON)
 option(MV_ASAN "Build with AddressSanitizer (docs/design/09 CI configuration)" OFF)
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/download.cmake")  # mv_download: retried, hash-checked
+if(MV_BUILD_TESTS AND NOT IOS)
+  foreach(_case ok bad_hash unreachable)
+    add_test(NAME cmake_download_${_case}
+             COMMAND "${CMAKE_COMMAND}" -DCASE=${_case} -DWORK=${CMAKE_BINARY_DIR}/_test_download/${_case}
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_download.cmake")
+  endforeach()
+  set_tests_properties(cmake_download_bad_hash PROPERTIES WILL_FAIL ON)
+  set_tests_properties(cmake_download_unreachable PROPERTIES
+    PASS_REGULAR_EXPRESSION "Download failed after 3 tries")
+endif()
+
+# The iPhone core (docs/plans/mobile.md): engines only, no viewer.
+if(IOS)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ios.cmake")
+  return()
+endif()
 # PR 16: Apple Silicon present lab. Windows targets are not defined on Darwin.
 if(APPLE)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/darwin.cmake")
   return()
 endif()
+# Linux PR 1: the OpenGL/EGL present lab on Wayland (docs/plans/linux.md). Only
+# the lab, frametime and the portable tests so far; the viewer is later slices.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/linux.cmake")
+  return()
+endif()
 if(NOT WIN32)
   message(FATAL_ERROR
-    "MediaViewer v1 is a Windows application; macOS is Milestone F "
-    "(docs/design/15-platforms.md).")
+    "MediaViewer builds on Windows, macOS and Linux (docs/design/15-platforms.md, "
+    "docs/plans/linux.md); ${CMAKE_SYSTEM_NAME} is none of them.")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -273,8 +314,8 @@ mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" ps_background ps_5_0 kBlitPsBackground 
 mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" vs_tile vs_5_0 kBlitVsTile "${_mv_kernel_tokens}")
 mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" ps_tile ps_5_0 kBlitPsTile "${_mv_kernel_tokens}")
 set(_mv_video_blit_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/video_blit.hlsl")
-mv_fxc(MV_GFX_SHADERS "${_mv_video_blit_hlsl}" vs_main vs_5_0 kVideoBlitVsMain)
-mv_fxc(MV_GFX_SHADERS "${_mv_video_blit_hlsl}" ps_main ps_5_0 kVideoBlitPsMain)
+mv_fxc(MV_GFX_SHADERS "${_mv_video_blit_hlsl}" vs_main vs_5_0 kVideoBlitVsMain "${_mv_kernel_tokens}")
+mv_fxc(MV_GFX_SHADERS "${_mv_video_blit_hlsl}" ps_main ps_5_0 kVideoBlitPsMain "${_mv_kernel_tokens}")
 
 # ---------------------------------------------------------------------------
 # mv_gfx — D3D11 device, swapchain, frame pacer
@@ -298,6 +339,8 @@ add_library(mv_gfx STATIC
   src/gfx/colour_desc.h
   src/gfx/metal_pacer.cpp
   src/gfx/metal_pacer.h
+  src/gfx/presentation_pacer.cpp
+  src/gfx/presentation_pacer.h
   src/gfx/frame_histogram.h
   src/gfx/present_policy.h
   src/gfx/pace_json.h
@@ -324,6 +367,9 @@ add_library(mv_io STATIC
   src/io/replace_win.cpp
   src/io/dir_win.cpp
   src/io/dir_tree.cpp
+  # docs/plans/index-watcher.md: Local search's roots, through watch_tree.
+  src/io/tree_watch.h
+  src/io/tree_watch_win.cpp
   src/io/dir.h
   src/io/paths_win.cpp
   src/io/paths.h
@@ -334,6 +380,9 @@ add_library(mv_io STATIC
   src/io/media_extensions.h
   src/io/sort_order.cpp
   src/io/sort_order.h
+  # #612: Settings -> Storage, what MediaViewer keeps on disk.
+  src/io/storage.cpp
+  src/io/storage.h
   # Milestone G (docs/design/18): verified copy (also F8 across volumes), the file
   # and volume ports Import reaches through the add-on host table.
   src/io/content_hash.cpp
@@ -572,6 +621,8 @@ add_library(mv_meta_parse STATIC
   src/meta/xmp_raw.cpp
   src/meta/generators.cpp
   src/meta/probe.cpp
+  src/meta/gpmf.cpp
+  src/meta/telemetry.h
   src/meta/probe.h
   src/meta/parse.h
   src/meta/parse_util.h
@@ -637,8 +688,20 @@ add_library(mv::meta ALIAS mv_meta)
 # ---------------------------------------------------------------------------
 add_library(mv_edit STATIC
   src/edit/adjust.cpp
+  src/edit/clip_look.cpp
+  src/edit/clip_look.h
+  src/edit/clip_auto_light.cpp
+  src/edit/clip_auto_light.h
   src/edit/adjust.h
+  src/edit/auto_adjust.cpp
+  src/edit/adjust_size.h
+  src/edit/auto_tone.cpp
+  src/edit/auto_tone.h
   src/edit/bake.cpp
+  src/edit/detail.cpp
+  src/edit/eyes.cpp
+  src/edit/eye_state.cpp
+  src/edit/prompt.cpp
   src/edit/bake.h
   src/edit/histogram.cpp
   src/edit/histogram.h
@@ -675,6 +738,12 @@ add_library(mv_clip STATIC
   src/edit/clip_encode.cpp
   src/edit/clip_pixels.h
   src/edit/clip_sample.cpp
+  src/edit/clip_sound_write.cpp
+  src/edit/clip_audio_enc.cpp
+  src/edit/clip_convert.cpp
+  src/edit/clip_convert.h
+  src/edit/clip_picture_io.cpp
+  src/edit/clip_look_run.cpp
   src/edit/clip_sample.h
   src/edit/clip_run.cpp
   src/edit/clip_jobs.cpp
@@ -702,13 +771,21 @@ add_library(mv::clip ALIAS mv_clip)
 # (with the DLLs listed in MediaViewerThumbs.files) to <root>\shellext\<version>
 # and registers it there (shell/shellext_install.cpp), so an update never
 # replaces a DLL a surrogate still holds.
+#
+# Issue #610: clips too, through player/poster.cpp alone (a static link pulls
+# that one object, which software-decodes one frame; no D3D11VA, no WASAPI).
+# The FFmpeg DLLs it imports join the versioned folder through the PE import
+# closure shellext_install.cpp already walks. Still a surrogate, never Explorer.
 add_library(MediaViewerThumbs SHARED
   src/shellext/thumb_request.cpp
   src/shellext/thumb_request.h
+  src/shellext/thumb_runner.h
+  src/shellext/thumb_poster.cpp
+  src/shellext/thumb_poster.h
   src/shellext/thumb_provider_win.cpp
   src/shellext/MediaViewerThumbs.def
 )
-target_link_libraries(MediaViewerThumbs PRIVATE mv_image mv_codec mv_core mv_project_options ole32 uuid)
+target_link_libraries(MediaViewerThumbs PRIVATE mv_image mv_player mv_codec mv_core mv_project_options ole32 uuid)
 target_include_directories(MediaViewerThumbs PRIVATE src)
 set_target_properties(MediaViewerThumbs PROPERTIES OUTPUT_NAME "MediaViewerThumbs")
 mv_asan_runtime_beside(MediaViewerThumbs)
@@ -722,7 +799,7 @@ file(GENERATE
 # (docs/design/08 "Execution & UX"; docs/design/12 2026-09-25). Beside MediaViewer.exe; no
 # mv_ prefix, so tools/package/build-release.ps1 ships it in the payload.
 add_executable(MediaViewerClipJob tools/clipjob/main.cpp)
-target_link_libraries(MediaViewerClipJob PRIVATE mv_clip mv_project_options)
+target_link_libraries(MediaViewerClipJob PRIVATE mv_clip mv_project_options shell32)  # shell32: CommandLineToArgvW (the phone's conversion)
 target_include_directories(MediaViewerClipJob PRIVATE src)
 mv_asan_runtime_beside(MediaViewerClipJob)
 
@@ -743,17 +820,27 @@ include("${CMAKE_SOURCE_DIR}/cmake/places.cmake")
 # The Driftwire add-on (docs/design/28): mv_driftwire.dll in
 # build/addons/driftwire, packed and signed separately; never installed with the app.
 include("${CMAKE_SOURCE_DIR}/cmake/driftwire.cmake")
+# The Phone access add-on (docs/plans/phone-access-addon.md): mv_phone_access.dll in
+# build/addons/phone-access, packed and signed separately; never installed with the app.
+include("${CMAKE_SOURCE_DIR}/cmake/phone.cmake")
+# Another desktop opens the host's drives (docs/plans/desktop-client.md): part of the app.
+include("${CMAKE_SOURCE_DIR}/cmake/remote.cmake")
 
 # Milestone H: host table v2's pixels (src/abi/addon_media.h) over the viewer's
 # still pipeline, the clip sampler and the JPEG-512 cache. In the base app;
 # it knows no add-on. The AI pack itself is cmake/ai.cmake.
 add_library(mv_addon_media STATIC src/abi/addon_media.cpp src/abi/addon_media.h src/addon/media.h)
-target_include_directories(mv_addon_media PUBLIC src)
-target_link_libraries(mv_addon_media PUBLIC mv_core mv_io PRIVATE mv_image mv_clip)
+target_include_directories(mv_addon_media PUBLIC src src/abi/include)
+target_link_libraries(mv_addon_media PUBLIC mv_core mv_io PRIVATE mv_image mv_clip mv_edit mv_meta)
 
 # Milestone H: the AI pack (mv_ai, packed separately; never installed with the
 # app) and its WinUI chrome. cmake/ai.cmake.
 include("${CMAKE_SOURCE_DIR}/cmake/ai.cmake")
+# The phone's catalogue reader and search (src/mobile, portable): the said: rule the
+# engine shares with the phone is tested in mv_ai_tests on every host.
+include("${CMAKE_SOURCE_DIR}/cmake/mobile.cmake")
+# Enhance (#297): its own add-on over the AI pack's model downloader.
+include("${CMAKE_SOURCE_DIR}/cmake/enhance.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/ai-chrome-win.cmake" OPTIONAL)
 # copybench: the copy engine headless, base vs new (docs/design/12 2026-10-01).
 add_executable(copybench tools/copybench/main.cpp)
@@ -797,6 +884,13 @@ add_library(mediaviewer_core SHARED
   src/abi/script_abi.cpp
   src/abi/crash_export.cpp
   src/abi/meta_abi.cpp
+  # The server's menu while `driftwire host` runs (docs/plans/self-hosted.md "Tray"):
+  # the base app's own kept entry; its model is src/addons/phone/host_tray.* (mv_phone).
+  src/abi/host_tray_glue.cpp
+  src/abi/host_tray_abi.cpp
+  src/abi/host_tray_glue.h
+  src/abi/remote_abi.cpp
+  src/abi/remote_source.h
   src/abi/include/mediaviewer/mediaviewer_crash.h
   src/abi/video_session.h
   src/abi/guard.h
@@ -812,7 +906,11 @@ target_include_directories(mediaviewer_core
   PUBLIC  src/abi/include
   PRIVATE src)
 target_compile_definitions(mediaviewer_core PRIVATE MV_BUILDING_CORE)
-target_link_libraries(mediaviewer_core PRIVATE mv_core mv_image mv_canvas mv_io mv_player mv_meta mv_addon mv_script mv_addon_media mv_clip)
+target_link_libraries(mediaviewer_core PRIVATE mv_core mv_image mv_canvas mv_io mv_player mv_meta mv_addon mv_script mv_addon_media mv_clip
+  # Only the server menu's objects (host_tray, self_host) are pulled from mv_phone: the
+  # desk, the link and the card are the Phone access add-on's. mv_remote: another
+  # computer's folders (docs/plans/desktop-client.md).
+  mv_phone mv_remote)
 set_target_properties(mediaviewer_core PROPERTIES OUTPUT_NAME "mediaviewer_core")
 add_library(mv::abi ALIAS mediaviewer_core)
 
@@ -843,6 +941,11 @@ add_executable(mediaviewer_lab WIN32
   src/shell/key_router.h
   src/shell/file_jobs.cpp
   src/shell/file_jobs.h
+  src/shell/browse_history.h
+  src/shell/abi_text.h
+  src/shell/file_drop.h
+  src/shell/file_transfer.cpp
+  src/shell/file_transfer.h
   src/shell/marks.h
   src/shell/share_menu.h
   src/shell/meta_store.cpp
@@ -851,17 +954,26 @@ add_executable(mediaviewer_lab WIN32
   src/shell/meta_writer.h
   src/shell/edit_session.cpp
   src/shell/edit_session.h
+  src/shell/print_layout.cpp
+  src/shell/print_layout.h
   src/shell/text_in_image.cpp
   src/shell/text_in_image.h
   src/shell/text_select.cpp
   src/shell/text_select.h
   src/shell/edit_workspace.cpp
   src/shell/edit_workspace.h
+  src/shell/compare_source.h
   src/shell/video_timeline.cpp
   src/shell/video_timeline.h
   src/shell/edit_view.h
   src/shell/adjust_pane.cpp
   src/shell/adjust_pane.h
+  src/shell/remove_brush.cpp
+  src/shell/remove_brush.h
+  src/shell/brush_mask.cpp
+  src/shell/brush_mask.h
+  src/shell/faces_tool.cpp
+  src/shell/faces_tool.h
   src/shell/trim_state.cpp
   src/shell/trim_state.h
   src/shell/open_request.cpp
@@ -1090,6 +1202,12 @@ if(MV_BUILD_TESTS)
   add_executable(mv_tests
     tests/crt_no_dialogs.cpp
     tests/test_result.cpp
+    # docs/plans/desktop-client.md: another desktop opens the host's drives (loopback).
+    tests/test_desktop_client.cpp
+    # §6a: a paired server's LAN share in the Finder: when and what to mount.
+    tests/test_lan_share.cpp
+    # self-host-users-smb.md §12: each paired computer's own share account.
+    tests/test_device_shares.cpp
     tests/test_spsc_ring.cpp
     tests/test_job_system.cpp
     tests/test_boot_timeline.cpp
@@ -1108,8 +1226,14 @@ if(MV_BUILD_TESTS)
     tests/test_refinement.cpp
     tests/test_chrome_host.cpp
     tests/test_dir.cpp
+    # docs/plans/index-watcher.md: Local search's tree watch.
+    tests/test_tree_watch.cpp
     tests/test_dir_tree.cpp
     tests/test_browse_path.cpp
+    tests/test_browse_history.cpp
+    tests/test_abi_text.cpp
+    tests/test_file_drop.cpp
+    tests/test_file_transfer.cpp
     tests/test_folder.cpp
     tests/test_presenter.cpp
     tests/test_colour_desc.cpp
@@ -1121,6 +1245,7 @@ if(MV_BUILD_TESTS)
     tests/test_transport.cpp
     tests/test_container_probe.cpp
     tests/test_audio_files.cpp
+    tests/test_camera_containers.cpp
     tests/test_pages.cpp
     tests/test_pdf.cpp
     tests/test_page_thumbs.cpp
@@ -1131,6 +1256,8 @@ if(MV_BUILD_TESTS)
     tests/test_meta_provenance.cpp
     tests/test_meta_bench.cpp
     tests/test_meta_location.cpp
+    # #606: GoPro GPMF and DJI subtitle telemetry, a clip's route.
+    tests/test_meta_telemetry.cpp
     tests/test_meta_store.cpp
     # #345: the canvas's AI badge (setting, evidence text, the store's probe).
     tests/test_ai_badge.cpp
@@ -1149,9 +1276,18 @@ if(MV_BUILD_TESTS)
     src/shell/meta_writer.cpp
     # PR 10: edit stack, lossless JPEG, export, and the hosts' edit session.
     tests/test_edit.cpp
+    # #288: Adjust Size — the size and unit maths, the stated resolution in
+    # the stack, and JFIF / pHYs / EXIF resolution through export.
+    tests/test_adjust_size.cpp
+    tests/test_adjust_size_export.cpp
     tests/test_edit_session.cpp
+    tests/test_crop_drag.cpp
+    tests/test_enhance_run.cpp
     tests/test_export_carried.cpp
     src/shell/edit_session.cpp
+    # Issue #614: Ctrl+P's paper layout (fit / fill, the contact sheet).
+    tests/test_print_layout.cpp
+    src/shell/print_layout.cpp
     # Text in images: the recogniser's pixels, the words' layout and the
     # selection (the OCR itself is the hosts' OS API).
     tests/test_text_in_image.cpp
@@ -1161,18 +1297,38 @@ if(MV_BUILD_TESTS)
     # PR 29: the Edit workspace's tab model.
     tests/test_edit_workspace.cpp
     src/shell/edit_workspace.cpp
+    # docs/design/20 "Compare": what the still is compared with, the split's maths.
+    tests/test_compare_source.cpp
+    # The right column's width (docs/plans/edit-refresh.md §2.1).
+    tests/test_pane_width.cpp
     # PR 30: the Video Editor's timeline.
     tests/test_video_timeline.cpp
     src/shell/video_timeline.cpp
     # PR 11: colour adjusts, FP16 working space, bake, histogram, the pane state.
     tests/test_adjust.cpp
     src/shell/adjust_pane.cpp
+    # Slice 7: the Remove brush's strokes and mask.
+    tests/test_canvas_tool.cpp
+    tests/test_remove_brush.cpp
+    src/shell/remove_brush.cpp
+    src/shell/brush_mask.cpp
+    tests/test_faces_tool.cpp
+    src/shell/faces_tool.cpp
+    # #289: auto tone from the histogram (edit/auto_tone.h).
+    tests/test_auto_tone.cpp
+    tests/test_prompt.cpp
+    tests/test_eyes.cpp
+    tests/test_eye_state.cpp
     # PR 13 / 14: clip core on synthetic clips, the ABI's clip session, trim mode.
     tests/test_clip.cpp
+    # #297: Enhance's sound in and out (edit/sound_writer.h).
+    tests/test_sound_writer.cpp
+    tests/test_picture_io.cpp
     tests/test_poster.cpp
     # docs/design/26: the Photos backup engine, portable; PhotoKit is the Mac host's.
     tests/test_photos_backup.cpp
     src/shell/photos_backup.cpp
+    src/shell/photos_backup_server.cpp
     tests/test_clip_helper.cpp
     tests/test_clip_session.cpp
     tests/test_trim_state.cpp
@@ -1210,8 +1366,13 @@ if(MV_BUILD_TESTS)
     tests/test_os_integration.cpp
     tests/test_thumb_pixels.cpp
     tests/test_thumb_store.cpp
+    # #612: Settings -> Storage.
+    tests/test_storage.cpp
     tests/test_thumb_request.cpp
     src/shellext/thumb_request.cpp
+    # Issue #610: the handler's clip posters through a seekable reader.
+    tests/test_thumb_poster.cpp
+    src/shellext/thumb_poster.cpp
     tests/test_spotlight_fields.cpp
     src/shell/spotlight_fields.cpp
     tests/test_slideshow.cpp
@@ -1228,6 +1389,7 @@ if(MV_BUILD_TESTS)
     tests/test_gesture.cpp
     tests/test_present_policy.cpp
     tests/test_metal_pacer.cpp
+    tests/test_presentation_pacer.cpp
     tests/test_frametime_report.cpp
     tests/test_minidump_scrub.cpp
     tests/test_dino_game.cpp
@@ -1239,6 +1401,7 @@ if(MV_BUILD_TESTS)
     src/shell/keymap.cpp
     src/shell/key_router.cpp
     src/shell/file_jobs.cpp
+    src/shell/file_transfer.cpp
     src/shell/open_request.cpp
     src/shell/os_integration.cpp
     src/shell/settings.cpp
@@ -1260,6 +1423,8 @@ if(MV_BUILD_TESTS)
   endif()
   target_link_libraries(mv_tests PRIVATE
     ${MV_SQLITE_TARGET}  # docs/design/26: the Photos backup engine's manifest
+    mv_remote
+    mv_wire
     mv_core
     mv_gfx
     mv_player
@@ -1294,7 +1459,7 @@ if(MV_BUILD_TESTS)
   # The clip helper with its test hooks (a crash, a hang, a software encoder);
   # the product MediaViewerClipJob.exe is built without them.
   add_executable(mv_clipjob_test tools/clipjob/main.cpp)
-  target_link_libraries(mv_clipjob_test PRIVATE mv_clip mv_project_options)
+  target_link_libraries(mv_clipjob_test PRIVATE mv_clip mv_project_options shell32)  # shell32: CommandLineToArgvW
   target_include_directories(mv_clipjob_test PRIVATE src)
   # The hooks reach clip::detail through clip_internal.h, which includes FFmpeg;
   # mv_clip keeps those headers PRIVATE.
@@ -1307,12 +1472,13 @@ if(MV_BUILD_TESTS)
   # have to borrow MSBuild's PATH to start.
   mv_asan_runtime_beside(mv_tests)
 
-  # Portable PR 16 arithmetic. Does not link mediaviewer_core.dll, so it can
-  # build while another session holds that file.
+  # Portable Mac PR 1 and Linux PR 1 arithmetic. Does not link
+  # mediaviewer_core.dll, so it can build while another session holds that file.
   add_executable(mv_pr16_tests
     tests/crt_no_dialogs.cpp
     tests/test_present_policy.cpp
     tests/test_metal_pacer.cpp
+    tests/test_presentation_pacer.cpp
     tests/test_frametime_report.cpp
   )
   target_link_libraries(mv_pr16_tests PRIVATE mv_gfx Catch2::Catch2WithMain)
@@ -1361,10 +1527,15 @@ if(MV_BUILD_TESTS)
     tests/test_ai_resume.cpp
     tests/test_import_naming.cpp
     tests/test_import_engine.cpp
+    # Check library (docs/plans/check-library.md): the engine and the Photos
+    # backup over it through mv.import.1.
+    tests/test_check_library.cpp
+    src/shell/photos_backup.cpp
+    src/shell/photos_backup_library.cpp
     tests/test_json.cpp
   )
   target_link_libraries(mv_import_tests PRIVATE mv_io mv_addon mv_import_engine
-    unofficial-sodium::sodium Catch2::Catch2WithMain)
+    unofficial-sodium::sodium ${MV_SQLITE_TARGET} Catch2::Catch2WithMain)
   target_include_directories(mv_import_tests PRIVATE src tests)
   target_compile_definitions(mv_import_tests PRIVATE
     MV_IMPORT_MODULE_PATH="$<TARGET_FILE:mv_import>"
@@ -1376,6 +1547,8 @@ if(MV_BUILD_TESTS)
   add_dependencies(mv_import_tests mv_import mv_slots_test_addon)
   mv_places_addon_tests(mv_import_tests)
   mv_driftwire_tests(mv_import_tests)
+  mv_enhance_tests(mv_import_tests)
+  mv_enhance_addon_tests(mv_import_tests)
   mv_asan_runtime_beside(mv_import_tests)
   catch_discover_tests(mv_import_tests TEST_PREFIX "import_"
     PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT ${MV_TEST_TIMEOUT}
@@ -1413,6 +1586,7 @@ if(MV_BUILD_TESTS)
   # MV_AI_EVAL_DIR) point at staged files; tools/ai-bench runs the timings.
   add_executable(mv_ai_tests
     tests/test_ai_engine.cpp
+    tests/test_phone_chain.cpp
     tests/test_ai_face_refine.cpp
     tests/test_ai_infer.cpp
     tests/test_ai_audio.cpp
@@ -1420,18 +1594,20 @@ if(MV_BUILD_TESTS)
     tests/test_ai_documents.cpp
     tests/test_ai_docs.cpp
     tests/test_ai_tiers.cpp
+    tests/test_ai_provider_verdict.cpp  # #155: provider.txt, no runtime
     tests/test_ai_contract.cpp
     tests/test_ai_fetch.cpp
     # #403: the OS text reader over a labelled set (hidden: [.ocr-fixture]).
     tests/test_ai_ocr.cpp
     tests/test_nle.cpp
   )
-  target_link_libraries(mv_ai_tests PRIVATE mv_ai_engine mv_infer mv_nle mv_addon mv_addon_media mv_io
-    Catch2::Catch2WithMain)
+  target_link_libraries(mv_ai_tests PRIVATE mv_phone mv_ai_engine mv_infer mv_nle mv_addon mv_addon_media mv_io
+    mv_mobile_search Catch2::Catch2WithMain)
   target_include_directories(mv_ai_tests PRIVATE src tests)
   target_compile_definitions(mv_ai_tests PRIVATE MV_AI_TEST_DECODE MV_AI_PDFIUM_LIB="${MV_PDFIUM_LIB}"
     MV_AI_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data/ai")
   mv_asan_runtime_beside(mv_ai_tests)
+  mv_enhance_media_tests(mv_ai_tests)  # #297 slice 4
   catch_discover_tests(mv_ai_tests TEST_PREFIX "ai_"
     PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT ${MV_TEST_TIMEOUT})
   if(TARGET mv_chrome)

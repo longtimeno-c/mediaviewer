@@ -9,6 +9,8 @@
 #include <mediaviewer/mediaviewer_addon.h>
 #include <mediaviewer/mediaviewer_ai.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -18,9 +20,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "abi/addon_bridge.h"
 #include "abi/guard.h"
+#include "addon/catalogue_port.h"
 #include "addon/host.h"
 #include "addon/index_locations.h"
 #include "addon/manifest.h"
@@ -29,6 +33,7 @@
 #include "addon/store.h"
 #include "core/json.h"
 #include "image/thumb.h"
+#include "image/linear.h"
 #include "io/file.h"
 #include "io/file_ops.h"
 #include "io/file_port.h"
@@ -48,6 +53,7 @@ namespace {
 using mv::status;
 
 std::atomic<bool> g_present_busy{false};
+std::atomic<uint32_t> g_ai_hold_models{0};
 
 struct loaded_entry {
   std::unique_ptr<mv::addon::loaded_addon> addon;
@@ -150,6 +156,7 @@ bool tag_facts(const std::string& path, mv_addon_tag_facts& out) {
     out.flags |= MV_ADDON_TAG_HAS_LOCATION;
     out.lat = f.where->lat;
     out.lon = f.where->lon;
+    if (f.has_route) out.flags |= MV_ADDON_TAG_HAS_ROUTE;  // #606: the first fix of a telemetry route
   }
   if (f.ai_generated) out.flags |= MV_ADDON_TAG_AI_GENERATED;
   put(out.camera_utf8, sizeof(out.camera_utf8), f.camera);
@@ -164,6 +171,7 @@ bool tag_facts(const std::string& path, mv_addon_tag_facts& out) {
   out.shutter_den = f.shutter_den;
   out.shutter_us = f.shutter_us;
   put(out.label_utf8, sizeof(out.label_utf8), f.label);
+  out.duration_ms = f.duration_ms;  // a clip's length from its header (the phone's catalogue)
   return true;
 }
 
@@ -235,7 +243,8 @@ MV_API mv_status MV_CALL mv_slots_thumbnail_path(const char* path_utf8, char* ou
     MV_REQUIRE(path_utf8, "path required");
     std::string lower(path_utf8);
     for (char& c : lower) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
-    for (const char* ext : {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".ts", ".mts", ".m2ts"}) {
+    for (const char* ext : {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".ts", ".mts", ".m2ts",
+                            ".mpg", ".mpeg"}) {
       const std::size_t n = std::strlen(ext);
       if (lower.size() >= n && lower.compare(lower.size() - n, n, ext) == 0) return status::unsupported_format;
     }
@@ -245,8 +254,178 @@ MV_API mv_status MV_CALL mv_slots_thumbnail_path(const char* path_utf8, char* ou
   }));
 }
 
+MV_API mv_status MV_CALL mv_edit_still_set(const char* path_utf8, const void* edit, uint32_t size) {
+  return static_cast<mv_status>(mv::abi::guard("mv_edit_still_set", [&] {
+    if (!path_utf8) {
+      mv::addon::media::clear_still_edit();
+      return status::ok;
+    }
+    struct blob {
+      mv::edit::geometry g;
+      mv::edit::colour c;
+    };
+    static_assert(std::is_trivially_copyable_v<blob>);
+    MV_REQUIRE(edit && size == sizeof(blob), "edit blob of this build's size required");
+    blob b;
+    std::memcpy(&b, edit, sizeof b);
+    mv::addon::media::set_still_edit(path_utf8, b.g, b.c);
+    return status::ok;
+  }));
+}
+
+MV_API mv_status MV_CALL mv_edit_still_mask(const char* path_utf8, const float* dabs, uint32_t count) {
+  return static_cast<mv_status>(mv::abi::guard("mv_edit_still_mask", [&] {
+    MV_REQUIRE(count == 0 || dabs, "dabs required");
+    MV_REQUIRE(count <= 4096, "at most 4096 dabs");
+    std::vector<float> v;
+    if (path_utf8 && count > 0) v.assign(dabs, dabs + std::size_t{count} * 3);
+    mv::addon::media::set_still_mask(path_utf8 ? path_utf8 : "", std::move(v));
+    return status::ok;
+  }));
+}
+
+MV_API mv_status MV_CALL mv_edit_still_extend(const char* path_utf8, const float* ltrb) {
+  return static_cast<mv_status>(mv::abi::guard("mv_edit_still_extend", [&] {
+    std::array<float, 4> f{};
+    if (path_utf8 && ltrb) std::copy_n(ltrb, 4, f.begin());
+    mv::addon::media::set_still_extend(path_utf8 && ltrb ? path_utf8 : "", f);
+    return status::ok;
+  }));
+}
+
+namespace {
+// 2026-11-07: a face's points read again upright by the pack's detector
+// (media::refine_landmarks). Once, in the core, for the hosts that reach the
+// fixes through these entries (Windows); the Mac host sets the same at launch.
+void ensure_face_redetect() {
+  static const bool once = [] {
+    mv::addon::media::set_face_redetect(
+        [](const std::uint8_t* rgb, std::uint32_t w, std::uint32_t h, std::uint32_t stride) {
+          return mv::addon::ai_faces_json(rgb, w, h, stride, nullptr);
+        });
+    mv::addon::media::set_person_photos(
+        [](std::uint64_t person) { return mv::addon::ai_person_faces_json(person); });
+    return true;
+  }();
+  (void)once;
+}
+}  // namespace
+
+MV_API mv_status MV_CALL mv_open_closed_eyes(const char* path_utf8, char* note_out, uint32_t cap,
+                                             uint32_t* needed) {
+  return static_cast<mv_status>(mv::abi::guard("mv_open_closed_eyes", [&] {
+    MV_REQUIRE(path_utf8, "path required");
+    ensure_face_redetect();
+    std::string candidates;
+    for (const std::string& c : mv::addon::media::burst_neighbours(path_utf8)) candidates += c + "\n";
+    auto pack = mv::addon::media::eyes_answer(path_utf8, candidates, {}, &mv::addon::ai_eyes_json);
+    mv::result<mv::addon::media::eyes_outcome> r = mv::err(pack ? status::ok : pack.error());
+    if (pack) r = mv::addon::media::open_closed_eyes(path_utf8, *pack);
+    return write_out(mv::addon::media::eyes_note(pack ? status::ok : pack.error(), r), note_out, cap, needed);
+  }));
+}
+
+MV_API mv_status MV_CALL mv_improve_faces(const char* path_utf8, char* note_out, uint32_t cap, uint32_t* needed) {
+  return static_cast<mv_status>(mv::abi::guard("mv_improve_faces", [&] {
+    MV_REQUIRE(path_utf8, "path required");
+    ensure_face_redetect();
+    std::string candidates;
+    for (const std::string& c : mv::addon::media::burst_neighbours(path_utf8)) candidates += c + "\n";
+    auto pack = mv::addon::media::eyes_answer(path_utf8, candidates, {}, &mv::addon::ai_eyes_json);
+    mv::result<mv::addon::media::eyes_outcome> r = mv::err(pack ? status::ok : pack.error());
+    if (pack) r = mv::addon::media::improve_faces(path_utf8, *pack);
+    return write_out(mv::addon::media::faces_note(pack ? status::ok : pack.error(), r), note_out, cap, needed);
+  }));
+}
+
+MV_API mv_status MV_CALL mv_eyes_json(const char* path_utf8, char* out, uint32_t cap, uint32_t* needed) {
+  return static_cast<mv_status>(mv::abi::guard("mv_eyes_json", [&] {
+    MV_REQUIRE(path_utf8, "path required");
+    ensure_face_redetect();
+    const std::string readable = mv::addon::media::readable_path(path_utf8, nullptr).value_or(path_utf8);
+    auto pack = mv::addon::ai_eyes_json(readable, "");
+    if (!pack) return pack.error();
+    // Each face's points read again upright and its eyes read ("eyes"): the
+    // Faces panel's "Eyes closed" badge.
+    std::string answer = *pack;
+    if (answer.find("\"lm\"") != std::string::npos) {
+      if (auto bytes = mv::io::read_all(readable)) {
+        if (auto still = mv::image::decode_linear(*bytes)) answer = mv::addon::media::with_eyes_read(answer, *still);
+      }
+    }
+    return write_out(answer, out, cap, needed);
+  }));
+}
+
+MV_API mv_status MV_CALL mv_adjust_faces(const char* path_utf8, int32_t fix, const float* boxes, uint32_t count,
+                                         char* note_out, uint32_t cap, uint32_t* needed) {
+  return static_cast<mv_status>(mv::abi::guard("mv_adjust_faces", [&] {
+    MV_REQUIRE(path_utf8, "path required");
+    ensure_face_redetect();
+    MV_REQUIRE(fix >= -1 && fix <= 1, "fix: -1 do all, 0 open eyes, 1 improve");
+    MV_REQUIRE(count == 0 || boxes, "boxes required");
+    MV_REQUIRE(count <= 64, "at most 64 faces");
+    using mv::addon::media::face_fix;
+    const auto f = static_cast<face_fix>(fix);
+    std::string candidates;
+    for (const std::string& c : mv::addon::media::burst_neighbours(path_utf8)) candidates += c + "\n";
+    auto pack = mv::addon::media::eyes_answer(
+        path_utf8, candidates, boxes ? std::span<const float>(boxes, std::size_t{count} * 4) : std::span<const float>(),
+        &mv::addon::ai_eyes_json);
+    mv::result<mv::addon::media::eyes_outcome> r = mv::err(pack ? status::ok : pack.error());
+    if (pack) {
+      // The faces the canvas chose, found again in this answer; NULL: every face.
+      const std::uint64_t mask =
+          boxes ? mv::addon::media::faces_mask_of(*pack, std::span<const float>(boxes, std::size_t{count} * 4))
+                : mv::addon::media::kAllFaces;
+      r = mv::addon::media::fix_faces(path_utf8, *pack, f, mask);
+    }
+    return write_out(mv::addon::media::fix_note(f, pack ? status::ok : pack.error(), r), note_out, cap, needed);
+  }));
+}
+
+MV_API mv_status MV_CALL mv_adjust_faces_to(const char* path_utf8, int32_t fix, const float* boxes, uint32_t count,
+                                            char* note_out, uint32_t cap, uint32_t* needed, char* written_out,
+                                            uint32_t written_cap, uint32_t* written_needed) {
+  return static_cast<mv_status>(mv::abi::guard("mv_adjust_faces_to", [&] {
+    MV_REQUIRE(path_utf8, "path required");
+    ensure_face_redetect();
+    MV_REQUIRE(fix >= -1 && fix <= 1, "fix: -1 do all, 0 open eyes, 1 improve");
+    MV_REQUIRE(count == 0 || boxes, "boxes required");
+    MV_REQUIRE(count <= 64, "at most 64 faces");
+    using mv::addon::media::face_fix;
+    const auto f = static_cast<face_fix>(fix);
+    std::string candidates;
+    for (const std::string& c : mv::addon::media::burst_neighbours(path_utf8)) candidates += c + "\n";
+    auto pack = mv::addon::media::eyes_answer(
+        path_utf8, candidates, boxes ? std::span<const float>(boxes, std::size_t{count} * 4) : std::span<const float>(),
+        &mv::addon::ai_eyes_json);
+    mv::result<mv::addon::media::eyes_outcome> r = mv::err(pack ? status::ok : pack.error());
+    if (pack) {
+      const std::uint64_t mask =
+          boxes ? mv::addon::media::faces_mask_of(*pack, std::span<const float>(boxes, std::size_t{count} * 4))
+                : mv::addon::media::kAllFaces;
+      r = mv::addon::media::fix_faces(path_utf8, *pack, f, mask);
+    }
+    // The fix has run (and may have written a file): never "call again". A
+    // buffer too short is left empty, its `needed` saying how long it was.
+    const std::string note = mv::addon::media::fix_note(f, pack ? status::ok : pack.error(), r);
+    if (write_out(note, note_out, cap, needed) != status::ok && note_out && cap > 0) note_out[0] = '\0';
+    const std::string written = r ? r->written : std::string();
+    if (write_out(written, written_out, written_cap, written_needed) != status::ok && written_out &&
+        written_cap > 0) {
+      written_out[0] = '\0';
+    }
+    return status::ok;
+  }));
+}
+
 MV_API void MV_CALL mv_present_set_busy(uint32_t busy) {
   g_present_busy.store(busy != 0, std::memory_order_relaxed);
+}
+
+MV_API void MV_CALL mv_ai_hold_models(uint32_t hold) {
+  g_ai_hold_models.store(hold != 0 ? 1u : 0u, std::memory_order_release);
 }
 
 MV_API mv_status MV_CALL mv_volume_watch(mv_session_t session, uint32_t enable) {
@@ -565,6 +744,7 @@ MV_API mv_status MV_CALL mv_addon_unload(const char* id) {
     // first; a walk in flight stops at its next row, and none is inside the
     // pack when its library goes.
     if (std::string_view(id) == "ai") {
+      mv::addon::catalogue::set_provider({});  // nothing calls into the pack's phone entries from here
       mv::addon::retract_index_locations();
       mv::addon::wait_index_locations_idle();
     }
@@ -584,6 +764,8 @@ MV_API mv_status MV_CALL mv_addon_quit(void) {
     // #398: no index walk starts now; one in flight stops at its next row.
     // Not waited on: the pack is abandoned, never unmapped.
     mv::addon::retract_index_locations();
+    // Phone access's link no longer calls the pack (host table catalogue_*).
+    mv::addon::catalogue::set_provider({});
     for (auto& [id, entry] : all) {
       // The entry's session stays retained: a pack left running still posts.
       const bool ai_family = id == "ai" || id.rfind("ai-", 0) == 0;
@@ -610,6 +792,9 @@ MV_API mv_status MV_CALL mv_addon_remove(const char* id, uint32_t keep_data) {
     MV_REQUIRE(id, "id is required");
     auto s = open_store();
     if (!s) return s.error();
+    // keep_data 2: a reinstall (removed to install again at once): kept, and
+    // nothing it set up outside the app is undone (a host keeps running).
+    if (keep_data != 2) mv::addon::tell_removed(*s, id, keep_data != 0);
     if (keep_data == 0) mv::addon::forget_outside_data(*s, id);
     auto removed = s->remove(id, keep_data != 0);
     return removed ? status::ok : removed.error();
@@ -673,7 +858,8 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
       if (!row || !row->facts.where) return std::nullopt;
       const mv::meta::geo_point* fix = &*row->facts.where;
       mv_addon_location l{};
-      l.has = 1;
+      l.has = MV_ADDON_LOCATION_HAS;
+      if (row->facts.has_route) l.has |= MV_ADDON_LOCATION_ROUTE;  // #606: route_of has the rest
       l.lat = fix->lat;
       l.lon = fix->lon;
       if (fix->altitude) {
@@ -692,6 +878,23 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
     svc.thumbnail_jpeg = &mv::addon::media::thumbnail_jpeg;
     svc.store_thumbnail_jpeg = &mv::addon::media::store_thumbnail_jpeg;
     svc.document_text = &mv::addon::media::document_text;  // #354
+    svc.open_sound = &mv::addon::media::open_sound;                  // #297
+    svc.open_sound_writer = &mv::addon::media::open_sound_writer;  // #297
+    svc.open_frames = &mv::addon::media::open_frames;            // #297 slice 5
+    svc.open_clip_writer = &mv::addon::media::open_clip_writer;  // #297 slice 5
+    svc.full_still = &mv::addon::media::full_still;    // #297 slice 3
+    svc.write_still = &mv::addon::media::write_still;  // #297 slice 3
+    svc.route = &mv::addon::media::route;              // #606
+    svc.still_mask = &mv::addon::media::still_mask;    // slice 7: the Remove brush
+    svc.still_faces = &mv::addon::ai_faces_json;       // edit-refresh S10: Restore faces
+    svc.still_extend = &mv::addon::media::still_extend;  // edit-refresh S6: Extend's frame
+    svc.jpeg_shrink = &mv::addon::media::jpeg_shrink;     // the phone's catalogue
+    svc.jpeg_face_crop = &mv::addon::media::jpeg_face_crop;  // its People covers
+    svc.face_hints = &mv::addon::media::face_hints;          // People: faces the camera marked
+    svc.thumbnail_make = &mv::addon::media::make_thumbnail_jpeg;
+    if (std::string_view(id) == "ai" && door == load_door::host) {
+      svc.ai_hold_models = g_ai_hold_models.exchange(0, std::memory_order_acq_rel) != 0;
+    }
     // Find duplicates (PR 54): the Recycle Bin, refused where there is none.
     svc.recycle = [](const std::string& path) -> mv::result<bool> {
       auto r = mv::io::recycle_file(path);
@@ -714,8 +917,14 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
     // index.db), its index's coordinates serve every add-on's
     // locations_of_index (Places' place: over the whole index).
     if (std::string_view(id) == "ai") {
-      mv::addon::publish_index_locations(mv::addon::ai_index_locations(
-          static_cast<const mv_ai_api*>(it->second.addon->query(MV_AI_INTERFACE))));
+      const auto* ai = static_cast<const mv_ai_api*>(it->second.addon->query(MV_AI_INTERFACE));
+      mv::addon::publish_index_locations(mv::addon::ai_index_locations(ai));
+      mv::addon::publish_ai_eyes(mv::addon::ai_eyes(ai));  // edit-adjust slice 6
+      mv::addon::publish_ai_faces(mv::addon::ai_faces(ai));  // edit-refresh S10: Restore faces
+      mv::addon::publish_ai_person_faces(mv::addon::ai_person_faces(ai));  // Faces donors (2026-11-07)
+      // The phone's catalogue for the Phone access add-on (host table catalogue_*,
+      // docs/plans/phone-access-addon.md §2): the writer only.
+      if (!reader) mv::addon::catalogue::set_provider(mv::addon::catalogue::from_ai(ai));
     }
   }
   const void* iface = it->second.addon->query(interface_id);

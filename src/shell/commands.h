@@ -101,6 +101,10 @@ enum class mode : std::uint8_t {
   // playing. Layers over video like trim; only ← → differ (they skip ±2 s the
   // way Q / E do). With the strip up the arrows walk the folder.
   skim = 9,
+  // docs/plans/edit-refresh.md S3: a canvas tool armed on a still (the Remove
+  // brush, red-eye). Layers over browse: a key with no kTool row falls back to
+  // the browse row unless key_router's blocked_in_tool refuses it.
+  tool = 10,
   count
 };
 
@@ -118,8 +122,9 @@ inline constexpr mode_mask kRunner = 1 << 6;
 inline constexpr mode_mask kCrop = 1 << 7;
 inline constexpr mode_mask kTrim = 1 << 8;
 inline constexpr mode_mask kSkim = 1 << 9;
+inline constexpr mode_mask kTool = 1 << 10;
 inline constexpr mode_mask kAllModes =
-    kBrowse | kVideo | kSlideshow | kIsland | kLoupe | kGallery | kRunner | kCrop | kTrim | kSkim;
+    kBrowse | kVideo | kSlideshow | kIsland | kLoupe | kGallery | kRunner | kCrop | kTrim | kSkim | kTool;
 
 [[nodiscard]] constexpr mode_mask mask_of(mode m) noexcept {
   return static_cast<mode_mask>(1u << static_cast<unsigned>(m));
@@ -370,6 +375,85 @@ enum class command_id : std::uint16_t {
   // with the filmstrip hidden. Appended. Shift+T, beside T: the two strips
   // share the job (the folder's files, this file's pages) and never show at once.
   toggle_page_sidebar,
+  // Issue #614 (docs/design/16 "Print"): Ctrl+P / Cmd+P, the OS print dialog for
+  // the photo on screen with its edits baked, or the marks as a contact sheet.
+  // Appended.
+  print,
+  // docs/plans/edit-adjust.md slice 1: the full Adjust list. Island-only,
+  // appended. The sliders carry their value, in edit::adjust_param order from
+  // highlights; adjust_auto and adjust_reset_section carry an
+  // edit::adjust_section.
+  adjust_highlights,
+  adjust_shadows,
+  adjust_whites,
+  adjust_blacks,
+  adjust_vibrance,
+  adjust_mono,
+  adjust_mono_filter,
+  adjust_mono_tone,
+  adjust_vignette,
+  adjust_vignette_radius,
+  adjust_vignette_softness,
+  adjust_auto,           // a section's Auto (edit/auto_adjust.h), one undo step
+  adjust_reset_section,  // a section's sliders back to 0, one undo step
+  // Slice 2: Levels, island-only sliders in edit::adjust_param order from
+  // levels_black. (A curve travels as parked text, chrome_cmd_adjust_curve.)
+  adjust_levels_black,
+  adjust_levels_mid,
+  adjust_levels_white,
+  adjust_levels_red_black,
+  adjust_levels_red_mid,
+  adjust_levels_red_white,
+  adjust_levels_green_black,
+  adjust_levels_green_mid,
+  adjust_levels_green_white,
+  adjust_levels_blue_black,
+  adjust_levels_blue_mid,
+  adjust_levels_blue_white,
+  // Slice 3: what the next click on the photo does; the argument is
+  // shell::adjust_pick * 1000 + (the red-eye size + 100). Selective colour's
+  // sliders travel as parked text (chrome_cmd_adjust_param).
+  adjust_pick,
+  // Slice 6: Open closed eyes (a new file beside the still). Island-only.
+  adjust_open_eyes,
+  // docs/design/17 "Reviewing a person" (2026-11-02): Ctrl+Shift+P, beside
+  // Ctrl+Shift+F's "Find similar": the photos and moments of the person whose
+  // face is largest in the still or paused frame on screen. Appended; only
+  // while the AI pack is loaded.
+  search_this_person,
+  // docs/plans/edit-refresh.md S1: the right column 40 wider / narrower. No
+  // default key: the View menu and Settings (remappable).
+  pane_wider,
+  pane_narrower,
+  // docs/plans/edit-refresh.md S2: the Edit header's one-click ✦ Auto (tone,
+  // then white balance; edit::kAutoEnhanceSections), one undo step; again
+  // right after, it takes itself back. No default key: the Edit menu, the
+  // header and Settings (remappable).
+  auto_enhance,
+  // docs/plans/edit-refresh.md S3: canvas tools (shell/canvas_tool.h). Appended.
+  // In tool mode `[` `]` size the tool (they never rotate there), Ctrl/Cmd+Z
+  // and Ctrl/Cmd+Shift+Z undo / redo one stroke or spot, Backspace / Delete
+  // clear the strokes (never the Bin), Enter applies (Remove) or puts the
+  // tool down, and Space held pans. `B` on a still arms the Remove brush.
+  // tool_red_eye / tool_extend / tool_faces ship unbound (menus, the rail,
+  // Settings).
+  tool_smaller,
+  tool_bigger,
+  tool_undo,
+  tool_redo,
+  tool_clear,
+  tool_apply,
+  tool_pan,
+  tool_pan_release,
+  tool_brush,
+  tool_red_eye,
+  tool_extend,
+  tool_faces,
+  // docs/design/16 "Folder navigation" / "Drag and drop into folders". Appended.
+  folder_back,     // Ctrl/Cmd+[: the folder before this one, its selection kept
+  folder_forward,  // Ctrl/Cmd+]
+  new_folder,      // Ctrl/Cmd+Shift+N: a new folder in the one on screen
+  paste_files,     // Ctrl/Cmd+V: copy the files on the clipboard into the folder on screen
   count
 };
 inline constexpr int kAddonCommandSlots = 8;
@@ -457,6 +541,23 @@ void apply_key_remaps(std::span<const key_remap> remaps) noexcept;
 // Bound commands whose effect has not landed yet. Empty before PR 6 ships.
 [[nodiscard]] std::span<const command_id> pending_commands() noexcept;
 
+// Remaps of contributed add-on rows (owner, 2026-10-29: a Local search or
+// Driftwire key changed in Settings came back on its default at the next launch).
+// A contributed row's index moves as add-ons come and go, so it is kept by its
+// name, "<add-on id>/<command id>", with the key it was given, key::none for a
+// row left unbound. One entry per row off its manifest key. A remap of an
+// add-on not loaded now is kept as it was, so it is back when the add-on is;
+// set_addon_commands puts the kept keys on the rows it appends. Reset (and
+// so apply_key_remaps and a keymap pack) forgets them; a reload calls
+// apply_addon_key_remaps after apply_key_remaps.
+struct addon_key_remap {
+  std::string command;  // "<add-on id>/<command id>"
+  key k = key::none;
+  std::uint8_t mods = mod_none;
+};
+[[nodiscard]] std::vector<addon_key_remap> live_addon_key_remaps();
+void apply_addon_key_remaps(std::span<const addon_key_remap> remaps);
+
 // Add-on commands (docs/design/18: "They exist only while Import is installed").
 // With the add-on absent, describe_commands() does not list them and the host
 // does not run them, so the key falls through as if unbound.
@@ -506,6 +607,10 @@ void set_addon_commands(std::span<const addon_command_row> rows);
 [[nodiscard]] std::string addon_command_notes_json();
 // The row behind addon_cmd_n, or null when that slot is empty.
 [[nodiscard]] const addon_command_row* addon_command(command_id id) noexcept;
+// The slot `addon`'s command `id` is in now, or command_id::none (the add-on
+// is not loaded). docs/plans/edit-adjust.md slice 5: the Edit strip's
+// Enhance… runs Enhance's own "open" row.
+[[nodiscard]] command_id find_addon_command(std::string_view addon, std::string_view id) noexcept;
 // "Ctrl+Shift+I" / "Cmd+Shift+F7" (Cmd and Option are the Mac spellings of
 // Ctrl and Alt) to a key and modifiers; false for anything else. The inverse
 // of key_label for the keys it names.

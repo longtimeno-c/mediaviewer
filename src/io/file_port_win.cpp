@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -85,16 +86,87 @@ result<DWORD> positional(HANDLE h, bool overlapped, bool write, std::uint64_t of
   return n;
 }
 
+// #498: the 128-bit id where the filesystem has one (NTFS, ReFS), else the
+// 64-bit index (FAT, some shares). Unknown (zero) when neither answers.
+file_id id_of(HANDLE h) noexcept {
+  FILE_ID_INFO info{};
+  if (::GetFileInformationByHandleEx(h, FileIdInfo, &info, sizeof info)) {
+    file_id id;
+    id.volume = info.VolumeSerialNumber;
+    static_assert(sizeof info.FileId.Identifier == 2 * sizeof(std::uint64_t));
+    std::memcpy(&id.low, info.FileId.Identifier, sizeof id.low);
+    std::memcpy(&id.high, info.FileId.Identifier + sizeof id.low, sizeof id.high);
+    if (id.known()) return id;
+  }
+  BY_HANDLE_FILE_INFORMATION bh{};
+  if (::GetFileInformationByHandle(h, &bh)) {
+    return {bh.dwVolumeSerialNumber, 0, (static_cast<std::uint64_t>(bh.nFileIndexHigh) << 32) | bh.nFileIndexLow};
+  }
+  return {};
+}
+
+// #498: the entry at `path` itself, opened for its attributes only (nothing
+// read, so a cloud placeholder stays one). A symlink or junction is
+// status::permission_denied; a directory status::io. OneDrive's own reparse
+// points are not links and pass, as in walk_dir.
+result<file_id> identify_w(const std::wstring& path, bool allow_directory = false) {
+  HANDLE h = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return err(status::io);
+  FILE_ATTRIBUTE_TAG_INFO tag{};
+  if (!::GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof tag)) {
+    ::CloseHandle(h);
+    return err(status::io);
+  }
+  if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(tag.ReparseTag)) {
+    ::CloseHandle(h);
+    return err(status::permission_denied);
+  }
+  if ((tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !allow_directory) {
+    ::CloseHandle(h);
+    return err(status::io);
+  }
+  const file_id id = id_of(h);
+  ::CloseHandle(h);
+  return id;
+}
+
 }  // namespace
+
+result<file_id> identify(std::string_view utf8_path) {
+  detail::simulated_round_trip();
+  const std::wstring path = wide(utf8_path);
+  if (path.empty()) return err(status::invalid_arg);
+  return identify_w(path);
+}
+
+result<file_id> identify_entry(std::string_view utf8_path) {
+  detail::simulated_round_trip();
+  const std::wstring path = wide(utf8_path);
+  if (path.empty()) return err(status::invalid_arg);
+  return identify_w(path, true);
+}
+
+expected sync_directory(std::string_view utf8_dir) {
+  if (utf8_dir.empty()) return err(status::invalid_arg);
+  return {};  // MoveFileExW(MOVEFILE_WRITE_THROUGH) and NTFS's journal keep the entries
+}
 
 result<file_stat> stat_path(std::string_view utf8_path) {
   detail::simulated_round_trip();
   const std::wstring path = wide(utf8_path);
   if (path.empty()) return err(status::invalid_arg);
   WIN32_FILE_ATTRIBUTE_DATA data{};
-  if (!::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return err(status::io);
+  // not_found only when nothing is there (Check library holds a photo as
+  // deleted on that alone); a refused or failed stat stays io.
+  if (!::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+    const DWORD e = ::GetLastError();
+    return err(e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? status::not_found : status::io);
+  }
   file_stat out;
   out.is_directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  out.cloud_placeholder = (data.dwFileAttributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS |
+                                                     FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE)) != 0;
   out.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
   out.mtime_unix = unix_from_filetime(data.ftLastWriteTime);
   const std::int64_t ticks = (static_cast<std::int64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
@@ -168,6 +240,175 @@ expected remove_tree(std::string_view utf8_dir) {
   return remove_tree_w(dir) ? expected{} : err(status::io);
 }
 
+namespace {
+
+// `driftwire serve`: every folder of a walk, open until the walk is done.
+// FILE_LIST_DIRECTORY, because a share mode counts only for an open that
+// reads data: without FILE_SHARE_DELETE, a held folder cannot be renamed and
+// replaced with a junction, so the path below it keeps meaning the same.
+class held_folders {
+ public:
+  held_folders() = default;
+  held_folders(const held_folders&) = delete;
+  held_folders& operator=(const held_folders&) = delete;
+  ~held_folders() {
+    for (HANDLE h : held_) ::CloseHandle(h);
+  }
+  // `path` must be a real folder (no link), and stays held.
+  expected hold(const std::wstring& path) {
+    HANDLE h = ::CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return err(status::io);
+    held_.push_back(h);
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if (!::GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof tag)) return err(status::io);
+    if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(tag.ReparseTag)) {
+      return err(status::permission_denied);
+    }
+    if (!(tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return err(status::io);
+    return {};
+  }
+
+ private:
+  std::vector<HANDLE> held_;
+};
+
+// `root`, and every part of `parts` but the last `leave` under it, held; the
+// path of the last part held.
+result<std::wstring> hold_beneath(std::string_view root, const std::vector<std::string_view>& parts, std::size_t leave,
+                                  held_folders& held) {
+  std::wstring path = wide(root);
+  if (path.empty()) return err(status::invalid_arg);
+  while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
+  for (std::size_t i = 0; i + leave < parts.size(); ++i) {
+    const std::wstring part = wide(parts[i]);
+    if (part.empty()) return err(status::invalid_arg);
+    path += L'\\';
+    path += part;
+    if (auto r = held.hold(path); !r) return err(r.error());
+  }
+  return path;
+}
+
+}  // namespace
+
+result<std::vector<dir_child>> list_beneath(std::string_view root, std::string_view relative_slash,
+                                            bool with_directories) {
+  detail::simulated_round_trip();
+  std::vector<std::string_view> parts;
+  if (root.empty() || !detail::relative_parts(relative_slash, parts)) return err(status::invalid_arg);
+  held_folders held;
+  auto path = hold_beneath(root, parts, 0, held);
+  if (!path) return err(path.error());
+  const std::string dir = narrow(*path);
+  const auto st = stat_path(dir);
+  if (!st.has_value() || !st.value().is_directory) return err(status::io);
+  return list_children(dir, with_directories);
+}
+
+result<file_stat> stat_beneath(std::string_view root, std::string_view relative_slash) {
+  detail::simulated_round_trip();
+  std::vector<std::string_view> parts;
+  if (root.empty() || !detail::relative_parts(relative_slash, parts)) return err(status::invalid_arg);
+  if (parts.empty()) return stat_path(root);
+  held_folders held;
+  auto parent = hold_beneath(root, parts, 1, held);
+  if (!parent) return err(parent.error());
+  const std::wstring path = *parent + L'\\' + wide(parts.back());
+  HANDLE h = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return err(status::io);
+  FILE_ATTRIBUTE_TAG_INFO tag{};
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool ok = ::GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof tag) &&
+                  ::GetFileInformationByHandle(h, &info);
+  ::CloseHandle(h);
+  if (!ok) return err(status::io);
+  if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(tag.ReparseTag)) {
+    return err(status::permission_denied);
+  }
+  file_stat out;
+  out.size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+  out.mtime_unix = unix_from_filetime(info.ftLastWriteTime);
+  out.mtime_ns = ((static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime) << 32 |
+                   info.ftLastWriteTime.dwLowDateTime) - kEpochDelta) * 100;
+  out.is_directory = (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  return out;
+}
+
+result<std::vector<dir_child>> list_children(std::string_view utf8_dir, bool with_directories) {
+  std::wstring dir = wide(utf8_dir);
+  if (dir.empty()) return err(status::invalid_arg);
+  while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+  std::vector<dir_child> out;
+  WIN32_FIND_DATAW fd{};
+  const std::wstring glob = dir + L"\\*";
+  // FindExInfoBasic + LARGE_FETCH: size and write time come with the entry,
+  // no open or stat per file.
+  HANDLE find = ::FindFirstFileExW(glob.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch,
+                                   nullptr, FIND_FIRST_EX_LARGE_FETCH);
+  if (find == INVALID_HANDLE_VALUE) {
+    const DWORD e = ::GetLastError();
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return out;
+    return err(status::io);
+  }
+  do {
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;  // a link: never ours
+    const bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (is_dir && !with_directories) continue;
+    const std::wstring_view wname(fd.cFileName);
+    if (wname == L"." || wname == L"..") continue;
+    dir_child f;
+    f.name = narrow(wname);
+    if (f.name.empty()) continue;
+    f.is_directory = is_dir;
+    f.size = (static_cast<std::uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+    f.mtime_unix = unix_from_filetime(fd.ftLastWriteTime);
+    out.push_back(std::move(f));
+  } while (::FindNextFileW(find, &fd));
+  ::FindClose(find);
+  return out;
+}
+
+tree_usage tree_size(std::string_view utf8_path) {
+  tree_usage total;
+  std::wstring root = wide(utf8_path);
+  if (root.empty()) return total;
+  while (root.size() > 3 && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
+  WIN32_FILE_ATTRIBUTE_DATA data{};
+  if (!::GetFileAttributesExW(root.c_str(), GetFileExInfoStandard, &data)) return total;
+  // A junction or symlink leads out of our folder: it counts as nothing.
+  if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return total;
+  if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    total.bytes = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    total.files = 1;
+    return total;
+  }
+  std::vector<std::wstring> pending{root};
+  while (!pending.empty()) {
+    const std::wstring dir = std::move(pending.back());
+    pending.pop_back();
+    WIN32_FIND_DATAW fd{};
+    const std::wstring glob = dir + L"\\*";
+    HANDLE find = ::FindFirstFileExW(glob.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch,
+                                     nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (find == INVALID_HANDLE_VALUE) continue;
+    do {
+      const std::wstring_view name(fd.cFileName);
+      if (name == L"." || name == L"..") continue;
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        pending.push_back(dir + L"\\" + std::wstring(name));
+      } else {
+        total.bytes += (static_cast<std::uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+        ++total.files;
+      }
+    } while (::FindNextFileW(find, &fd));
+    ::FindClose(find);
+  }
+  return total;
+}
+
 result<std::string> make_directories_beneath(std::string_view base_utf8, std::string_view relative_slash) {
   std::wstring base = wide(base_utf8);
   if (base.empty()) return err(status::invalid_arg);
@@ -228,6 +469,21 @@ expected set_hidden(std::string_view utf8_path, bool hidden) {
   if (next == attrs) return {};
   if (next == 0) next = FILE_ATTRIBUTE_NORMAL;  // 0 is not an attribute set SetFileAttributesW takes
   return ::SetFileAttributesW(path.c_str(), next) ? expected{} : err(status::io);
+}
+
+expected set_file_times(std::string_view utf8_path, std::int64_t unix_seconds) {
+  const std::wstring path = wide(utf8_path);
+  if (path.empty()) return err(status::invalid_arg);
+  // FILE_WRITE_ATTRIBUTES alone: no read or write of its bytes, so a reader that shares
+  // nothing does not refuse it. OPEN_REPARSE_POINT: the name itself, never a link's target.
+  const HANDLE h = ::CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return err(status::io);
+  const FILETIME ft = filetime_from_unix(unix_seconds);
+  const bool ok = ::SetFileTime(h, &ft, nullptr, &ft) != 0;
+  ::CloseHandle(h);
+  return ok ? expected{} : err(status::io);
 }
 
 result<rename_outcome> rename_no_replace(std::string_view from_utf8, std::string_view to_utf8) {
@@ -298,6 +554,47 @@ expected file_reader::open(std::string_view utf8_path, read_mode mode, bool conc
   impl_->size = static_cast<std::uint64_t>(size.QuadPart);
   impl_->overlapped = concurrent;
   return {};
+}
+
+expected file_reader::open_same(std::string_view utf8_path, const file_id& expect) {
+  detail::simulated_round_trip();
+  close();
+  const std::wstring path = wide(utf8_path);
+  if (path.empty()) return err(status::invalid_arg);
+  // The entry itself first: a link there is refused, never read through.
+  MV_TRY(const file_id seen, identify_w(path));
+  // Then opened to read as any reader is (a OneDrive file must be reached
+  // through its provider's reparse point). Whatever it reaches must be the
+  // file just seen, and the one walked: a link swapped in between, or a
+  // folder above swapped for a junction, reaches another.
+  HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return err(status::io);
+  const file_id got = id_of(h);
+  LARGE_INTEGER size{};
+  if (!::GetFileSizeEx(h, &size) || size.QuadPart < 0) {
+    ::CloseHandle(h);
+    return err(status::io);
+  }
+  if ((seen.known() && got != seen) || (expect.known() && got != expect)) {
+    ::CloseHandle(h);
+    return err(status::corrupt);
+  }
+  impl_ = std::make_unique<impl>();
+  impl_->h = h;
+  impl_->size = static_cast<std::uint64_t>(size.QuadPart);
+  return {};
+}
+
+expected file_reader::open_beneath(std::string_view root, std::string_view relative_slash) {
+  close();
+  std::vector<std::string_view> parts;
+  if (root.empty() || !detail::relative_parts(relative_slash, parts) || parts.empty()) return err(status::invalid_arg);
+  held_folders held;
+  auto parent = hold_beneath(root, parts, 1, held);
+  if (!parent) return err(parent.error());
+  // open_same refuses a link at the last part, and the folders above are held.
+  return open_same(narrow(*parent + L'\\' + wide(parts.back())), file_id{});
 }
 
 result<std::size_t> file_reader::read(std::span<std::uint8_t> into) {
@@ -491,8 +788,30 @@ std::wstring long_form(const std::wstring& path) {
   return path;
 }
 
+// How far a walk's listing can be trusted (file_port.h walk_files).
+struct walk_trust {
+  bool incomplete = false;  // something failed that says nothing about the files
+  bool vanished = false;    // a name it had just listed was gone: check the root after
+};
+
+void note_walk_failure(walk_trust& t, DWORD error) {
+  switch (error) {
+    case ERROR_ACCESS_DENIED:
+    case ERROR_INVALID_NAME:
+    case ERROR_FILENAME_EXCED_RANGE:
+    case ERROR_DIRECTORY:
+      return;  // this folder, for good: the walk is as complete as it can be
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+      t.vanished = true;
+      return;
+    default:
+      t.incomplete = true;  // ERROR_BAD_NETPATH, ERROR_NETNAME_DELETED, ERROR_SEM_TIMEOUT, ...
+  }
+}
+
 bool walk_dir(const std::wstring& dir, const std::string& rel, int depth, int max_depth,
-              std::vector<tree_entry>& out) {
+              std::vector<tree_entry>& out, walk_trust& trust) {
   std::wstring glob = dir;
   if (!glob.empty() && glob.back() != L'\\' && glob.back() != L'/') glob.push_back(L'\\');
   const std::wstring prefix = glob;
@@ -500,7 +819,11 @@ bool walk_dir(const std::wstring& dir, const std::string& rel, int depth, int ma
   WIN32_FIND_DATAW fd{};
   HANDLE find = ::FindFirstFileExW(long_form(glob).c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch,
                                    nullptr, FIND_FIRST_EX_LARGE_FETCH);
-  if (find == INVALID_HANDLE_VALUE) return depth > 0;
+  if (find == INVALID_HANDLE_VALUE) {
+    if (depth == 0) return false;  // the root is an error
+    note_walk_failure(trust, ::GetLastError());
+    return true;  // a subfolder is skipped
+  }
   std::vector<std::wstring> subdirs;
   do {
     const std::wstring_view name(fd.cFileName);
@@ -533,10 +856,12 @@ bool walk_dir(const std::wstring& dir, const std::string& rel, int depth, int ma
                     (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE)) != 0;
     out.push_back(std::move(e));
   } while (::FindNextFileW(find, &fd));
+  // Read before FindClose can touch it: a listing cut short ends the same loop.
+  if (::GetLastError() != ERROR_NO_MORE_FILES) trust.incomplete = true;
   ::FindClose(find);
   for (const std::wstring& sub : subdirs) {
     const std::string sub8 = narrow(sub);
-    walk_dir(prefix + sub, rel.empty() ? sub8 : rel + "/" + sub8, depth + 1, max_depth, out);
+    walk_dir(prefix + sub, rel.empty() ? sub8 : rel + "/" + sub8, depth + 1, max_depth, out, trust);
   }
   return true;
 }
@@ -619,11 +944,18 @@ result<std::vector<std::string>> child_directories(std::string_view utf8_dir) {
 }
 
 expected walk_files(std::string_view utf8_root, int max_depth,
-                    const std::function<bool(const tree_entry&)>& visit) {
+                    const std::function<bool(const tree_entry&)>& visit, bool* incomplete) {
   const std::wstring root = wide(utf8_root);
   if (root.empty()) return err(status::invalid_arg);
   std::vector<tree_entry> entries;
-  if (!walk_dir(root, std::string(), 0, max_depth, entries)) return err(status::io);
+  walk_trust trust;
+  if (!walk_dir(root, std::string(), 0, max_depth, entries, trust)) return err(status::io);
+  // A folder deleted under the walk, or the whole share gone, which can also
+  // read as "not found": the root answers only in the first case.
+  if (trust.vanished && ::GetFileAttributesW(long_form(root).c_str()) == INVALID_FILE_ATTRIBUTES) {
+    trust.incomplete = true;
+  }
+  if (incomplete) *incomplete = trust.incomplete;
   std::sort(entries.begin(), entries.end(), [](const tree_entry& a, const tree_entry& b) {
     return a.relative_utf8 < b.relative_utf8;
   });

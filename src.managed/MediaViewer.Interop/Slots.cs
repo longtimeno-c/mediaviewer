@@ -32,6 +32,7 @@ public enum SlotChange : uint
     Badges = 16,
     Status = 32,
     Notices = 64,  // #452: notices, the keep-alive list, a permission ask
+    IndexWanted = 128,  // 0.38: an add-on asked for the Local search index and none is attached
 }
 
 /// <summary>
@@ -81,6 +82,16 @@ public static unsafe partial class SlotNative
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static partial MvStatus mv_slots_badges_json(byte* output, uint cap, uint* needed);
 
+    // ABI 0.38: no index will be attached for the add-on waiting on one.
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial MvStatus mv_slots_index_unavailable();
+
+    // ABI 0.38 (docs/plans/places-world-map.md): the last list an add-on asked the viewer to show.
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial MvStatus mv_slots_open_list_json(byte* output, uint cap, uint* needed);
+
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static partial MvStatus mv_slots_status_json(byte* output, uint cap, uint* needed);
@@ -126,6 +137,11 @@ public static unsafe partial class SlotNative
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static partial MvStatus mv_slots_invoke(byte* addon, byte* item, byte* paths);
+
+    // ABI 0.35: a Video Editor button (editor_items) with the edit's kept ranges.
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial MvStatus mv_slots_editor_item(byte* addon, byte* item, byte* path, long* ranges, uint count);
 
     // ABI 0.29 (#410): a slot add-on's manifest command.
     [LibraryImport(Library)]
@@ -213,6 +229,16 @@ public static unsafe partial class SlotNative
     public static string InfoJson() => Json(mv_slots_info_json);
     public static string ScreensJson() => Json(mv_slots_screens_json);
     public static string BadgesJson() => Json(mv_slots_badges_json);
+    /// <summary>ABI 0.38: {"revision","addon","title","paths":[...],"select"} or {"revision":0};
+    /// "" on an older core. The revision only grows; act on each once.</summary>
+    public static string OpenListJson() => Json(mv_slots_open_list_json);
+    /// <summary>ABI 0.38: no AI pack will attach for the add-on waiting on the index; it stops waiting.
+    /// False on an older core (the entry is missing).</summary>
+    public static bool IndexUnavailable()
+    {
+        try { return mv_slots_index_unavailable() == MvStatus.Ok; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
     public static string StatusJson() => Json(mv_slots_status_json);
     /// <summary>#452: {"ask","keep":[...],"notices":[...]} (slot_registry::notices_json); "" on an older core.</summary>
     public static string NoticesJson() => Json(mv_slots_notices_json);
@@ -316,6 +342,27 @@ public static unsafe partial class SlotNative
             fixed (byte* p = Z(pathsJson))
             {
                 return mv_slots_command(a, c, p) == MvStatus.Ok;
+            }
+        }, false);
+
+    /// <summary>A Video Editor button (editor_items, ABI 0.35): the clip at <paramref name="path"/>
+    /// and the edit's kept source ranges, (in, out) nanosecond pairs in source order; none when
+    /// nothing is cut.</summary>
+    public static bool EditorItem(string addon, string item, string path, (long In, long Out)[] ranges) =>
+        Try(() =>
+        {
+            long[] flat = new long[ranges.Length * 2];
+            for (int i = 0; i < ranges.Length; i++)
+            {
+                flat[2 * i] = ranges[i].In;
+                flat[2 * i + 1] = ranges[i].Out;
+            }
+            fixed (byte* a = Z(addon))
+            fixed (byte* it = Z(item))
+            fixed (byte* p = Z(path))
+            fixed (long* r = flat)
+            {
+                return mv_slots_editor_item(a, it, p, ranges.Length > 0 ? r : null, (uint)ranges.Length) == MvStatus.Ok;
             }
         }, false);
 

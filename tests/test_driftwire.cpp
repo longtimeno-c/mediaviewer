@@ -8,16 +8,84 @@
 // delivers the files with matching bytes, Decline and a third client receive
 // nothing, Cancel mid-way leaves nothing partial, a machine in the middle
 // shows two different codes, and no sender path climbs out of the folder.
+#include <bit>
 #include <functional>
 
 #include "driftwire_fixture.h"
+#include "addons/driftwire/power.h"
 
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #endif
+#if defined(__linux__)
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <sys/xattr.h>
 #endif
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#endif
+
+namespace {
+
+// #498: a link to the folder `target` at `link`: a symlink on POSIX, a
+// junction on Windows (which needs no privilege, so it is what an attacker
+// there would use).
+bool link_folder(const fs::path& link, const fs::path& target) {
+#if defined(_WIN32)
+  if (!::CreateDirectoryW(link.c_str(), nullptr)) return false;
+  HANDLE h = ::CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  // REPARSE_DATA_BUFFER's mount point form (the struct is a DDK one).
+  struct mount_point {
+    DWORD tag;
+    WORD length, reserved, subst_offset, subst_length, print_offset, print_length;
+  };
+  const std::wstring print = fs::absolute(target).wstring();
+  const std::wstring subst = L"\\??\\" + print;
+  std::vector<std::uint8_t> buf(sizeof(mount_point) + (subst.size() + print.size() + 2) * sizeof(wchar_t));
+  auto* head = reinterpret_cast<mount_point*>(buf.data());
+  head->tag = IO_REPARSE_TAG_MOUNT_POINT;
+  head->length = static_cast<WORD>(buf.size() - 8);
+  head->reserved = 0;
+  head->subst_offset = 0;
+  head->subst_length = static_cast<WORD>(subst.size() * sizeof(wchar_t));
+  head->print_offset = static_cast<WORD>((subst.size() + 1) * sizeof(wchar_t));
+  head->print_length = static_cast<WORD>(print.size() * sizeof(wchar_t));
+  auto* names = reinterpret_cast<wchar_t*>(buf.data() + sizeof(mount_point));
+  std::memcpy(names, subst.c_str(), (subst.size() + 1) * sizeof(wchar_t));
+  std::memcpy(names + subst.size() + 1, print.c_str(), (print.size() + 1) * sizeof(wchar_t));
+  DWORD n = 0;
+  const BOOL ok = ::DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buf.data(), static_cast<DWORD>(buf.size()), nullptr, 0,
+                                    &n, nullptr);
+  ::CloseHandle(h);
+  return ok != FALSE;
+#else
+  std::error_code ec;
+  fs::create_directory_symlink(target, link, ec);
+  return !ec;
+#endif
+}
+
+// Takes a link_folder link away again, never what it points at.
+void unlink_folder(const fs::path& link) {
+#if defined(_WIN32)
+  ::RemoveDirectoryW(link.c_str());
+#else
+  std::error_code ec;
+  fs::remove(link, ec);
+#endif
+}
+
+}  // namespace
 
 // ---- the wire -------------------------------------------------------------------------------
 
@@ -42,6 +110,31 @@ TEST_CASE("driftwire: a sender's path never leaves the receiver's folder", "[dri
     CHECK_FALSE(sp::safe_relative(bad));
   }
   CHECK_FALSE(sp::safe_relative(std::string(1100, 'a')));
+}
+
+TEST_CASE("driftwire: a TCP link sends a small write at once, on both ends", "[driftwire]") {
+  // Nagle would hold a small request, or a reply's last short packet, for the
+  // peer's delayed ack: tens of milliseconds on every thumbnail and seek.
+  auto l = sp::net::listen(true);
+  REQUIRE(l);
+  auto dialled = sp::net::connect({"127.0.0.1", (*l)->port()}, 5000);
+  REQUIRE(dialled);
+  auto accepted = (*l)->accept(5000);
+  REQUIRE(accepted);
+  CHECK((*dialled)->no_delay());
+  CHECK((*accepted)->no_delay());
+
+  // The listener a NAS or a code's place uses: ::1, or 127.0.0.1 on a machine
+  // with no IPv6.
+  auto li = sp::net::listen_internet(0, true);
+  REQUIRE(li);
+  auto dialled_in = sp::net::connect({"::1", (*li)->port()}, 5000);
+  if (!dialled_in) dialled_in = sp::net::connect({"127.0.0.1", (*li)->port()}, 5000);
+  REQUIRE(dialled_in);
+  auto accepted_in = (*li)->accept(5000);
+  REQUIRE(accepted_in);
+  CHECK((*dialled_in)->no_delay());
+  CHECK((*accepted_in)->no_delay());
 }
 
 TEST_CASE("driftwire: an offer is refused whole for one bad path or wrong sums", "[driftwire]") {
@@ -87,12 +180,11 @@ TEST_CASE("driftwire: names lose the controls that would make them read as somet
   CHECK(sp::clean_name("Studio \xF0\x9F\x8E\xA8 Mac") == "Studio \xF0\x9F\x8E\xA8 Mac");
 }
 
-#if !defined(_WIN32)
 TEST_CASE("driftwire: received folders are made beneath Save to, never through a link (#498)", "[driftwire]") {
   scratch_dir s("driftwire_beneath");
   fs::create_directories(s / "dest");
   fs::create_directories(s / "elsewhere");
-  fs::create_directory_symlink(s / "elsewhere", s / "dest" / "Trip");
+  REQUIRE(link_folder(s / "dest" / "Trip", s / "elsewhere"));
   const auto made = mv::io::make_directories_beneath(utf8(s / "dest"), "New/Day 2");
   REQUIRE(made);
   CHECK(fs::is_directory(s / "dest" / "New" / "Day 2"));
@@ -100,8 +192,152 @@ TEST_CASE("driftwire: received folders are made beneath Save to, never through a
   REQUIRE_FALSE(through);
   CHECK(through.error() == mv::status::permission_denied);
   CHECK(fs::is_empty(s / "elsewhere"));
+  unlink_folder(s / "dest" / "Trip");
 }
-#endif
+
+TEST_CASE("driftwire: the sender reads only the file it picked, never one put in its place (#498)", "[driftwire]") {
+  scratch_dir s("driftwire_same_file");
+  write_text(s / "pick" / "Trip" / "a.jpg", "photo one");
+  write_text(s / "secret" / "Trip" / "a.jpg", "SECRET!!!");  // the same size
+  const std::string a = utf8(s / "pick" / "Trip" / "a.jpg");
+  const auto picked = mv::io::identify(a);
+  REQUIRE(picked);
+  CHECK(picked->known());
+  mv::io::file_reader in;
+  REQUIRE(in.open_same(a, picked.value()));
+  CHECK(in.size() == 9);
+  in.close();
+
+  // Another file put at the path, the same size: not the one picked.
+  write_text(s / "pick" / "other", "photo two");
+  fs::rename(s / "pick" / "other", s / "pick" / "Trip" / "a.jpg");
+  auto r = in.open_same(a, picked.value());
+  REQUIRE_FALSE(r);
+  CHECK(r.error() == mv::status::corrupt);
+
+  // The folder above swapped for a link to where a same-named file waits:
+  // the path still opens, but onto another file.
+  const auto now = mv::io::identify(a);
+  REQUIRE(now);
+  fs::rename(s / "pick" / "Trip", s / "pick" / "Trip moved");
+  REQUIRE(link_folder(s / "pick" / "Trip", s / "secret" / "Trip"));
+  r = in.open_same(a, now.value());
+  REQUIRE_FALSE(r);
+  CHECK(r.error() == mv::status::corrupt);
+  // The link itself is never taken for a file to send.
+  const auto link_id = mv::io::identify(utf8(s / "pick" / "Trip"));
+  REQUIRE_FALSE(link_id);
+  CHECK(link_id.error() == mv::status::permission_denied);
+  unlink_folder(s / "pick" / "Trip");
+
+  // A link at the file's own name is never read through, even with no id to
+  // compare (Windows makes a file symlink only with Developer Mode on).
+  std::error_code ec;
+  fs::create_symlink(s / "secret" / "Trip" / "a.jpg", s / "pick" / "b.jpg", ec);
+  if (!ec) {
+    const auto b_id = mv::io::identify(utf8(s / "pick" / "b.jpg"));
+    REQUIRE_FALSE(b_id);
+    CHECK(b_id.error() == mv::status::permission_denied);
+    r = in.open_same(utf8(s / "pick" / "b.jpg"), {});
+    REQUIRE_FALSE(r);
+    CHECK(r.error() == mv::status::permission_denied);
+  } else {
+    WARN("no file symlink here: the last-part link check was not run");
+  }
+}
+
+TEST_CASE("driftwire: a file swapped after the pick is said skipped, and its stand-in never sent (#498)",
+          "[driftwire]") {
+  scratch_dir s("driftwire_swap_send");
+  const fs::path src = s / "src", dest = s / "dest";
+  fs::create_directories(dest);
+  write_text(src / "a.jpg", "photo one");
+  write_text(src / "b.jpg", "photo two");
+  std::vector<sp::outgoing_file> files;
+  for (const char* name : {"a.jpg", "b.jpg"}) {
+    const auto id = mv::io::identify(utf8(src / name));
+    REQUIRE(id);
+    files.push_back({utf8(src / name), name, 9, 0, id.value()});
+  }
+  // Between the pick and the send, a.jpg becomes another file of its size.
+  write_text(s / "stand-in", "SECRET!!!");
+  fs::rename(s / "stand-in", src / "a.jpg");
+
+  auto [a, b] = channel_pair();
+  sp::transfer_result got;
+  std::thread receiver([&, &b = b] {
+    auto offer = sp::read_offer(*b, 10000);
+    if (!offer || !sp::send_accept(*b, std::nullopt)) return;
+    got = sp::receive_files(*b, *offer, utf8(dest), {});
+  });
+  const auto sent = sp::send_files(*a, files, {}, {});
+  receiver.join();
+  CHECK(sent.how == sp::outcome::delivered);
+  CHECK(sent.skipped == 1);
+  CHECK(sent.done == 1);
+  CHECK(files_in(dest) == std::vector<std::string>{"b.jpg"});
+}
+
+TEST_CASE("driftwire: an offer too big for one message goes as several (#498)", "[driftwire]") {
+  // Thousands of files with long names: well past one message (~260 KB).
+  std::vector<sp::outgoing_file> files;
+  std::uint64_t bytes = 0;
+  for (int i = 0; i < 6000; ++i) {
+    files.push_back({"", "Trip/" + std::string(150, 'x') + "/" + std::to_string(i) + ".jpg",
+                     static_cast<std::uint64_t>(i), 1'700'000'000, {}});
+    bytes += static_cast<std::uint64_t>(i);
+  }
+  const auto parts = sp::offer_messages(files, true);
+  REQUIRE(parts.size() > 2);
+  for (const auto& p : parts) CHECK(p.size() < sp::kMaxMessageBytes - 17);
+  const std::span<const std::string> more = std::span<const std::string>(parts).subspan(1);
+  const auto back = sp::parse_offer(parts[0], more);
+  REQUIRE(back);
+  REQUIRE(back->files.size() == files.size());
+  for (std::size_t i = 0; i < files.size(); ++i) {
+    INFO(i);
+    REQUIRE(back->files[i].rel == files[i].rel);
+    REQUIRE(back->files[i].size == files[i].size);
+  }
+  CHECK(back->bytes == bytes);
+  CHECK(back->folder == "Trip");
+  CHECK(back->handover);
+  // A part missing, one more than said, or the first alone: refused whole.
+  CHECK_FALSE(sp::parse_offer(parts[0], more.first(more.size() - 1)));
+  std::vector<std::string> extra(more.begin(), more.end());
+  extra.push_back(parts.back());
+  CHECK_FALSE(sp::parse_offer(parts[0], extra));
+  CHECK_FALSE(sp::parse_offer(parts[0]));
+  // A small offer is still the one message every receiver reads.
+  const std::vector<sp::outgoing_file> few(files.begin(), files.begin() + 3);
+  CHECK(sp::offer_messages(few) == std::vector<std::string>{sp::offer_json(few)});
+
+  // Over a real channel: the receiver reads every part, then declines.
+  auto [a, b] = channel_pair();
+  std::optional<sp::incoming_offer> offered;
+  std::thread receiver([&, &b = b] {
+    if (auto o = sp::read_offer(*b, 10000)) {
+      offered = std::move(*o);
+      (void)sp::send_decline(*b, sp::outcome::declined);
+    }
+  });
+  const auto sent = sp::send_files(*a, files, {}, {});
+  receiver.join();
+  CHECK(sent.how == sp::outcome::declined);
+  REQUIRE(offered);
+  CHECK(offered->files.size() == files.size());
+  CHECK(offered->bytes == bytes);
+}
+
+TEST_CASE("driftwire: an offer past the most messages one may take is not sent (#498)", "[driftwire]") {
+  // kMaxFiles files of 600-byte names: some 65 MB of offer, past kMaxOfferParts.
+  const std::string deep = "Trip/" + std::string(190, 'a') + "/" + std::string(190, 'b') + "/" +
+                           std::string(190, 'c') + "/";
+  std::vector<sp::outgoing_file> files;
+  files.reserve(sp::kMaxFiles);
+  for (std::size_t i = 0; i < sp::kMaxFiles; ++i) files.push_back({"", deep + std::to_string(i), 1, 0, {}});
+  CHECK(sp::offer_messages(files).empty());
+}
 
 TEST_CASE("driftwire: the beacon carries an id, a name and a port, nothing else", "[driftwire]") {
   sp::beacon b{"0123456789abcdef", "Tristan\xE2\x80\x99s MacBook", 50123};
@@ -254,6 +490,205 @@ TEST_CASE("driftwire: pings keep a link alive but never stretch a deadline", "[d
   CHECK(m.type == sp::msg::offer);
 }
 
+namespace {
+
+// One transfer whose receiver's read-backs (the verifier threads' yields) are
+// held for `hold`, from the first, with both sides' session limit without a
+// sign of life cut to `limit_ms`: a big file on a slow disk, made short.
+// `stall_ms` > 0 cuts the sender's socket write limit (kSilenceMs) to it.
+// `quiet` > 0: the hold ends once the sender has moved no data for that long
+// (it is stuck in a write or waiting for replay room), not `hold` after the
+// first check, so a slow machine's setup cannot use up the hold.
+struct held_checks {
+  sp::transfer_result sent, got;
+  bool held = false;
+  std::uint32_t rejoins = 0;     // either side's
+  std::uint64_t send_ns = 0;     // the sender's time in its socket writes
+  std::uint64_t room_ns = 0;     // and waiting for room in its replay
+  // The longest the sender moved no data, however it waited (a write, replay room, or send_m_
+  // held by a ping stuck in the same full socket, which neither stage counts).
+  std::uint64_t still_ns = 0;
+};
+held_checks transfer_with_held_checks(const std::vector<sp::outgoing_file>& files, const fs::path& dest,
+                                      int limit_ms, std::chrono::milliseconds hold, int stall_ms = 0,
+                                      std::chrono::milliseconds quiet = {}) {
+  using clock = std::chrono::steady_clock;
+  auto [a, b] = channel_pair(stall_ms);
+  a->set_rejoin_ms_for_tests(limit_ms);
+  b->set_rejoin_ms_for_tests(limit_ms);
+  sp::stage_times tx;
+  held_checks out;
+  std::mutex m;
+  std::optional<clock::time_point> until;
+  clock::time_point last_moved = clock::now();  // under m
+  std::thread receiver([&, &b = b] {
+    const auto reading = std::this_thread::get_id();
+    auto offer = sp::read_offer(*b, 10000);
+    if (!offer || !sp::send_accept(*b)) return;
+    sp::hooks h;
+    h.yield = [&] {
+      if (std::this_thread::get_id() == reading) return;  // the link reader's own yield
+      // The slow disk: elapsed time is the point here, so no event stands in
+      // for it. Only a hold past the limit matters; a longer one is the same.
+      for (;;) {
+        clock::time_point end;
+        {
+          std::lock_guard lock(m);
+          if (!until) until = clock::now() + hold;
+          out.held = true;
+          // With `quiet`, `until` is only a cap: the hold ends sooner once the
+          // sender has been still for `quiet`.
+          end = quiet.count() > 0 ? std::min(*until, last_moved + quiet) : *until;
+          // One hold: once it ends, later checks run at once.
+          if (clock::now() >= end) {
+            until = std::min(*until, end);
+            return;
+          }
+        }
+        std::this_thread::sleep_until(end);
+      }
+    };
+    out.got = sp::receive_files(*b, *offer, utf8(dest), h);
+  });
+  sp::hooks sending;
+  sending.stages = &tx;
+  bool moved_once = false;  // under m: the first gap is the setup's, not a stall
+  sending.progress = [&](std::uint64_t, std::uint32_t) {
+    std::lock_guard lock(m);
+    const auto now = clock::now();
+    if (moved_once) {
+      out.still_ns = std::max<std::uint64_t>(
+          out.still_ns, std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_moved).count());
+    }
+    moved_once = true;
+    last_moved = now;
+  };
+  out.sent = sp::send_files(*a, files, sending, {});
+  receiver.join();
+  out.rejoins = a->rejoins() + b->rejoins();
+  out.send_ns = tx.ns[static_cast<int>(sp::stage::send)].load();
+  out.room_ns = tx.ns[static_cast<int>(sp::stage::wait_room)].load();
+  return out;
+}
+
+}  // namespace
+
+// Reading the files back takes as long as the receiver's disk needs (15 GB:
+// minutes on a hard disk), and the receiver reads nothing from the link while
+// it waits for that. The sender's pings wait unread; that is not a dead link,
+// and the receiver keeps the session through it.
+TEST_CASE("driftwire: a receiver waiting on slow read-backs keeps the session", "[driftwire]") {
+  constexpr int kLimitMs = 2000;  // well above kPing2Ms: the sender's pings keep it alive otherwise
+  const auto hold = std::chrono::milliseconds(2 * kLimitMs);
+  scratch_dir s("driftwire_slow_checks");
+  const fs::path src = s / "src", dest = s / "dest";
+  fs::create_directories(dest);
+  std::vector<sp::outgoing_file> files;
+  auto add = [&](const std::string& name, std::size_t size, std::uint32_t seed) {
+    write_bytes(src / name, pattern(size, seed));
+    files.push_back({utf8(src / name), name, size, 0, {}});
+  };
+
+  SECTION("after the last file, waiting for its check") {
+    add("big.mov", 9 * 1024 * 1024, 1);
+  }
+  SECTION("mid-way, waiting for room among the files to check") {
+    for (std::uint32_t i = 0; i < 9; ++i) add("clip" + std::to_string(i) + ".mov", 5 * 1024 * 1024, i + 1);
+  }
+
+  const auto r = transfer_with_held_checks(files, dest, kLimitMs, hold);
+  CHECK(r.held);
+  CHECK(r.got.how == sp::outcome::delivered);
+  CHECK(r.sent.how == sp::outcome::delivered);
+  CHECK(r.got.done == files.size());
+  for (const auto& f : files) CHECK(read_bytes(dest / f.rel) == read_bytes(f.path));
+  CHECK_FALSE(any_temporary(dest));
+}
+
+// A batch of big clips to a hard disk: the receiver's link reader waits for
+// room among the files to check and reads nothing, so the sender's socket
+// fills (well before kReplayBytes) and its write waits past the link's own
+// limit. The receiver's pings still arrive: the link is alive, and stays up.
+TEST_CASE("driftwire: a sender whose socket stays full while the receiver checks keeps the link", "[driftwire]") {
+  constexpr int kStallMs = 2000;  // above kPing2Ms: the receiver's pings are what say it is alive
+  scratch_dir s("driftwire_full_socket");
+  const fs::path src = s / "src", dest = s / "dest";
+  fs::create_directories(dest);
+  std::vector<sp::outgoing_file> files;
+  // The link reader waits from the 7th file (2 checking, 4 queued); the
+  // 20 MB after it is more than the loopback socket's buffers hold.
+  for (std::uint32_t i = 0; i < 12; ++i) {
+    const std::string name = "clip" + std::to_string(i) + ".mov";
+    write_bytes(src / name, pattern(4 * 1024 * 1024, i + 1));
+    files.push_back({utf8(src / name), name, 4u * 1024 * 1024, 0, {}});
+  }
+
+  // Held until the sender has been stuck for 5/4 of the limit (at most 30 s),
+  // however long a slow machine takes to fill the socket first.
+  const auto r = transfer_with_held_checks(files, dest, kStallMs, std::chrono::seconds(30), kStallMs,
+                                           std::chrono::milliseconds(5 * kStallMs / 4));
+  CHECK(r.held);
+  constexpr std::uint64_t kStallNs = std::uint64_t{kStallMs} * 1000000;
+  // The sender was stuck past its write limit: in a write, waiting for replay room (Windows'
+  // loopback buffers can grow past kReplayBytes), or for send_m_ while a ping sat in the same full
+  // socket. Only how long it moved nothing matters here, not which of those it was.
+  CHECK(r.still_ns >= kStallNs);
+  CHECK(r.got.how == sp::outcome::delivered);
+  CHECK(r.sent.how == sp::outcome::delivered);
+  CHECK(r.rejoins == 0);
+  CHECK(r.got.done == files.size());
+  for (const auto& f : files) CHECK(read_bytes(dest / f.rel) == read_bytes(f.path));
+  CHECK_FALSE(any_temporary(dest));
+}
+
+// The other half: a peer that neither reads nor says anything is gone, and a
+// write into its full socket gives up after the stall limit.
+TEST_CASE("driftwire: a write to a silent peer's full socket gives up", "[driftwire]") {
+  constexpr int kStallMs = 300;
+  auto [a, b] = loopback_pair();
+  a->set_stall_ms_for_tests(kStallMs);
+  const std::vector<std::uint8_t> lots(64u * 1024 * 1024, 0x5a);  // more than the socket buffers hold
+  const auto t0 = std::chrono::steady_clock::now();
+  auto r = a->write_all(lots);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  REQUIRE_FALSE(r);
+  CHECK(r.error() == mv::status::timeout);
+  CHECK(ms >= kStallMs);
+  CHECK(ms < 10 * kStallMs);
+}
+
+TEST_CASE("driftwire: stage timers count the seal, the send, the receive and the open (#540)", "[driftwire]") {
+  auto [a, b] = channel_pair();
+  sp::stage_times tx, rx;
+  a->set_stages(&tx);
+  b->set_stages(&rx);
+  const std::vector<std::uint8_t> chunk(sp::kChunkBytes, 0x5a);
+  REQUIRE(a->send(sp::msg::data, chunk));
+  sp::message m;
+  REQUIRE(b->receive(m, 2000));
+  REQUIRE(m.type == sp::msg::data);
+  auto at = [](sp::stage s, const std::atomic<std::uint64_t>* field) {
+    return field[static_cast<int>(s)].load();
+  };
+  CHECK(at(sp::stage::seal, tx.calls) == 1);
+  CHECK(at(sp::stage::seal, tx.bytes) == sp::kChunkBytes);
+  CHECK(at(sp::stage::send, tx.calls) == 1);
+  CHECK(at(sp::stage::send, tx.bytes) > sp::kChunkBytes);  // the sealed frame, its header and tag
+  CHECK(at(sp::stage::open, rx.bytes) >= sp::kChunkBytes);
+  CHECK(at(sp::stage::recv, rx.calls) >= 1);
+  const std::string j = rx.json(1.0);
+  CHECK(j.find("\"open\":{") != std::string::npos);
+  CHECK(j.find("\"share\":") != std::string::npos);
+  CHECK(j.find("\"read\"") == std::string::npos);  // a stage that never ran is left out
+  // Unset, nothing more is counted.
+  a->set_stages(nullptr);
+  REQUIRE(a->send(sp::msg::data, chunk));
+  REQUIRE(b->receive(m, 2000));
+  CHECK(at(sp::stage::seal, tx.calls) == 1);
+  tx.reset();
+  CHECK(tx.json() == "{}");
+}
+
 TEST_CASE("driftwire: a receive that does not wait still reads what has arrived", "[driftwire]") {
   // The sender polls with receive(m, 0) while its person types the code; a
   // deadline under 1 ms away must still read, or a busy refusal waits out kAskMs.
@@ -365,6 +800,51 @@ TEST_CASE("driftwire: every state of the window is a tree the hosts accept", "[d
   CHECK(sender.find("654 321") == std::string::npos);
 }
 
+// 2026-10-28: a transfer card asks to be brought into view at each stage a
+// person must see, and only then: progress alone keeps its token, so the
+// window does not pull at the page ten times a second.
+TEST_CASE("driftwire: a transfer card asks to be shown at each stage, not at each step", "[driftwire]") {
+  const auto reveal_of = [](const sp::view& s, const char* card) {
+    mv::addon::screen::tree t;
+    REQUIRE(t.set(sp::build_tree(s)) == mv::addon::screen::error::none);
+    const std::string tree = sp::build_tree(s);
+    const std::size_t at = tree.find(std::string("\"id\":\"") + card + "\"");
+    REQUIRE(at != std::string::npos);
+    const std::size_t key = tree.find("\"reveal\":\"", at);
+    REQUIRE(key != std::string::npos);
+    REQUIRE(key < tree.find("\"children\"", at));
+    const std::size_t from = key + 10;
+    return tree.substr(from, tree.find('"', from) - from);
+  };
+  sp::view v;
+  v.my_name = "Studio";
+  v.file_count = 2;
+  v.out_peer = "Laptop";
+  v.out_total = 30'000'000;
+  v.out = sp::view::out_phase::reaching;
+  const std::string start = reveal_of(v, "outgoing");
+  v.out = sp::view::out_phase::confirming;
+  CHECK(reveal_of(v, "outgoing") == start);
+  v.out = sp::view::out_phase::sending;
+  v.out_bytes = 1'000'000;
+  const std::string moving = reveal_of(v, "outgoing");
+  CHECK(moving != start);
+  v.out_bytes = 20'000'000;
+  CHECK(reveal_of(v, "outgoing") == moving);
+  v.out = sp::view::out_phase::done;
+  CHECK(reveal_of(v, "outgoing") != moving);
+
+  v.out = sp::view::out_phase::idle;
+  v.in_peer = "Laptop";
+  v.in_code = "654 321";
+  v.in = sp::view::in_phase::connecting;
+  const std::string offer = reveal_of(v, "incoming");
+  v.in = sp::view::in_phase::asking;
+  CHECK(reveal_of(v, "incoming") == offer);
+  v.in = sp::view::in_phase::receiving;
+  CHECK(reveal_of(v, "incoming") != offer);
+}
+
 // 2026-10-19: a transfer under way draws its path, one picture per kind of
 // path; the receive code can be selected and copied with one click.
 TEST_CASE("driftwire: each kind of path has its own picture, and the code copies", "[driftwire]") {
@@ -444,6 +924,148 @@ TEST_CASE("driftwire: a set too big for Bluetooth says to use Wi-Fi before Send"
 }
 
 // ---- what is kept across launches (#442) ------------------------------------------------------------
+
+TEST_CASE("driftwire: the Tunnel moved to the VPN add-on; its settings are kept for it, and a card says so",
+          "[driftwire]") {
+  // Nothing of the Tunnel in the window, the settings page or the menu any more.
+  sp::view v;
+  v.relay_server = "relay.example:47614#TEST-RELAY-KEY-0123456789";
+  v.background = true;
+  CHECK(sp::build_menu(v).find(R"("id":"tunnel")") == std::string::npos);
+  CHECK(sp::build_settings_tree(v).find(R"("id":"tunnel")") == std::string::npos);
+  CHECK(sp::build_settings_tree(v).find("tunnel_moved") == std::string::npos);
+  // It was on here: one card says where it went.
+  v.tunnel_moved = true;
+  CHECK(sp::build_tree(v).find("The Tunnel is now the VPN add-on") != std::string::npos);
+  CHECK(sp::build_settings_tree(v).find("Settings \xE2\x86\x92 Add-ons \xE2\x86\x92 VPN") != std::string::npos);
+
+  // An engine keeps the Tunnel's keys in driftwire.json as they were, for the VPN add-on to take.
+  scratch_dir dir("driftwire_tunnel_moved");
+  const auto path = utf8(dir / sp::kPrefsFile);
+  sp::prefs before;
+  before.tunnel = true;
+  before.tunnel_port = 50123;
+  before.tunnel_all_apps = false;
+  before.tunnel_tls = true;
+  before.tunnel_vpn = true;
+  before.tunnel_block = true;
+  REQUIRE(sp::save_prefs(path, before));
+  fake_host host(dir / "received");
+  sp::engine::options o;
+  o.my_name = "Ann";
+  o.use_bluetooth = false;
+  o.loopback_only = true;
+  o.prefs_path = path;
+  o.make_discovery = [] { return std::make_unique<inject_discovery>(); };
+  {
+    sp::engine eng(host, o);
+    CHECK(eng.snapshot().tunnel_moved);
+    eng.on_event("internet", 2, "true");  // a save
+    eng.on_event("internet", 2, "false");
+  }
+  const auto after = sp::load_prefs(path);
+  REQUIRE(after);
+  CHECK(after->tunnel);
+  CHECK(after->tunnel_port == 50123);
+  CHECK_FALSE(after->tunnel_all_apps);
+  CHECK(after->tunnel_tls);
+  CHECK(after->tunnel_vpn);
+  CHECK(after->tunnel_block);
+}
+
+TEST_CASE("driftwire: a system proxy the Tunnel left set shows the card too", "[driftwire]") {
+  scratch_dir dir("driftwire_tunnel_moved_record");
+  fs::create_directories(dir / "data");
+  write_text(dir / "data" / "driftwire_proxy.json", R"({"pac_url":"http://127.0.0.1:50123/x.pac","saved":""})");
+  fake_host host(dir / "received");
+  sp::engine::options o;
+  o.my_name = "Ann";
+  o.use_bluetooth = false;
+  o.loopback_only = true;
+  o.prefs_path = utf8(dir / "data" / sp::kPrefsFile);
+  o.make_discovery = [] { return std::make_unique<inject_discovery>(); };
+  sp::engine eng(host, o);
+  CHECK(eng.snapshot().tunnel_moved);
+  CHECK(sp::build_settings_tree(eng.snapshot()).find("puts back this computer's proxy setting") != std::string::npos);
+}
+
+TEST_CASE("driftwire: the Tunnel's card goes once the VPN add-on answers", "[driftwire]") {
+  scratch_dir dir("driftwire_tunnel_moved_present");
+  sp::prefs before;
+  before.tunnel = true;
+  REQUIRE(sp::save_prefs(utf8(dir / sp::kPrefsFile), before));
+  struct vpn_here final : fake_host {
+    using fake_host::fake_host;
+    bool vpn_addon_present() override { return true; }
+  } host(dir / "received");
+  sp::engine::options o;
+  o.my_name = "Ann";
+  o.use_bluetooth = false;
+  o.loopback_only = true;
+  o.prefs_path = utf8(dir / sp::kPrefsFile);
+  o.make_discovery = [] { return std::make_unique<inject_discovery>(); };
+  sp::engine eng(host, o);
+  REQUIRE(eventually([&] { return !eng.snapshot().tunnel_moved; }));
+  CHECK(sp::build_tree(eng.snapshot()).find("The Tunnel is now the VPN add-on") == std::string::npos);
+}
+
+TEST_CASE("driftwire: the menu-bar menu's rows are the window's switches, with what is happening now",
+          "[driftwire]") {
+  sp::view v;
+  v.receiving = true;
+  v.background = true;
+  v.file_names = {"IMG_1.JPG"};
+  std::string menu = sp::build_menu(v);
+  INFO(menu);
+  auto doc = mv::json::parse(menu);
+  REQUIRE(doc);
+  const auto& items = doc->find("items")->a;
+  REQUIRE(items.size() == 5);  // Send Files…, a line, three toggles
+  CHECK(*items[0].str("kind") == "files");
+  CHECK(*items[0].str("id") == "send_files");
+  CHECK(*items[2].str("id") == "receiving");
+  CHECK(items[2].find("value")->b);
+  CHECK(*items[3].str("id") == "internet");
+  CHECK_FALSE(items[3].find("value")->b);
+  CHECK(*items[4].str("id") == "background");
+  CHECK(*items[4].str("label") == sp::kBackgroundLabel);
+  CHECK(menu.find("IMG_1.JPG") == std::string::npos);  // never a file name (rule 6)
+
+  // A send under way: the line with whole percent, and Cancel with the window's id.
+  v.out = sp::view::out_phase::sending;
+  v.out_peer = "Ann\xE2\x80\x99s MacBook";
+  v.out_bytes = 421;
+  v.out_total = 1000;
+  menu = sp::build_menu(v);
+  CHECK(menu.find("Sending to Ann\xE2\x80\x99s MacBook \xC2\xB7 42%") != std::string::npos);
+  CHECK(menu.find(R"("id":"out_cancel")") != std::string::npos);
+  v.out_bytes = 425;
+  CHECK(sp::build_menu(v) == menu);  // the same whole percent: nothing to rebuild
+
+  // An offer, then a receive: no code in the menu, Cancel while bytes move.
+  v.out = sp::view::out_phase::idle;
+  v.in = sp::view::in_phase::connecting;
+  v.in_peer = "Laptop";
+  v.in_code = "123456";
+  menu = sp::build_menu(v);
+  CHECK(menu.find("Laptop wants to send you files") != std::string::npos);
+  CHECK(menu.find("123456") == std::string::npos);
+  CHECK(menu.find("_cancel") == std::string::npos);
+  v.in = sp::view::in_phase::receiving;
+  v.in_total = 200;
+  v.in_bytes = 100;
+  menu = sp::build_menu(v);
+  CHECK(menu.find("Receiving from Laptop \xC2\xB7 50%") != std::string::npos);
+  CHECK(menu.find(R"("id":"in_cancel")") != std::string::npos);
+
+  // A long name is cut at a character, within the host's 120-byte label.
+  v.in_peer = std::string(59, 'a') + "\xC3\xA9" + std::string(40, 'b');
+  const auto long_menu = mv::json::parse(sp::build_menu(v));  // kept alive for the loop
+  REQUIRE(long_menu);
+  for (const auto& row : long_menu->find("items")->a) {
+    if (const std::string* label = row.str("label")) CHECK(label->size() <= 120);
+  }
+}
 
 TEST_CASE("driftwire: the settings page is the window's settings, with the window's ids", "[driftwire]") {
   sp::view v;
@@ -745,6 +1367,11 @@ TEST_CASE("driftwire: Accept delivers the files with their bytes, keeping both o
   REQUIRE(n > 0);
   CHECK(std::string(mark, static_cast<std::size_t>(n)).find(";MediaViewer Driftwire;") != std::string::npos);
   CHECK(::getxattr(utf8(s / "out" / "big.mov").c_str(), "com.apple.quarantine", nullptr, 0, 0, 0) < 0);
+#elif defined(_WIN32)
+  // #498: the Mark of the Web, so SmartScreen and Office check it first.
+  const std::vector<std::uint8_t> zone = read_bytes(fs::path((dest / "big.mov").wstring() + L":Zone.Identifier"));
+  CHECK(std::string(zone.begin(), zone.end()) == "[ZoneTransfer]\r\nZoneId=3\r\n");
+  CHECK_FALSE(fs::exists(fs::path((s / "out" / "big.mov").wstring() + L":Zone.Identifier")));
 #endif
 }
 
@@ -779,6 +1406,30 @@ TEST_CASE("driftwire: a new set to send never waits for the one still being read
   }));
   CHECK(ann.eng.snapshot().file_names == std::vector<std::string>{"b.jpg"});  // the newest set, not the first
   CHECK(ann.host.pair_calls.load() == 2);  // the replaced middle set was never read
+}
+
+TEST_CASE("driftwire: a set of one folder is sent whole, as Choose... sends it", "[driftwire]") {
+  // The host's Share on a gallery folder tile hands over the folder's path
+  // (docs/design/16 "Share"); it is walked, housekeeping left out, never
+  // dropped as "not a file".
+  scratch_dir s("driftwire_share_folder");
+  bus b;
+  client ann(b, s / "ann_received", "Ann");
+  write_text(s / "2022" / "a.jpg", "a");
+  write_text(s / "2022" / "trip" / "b.mov", "b");
+  write_text(s / "2022" / "Thumbs.db", "x");
+  ann.eng.set_files({utf8(s / "2022")});
+  REQUIRE(eventually([&] {
+    const auto v = ann.eng.snapshot();
+    return !v.reading_folder && v.file_count == 2;
+  }));
+  // A folder among other paths is not this case: only the files go.
+  write_text(s / "c.jpg", "c");
+  ann.eng.set_files({utf8(s / "c.jpg"), utf8(s / "2022")});
+  REQUIRE(eventually([&] {
+    const auto v = ann.eng.snapshot();
+    return !v.reading_folder && v.file_count == 1;
+  }));
 }
 
 TEST_CASE("driftwire: a wrong code three times ends the link, and nothing about the files leaves",
@@ -1257,6 +1908,180 @@ TEST_CASE("driftwire: nearby is this machine's link, not anything routable (#502
   CHECK(std::any_of(mine.begin(), mine.end(), [&](const auto& n) { return sp::net::on_link(ip("127.0.0.1"), {&n, 1}); }));
 }
 
+// ---- Linux's text sources, parsed on every OS ---------------------------------------------------
+
+TEST_CASE("driftwire: Linux's Downloads folder is read from user-dirs.dirs as xdg-user-dirs reads it",
+          "[driftwire]") {
+  const auto dl = [](const std::string& text, const char* home = "/home/ann") {
+    return sp::net::parse_user_dirs_download(text, home);
+  };
+  // As xdg-user-dirs-update writes it, in the desktop's language.
+  CHECK(dl("# This file is written by xdg-user-dirs-update\n"
+           "XDG_DESKTOP_DIR=\"$HOME/Bureau\"\n"
+           "XDG_DOWNLOAD_DIR=\"$HOME/T\xC3\xA9l\xC3\xA9" "chargements\"\n"
+           "XDG_MUSIC_DIR=\"$HOME/Musique\"\n") == "/home/ann/T\xC3\xA9l\xC3\xA9" "chargements");
+  CHECK(dl("XDG_DOWNLOAD_DIR=\"/srv/in box/\"\n") == "/srv/in box");                   // absolute
+  CHECK(dl("  XDG_DOWNLOAD_DIR = \"$HOME/My \\\"Files\\\"\"\r\n") == "/home/ann/My \"Files\"");  // escapes
+  CHECK(dl("XDG_DOWNLOAD_DIR=\"$HOME/a\"\nXDG_DOWNLOAD_DIR=\"$HOME/b\"") == "/home/ann/b");      // the last wins
+  CHECK(dl("XDG_DOWNLOAD_DIR=\"$HOME/\"\n") == "/home/ann");  // "disabled": the home folder itself
+  // Anything else is not a form it writes, and is passed over.
+  for (const char* bad : {"", "XDG_DOWNLOAD_DIR=\"Downloads\"", "XDG_DOWNLOAD_DIR=$HOME/Downloads",
+                          "XDG_DOWNLOAD_DIR=\"$HOME/open", "# XDG_DOWNLOAD_DIR=\"/x\"", "XDG_DOWNLOAD_DIRS=\"/x\"",
+                          "XDG_DESKTOP_DIR=\"/x\"", "XDG_DOWNLOAD_DIR=\"$HOMEX/y\"", "XDG_DOWNLOAD_DIR=\"$HOME\""}) {
+    INFO(bad);
+    CHECK(dl(bad).empty());
+  }
+  CHECK(dl("XDG_DOWNLOAD_DIR=\"$HOME/x\"", "").empty());  // no home to put for $HOME
+  CHECK(dl("XDG_DOWNLOAD_DIR=\"/x\"", "") == "/x");
+#if defined(__linux__)
+  // This machine's: the folder $XDG_CONFIG_HOME/user-dirs.dirs names, else ~/Downloads.
+  scratch_dir s("driftwire_xdg");
+  const char* was = std::getenv("XDG_CONFIG_HOME");
+  const std::optional<std::string> saved = was ? std::optional<std::string>(was) : std::nullopt;
+  setenv("XDG_CONFIG_HOME", utf8(s.root()).c_str(), 1);
+  write_text(s / "user-dirs.dirs", "XDG_DOWNLOAD_DIR=\"/srv/drop\"\n");
+  CHECK(sp::net::downloads_folder() == "/srv/drop");
+  write_text(s / "user-dirs.dirs", "XDG_DOWNLOAD_DIR=\"Downloads\"\n");  // not a form it reads
+  const std::string fallback = sp::net::downloads_folder();
+  CHECK(fallback.size() > 10);
+  CHECK(fallback.substr(fallback.size() - 10) == "/Downloads");
+  if (saved) {
+    setenv("XDG_CONFIG_HOME", saved->c_str(), 1);
+  } else {
+    unsetenv("XDG_CONFIG_HOME");
+  }
+#endif
+}
+
+TEST_CASE("driftwire: Linux's machine name is the pretty host name, unquoted as os-release(5) says", "[driftwire]") {
+  const auto pretty = [](const std::string& text) { return sp::net::parse_pretty_hostname(text); };
+  CHECK(pretty("PRETTY_HOSTNAME=\"Tristan's ThinkPad\"\n") == "Tristan's ThinkPad");  // as hostnamed writes it
+  CHECK(pretty("ICON_NAME=computer-laptop\nCHASSIS=laptop\nPRETTY_HOSTNAME=Bea\\'s\\ Desk\n") == "Bea's Desk");
+  CHECK(pretty("PRETTY_HOSTNAME=\"say \\\"hi\\\" \\$5 \\` \\\\ \\n\"") == "say \"hi\" $5 ` \\ \\n");  // \n stays
+  CHECK(pretty("PRETTY_HOSTNAME='a \"b\" \\c'") == "a \"b\" \\c");  // single quotes take nothing
+  CHECK(pretty("  PRETTY_HOSTNAME = \"Spaced\"  \r\n") == "Spaced");
+  CHECK(pretty("PRETTY_HOSTNAME=\"Old\"\nPRETTY_HOSTNAME=\"New\"\n") == "New");  // the last wins
+  CHECK(pretty("PRETTY_HOSTNAME=\"Caf\xC3\xA9\"") == "Caf\xC3\xA9");
+  for (const char* none : {"", "# PRETTY_HOSTNAME=\"x\"", "; PRETTY_HOSTNAME=x", "PRETTY_HOSTNAME=\"open",
+                           "HOSTNAME=x", "PRETTY_HOSTNAMES=x", "PRETTY_HOSTNAME="}) {
+    INFO(none);
+    CHECK(pretty(none).empty());
+  }
+}
+
+TEST_CASE("driftwire: Linux's default gateway is the up route through a gateway with the lowest metric",
+          "[driftwire]") {
+  const auto ip = [](const char* text) { return *sp::net::parse_address(text); };
+  // As the kernel prints /proc/net/route: each address the hex of its
+  // network-order word read as a native integer, so on any host.
+  const auto word = [&](const char* dotted) {
+    const auto a = ip(dotted);
+    std::uint32_t v = 0;
+    std::memcpy(&v, a.bytes.data(), 4);
+    char hex[9];
+    std::snprintf(hex, sizeof hex, "%08X", static_cast<unsigned>(v));
+    return std::string(hex);
+  };
+  const auto row = [&](const char* iface, const char* dest, const char* gw, const char* flags, int metric,
+                       const char* mask) {
+    return std::string(iface) + "\t" + word(dest) + "\t" + word(gw) + "\t" + flags + "\t0\t0\t" +
+           std::to_string(metric) + "\t" + word(mask) + "\t0\t0\t0\n";
+  };
+  const std::string head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+  const auto gateway = [](const std::string& table) {
+    const auto g = sp::net::parse_default_route(table);
+    return g ? sp::net::address_text(*g) : std::string("none");
+  };
+  const std::string table = head + row("wg0", "0.0.0.0", "0.0.0.0", "0001", 0, "0.0.0.0") +  // a device route
+                            row("eth1", "0.0.0.0", "172.16.0.1", "0002", 0, "0.0.0.0") +    // down
+                            row("tun0", "0.0.0.0", "10.9.0.1", "0003", 0, "128.0.0.0") +    // half the internet
+                            row("eth0", "0.0.0.0", "192.168.1.1", "0003", 600, "0.0.0.0") +
+                            row("wlan0", "0.0.0.0", "10.0.0.1", "0003", 100, "0.0.0.0") +
+                            row("wlan1", "0.0.0.0", "10.0.0.2", "0003", 100, "0.0.0.0") +   // equal: the first
+                            row("eth0", "192.168.1.0", "0.0.0.0", "0001", 600, "255.255.255.0");
+  CHECK(gateway(table) == "10.0.0.1");
+  CHECK(gateway(head + row("eth0", "0.0.0.0", "192.168.1.1", "0003", 600, "0.0.0.0")) == "192.168.1.1");
+  CHECK(gateway(head + row("wg0", "0.0.0.0", "0.0.0.0", "0001", 0, "0.0.0.0")) == "none");
+  CHECK(gateway(head) == "none");
+  CHECK(gateway("") == "none");
+  CHECK(gateway(head + "eth0\t00000000\tnot hex\t0003\t0\t0\t0\t00000000\n") == "none");
+  if constexpr (std::endian::native == std::endian::little) {
+    // This container's own table, verbatim: 192.0.2.1 prints as 010200C0.
+    CHECK(gateway(head + "eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n") == "192.0.2.1");
+  }
+#if defined(__linux__)
+  // This machine's own: a gateway that is IPv4, or none (a container may have none).
+  if (const auto g = sp::net::default_gateway()) CHECK_FALSE(g->v6);
+#endif
+}
+
+// ---- #530: staying awake ---------------------------------------------------------------------------
+
+TEST_CASE("driftwire: a transfer's stay-awake request names who holds it, and is let go", "[driftwire]") {
+  CHECK(std::string(sp::power::owner()) == "MediaViewer");
+  CHECK(sp::power::reason(true) == "MediaViewer is receiving files (Driftwire)");
+  CHECK(sp::power::reason(false) == "MediaViewer is sending files (Driftwire)");
+  sp::power::set_owner("Driftwire");  // the command line
+  CHECK(sp::power::reason(true) == "Driftwire is receiving files");
+  CHECK(sp::power::reason(false) == "Driftwire is sending files");
+  // The OS's own request, under a name of this run's: quick whether or not
+  // the OS agrees (a container has no logind; a CI runner's polkit may say no).
+  sp::power::set_owner("Driftwire test");
+  const auto t0 = std::chrono::steady_clock::now();
+  auto held = sp::power::hold(true);
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+#if defined(__linux__)
+  // logind lists it while it is held, and not once it is let go.
+  const auto listed = [] {
+    std::string out;
+    if (FILE* p = ::popen("COLUMNS=500 systemd-inhibit --list --no-pager 2>/dev/null", "r")) {
+      char buf[512];
+      while (std::fgets(buf, sizeof buf, p)) out += buf;
+      ::pclose(p);
+    }
+    return out.find("Driftwire test") != std::string::npos;
+  };
+  if (held) {
+    CHECK(listed());
+    held.reset();
+    CHECK(eventually([&] { return !listed(); }, 5));
+  } else {
+    WARN("logind did not grant a sleep inhibitor here (no system bus, no logind, or polkit said no)");
+  }
+  held.reset();
+  // A system bus that takes the connection and never answers (a wedged
+  // dbus-daemon) does not hold the transfer up either: no request, at once.
+  // (sd-bus alone would wait out its 90 s authentication timeout.)
+  {
+    scratch_dir s("dw_bus");
+    const std::string path = utf8(s / "bus");
+    sockaddr_un at{};
+    at.sun_family = AF_UNIX;
+    REQUIRE(path.size() < sizeof at.sun_path);
+    std::memcpy(at.sun_path, path.c_str(), path.size() + 1);
+    const int mute = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(mute >= 0);
+    REQUIRE(::bind(mute, reinterpret_cast<const sockaddr*>(&at), sizeof at) == 0);
+    REQUIRE(::listen(mute, 4) == 0);  // connects succeed; nothing is ever read or said
+    const char* was = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    const std::optional<std::string> saved = was ? std::optional<std::string>(was) : std::nullopt;
+    setenv("DBUS_SYSTEM_BUS_ADDRESS", ("unix:path=" + path).c_str(), 1);
+    const auto t1 = std::chrono::steady_clock::now();
+    CHECK_FALSE(sp::power::hold(false));
+    CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds(5));
+    if (saved) {
+      setenv("DBUS_SYSTEM_BUS_ADDRESS", saved->c_str(), 1);
+    } else {
+      unsetenv("DBUS_SYSTEM_BUS_ADDRESS");
+    }
+    ::close(mute);
+  }
+#endif
+  held.reset();
+  sp::power::set_owner(nullptr);  // the default again
+  CHECK(std::string(sp::power::owner()) == "MediaViewer");
+}
+
 TEST_CASE("driftwire: a source is held to a few a minute, others are not (#502)", "[driftwire]") {
   using clk = sp::source_limit::clock;
   sp::source_limit limit(3, std::chrono::minutes(1), 4);
@@ -1384,7 +2209,7 @@ TEST_CASE("driftwire: after Accept, a sender that sends nothing does not hold th
   REQUIRE(l);
   auto ch = sp::channel::open(std::shared_ptr<sp::link>(std::move(*l)), true, "aaaaaaaaaaaaaaaa", "Mallory");
   REQUIRE(ch);
-  const std::vector<sp::outgoing_file> files = {{"", "big.mov", 1ull << 30, 0}};
+  const std::vector<sp::outgoing_file> files = {{"", "big.mov", 1ull << 30, 0, {}}};
   REQUIRE((*ch)->send(sp::msg::offer, sp::offer_json(files)));
   REQUIRE(eventually([&] { return bea.eng.snapshot().in == sp::view::in_phase::asking; }));
   bea.eng.on_event("accept", 1, "");
@@ -1560,6 +2385,46 @@ TEST_CASE("driftwire: Cancel ends a send that waits for Wi-Fi", "[driftwire]") {
 // real UDP beacon socket, the listener on loopback so the run opens no
 // port to the network; Bluetooth is not in the test build). MV_IDLE_SECONDS
 // sets each phase (default 20). Prints one JSON line.
+TEST_CASE("driftwire: a link that offers nothing leaves the last transfer's Remember; the next offer takes it",
+          "[driftwire]") {
+  // #553: a knock, or a sender's rejoin as its send ends, cleared Remember
+  // before anyone saw it (the command line's "Remember Ann?" never came).
+  scratch_dir s("driftwire_remember_knock");
+  bus b;
+  client ann(b, s / "ann_received", "Ann", s / "ann_secrets");
+  client bea(b, s / "bea_received", "Bea", s / "bea_secrets");
+  client cy(b, s / "cy_received", "Cy");
+  write_text(s / "out" / "a.jpg", "a");
+  ann.pick({s / "out" / "a.jpg"});
+  cy.pick({s / "out" / "a.jpg"});
+  bea.save_into(s / "bea_received");
+  ann.send_to(bea);
+  REQUIRE(eventually([&] { return bea.eng.snapshot().in == sp::view::in_phase::asking; }));
+  bea.eng.on_event("accept", 1, "");
+  ann.eng.wait_idle();
+  bea.eng.wait_idle();
+  REQUIRE(bea.eng.snapshot().remember_offer);
+  REQUIRE(bea.eng.snapshot().remember_peer == "Ann");
+
+  // Cy connects and offers nothing.
+  cy.send_to(bea, false);
+  REQUIRE(eventually([&] { return bea.eng.snapshot().in == sp::view::in_phase::connecting; }));
+  CHECK(bea.eng.snapshot().remember_offer);
+  cy.eng.on_event("out_cancel", 1, "");
+  cy.eng.wait_idle();
+  bea.eng.wait_idle();
+  CHECK(bea.eng.snapshot().remember_offer);
+  CHECK(bea.eng.snapshot().remember_peer == "Ann");
+
+  // Cy's offer is the next transfer: Ann's Remember goes with it.
+  cy.send_to(bea);
+  REQUIRE(eventually([&] { return bea.eng.snapshot().in == sp::view::in_phase::asking; }));
+  CHECK_FALSE(bea.eng.snapshot().remember_offer);
+  bea.eng.on_event("decline", 1, "");
+  cy.eng.wait_idle();
+  bea.eng.wait_idle();
+}
+
 #if !defined(_WIN32)
 namespace {
 double cpu_seconds() {
@@ -1819,6 +2684,8 @@ TEST_CASE("driftwire: send to the MediaViewer nearby (harness)", "[.driftwire-se
 //   MV_BENCH_SMALL      count of small files (default 500)
 //   MV_BENCH_SMALL_KB   each small file (default 2048)
 //   MV_BENCH_CASES      "big", "small" or "big,small" (default both)
+//   MV_BENCH_STAGES     0: no stage timers (#540), as the app runs; the
+//                       stage lines are then not printed
 // Prints one JSON line per case and mode.
 namespace {
 
@@ -1908,16 +2775,22 @@ double plain_copy(const std::vector<fs::path>& files, const fs::path& dest) {
   return s;
 }
 
-// A Driftwire send of `files` from Ann to Bea, timed from Accept to done.
-double driftwire_send(const std::vector<fs::path>& files, const fs::path& dest, const fs::path& work) {
+// A Driftwire send of `files` from Ann to Bea, timed from Accept to done;
+// each side's stages (#540) into `tx` and `rx`.
+double driftwire_send(const std::vector<fs::path>& files, const fs::path& dest, const fs::path& work,
+                      sp::stage_times& tx, sp::stage_times& rx) {
   bus b;
-  client ann(b, work / "ann_in", "Ann");
-  client bea(b, work / "bea_in", "Bea");
+  const bool timed = env_size("MV_BENCH_STAGES", 1) != 0;
+  client ann(b, work / "ann_in", "Ann", {}, {}, [&](sp::engine::options& o) { o.send_stages = timed ? &tx : nullptr; });
+  client bea(b, work / "bea_in", "Bea", {}, {},
+             [&](sp::engine::options& o) { o.receive_stages = timed ? &rx : nullptr; });
   fs::create_directories(dest);
   ann.pick(files);
   bea.save_into(dest);
   ann.send_to(bea);
   REQUIRE(eventually([&] { return bea.eng.snapshot().in == sp::view::in_phase::asking; }, 60));
+  tx.reset();  // the offer's frames are not the transfer's
+  rx.reset();
   const auto t0 = std::chrono::steady_clock::now();
   bea.eng.on_event("accept", 1, "");
   ann.eng.wait_idle();
@@ -1974,7 +2847,16 @@ TEST_CASE("driftwire: transfer throughput against a plain copy", "[.driftwire-be
     fs::remove_all(out);
     print_case(c.name, "plain", bytes, c.files.size(), plain_copy(c.files, out / "plain"));
     fs::remove_all(out);
-    print_case(c.name, "driftwire", bytes, c.files.size(), driftwire_send(c.files, out / "driftwire", out / "work"));
+    sp::stage_times tx, rx;
+    const double s = driftwire_send(c.files, out / "driftwire", out / "work", tx, rx);
+    print_case(c.name, "driftwire", bytes, c.files.size(), s);
+    // #540: where each side's time went (stages.h): "share" is the stage's
+    // thread time over the wall time; the receiver's verifiers are two threads.
+    if (env_size("MV_BENCH_STAGES", 1) != 0) std::printf("{\"case\":\"%s\",\"mode\":\"driftwire\",\"side\":\"send\",\"stages\":%s}\n", c.name,
+                tx.json(s).c_str());
+    if (env_size("MV_BENCH_STAGES", 1) != 0) std::printf("{\"case\":\"%s\",\"mode\":\"driftwire\",\"side\":\"receive\",\"stages\":%s}\n", c.name,
+                rx.json(s).c_str());
+    std::fflush(stdout);
     fs::remove_all(out);
   }
 }

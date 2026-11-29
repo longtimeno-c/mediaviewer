@@ -26,6 +26,16 @@ channel lets codec fixes ship without a review queue.
 There are two channels, chosen in Settings: **stable** (default) and **preview**, which also
 follows signed prerelease builds.
 
+The `driftwire` command line has no updater of its own; each system's channel updates it
+([28](28-driftwire.md#installing)). On Linux its packages come from signed apt and dnf
+repositories that stable releases publish on GitHub Pages, so the system's package manager updates
+it with everything else (a tarball install does not update itself); on macOS the Homebrew tap's
+formula follows each stable release, so `brew upgrade` updates it; on Windows running the
+PowerShell one-liner again installs the site's version over the old one. Live once the owner has
+set up Pages, the key, the tap and `MV_DRIFTWIRE_REPO`
+([DEVELOPMENT, "Publishing the command line"](../DEVELOPMENT.md#publishing-the-command-line));
+until then nothing is published.
+
 ## Per-user install
 
 Windows installs to `%LocalAppData%\MediaViewer`, never `Program Files`, so neither install
@@ -128,7 +138,9 @@ installed from Settings → Add-ons, never part of the base installer or its upd
   could not reach GitHub, update ready). Download and staging happen in the background. Settings
   → *Default app* → **Make default…** opens the same `ms-settings:defaultapps` page as the
   installer's last step.
-- **macOS**: Sparkle with automatic checks and automatic download; the app also checks on every
+- **macOS**: Settings → *Updates* → *Check for updates* → **Check now** is the app menu's *Check
+  for Updates…* (2026-10-29), Sparkle's own window saying what it found.
+  Sparkle with automatic checks and automatic download; the app also checks on every
   start (Sparkle's scheduled check alone would miss a release for up to 6 h). Sparkle installs a
   zip of the stapled app, never the disk image. Settings → *Automatic update checks* and the app
   menu's **Check for Updates Automatically** are one switch (Sparkle's own
@@ -136,6 +148,21 @@ installed from Settings → Add-ons, never part of the base installer or its upd
 - **Never interrupt.** No modal, no forced restart. The command bar shows "Checking for
   updates…" / "Downloading update…" quietly, then **"Update ready — restart"**. Ignored, a staged
   update applies on exit (Windows) or is held for the user (macOS delegate).
+- **What's new (#620).** The "Update ready — restart" tooltip (Windows) / help (Mac) ends with a
+  short "What's new": at most three lines and 400 UTF-8 bytes of printable text, no links, no
+  control or invisible characters (a fixed list, the same in `ManifestNotes` and
+  `tools/package/whats_new.py`). It arrives with what the updater already fetches and is covered
+  by the same signature, so there is **no extra request**: on Windows the signed manifest's
+  optional `notes` (checked with the rest of the manifest, after the signature; a `notes` that
+  breaks the rule makes the manifest malformed), carried in `UpdateStatus.Notes`; on the Mac the
+  appcast item's `<description sparkle:format="plain-text">`, which `generate_appcast
+  --embed-release-notes` writes from `MediaViewer-<version>.txt` beside the archive, inside the
+  signed feed (`macpack.py release` refuses a feed with a `releaseNotesLink`), read from
+  `SUAppcastItem.itemDescription` and shown only when it is plain text within the same bounds.
+  The release writes it once for both apps and the release page (`github-release.py prepare`):
+  the run's own words (the `whats_new` input) or else the subjects of the commits since the
+  previous release tag, a pull request's merge giving its title; more than three become two and
+  "and N more changes". No notes, no section: the tooltip is as before.
 - **An update never cuts a transfer (#532).** Clicked while an add-on reports work under way
   (`busy_post`: a Driftwire transfer), the bar says "The update will install when the transfer
   finishes" and restarts once it has ended. A process kept in the background (#452) never exits,
@@ -176,7 +203,10 @@ installed from Settings → Add-ons, never part of the base installer or its upd
   is listed under `[failed]` so it is never offered again on that machine, and the user is told
   once. Native, because a version that fails to start usually dies before .NET loads.
 - **Manifest policy** (`UpdateManifest.cs`, pure): the signed manifest carries `version`,
-  `min_version`, a `blocklist`, channel, release time and packages (file, SHA-256, size, kind).
+  `min_version`, a `blocklist`, channel, release time, packages (file, SHA-256, size, kind) and
+  optionally `notes` ("What's new", above). The reader takes schema 1 and 2 (the same shape,
+  `notes` defined); the release tool writes 1, because a reader from before #620 refuses any
+  other schema but ignores a member it does not know ([log](12-decision-log.md#packaging-install-and-updates), 2026-11-02).
   A manifest is rejected if it is a downgrade, its own version is blocklisted, or this machine
   already rolled that version back. A running version below `min_version` or on the blocklist
   raises the urgency shown to the user.
@@ -334,8 +364,12 @@ Consented events are appended to a local spool (`telemetry\`). There is no uploa
 **Driftwire** ([28](28-driftwire.md#privacy-rule-6)) adds no event, tag or crash annotation. A
 transfer's paths, names, addresses and the peer's machine name are never logged; the add-on's log
 lines are fixed ASCII and stay in the OS's log on that machine (the Mac's unified log, Windows
-ETW / `OutputDebugString`; [12](12-decision-log.md#crash-reporting-and-privacy)). The files a person sends go only to the MediaViewer they picked, after the
-person there accepted, on the local network or Bluetooth.
+ETW / `OutputDebugString`; [12](12-decision-log.md#crash-reporting-and-privacy)). The files a
+person sends go only to the MediaViewer they picked, after the person there accepted, on the
+local network or Bluetooth. The `driftwire` command line, outside the app, checks once a day for
+a newer version of itself (a plain GET of the Pages site's `latest.json`, nothing about the user
+or their files; off with `/updates off`), and `driftwire update` runs the installer it came from
+([28](28-driftwire.md#updates-in-the-terminal)).
 
 ---
 

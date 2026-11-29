@@ -10,6 +10,19 @@
 
 using MvAddonsOpenPathFn = void (*)(void* ctx, const char* utf8_path);
 
+struct mv_import_api;
+
+// Check library (docs/plans/check-library.md): the loaded Import's mv.import.1
+// table, for the Photos backup's library index; nullptr when Import is not
+// loaded (not installed, or it could not start). Never loads it. The table
+// stays valid until Import unloads (Remove, quit). `hook(seconds)` runs on the
+// main thread just before that: the backup is cancelled and its gate on the
+// table closed, waiting at most `seconds` for a call already inside Import;
+// false when one still is (quit then leaves Import running for the exit,
+// Remove refuses).
+const mv_import_api* MvAddonsImportTable();
+void MvAddonsSetImportUnloadHook(bool (*hook)(double seconds));
+
 // Once at launch: verify and load Import, and verify the AI pack (Apple
 // silicon) without loading it (issue #292: it starts at the first search or
 // when Settings shows it), off the main thread; watch for cards to offer the
@@ -27,6 +40,11 @@ void MvAddonsStartReader(MvAddonsOpenPathFn open_path, void* ctx);
 // for the former. False: do what ⌘F does without Local search (not
 // installed; or a reader tried less than 10 s ago, the note then in the bar).
 bool MvAddonsSearchOnDemand();
+// A tool that needs the AI pack (Faces) while it waits on demand: start it, as
+// Settings' Start now does (the pack in the first window, the reader in a later
+// one). True when a load is on its way; when it settles, attached or not,
+// "MvAiLoadEnded" is posted on the default NSNotificationCenter (main thread).
+bool MvAddonsWakeAi();
 // Ctrl+Shift+I / ⌘⇧I: the Import window, with the viewer's marks.
 void MvAddonsOpenImport(const std::vector<std::string>& marks);
 // ⌘⇧F7: import these now with the last preset.
@@ -45,7 +63,7 @@ void MvAddonsShowAudioChanged(bool on);
 // ("document_files"): Local search indexes PDF and DOCX only while it is on.
 // [main-thread]
 void MvAddonsShowDocumentsChanged(bool on);
-// search_open / search_similar / search_next_match / search_prev_match, from
+// search_open / search_similar / search_next_match / search_prev_match / search_this_person, from
 // the command router. False when the AI chrome is not loaded or declined.
 bool MvAddonsRunCommand(const char* name);
 // docs/design/25 (2026-10-03): a command an add-on's manifest contributed

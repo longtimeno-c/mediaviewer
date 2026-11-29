@@ -73,6 +73,9 @@ typedef enum mv_addon_event_kind {
    * one trash request settled (id = job; re-read the job's summary). */
   MV_ADDON_EVENT_DUPLICATES_DONE = 8,
   MV_ADDON_EVENT_DUPLICATE_TRASHED = 9,
+  /* Check library (docs/plans/check-library.md): the check finished
+   * (payload = job state); the report is summary_json(job). */
+  MV_ADDON_EVENT_LIBRARY_CHECKED = 10,
 
   /* The AI pack (docs/design/17), 20 and up so a chrome can route by kind alone. */
   MV_ADDON_EVENT_AI_STATUS = 20,     /* indexing progress / state; poll mv.ai.1 status */
@@ -174,6 +177,10 @@ typedef struct mv_addon_capture {
 #define MV_ADDON_TAG_HAS_DATE 0x1u
 #define MV_ADDON_TAG_HAS_LOCATION 0x2u
 #define MV_ADDON_TAG_AI_GENERATED 0x4u
+/* #606: the file is a clip with a GPS route in its telemetry (GoPro GPMF,
+ * DJI); lat / lon are its first fix. The route is route_of's. An older host
+ * never sets it. */
+#define MV_ADDON_TAG_HAS_ROUTE 0x8u
 typedef struct mv_addon_tag_facts {
   uint32_t struct_size;     /* the caller's sizeof */
   uint32_t flags;           /* MV_ADDON_TAG_* */
@@ -197,10 +204,66 @@ typedef struct mv_addon_tag_facts {
   int32_t reserved;
   int64_t shutter_us;       /* the exposure time in microseconds */
   char label_utf8[64];      /* the colour label as written: "Red" */
+  /* (appended 2026-11-15): a clip's or an audio file's length from its
+   * container header, read in the same bounded open as the rest (no decode);
+   * 0 for a still, or when the header does not say. A host that knows it
+   * returns a struct_size of MV_ADDON_TAG_FACTS_V3_SIZE. */
+  int64_t duration_ms;
 } mv_addon_tag_facts;
 /* The size before #405's fields: what an older host or add-on passes. */
 #define MV_ADDON_TAG_FACTS_V1_SIZE ((uint32_t)offsetof(mv_addon_tag_facts, rating))
-#define MV_ADDON_TAG_FACTS_V2_SIZE ((uint32_t)sizeof(mv_addon_tag_facts))
+#define MV_ADDON_TAG_FACTS_V2_SIZE ((uint32_t)offsetof(mv_addon_tag_facts, duration_ms))
+#define MV_ADDON_TAG_FACTS_V3_SIZE ((uint32_t)sizeof(mv_addon_tag_facts))
+
+/* A face the camera marked in a still's metadata (host face_hints). */
+typedef struct mv_addon_face_hint {
+  float x, y, w, h;   /* 0..1 of the picture as shown; x, y the top-left corner */
+  float yaw_deg;      /* the head's turn as the camera wrote it (Apple's AngleInfoYaw), degrees; NaN when absent */
+} mv_addon_face_hint;
+
+/* #297 (Enhance, slice 4): a file's sound at full quality, and a new file
+ * beside it with sound the add-on made (sound_open ... sound_write_close). */
+typedef struct mv_addon_sound_info {
+  uint32_t struct_size;     /* the caller's sizeof */
+  uint32_t channels;        /* in what sound_read returns, interleaved */
+  uint32_t sample_rate;     /* as asked */
+  uint32_t source_rate;     /* the stream's own */
+  uint32_t source_channels;
+  uint32_t has_picture;     /* 1: a clip, a picture besides its sound */
+  int64_t duration_ms;
+} mv_addon_sound_info;
+
+/* #297 (Enhance, slice 5): a clip's picture frame by frame, and a new clip
+ * from new frames (frames_open ... clip_write_close). */
+typedef struct mv_addon_frames_info {
+  uint32_t struct_size;     /* the caller's sizeof */
+  uint32_t width;           /* coded size: what frames_read returns */
+  uint32_t height;
+  uint32_t rotation;        /* clockwise display rotation, carried to a new clip */
+  uint32_t hdr;             /* 1 = PQ / HLG */
+  uint32_t reserved;
+  double fps;
+  int64_t duration_ms;
+  int64_t frame_count;      /* an estimate */
+} mv_addon_frames_info;
+
+typedef struct mv_addon_clip_out {
+  uint32_t struct_size;     /* the caller's sizeof */
+  uint32_t width;           /* even, 16..8192 */
+  uint32_t height;
+  uint32_t sound_rate;      /* 0: the source's own sound is copied; else new sound (clip_write_sound) */
+  uint32_t sound_channels;
+  uint32_t reserved;
+  const char* suffix_ascii; /* [a-z0-9_-]{1,32} */
+} mv_addon_clip_out;
+
+/* #297 (Enhance, slice 3): a photo at full resolution, and a new photo. */
+typedef struct mv_addon_still_info {
+  uint32_t struct_size;     /* the caller's sizeof */
+  uint32_t width;           /* upright: what still_pixels returns */
+  uint32_t height;
+  uint32_t reserved;
+} mv_addon_still_info;
 
 /* #406 (docs/design/17 "Cues"): a clip's own text, one cue at a time, in start
  * order: a chapter title or a text subtitle line (mov_text, SubRip, ASS,
@@ -315,8 +378,25 @@ typedef struct mv_slot_theme {
   uint32_t dark;            /* 1 when the chrome is dark */
 } mv_slot_theme;
 
+/* mv_addon_location.has is a set of bits (#606). Bit 0 alone was all an older
+ * host sent, so `has != 0` still means "has coordinates":
+ *   MV_ADDON_LOCATION_HAS          the file carries coordinates (lat / lon)
+ *   MV_ADDON_LOCATION_ROUTE        it is a clip whose coordinates are the first
+ *                                  fix of a GPS route in its telemetry (GoPro,
+ *                                  DJI); route_of gives the route (locations_in,
+ *                                  location_of)
+ *   MV_ADDON_LOCATION_ROUTE_POINT  a point along the route of the asset the
+ *                                  previous row named, under the same path
+ *                                  (locations_of_index, from the index's
+ *                                  tracks); HAS is set too, so a reader that
+ *                                  only knows bit 0 takes it as one more
+ *                                  position of that path */
+#define MV_ADDON_LOCATION_HAS 0x1u
+#define MV_ADDON_LOCATION_ROUTE 0x2u
+#define MV_ADDON_LOCATION_ROUTE_POINT 0x4u
+
 typedef struct mv_addon_location {
-  uint32_t has;             /* 0: the file carries no coordinates */
+  uint32_t has;             /* 0: the file carries no coordinates; MV_ADDON_LOCATION_* */
   uint32_t has_altitude;
   double lat;               /* degrees, north positive */
   double lon;               /* degrees, east positive */
@@ -329,9 +409,19 @@ typedef struct mv_addon_location_entry {
 } mv_addon_location_entry;
 /* Return non-zero to continue, zero to stop. */
 typedef int32_t(MV_CALL* mv_addon_location_fn)(void* user, const mv_addon_location_entry* entry);
+
+/* #606: one point of a clip's GPS route (route_of), WGS 84 degrees. */
+typedef struct mv_addon_route_point {
+  double lat;               /* north positive */
+  double lon;               /* east positive */
+} mv_addon_route_point;
 /* One path (place_matches). NULL `path_utf8`: nothing new yet, still wanted?
  * Return non-zero to continue, zero to stop. */
 typedef int32_t(MV_CALL* mv_addon_path_fn)(void* user, const char* path_utf8);
+
+/* One place label (place_labels): `index` into the points asked about; `label_utf8`
+ * "Sintra, Lisbon, Portugal", or "" for a point with none. Non-zero to continue. */
+typedef int32_t(MV_CALL* mv_addon_label_fn)(void* user, uint32_t index, const char* label_utf8);
 
 /* Asks for an info-pane section's tree for the file on screen. */
 typedef struct mv_slot_info_request {
@@ -372,8 +462,13 @@ typedef struct mv_slot_search_row {
 /* Contribution API 8: on the add-on's own page in Settings -> Add-ons, opened
  * while that page shows (never by screen_show: MV_ERR_INVALID_ARG). */
 #define MV_SLOT_PLACE_SETTINGS 4u
+/* Contribution API 12 (docs/plans/edit-refresh.md S5): docked in the Edit
+ * workspace's Enhance tab, opened only by the Edit workspace with a command
+ * (mv_slots_screen_command); never by screen_show (MV_ERR_INVALID_ARG) or an item. */
+#define MV_SLOT_PLACE_EDIT 5u
 
-/* A window, pane, sheet or settings page of the add-on's opened (manifest screens[]). */
+/* A window, pane, sheet, settings page or docked Edit screen of the add-on's
+ * opened (manifest screens[]). */
 typedef struct mv_slot_screen_request {
   uint32_t struct_size;
   uint32_t place;               /* MV_SLOT_PLACE_* */
@@ -418,6 +513,25 @@ typedef struct mv_slot_badges_request {
  * node_id = its action_id, value_json = the notice id as a JSON string. Not
  * checked against a tree (the window may be closed). */
 #define MV_SLOT_EVENT_NOTICE 13u
+/* #601: a single click on an "interactive" surface (no drag, not the first
+ * click of a double-click where the chrome can tell): {"x", "y"}, 0..1 from
+ * its top-left, as MV_SLOT_EVENT_DOUBLE. An add-on that does not use it
+ * ignores it. */
+#define MV_SLOT_EVENT_TAP 14u
+/* 0.38 (contribution API 12, docs/plans/places-world-map.md): a surface with
+ * "fill" was laid out at a new size: {"width", "height"} in points (1..20000)
+ * and "scale", the backing scale (0.5..8). Sent once at first layout and again
+ * when a resize settles (a live resize ended; never per frame of a drag). The
+ * add-on draws for that size, at a scale it lowers to keep each side within
+ * 4096 px. */
+#define MV_SLOT_EVENT_RESIZE 15u
+/* 0.40 (docs/plans/driftwire-menu-and-tunnel.md slice 1): a row of the add-on's
+ * kept menu (host table keep_menu) was picked in the menu-bar item / tray
+ * icon's menu: screen_id = the kept screen, node_id = the row's id,
+ * value_json = a toggle's new value (true / false), a files row's chosen
+ * paths (a JSON array of strings), or null for a button. Not checked against
+ * a tree (the window may be closed). */
+#define MV_SLOT_EVENT_MENU 16u
 
 /* 0.33 (#452): a system notification an add-on asks for (notice_post). The
  * host shows it unless the screen it is about is the window in front of an
@@ -459,6 +573,32 @@ typedef struct mv_addon_slots {
   void(MV_CALL* event)(void* addon, const mv_slot_event* event);
 } mv_addon_slots;
 
+/* One add-on asking another (mv_host_api.addon_request, docs/design/18). */
+typedef void(MV_CALL* mv_addon_reply_fn)(void* user, const char* json_utf8);
+#define MV_REQUEST_INTERFACE "mv.request.1"
+typedef struct mv_addon_request_api {
+  uint32_t struct_size;
+  uint32_t reserved;
+  /* On the add-on's slot worker. `caller_id` is the asking add-on's id, from
+   * the host, so an add-on can answer only those it knows. `reply` once, with
+   * the answer's JSON, before returning MV_OK. */
+  mv_status(MV_CALL* handle)(void* addon, const char* caller_id, const char* method, const char* request_json,
+                             mv_addon_reply_fn reply, void* user);
+} mv_addon_request_api;
+
+/* The answer to the host's place_labels (2026-11-10), its own interface so no
+ * add-on that fills mv.slots.1 has to change. The label the Info pane would
+ * show at a GPS point, "" for none. On the add-on's slot worker. `*needed` is
+ * the bytes including the NUL; MV_ERR_INVALID_ARG when `capacity` is less.
+ * MV_ERR_NOT_FOUND: no place database. */
+#define MV_PLACE_LABELS_INTERFACE "mv.place_labels.1"
+typedef struct mv_addon_place_labels {
+  uint32_t struct_size;
+  uint32_t reserved;
+  mv_status(MV_CALL* place_label)(void* addon, double lat, double lon, char* out_utf8, uint32_t capacity,
+                                  uint32_t* needed);
+} mv_addon_place_labels;
+
 typedef struct mv_host_api {
   uint32_t struct_size;
   uint32_t host_api;          /* MV_ADDON_HOST_API of the host */
@@ -467,6 +607,8 @@ typedef struct mv_host_api {
   /* ---- io (worker threads only) ---------------------------------------- */
   mv_status(MV_CALL* walk_files)(void* host, const char* root_utf8, int32_t max_depth,
                                  mv_addon_walk_fn visit, void* user);
+  /* MV_ERR_NOT_FOUND when nothing is at the path (2026-11-14); MV_ERR_IO for
+   * any other failure (refused, a share that did not answer). */
   mv_status(MV_CALL* stat_file)(void* host, const char* path_utf8, uint64_t* out_size,
                                 int64_t* out_mtime_unix, uint32_t* out_is_directory);
   mv_status(MV_CALL* make_directories)(void* host, const char* dir_utf8);
@@ -602,7 +744,9 @@ typedef struct mv_host_api {
   /* [worker-thread] walk_files, with the files only a cloud provider has
    * (OneDrive online-only, evicted iCloud Drive) listed too and flagged
    * MV_ADDON_FILE_CLOUD_ONLY. walk_files leaves those out: everything it lists
-   * can be read without the network. Appended: read it only when
+   * can be read without the network. MV_ERR_IO after files were visited
+   * means the listing is partial (a share dropped mid-walk): what was visited
+   * is real, and what was not may still exist. Appended: read it only when
    * `struct_size` covers it and the pointer is non-NULL. */
   mv_status(MV_CALL* walk_files2)(void* host, const char* root_utf8, int32_t max_depth,
                                   mv_addon_walk2_fn visit, void* user);
@@ -755,7 +899,288 @@ typedef struct mv_host_api {
    * document_text: read it only when `struct_size` covers it and the pointer
    * is non-NULL. */
   mv_status(MV_CALL* busy_post)(void* host, const char* what_utf8);
+  /* ---- sound (#297, Enhance slice 4) ------------------------------------------- */
+  /* [worker-thread] A file's sound (an audio file's, or a clip's first audio
+   * track) as interleaved float PCM at `sample_rate` (8000..192000), with
+   * `channels` 1..8 (mixed or spread), or 0 for the source's own (up to 8).
+   * Its own decoder, never the player's. MV_ERR_UNSUPPORTED_FORMAT: no sound
+   * (or one that cannot be read, such as FairPlay). `out_info` may be NULL;
+   * its struct_size says how much the caller has. Appended after busy_post:
+   * read these seven only when `struct_size` covers them and the pointers
+   * are non-NULL. */
+  mv_status(MV_CALL* sound_open)(void* host, const char* path_utf8, uint32_t sample_rate, uint32_t channels,
+                                 mv_addon_sound_info* out_info, void** out_sound);
+  /* Up to `max_frames` more frames (every channel of one instant) into `out`
+   * (room for max_frames * channels floats); `*out_frames` 0 is the end. */
+  mv_status(MV_CALL* sound_read)(void* host, void* sound, float* out, uint32_t max_frames, uint32_t* out_frames);
+  void(MV_CALL* sound_close)(void* host, void* sound);
+  /* [worker-thread] A new file beside `source_utf8` (rule 5: the source is
+   * read, never written): "<stem>-<suffix>.m4a" for an audio file; for a
+   * clip, its picture stream-copied with this sound in place of its own, in
+   * its own MP4 / MOV, else Matroska. The sound is the OS's AAC; where the OS
+   * has no AAC encoder, FLAC (a ".flac", or a clip in Matroska). `suffix_ascii` is [a-z0-9_-]{1,32}.
+   * Hidden until sound_write_finish publishes it under the first free name;
+   * sound_write_close before that leaves nothing. `*out_with_picture` (may
+   * be NULL) says whether the source's picture is in it. */
+  mv_status(MV_CALL* sound_write_open)(void* host, const char* source_utf8, uint32_t sample_rate,
+                                       uint32_t channels, const char* suffix_ascii, uint32_t* out_with_picture,
+                                       void** out_writer);
+  /* `frames` whole frames of interleaved float PCM in [-1, 1]. */
+  mv_status(MV_CALL* sound_write)(void* host, void* writer, const float* interleaved, uint32_t frames);
+  /* Finishes and publishes; writes the new file's path (to show its name;
+   * never to log, rule 6). The writer is still closed with sound_write_close. */
+  mv_status(MV_CALL* sound_write_finish)(void* host, void* writer, char* out_path_utf8, uint32_t capacity);
+  void(MV_CALL* sound_write_close)(void* host, void* writer);
+  /* ---- a clip's picture (#297, Enhance slice 5) --------------------------------- */
+  /* [worker-thread] Every frame of a clip in display order, 8-bit sRGB RGB at
+   * its coded size, on a decoder of its own (never the player's).
+   * MV_ERR_UNSUPPORTED_FORMAT: no picture. Appended after sound_write_close:
+   * read these eight only when `struct_size` covers them and the pointers are
+   * non-NULL. */
+  mv_status(MV_CALL* frames_open)(void* host, const char* path_utf8, mv_addon_frames_info* out_info,
+                                  void** out_frames);
+  /* The next frame into `out_rgb` (width * height * 3, tightly packed; a
+   * short `capacity` is MV_ERR_INVALID_ARG). `*out_got` 0 is the end;
+   * `*out_pts_us` is its time on the player's timeline. */
+  mv_status(MV_CALL* frames_read)(void* host, void* frames, uint8_t* out_rgb, uint64_t capacity, int64_t* out_pts_us,
+                                  uint32_t* out_got);
+  void(MV_CALL* frames_close)(void* host, void* frames);
+  /* [worker-thread] A new clip beside `source_utf8` (rule 5: only read):
+   * "<stem>-<suffix>.<ext>", its frames encoded on a hardware encoder
+   * (docs/design/11) at `options` size, BT.709, with the source's frame times
+   * and rotation; its sound the source's (copied) or new (clip_write_sound).
+   * Its own MP4 / MOV, else Matroska. MV_ERR_UNSUPPORTED_FORMAT: no hardware
+   * encoder at that size. Hidden until clip_write_finish publishes it under
+   * the first free name; clip_write_close before that leaves nothing. */
+  mv_status(MV_CALL* clip_write_open)(void* host, const char* source_utf8, const mv_addon_clip_out* options,
+                                      void** out_writer);
+  /* One frame, RGB with `stride` bytes a row, at `pts_us` (frames in order). */
+  mv_status(MV_CALL* clip_write_frame)(void* host, void* writer, const uint8_t* rgb, uint32_t stride, int64_t pts_us);
+  /* New sound, `frames` whole frames interleaved, kept near the frames written. */
+  mv_status(MV_CALL* clip_write_sound)(void* host, void* writer, const float* interleaved, uint32_t frames);
+  mv_status(MV_CALL* clip_write_finish)(void* host, void* writer, char* out_path_utf8, uint32_t capacity);
+  void(MV_CALL* clip_write_close)(void* host, void* writer);
+  /* ---- a photo (#297, Enhance slice 3) ------------------------------------------- */
+  /* [worker-thread] A still at full resolution as the export path decodes it
+   * (a RAW's own develop, ICC to sRGB, upright), 8-bit sRGB RGB: seconds for
+   * a RAW. Unlike decode_still_rgb, never a preview. Appended after
+   * clip_write_close: read these four only when `struct_size` covers them
+   * and the pointers are non-NULL. */
+  mv_status(MV_CALL* still_open)(void* host, const char* path_utf8, mv_addon_still_info* out_info, void** out_still);
+  /* Its pixels into `out_rgb` (width * height * 3, tightly packed). */
+  mv_status(MV_CALL* still_pixels)(void* host, void* still, uint8_t* out_rgb, uint64_t capacity);
+  void(MV_CALL* still_close)(void* host, void* still);
+  /* [worker-thread] A new photo beside `source_utf8` (rule 5: only read):
+   * "<stem>-<suffix>.jpg" (".png" for a PNG source), JPEG quality 92, with the
+   * source's metadata as an export carries it (Orientation 1, the written
+   * size, no stale thumbnail), under the first free name. Writes its path. */
+  mv_status(MV_CALL* still_write)(void* host, const char* source_utf8, const uint8_t* rgb, uint32_t width,
+                                  uint32_t height, uint32_t stride, const char* suffix_ascii, char* out_path_utf8,
+                                  uint32_t capacity);
+  /* ---- select this path (#601, docs/design/27 "The folder map") ------------------ */
+  /* [any-thread][no-block] Asks the viewer to show `path_utf8`, as a click on
+   * its gallery tile would: a Places folder-map dot. `screen_id` / `generation`
+   * name the info section the request comes from (the file on screen when it
+   * was asked); the path must be a file of that file's own folder. The chrome
+   * opens it only if its listing holds it, and never opens a folder or
+   * another app. MV_ERR_CANCELLED for a stale generation; MV_ERR_INVALID_ARG
+   * for a path outside that folder or a screen that is not an info section
+   * (a window has no file to step from). Appended after still_write: read it
+   * only when `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* open_item)(void* host, const char* screen_id, uint64_t generation, const char* path_utf8);
+  /* ---- a clip's route (#606, docs/design/27 "Routes") ------------------------- */
+  /* [worker-thread] The GPS route in a clip's telemetry (GoPro GPMF, DJI
+   * subtitle telemetry), in order, at most `capacity` points: the whole
+   * route thinned so the first and last fix are kept and the rest evenly
+   * spaced. `*out_count` is how many were written. MV_OK with 0 for a still
+   * (its first kilobyte says so; nothing opens it as a clip) or a clip with
+   * no telemetry fix. MV_ERR_IO when the file cannot be read. Every packet of
+   * the telemetry track is read, so a long clip costs a few hundred small
+   * reads; the host keeps the last answers by path + size + mtime. Never a
+   * path or a point in a log (rule 6). Appended after open_item: read it
+   * only when `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* route_of)(void* host, const char* path_utf8, mv_addon_route_point* out, uint32_t capacity,
+                               uint32_t* out_count);
+  /* ---- watching folder trees (docs/plans/index-watcher.md) ---------------------- */
+  /* [worker-thread] Watches `count` folder trees for the add-on, replacing the
+   * set it watched before; count 0 stops. `on_change` runs on the host's
+   * watcher thread and must not block: `root` indexes `roots_utf8`, `dir_utf8`
+   * is the folder whose listing changed (under that root, spelled from it).
+   * Flags: MV_ADDON_TREE_SUBTREE, everything below `dir_utf8` (a folder moved
+   * in, renamed or removed; or a name that may have been one, or is gone);
+   * MV_ADDON_TREE_OVERFLOW, events were lost: the whole root (`dir_utf8` is
+   * the root). out_ok (count bytes, may be NULL) is 0 for a root that could
+   * not be watched. Once a call returns, no callback of the old set runs.
+   * MV_ERR_IO: none could be watched. Appended after route_of: read it only
+   * when `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* watch_tree)(void* host, const char* const* roots_utf8, uint32_t count,
+                                 void(MV_CALL* on_change)(void* user, uint32_t root, const char* dir_utf8,
+                                                          uint32_t flags),
+                                 void* user, uint8_t* out_ok);
+  /* ---- the Video Editor's cut (Enhance in the editor, ABI 0.35) ------------------ */
+  /* [worker-thread] Keep only these source ranges of an open frames_open /
+   * sound_open: `count` (in, out) pairs in nanoseconds on the player's
+   * timeline, in source order (an editor_items event's "ranges_ns"). Called
+   * once, before the first read. What falls outside is decoded and dropped;
+   * what is kept comes back on the edit's own timeline (the first range's in
+   * is 0, each next range follows the last), so frames_read's pts and the
+   * sound's sample count are the program's. MV_ERR_INVALID_ARG after a read
+   * or for ranges as mv_slots_editor_item refuses them. Appended after
+   * watch_tree: read these two only when `struct_size` covers them and the
+   * pointers are non-NULL. */
+  mv_status(MV_CALL* frames_keep)(void* host, void* frames, const int64_t* ranges_ns, uint32_t count);
+  mv_status(MV_CALL* sound_keep)(void* host, void* sound, const int64_t* ranges_ns, uint32_t count);
+  /* ---- the Remove brush (docs/plans/edit-adjust.md slice 7) ----------------------- */
+  /* [any-thread] What the person brushed over the photo being edited at
+   * `path_utf8`, as round dabs of three floats each: u and v across and down
+   * the edited picture still_open answers with (0..1), and the radius over its
+   * longer side. Up to `capacity` dabs into `out_dabs` (NULL with 0 asks the
+   * count); `*out_count` is how many there are, 0 when nothing is brushed or
+   * another photo is being edited. Appended after sound_keep: read only when
+   * `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* still_mask)(void* host, const char* path_utf8, float* out_dabs, uint32_t capacity,
+                                 uint32_t* out_count);
+  /* ---- show files as a list (0.38, docs/plans/places-world-map.md) --------------- */
+  /* [any-thread][no-block] Asks the viewer to show `count` files (1..10 000) as
+   * a result list titled `title_utf8` (at most 200 bytes), as Local search's
+   * results open: item `select` on the canvas, the viewer window brought
+   * forward. From one of the add-on's open windows, panes or sheets
+   * (`screen_id`, under its `generation`), never an info section. Each path is
+   * an absolute file path or a "photos:" key, valid UTF-8, at most 4096 bytes.
+   * It opens and selects only; a file that is gone is skipped as a search
+   * result's would be. MV_ERR_CANCELLED for a stale generation;
+   * MV_ERR_INVALID_ARG for a bad path, count, title or screen. Appended after
+   * still_mask: read it only when `struct_size` covers it and the pointer is
+   * non-NULL. */
+  mv_status(MV_CALL* open_list)(void* host, const char* screen_id, uint64_t generation, const char* title_utf8,
+                                const char* const* paths_utf8, uint32_t count, uint32_t select);
+  /* ---- faces of a picture (docs/plans/edit-refresh.md S10, Restore faces) --------- */
+  /* [worker-thread] The faces the AI pack's People model finds in `rgb`
+   * (width x height, 8-bit RGB, `stride` bytes a row; at most 16384 a side
+   * and 100 megapixels) and, when `other_rgb` is given (the same size and
+   * stride: that picture changed, a restored face), each face's cosine to the
+   * face of `other_rgb` at the same place. UTF-8 JSON into `out_json`,
+   * NUL-terminated (mediaviewer_ai.h faces_json):
+   *   {"faces":[{"x":,"y":,"w":,"h":,"score":,"lm":[10 numbers],"sim":}, …]}
+   * boxes and the five landmarks (right eye, left eye, nose, mouth corners;
+   * x, y) 0..1 of the picture, "sim" only with `other_rgb` (-1: no face
+   * there). `*out_needed` is the size with its NUL; MV_ERR_INVALID_ARG when
+   * `capacity` is short. MV_ERR_NOT_FOUND without Local search (or an older
+   * pack), MV_ERR_PERMISSION_DENIED while People is off. The pixels are only
+   * read; nothing is kept or written. Appended after open_list (still_extend
+   * follows): read only when `struct_size` covers it and the pointer is
+   * non-NULL. */
+  mv_status(MV_CALL* still_faces)(void* host, const uint8_t* rgb, uint32_t width, uint32_t height, uint32_t stride,
+                                  const uint8_t* other_rgb, char* out_json, uint32_t capacity, uint32_t* out_needed);
+  /* ---- Extend on the canvas (docs/plans/edit-refresh.md S6) ---------------------- */
+  /* [any-thread] The new frame the person dragged past the edges of the photo
+   * being edited at `path_utf8`, for Enhance's Extend: out_ltrb[0..3] are the
+   * left, top, right and bottom margins, each a fraction (0..1) of the edited
+   * picture still_open answers with (left and right of its width, top and
+   * bottom of its height). The part of the frame inside the photo is already a
+   * crop on the edit, so still_open answers the cropped picture. All four 0
+   * when no frame is set or another photo is being edited (the add-on then
+   * uses its own preset). Appended after still_faces, last: read only when
+   * `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* still_extend)(void* host, const char* path_utf8, float* out_ltrb);
+  /* ---- the kept menu's rows (docs/plans/driftwire-menu-and-tunnel.md) ---------- */
+  /* [any-thread][no-block] Rows of this add-on's own for the menu keep_alive
+   * shows, after its first line and before the host's Open / Quit rows:
+   * {"items":[...]}, at most 16, each {"kind":"text","label"} (a line that
+   * does nothing), {"kind":"toggle","id","label","value":bool} (a checkmark),
+   * {"kind":"button","id","label"}, {"kind":"files","id","label"} (the host
+   * asks for files with its own open panel and hands the paths back; nothing
+   * when the person cancels) or {"kind":"separator"}. Labels <= 120 bytes,
+   * never a path or file name (rule 6); ids [a-z0-9_], <= 64. NULL, "" or an
+   * empty list removes them. Picking a row sends MV_SLOT_EVENT_MENU.
+   * MV_ERR_INVALID_ARG for a bad list; MV_ERR_NOT_FOUND before the add-on is
+   * attached (retry). Appended after still_extend: read only when
+   * `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* keep_menu)(void* host, const char* menu_json);
+  /* ---- the phone's catalogue (docs/plans/mobile.md §5, docs/design/17) -------- */
+  /* [any-thread, CPU only] A smaller JPEG of a JPEG, long edge at most
+   * `max_edge` (8..512), `quality` 1..100: decoded at a DCT scale and averaged
+   * down, never enlarged; an image already small enough is encoded again at
+   * this quality. `*out_size` is always the bytes needed; MV_ERR_INVALID_ARG
+   * with it larger than `capacity`: call again. MV_ERR_CORRUPT: not a JPEG.
+   * Appended after keep_menu: read this and place_labels only when
+   * `struct_size` covers them and the pointer is non-NULL. */
+  mv_status(MV_CALL* jpeg_shrink)(void* host, const uint8_t* jpeg, uint64_t jpeg_size, uint32_t max_edge,
+                                  uint32_t quality, uint8_t* out, uint64_t capacity, uint64_t* out_size);
+  /* [worker-thread] Place labels for GPS points, as the loaded add-on that
+   * answers `place:` (Places) names them, under the person's own settings.
+   * `visit` is called on the caller's thread, once per point in order; 0 stops
+   * it (MV_ERR_CANCELLED). Blocks until done. MV_ERR_NOT_FOUND when no loaded
+   * add-on can (Places is not installed, or too old). Nothing is sent
+   * anywhere: the labels come from the database on this machine (rule 6). */
+  mv_status(MV_CALL* place_labels)(void* host, const mv_addon_route_point* points, uint32_t count,
+                                   mv_addon_label_fn visit, void* user);
+  /* ---- add-ons calling add-ons (docs/design/18 "Add-ons calling add-ons") ------ */
+  /* [worker-thread] One request to the loaded add-on `addon_id`, answered on
+   * its slot worker: the only way one add-on reaches another. `method` and
+   * `request_json` mean what that add-on documents; the host tells it who is
+   * asking. `reply` gets the answer's JSON once, on the caller's thread,
+   * before this returns. Blocks until answered, at most 30 s
+   * (MV_ERR_TIMEOUT). Never from a slot worker: the answering add-on's worker
+   * may be busy with this caller's own work. MV_ERR_NOT_FOUND: that add-on
+   * is not installed, not loaded, too old for this, or does not know the
+   * method (the caller offers to install it). Appended after place_labels:
+   * read only when `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* addon_request)(void* host, const char* addon_id, const char* method, const char* request_json,
+                                    mv_addon_reply_fn reply, void* user);
+  /* [worker-thread] A JPEG-512 made now and stored nowhere: the viewer's cache
+   * is the viewer's. `pts_ms` < 0: the file's own picture (a still's, an audio
+   * file's cover art); >= 0: a clip's moment or a document's page. `*out_size`
+   * is always the bytes needed; MV_ERR_INVALID_ARG with it larger than
+   * `capacity`: call again. MV_ERR_UNSUPPORTED_FORMAT: it has no picture.
+   * Appended after addon_request: read only when `struct_size` covers it and
+   * the pointer is non-NULL. */
+  mv_status(MV_CALL* thumbnail_make)(void* host, const char* path_utf8, int64_t pts_ms, uint8_t* out,
+                                     uint64_t capacity, uint64_t* out_size);
+  /* ---- the phone's catalogue from Local search (docs/plans/phone-access-addon.md §2) ----
+   * [worker-thread] Local search's phone_publish / phone_cancel / phone_json
+   * (mediaviewer_ai.h), for the Phone access add-on: the AI pack is not a slot
+   * add-on, so addon_request cannot reach it. MV_ERR_NOT_FOUND while the pack
+   * is not loaded (or too old). catalogue_json: `*out_size` is always the bytes
+   * needed with the NUL; MV_ERR_INVALID_ARG with it larger than `capacity`:
+   * call again. Appended after thumbnail_make: read only when `struct_size`
+   * covers them and the pointer is non-NULL. */
+  mv_status(MV_CALL* catalogue_publish)(void* host, const char* destination_utf8);
+  mv_status(MV_CALL* catalogue_cancel)(void* host);
+  mv_status(MV_CALL* catalogue_json)(void* host, char* out_utf8, uint32_t capacity, uint32_t* out_size);
+  /* [any-thread] 1: this load of Local search should attach for Settings
+   * (folders and settings) without opening the towers, starting indexing
+   * threads, or downloading weights. 0 or NULL: load models as today. The
+   * first search or set_setting "start" then opens them, as does anything
+   * else that asks for work (Resume, Rescan, an export or import). Appended
+   * after catalogue_json: the pack reads it only when `struct_size` covers it. */
+  uint32_t(MV_CALL* ai_models_held)(void* host);
+  /* [any-thread, CPU only] A person's round cover cut from a JPEG, as the
+   * desktop's People covers are: `box` (x, y, w, h in 0..1 of the picture as
+   * shown) squared at 1.6 times its longer side, kept inside the picture,
+   * averaged down to at most `max_edge` (8..512) and encoded at `quality`
+   * 1..100. `*out_size` is always the bytes needed; MV_ERR_INVALID_ARG with it
+   * larger than `capacity`: call again. MV_ERR_CORRUPT: not a JPEG.
+   * Appended after ai_models_held: read only when `struct_size` covers it and
+   * the pointer is non-NULL. */
+  mv_status(MV_CALL* jpeg_face_crop)(void* host, const uint8_t* jpeg, uint64_t jpeg_size, const float box[4],
+                                     uint32_t max_edge, uint32_t quality, uint8_t* out, uint64_t capacity,
+                                     uint64_t* out_size);
+  /* [worker-thread] The faces the camera marked in a still's XMP (MWG regions
+   * of Type "Face", as an iPhone writes them; "Focus" and other types are not
+   * faces), at most `capacity`, in the file's order. Each box is in 0..1 of
+   * the picture as shown (EXIF orientation applied), x / y its top-left
+   * corner. `*out_count` is the number written. MV_OK with 0 for a file
+   * without any. Only a hint: Local search still finds and measures each face
+   * itself (docs/design/17 "Faces the camera marked"). Appended after
+   * jpeg_face_crop: read only when `struct_size` covers it and the pointer is
+   * non-NULL. */
+  mv_status(MV_CALL* face_hints)(void* host, const char* path_utf8, mv_addon_face_hint* out, uint32_t capacity,
+                                 uint32_t* out_count);
 } mv_host_api;
+
+#define MV_ADDON_TREE_SUBTREE 1u
+#define MV_ADDON_TREE_OVERFLOW 2u
 
 typedef struct mv_addon_api {
   uint32_t struct_size;
@@ -786,6 +1211,15 @@ typedef mv_status(MV_CALL* mv_addon_get_fn)(uint32_t host_api, const mv_host_api
  * add-on with nothing outside its data folder leaves it out. */
 typedef mv_status(MV_CALL* mv_addon_forget_fn)(const char* data_dir_utf8);
 #define MV_ADDON_FORGET_SYMBOL "mv_addon_forget"
+
+/* Optional third export (2026-11-14, the Phone access add-on). The host calls
+ * it on EVERY removal, with keep_data 1 or 0, after its shutdown and before
+ * MV_ADDON_FORGET_SYMBOL and before its files go, on the remover's worker; the
+ * add-on is not loaded. It undoes what it set up outside the app that must not
+ * outlive it (a login entry it registered, a program it installed for it),
+ * never the person's data. A failing call never blocks the removal. */
+typedef mv_status(MV_CALL* mv_addon_removed_fn)(const char* data_dir_utf8, uint32_t keep_data);
+#define MV_ADDON_REMOVED_SYMBOL "mv_addon_removed"
 
 /* ---------------------------------------------------------------------------
  * Host-side management, exported by the Windows core DLL for the C# chrome
@@ -833,7 +1267,10 @@ MV_API mv_status MV_CALL mv_addon_family_usage(const char* family, uint64_t* out
 
 /* Unloads if loaded, then removes every version; keep_data = 0 also deletes
  * the add-on's data (import.db) and first calls its MV_ADDON_FORGET_SYMBOL,
- * if it has one. Locked files are removed at next start. */
+ * if it has one. Every removal but a reinstall first calls its
+ * MV_ADDON_REMOVED_SYMBOL. keep_data = 2 (0.43): removed to install again at
+ * once, its data kept and that call skipped. Locked files are removed at next
+ * start. */
 MV_API mv_status MV_CALL mv_addon_remove(const char* id, uint32_t keep_data);
 
 /* Re-verifies, loads the native library, and returns the named interface
@@ -841,6 +1278,12 @@ MV_API mv_status MV_CALL mv_addon_remove(const char* id, uint32_t keep_data);
  * Windows, the chrome assembly). Events post to `session`'s queue. A second
  * load of a loaded add-on returns the same interface. MV_ERR_UNSUPPORTED_FORMAT:
  * the add-on needs an update. MV_ERR_CORRUPT: it failed verification. */
+/* 0.46: one-shot for the next mv_addon_load of "ai" through the host door:
+ * the pack attaches without opening the towers (Settings → Local search).
+ * 0 (the default) loads models as today. Search, install, Resume and Faces
+ * leave this at 0. Consumed by that load. [any-thread, no-block] */
+MV_API void MV_CALL mv_ai_hold_models(uint32_t hold);
+
 MV_API mv_status MV_CALL mv_addon_load(mv_session_t session, const char* id,
                                        const char* interface_id, const void** out_interface,
                                        char* out_chrome_utf8, uint32_t chrome_cap);
@@ -916,10 +1359,17 @@ MV_API mv_status MV_CALL mv_addon_quit_wait(uint32_t timeout_ms);
  * ------------------------------------------------------------------------- */
 
 /* What changed (bits): 1 contributions, 2 info, 4 screens, 8 search, 16
- * badges, 32 status, 64 notices and keep-alive (0.33). Called on any thread; must not block (the chrome hops to
- * its dispatcher). NULL clears it. */
+ * badges, 32 status, 64 notices and keep-alive (0.33), 128 an add-on asked
+ * for the Local search index and none is attached (0.38: the chrome starts
+ * the AI pack as its search button would, without opening the panel, or calls
+ * mv_slots_index_unavailable). Called on any thread; must not block (the
+ * chrome hops to its dispatcher). NULL clears it. */
 typedef void(MV_CALL* mv_slots_changed_fn)(void* user, uint32_t bits);
 MV_API mv_status MV_CALL mv_slots_set_listener(mv_slots_changed_fn fn, void* user);
+/* 0.38: the chrome will not attach an index for the requests so far (no AI
+ * pack installed, or it would not load): an add-on waiting in
+ * locations_of_index stops waiting (MV_ERR_NOT_FOUND). [any-thread][no-block] */
+MV_API mv_status MV_CALL mv_slots_index_unavailable(void);
 
 MV_API mv_status MV_CALL mv_slots_contributions_json(char* out, uint32_t cap, uint32_t* needed);
 MV_API mv_status MV_CALL mv_slots_info_json(char* out, uint32_t cap, uint32_t* needed);
@@ -927,13 +1377,19 @@ MV_API mv_status MV_CALL mv_slots_screens_json(char* out, uint32_t cap, uint32_t
 MV_API mv_status MV_CALL mv_slots_search_json(uint32_t scope, char* out, uint32_t cap, uint32_t* needed);
 MV_API mv_status MV_CALL mv_slots_badges_json(char* out, uint32_t cap, uint32_t* needed);
 MV_API mv_status MV_CALL mv_slots_status_json(char* out, uint32_t cap, uint32_t* needed);
-/* 0.33 (#452): {"ask": n (bumped by each notice_authorize), "keep": [{"addon","screen","title","label"}],
+/* 0.33 (#452): {"ask": n (bumped by each notice_authorize), "keep": [{"addon","screen","title","label",
+ * "menu"? (0.40: the rows keep_menu gave, as given)}],
  * "notices": [{"addon","id","screen","title","body","action","action_label","revision"}]}.
  * Change bit 64. */
 MV_API mv_status MV_CALL mv_slots_notices_json(char* out, uint32_t cap, uint32_t* needed);
 /* 0.33 (#452): a notice's button was clicked: the add-on gets
  * MV_SLOT_EVENT_NOTICE. MV_ERR_NOT_FOUND when the notice is gone. */
 MV_API mv_status MV_CALL mv_slots_notice_action(const char* addon, const char* notice_id, const char* action_id);
+/* 0.40: a row of a kept add-on's menu was picked: the add-on gets
+ * MV_SLOT_EVENT_MENU. `value_json`: a toggle's new value, a files row's paths
+ * (a JSON array of strings), NULL for a button. MV_ERR_NOT_FOUND when the row
+ * is gone; MV_ERR_INVALID_ARG for a value that does not fit its kind. */
+MV_API mv_status MV_CALL mv_slots_menu_action(const char* addon, const char* item, const char* value_json);
 
 /* The Metadata pane shows `path_utf8`; `location_text` is the pane's own
  * "Location" value ("" none). Sections that need a location are not asked
@@ -963,6 +1419,31 @@ MV_API mv_status MV_CALL mv_slots_invoke(const char* addon, const char* item, co
  * gets MV_SLOT_EVENT_COMMAND with node_id = the command id. MV_ERR_NOT_FOUND
  * for an add-on or command it does not have. */
 MV_API mv_status MV_CALL mv_slots_command(const char* addon, const char* command, const char* paths_json);
+/* 0.35: a Video Editor button (`editor_items`, contribution API 11) for the
+ * clip at `path_utf8`. `ranges_ns` holds `range_count` (in, out) pairs: the
+ * edit's kept source ranges in source order, none when nothing is cut. The
+ * add-on gets MV_SLOT_EVENT_COMMAND with node_id = the item id and value
+ * {"path": "...", "ranges_ns": [in, out, ...]}. MV_ERR_INVALID_ARG for a range
+ * that is empty, negative or out of order; MV_ERR_NOT_FOUND for an add-on or
+ * item it does not have. */
+MV_API mv_status MV_CALL mv_slots_editor_item(const char* addon, const char* item, const char* path_utf8,
+                                              const int64_t* ranges_ns, uint32_t range_count);
+/* 0.38: the last list an add-on asked the viewer to show (host table
+ * open_list): {"revision": n, "addon", "title", "paths": [...], "select": i},
+ * or {"revision": 0} before any. The revision only grows; a chrome acts on
+ * each once (Mac mv_chrome_open_list, Windows mv_folder_open_list) and brings
+ * the viewer forward. Buffer rule as mv_slots_info_json. */
+MV_API mv_status MV_CALL mv_slots_open_list_json(char* out, uint32_t cap, uint32_t* needed);
+/* 0.39 (docs/plans/edit-refresh.md S5): the Edit workspace's command to a
+ * docked screen (place "edit", MV_SLOT_PLACE_EDIT): the screen opens first
+ * when it is not open (on `path_utf8`, the file on screen, `width_pt` wide),
+ * then the add-on gets MV_SLOT_EVENT_COMMAND with screen_id = node_id =
+ * `screen` and value `value_json`, one JSON object of at most 4096 bytes
+ * (Enhance's {"photo": "remove|restyle|detail|extend", "run": true}).
+ * MV_ERR_NOT_FOUND for an add-on without such a screen; MV_ERR_INVALID_ARG for
+ * a value that is not an object. [ui-thread][no-block] */
+MV_API mv_status MV_CALL mv_slots_screen_command(const char* addon, const char* screen, const char* path_utf8,
+                                                 const char* value_json, float width_pt, float scale);
 /* A surface's BGRA (premultiplied). *out_needed = bytes; MV_ERR_INVALID_ARG
  * when `cap` is short, MV_ERR_NOT_FOUND when there is none. */
 MV_API mv_status MV_CALL mv_slots_surface(const char* addon, const char* screen, const char* surface,
@@ -989,6 +1470,58 @@ MV_API mv_status MV_CALL mv_slots_place_terms(const char* query_utf8, uint32_t* 
 MV_API mv_status MV_CALL mv_slots_thumbnail_path(const char* path_utf8, char* out, uint32_t cap,
                                                  uint32_t* needed);
 
+/* docs/plans/edit-adjust.md slice 5: the edit of the still being edited, for
+ * Enhance's copy (the host table's still_open answers that path with the
+ * edit applied). `edit` is the host's edit geometry then colour as this build
+ * lays them out (the host and this library are built together); `size` must
+ * match, else MV_ERR_INVALID_ARG. A NULL path clears it. [ui-thread][no-block] */
+MV_API mv_status MV_CALL mv_edit_still_set(const char* path_utf8, const void* edit, uint32_t size);
+/* Slice 7: the Remove brush over that still, `count` dabs of three floats (u,
+ * v, radius; the host table's still_mask says how), for Enhance's Remove. A
+ * NULL path or 0 dabs clears it. [ui-thread][no-block] */
+MV_API mv_status MV_CALL mv_edit_still_mask(const char* path_utf8, const float* dabs, uint32_t count);
+/* docs/plans/edit-refresh.md S6: Extend's frame over that still, the margins
+ * past its edges as the host table's still_extend answers them (`ltrb` left,
+ * top, right, bottom; each 0..1 of the edited picture's width or height). A
+ * NULL path or NULL `ltrb` clears it. [ui-thread][no-block] */
+MV_API mv_status MV_CALL mv_edit_still_extend(const char* path_utf8, const float* ltrb);
+/* Slice 6: Open closed eyes for the still at `path_utf8`: the frames of the
+ * same moment, the AI pack's same-person faces (People must be on), the
+ * transfer, and a new file beside the photo. `note_out` gets what happened,
+ * for the adjust pane (UTF-8). Reads files and runs the pack's face model:
+ * [worker-thread]. */
+MV_API mv_status MV_CALL mv_open_closed_eyes(const char* path_utf8, char* note_out, uint32_t cap,
+                                             uint32_t* needed);
+/* The wand menu's "Improve faces from your photos" (owner 2026-11-04): each
+ * face replaced by a clearly better one of the same person from the same
+ * moment or their other photos in People, turned the same way, in this
+ * photo's light; a new file beside the photo. As mv_open_closed_eyes. */
+MV_API mv_status MV_CALL mv_improve_faces(const char* path_utf8, char* note_out, uint32_t cap, uint32_t* needed);
+/* docs/plans/edit-refresh.md S3: the faces and eye landmarks of the still at
+ * `path_utf8`, the AI pack's eyes_json answer with no candidates
+ * (mediaviewer_ai.h: {"faces":[{"x","y","w","h","lm":[10 numbers]}]}, 0..1 of
+ * the upright still), for the red-eye ring's snap and Find eyes.
+ * MV_ERR_NOT_FOUND without the pack, MV_ERR_INVALID_ARG while People is off.
+ * Runs the pack's face model: [worker-thread]. */
+MV_API mv_status MV_CALL mv_eyes_json(const char* path_utf8, char* out, uint32_t cap, uint32_t* needed);
+/* docs/plans/edit-refresh.md S8: the Faces tool's fix for the still at
+ * `path_utf8`: `fix` -1 Do all (each face's best fix), 0 Open eyes, 1 Improve
+ * face (addon_media.h face_fix; appended values follow). Only the faces whose
+ * boxes the canvas chose change: `boxes` holds `count` x, y, w, h quads (0..1
+ * of the upright still, as mv_eyes_json gave them), matched to this run's
+ * answer; NULL means every face. The same moment's frames and People's
+ * donors as mv_open_closed_eyes, a new file beside the photo ("-eyes.jpg" for
+ * Open eyes, else "-faces.jpg"), `note_out` what happened. [worker-thread] */
+MV_API mv_status MV_CALL mv_adjust_faces(const char* path_utf8, int32_t fix, const float* boxes, uint32_t count,
+                                         char* note_out, uint32_t cap, uint32_t* needed);
+/* As mv_adjust_faces, and `written_out` the new file's path ("" when nothing
+ * was fixed), so the host opens the result. MV_OK once the fix has run, even
+ * when a buffer is short: that buffer is left "" and its `*_needed` says how
+ * long it was (calling again would run the fix again). [worker-thread] */
+MV_API mv_status MV_CALL mv_adjust_faces_to(const char* path_utf8, int32_t fix, const float* boxes, uint32_t count,
+                                            char* note_out, uint32_t cap, uint32_t* needed, char* written_out,
+                                            uint32_t written_cap, uint32_t* written_needed);
+
 /* ---------------------------------------------------------------------------
  * Open add-ons (docs/design/25): add-ons from other makers, one `.mvaddon` file
  * each, signed by its publisher. Data only under contribution API 1-2 (themes,
@@ -1008,8 +1541,16 @@ MV_API mv_status MV_CALL mv_slots_thumbnail_path(const char* path_utf8, char* ou
  * 4  screens; 5  chrome slots and search providers (docs/design/25 §7);
  * 6  the screen `link` node and a button's `copy` (2026-10-19);
  * 7  `opens` on a status item (#512, 2026-10-20);
- * 8  a screen in place "settings", MV_SLOT_PLACE_SETTINGS (2026-10-21). */
-#define MV_ADDON_CONTRIBUTION_API 8
+ * 8  a screen in place "settings", MV_SLOT_PLACE_SETTINGS (2026-10-21);
+ * 9  `reveal` on a screen stack (2026-10-28);
+ * 10 a surface's "glow" and a progress bar's "glow" look (2026-10-28);
+ * 11 `editor_items`, the Video Editor's bar (2026-11-02);
+ * 12 a `surface` with "fill" and MV_SLOT_EVENT_RESIZE (2026-11-04);
+ * 13 a screen in place "edit", MV_SLOT_PLACE_EDIT (2026-11-04);
+ * 14 a progress bar's "detail" and "timed" (2026-11-05);
+ * 15 a `text_field` with "secure" (2026-11-14, the Phone access add-on);
+ * 16 a `text`'s "symbol" and five more glyphs (2026-11-18, Phone access). */
+#define MV_ADDON_CONTRIBUTION_API 16
 
 /* What a package is, for the consent sheet; installs and creates nothing.
  * MV_OK whenever the JSON was written, whatever it says:
@@ -1110,7 +1651,12 @@ MV_API mv_status MV_CALL mv_script_reload(mv_session_t session);
 /* Settings "Start again" for one add-on. [worker-thread] */
 MV_API mv_status MV_CALL mv_script_restart(const char* addon_id);
 
-/* Quit: every script stops at its next instruction check. [any-thread] */
+/* Quit: every script is told to stop at once, then its worker is joined.
+ * A script stops at its next instruction check (every few thousand VM
+ * instructions, and inside the library loops that can run long), so this
+ * waits that long, not for a task to finish; the workers wind down
+ * together. It joins threads: call it at quit, never on the render thread
+ * and never from a script's own callback. [any-thread], not [no-block] */
 MV_API mv_status MV_CALL mv_script_stop_all(void);
 
 /* The commands of the add-ons running (or starting), for the command table:

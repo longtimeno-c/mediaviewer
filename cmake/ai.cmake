@@ -19,14 +19,17 @@
 #                  install tree stays byte-identical (PR 20 verify), and
 #                  tools/package/build-release.ps1 fails if ORT lands in it.
 #
-# ONNX Runtime 1.30.0 (MIT) is fetched per platform, pinned by SHA-256, into
-# the build tree: the header for mv_infer, and the runtime files the pack
+# ONNX Runtime 1.30.0 (MIT) is fetched from Microsoft's NuGet packages, pinned
+# by SHA-256, into the build tree: the header for mv_infer, and the runtime files the pack
 # stages beside mv_ai. macOS ships arm64 only (Microsoft publishes no x86_64
 # macOS build of 1.30): mv_ai is arm64-only on the Mac and Intel Macs are not
 # offered Local search (docs/design/17, 2026-09-26).
 #
 # Expects, already defined by the includer:
 #   mv_project_options, MV_SQLITE_TARGET, mv_addon (cmake/import.cmake)
+
+# mv_download, from here: cmake/portable includes this file without the root.
+include("${CMAKE_CURRENT_LIST_DIR}/download.cmake")
 
 set(MV_AI_VERSION "1.0.0" CACHE STRING "AI pack version (its manifest's)")
 set(MV_ORT_VERSION "1.30.0")
@@ -37,48 +40,117 @@ endif()
 set(R "${MV_SOURCE_ROOT}")
 
 # ---- ONNX Runtime, pinned -----------------------------------------------------
-set(_ort_base "https://github.com/microsoft/onnxruntime/releases/download/v${MV_ORT_VERSION}")
+# Microsoft's NuGet packages, not the GitHub release archives: the
+# microsoft/onnxruntime repository has returned 404 since 2026-11-18. The same
+# 1.30.0 build (the macOS dylib differs from the GitHub archive's only in its
+# ad-hoc signature; the headers only in line endings). One package carries
+# every platform, so one pin covers Windows, macOS, Linux and the iPhone.
+set(_ort_nuget "https://api.nuget.org/v3-flatcontainer")
+set(_ort_package "Microsoft.ML.OnnxRuntime")
+set(_ort_sha "30df119bd9164eaa187666d93147448fdd4a9a1a3caf83f1505daf7af2d1c5d2")
 if(WIN32)
-  set(_ort_name "onnxruntime-win-x64-${MV_ORT_VERSION}")
-  set(_ort_ext "zip")
-  set(_ort_sha "c6ba983baf5681af108599675d2a89c2d145512d02de28aed0bff177cd0ba949")
+  set(_ort_rid "win-x64")
 elseif(APPLE)
-  set(_ort_name "onnxruntime-osx-arm64-${MV_ORT_VERSION}")
-  set(_ort_ext "tgz")
-  set(_ort_sha "6ebb5062a934537c352937821f9fe9718e7de1a2db1122a93dd363ffd53a7012")
+  set(_ort_rid "osx-arm64")
 else()
-  set(_ort_name "onnxruntime-linux-x64-${MV_ORT_VERSION}")
-  set(_ort_ext "tgz")
-  set(_ort_sha "a5ed5a3cac51fbb2e90da632ae43d19212faaa20e76484e62bcb7c23ddb3b3fd")
+  set(_ort_rid "linux-x64")
 endif()
 
-function(mv_fetch_ort name ext sha out_dir)
-  set(_dl "${CMAKE_BINARY_DIR}/_ort/${name}.${ext}")
-  set(_dir "${CMAKE_BINARY_DIR}/_ort/${name}")
+# mv_fetch_ort(<package> <rid> <sha256> <out_var>): one platform's files from
+# ORT's NuGet package, laid out as <dir>/include, <dir>/lib (the native
+# libraries, under their package names), LICENSE and ThirdPartyNotices.txt.
+function(mv_fetch_ort package rid sha out_dir)
+  string(TOLOWER "${package}" _id)
+  set(_file "${_id}.${MV_ORT_VERSION}.nupkg")
+  set(_dir "${CMAKE_BINARY_DIR}/_ort/${_id}-${rid}-${MV_ORT_VERSION}")
   if(NOT EXISTS "${_dir}/include/onnxruntime_c_api.h")
-    if(DEFINED ENV{MV_ORT_ARCHIVE_DIR} AND EXISTS "$ENV{MV_ORT_ARCHIVE_DIR}/${name}.${ext}")
-      set(_dl "$ENV{MV_ORT_ARCHIVE_DIR}/${name}.${ext}")  # offline / CI cache
+    set(_dl "${CMAKE_BINARY_DIR}/_ort/${_file}")
+    if(DEFINED ENV{MV_ORT_ARCHIVE_DIR} AND EXISTS "$ENV{MV_ORT_ARCHIVE_DIR}/${_file}")
+      set(_dl "$ENV{MV_ORT_ARCHIVE_DIR}/${_file}")  # offline / CI cache
     else()
-      message(STATUS "Fetching ${name}.${ext} (ONNX Runtime, MIT)")
-      file(DOWNLOAD "${_ort_base}/${name}.${ext}" "${_dl}" EXPECTED_HASH SHA256=${sha} TLS_VERIFY ON)
+      message(STATUS "Fetching ${_file} (ONNX Runtime, MIT)")
+      mv_download("${_ort_nuget}/${_id}/${MV_ORT_VERSION}/${_file}" "${_dl}" "${sha}")
     endif()
     file(SHA256 "${_dl}" _got)
     if(NOT _got STREQUAL sha)
-      message(FATAL_ERROR "${name}.${ext}: SHA-256 ${_got}, expected ${sha}")
+      message(FATAL_ERROR "${_file}: SHA-256 ${_got}, expected ${sha}")
     endif()
-    file(ARCHIVE_EXTRACT INPUT "${_dl}" DESTINATION "${CMAKE_BINARY_DIR}/_ort")
-    # The debug symbols are most of the archive and never used here.
-    file(GLOB _pdbs "${_dir}/lib/*.pdb")
-    file(GLOB _dsyms LIST_DIRECTORIES true "${_dir}/lib/*.dSYM")
-    if(_pdbs OR _dsyms)
-      file(REMOVE_RECURSE ${_pdbs} ${_dsyms})
+    # Only this platform's libraries, the headers (build/ in the CPU package,
+    # buildTransitive/ in the GPU one) and the licence files.
+    set(_tmp "${_dir}.extract")
+    file(REMOVE_RECURSE "${_tmp}" "${_dir}")
+    file(ARCHIVE_EXTRACT INPUT "${_dl}" DESTINATION "${_tmp}"
+         PATTERNS "runtimes/${rid}/native" "build*/native/include"
+                  "LICENSE" "ThirdPartyNotices.txt")
+    file(GLOB _libs "${_tmp}/runtimes/${rid}/native/*")
+    file(GLOB _headers "${_tmp}/build/native/include/*" "${_tmp}/buildTransitive/native/include/*")
+    if(NOT _libs OR NOT _headers)
+      message(FATAL_ERROR "${_file}: no runtimes/${rid}/native or native/include in the package")
+    endif()
+    file(COPY ${_libs} DESTINATION "${_dir}/lib")
+    file(COPY "${_tmp}/LICENSE" "${_tmp}/ThirdPartyNotices.txt" DESTINATION "${_dir}")
+    file(COPY ${_headers} DESTINATION "${_dir}/include")  # last: marks the layout done
+    file(REMOVE_RECURSE "${_tmp}")
+    if(_dl STREQUAL "${CMAKE_BINARY_DIR}/_ort/${_file}")
+      file(REMOVE "${_dl}")  # ~150 MB, mostly other platforms; the layout is kept
     endif()
   endif()
   set(${out_dir} "${_dir}" PARENT_SCOPE)
 endfunction()
 
-mv_fetch_ort(${_ort_name} ${_ort_ext} ${_ort_sha} MV_ORT_DIR)
-set(MV_ORT_INCLUDE "${MV_ORT_DIR}/include")
+if(IOS)
+  # An app may not load downloaded code: Microsoft's static xcframework, linked
+  # into the app. It ships inside the same NuGet package as the desktop's
+  # libraries (runtimes/ios/native, for .NET iOS), so the phone and desktop
+  # share one pinned download. The CocoaPods pod-archive it used to come from
+  # sits behind download.onnxruntime.ai, whose certificate stopped matching
+  # the host in 2026-11.
+  string(TOLOWER "${_ort_package}" _id)
+  set(_file "${_id}.${MV_ORT_VERSION}.nupkg")
+  set(MV_ORT_DIR "${CMAKE_BINARY_DIR}/_ort/${_id}-ios-${MV_ORT_VERSION}")
+  if(NOT EXISTS "${MV_ORT_DIR}/onnxruntime.xcframework/Info.plist")
+    set(_dl "${CMAKE_BINARY_DIR}/_ort/${_file}")
+    if(DEFINED ENV{MV_ORT_ARCHIVE_DIR} AND EXISTS "$ENV{MV_ORT_ARCHIVE_DIR}/${_file}")
+      set(_dl "$ENV{MV_ORT_ARCHIVE_DIR}/${_file}")  # offline / CI cache
+    else()
+      message(STATUS "Fetching ${_file} (ONNX Runtime, MIT)")
+      mv_download("${_ort_nuget}/${_id}/${MV_ORT_VERSION}/${_file}" "${_dl}" "${_ort_sha}")
+    endif()
+    file(SHA256 "${_dl}" _got)
+    if(NOT _got STREQUAL _ort_sha)
+      message(FATAL_ERROR "${_file}: SHA-256 ${_got}, expected ${_ort_sha}")
+    endif()
+    set(_tmp "${MV_ORT_DIR}.extract")
+    file(REMOVE_RECURSE "${_tmp}" "${MV_ORT_DIR}")
+    file(ARCHIVE_EXTRACT INPUT "${_dl}" DESTINATION "${_tmp}"
+         PATTERNS "runtimes/ios/native/onnxruntime.xcframework.zip" "LICENSE" "ThirdPartyNotices.txt")
+    if(NOT EXISTS "${_tmp}/runtimes/ios/native/onnxruntime.xcframework.zip")
+      message(FATAL_ERROR "${_file}: no runtimes/ios/native/onnxruntime.xcframework.zip in the package")
+    endif()
+    file(COPY "${_tmp}/LICENSE" "${_tmp}/ThirdPartyNotices.txt" DESTINATION "${MV_ORT_DIR}")
+    file(ARCHIVE_EXTRACT INPUT "${_tmp}/runtimes/ios/native/onnxruntime.xcframework.zip"
+         DESTINATION "${MV_ORT_DIR}")  # last: onnxruntime.xcframework marks the layout done
+    file(REMOVE_RECURSE "${_tmp}")
+    if(_dl STREQUAL "${CMAKE_BINARY_DIR}/_ort/${_file}")
+      file(REMOVE "${_dl}")  # ~150 MB, mostly other platforms; the layout is kept
+    endif()
+  endif()
+  if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+    set(_ort_slice "ios-arm64_x86_64-simulator")
+  else()
+    set(_ort_slice "ios-arm64")
+  endif()
+  set(MV_ORT_INCLUDE "${MV_ORT_DIR}/onnxruntime.xcframework/${_ort_slice}/onnxruntime.framework/Headers")
+  add_library(mv_ort_static STATIC IMPORTED)
+  set_target_properties(mv_ort_static PROPERTIES IMPORTED_LOCATION
+    "${MV_ORT_DIR}/onnxruntime.xcframework/${_ort_slice}/onnxruntime.framework/onnxruntime")
+  # What the archive's own objects need.
+  target_link_libraries(mv_ort_static INTERFACE "-framework Foundation" "-framework CoreML"
+                        "-framework UIKit" "-framework Network")
+else()
+  mv_fetch_ort(${_ort_package} ${_ort_rid} ${_ort_sha} MV_ORT_DIR)
+  set(MV_ORT_INCLUDE "${MV_ORT_DIR}/include")
+endif()
 
 # ---- PDFium, pinned (#354) ------------------------------------------------------
 # A PDF's text for Local search (docs/plans/document-search.md §2, owner call 2):
@@ -97,15 +169,15 @@ else()
   set(_pdfium_sha "0b43f405477cf2cfc4dbff06905093c3309756c6bca1fb9da99234a2ca97fed2")
 endif()
 set(MV_PDFIUM_DIR "${CMAKE_BINARY_DIR}/_pdfium/${_pdfium_name}-${MV_PDFIUM_RELEASE}")
-if(NOT EXISTS "${MV_PDFIUM_DIR}/include/fpdf_text.h")
+if(NOT IOS AND NOT EXISTS "${MV_PDFIUM_DIR}/include/fpdf_text.h")  # iOS: pdf_none.cpp
   set(_pdfium_dl "${CMAKE_BINARY_DIR}/_pdfium/${_pdfium_name}-${MV_PDFIUM_RELEASE}.tgz")
   if(DEFINED ENV{MV_ORT_ARCHIVE_DIR} AND EXISTS "$ENV{MV_ORT_ARCHIVE_DIR}/${_pdfium_name}-${MV_PDFIUM_RELEASE}.tgz")
     set(_pdfium_dl "$ENV{MV_ORT_ARCHIVE_DIR}/${_pdfium_name}-${MV_PDFIUM_RELEASE}.tgz")  # offline / CI cache
   else()
     message(STATUS "Fetching ${_pdfium_name}.tgz chromium/${MV_PDFIUM_RELEASE} (PDFium, BSD-3-Clause / Apache-2.0)")
-    file(DOWNLOAD
+    mv_download(
       "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F${MV_PDFIUM_RELEASE}/${_pdfium_name}.tgz"
-      "${_pdfium_dl}" EXPECTED_HASH SHA256=${_pdfium_sha} TLS_VERIFY ON)
+      "${_pdfium_dl}" "${_pdfium_sha}")
   endif()
   file(SHA256 "${_pdfium_dl}" _got)
   if(NOT _got STREQUAL _pdfium_sha)
@@ -124,15 +196,21 @@ else()
 endif()
 
 # ---- mv_infer -----------------------------------------------------------------
+set(MV_AI_PDF ${R}/src/addons/ai/pdf_pdfium.cpp)
 if(WIN32)
   set(MV_INFER_DYLIB ${R}/src/infer/ort_dylib_win.cpp)
   set(MV_AI_PLATFORM ${R}/src/addons/ai/platform_win.cpp)
+elseif(IOS)
+  # The phone answers queries and indexes nothing (docs/plans/mobile.md 8.1).
+  set(MV_INFER_DYLIB ${R}/src/infer/ort_static_ios.cpp)
+  set(MV_AI_PLATFORM ${R}/src/addons/ai/platform_ios.cpp)
+  set(MV_AI_PDF ${R}/src/addons/ai/pdf_none.cpp)
 else()
   set(MV_INFER_DYLIB ${R}/src/infer/ort_dylib_posix.cpp)
   set(MV_AI_PLATFORM ${R}/src/addons/ai/platform_posix.cpp)
 endif()
 # The Photos library source (issue #72): PhotoKit on the Mac, none elsewhere.
-if(APPLE)
+if(APPLE AND NOT IOS)
   list(APPEND MV_AI_PLATFORM ${R}/src/addons/ai/photos_mac.mm)
 else()
   list(APPEND MV_AI_PLATFORM ${R}/src/addons/ai/photos_none.cpp)
@@ -141,20 +219,21 @@ endif()
 # Drive on the Mac (src/addons/ai/cloud_files.h).
 if(WIN32)
   list(APPEND MV_AI_PLATFORM ${R}/src/addons/ai/cloud_win.cpp)
-elseif(APPLE)
+elseif(APPLE AND NOT IOS)
   list(APPEND MV_AI_PLATFORM ${R}/src/addons/ai/cloud_mac.mm)
 else()
   list(APPEND MV_AI_PLATFORM ${R}/src/addons/ai/cloud_none.cpp)
 endif()
 
 # The model downloader's transport (#482 T3, src/addons/ai/fetch.h): WinHTTP on
-# Windows, NSURLSession on the Mac.
+# Windows, NSURLSession on the Mac. Its own library (mv_model_fetch below), so
+# Enhance (#297) fetches its weights with the same code.
 if(WIN32)
-  list(APPEND MV_AI_PLATFORM ${R}/src/addons/ai/fetch_win.cpp)
-elseif(APPLE)
-  list(APPEND MV_AI_PLATFORM ${R}/src/addons/ai/fetch_mac.mm)
+  set(MV_FETCH_PLATFORM ${R}/src/addons/ai/fetch_win.cpp)
+elseif(APPLE AND NOT IOS)
+  set(MV_FETCH_PLATFORM ${R}/src/addons/ai/fetch_mac.mm)
 else()
-  list(APPEND MV_AI_PLATFORM ${R}/src/addons/ai/fetch_none.cpp)
+  set(MV_FETCH_PLATFORM ${R}/src/addons/ai/fetch_none.cpp)
 endif()
 
 # Text in pictures (#403, src/addons/ai/text_reader.h): Apple Vision on the
@@ -164,7 +243,7 @@ if(WIN32)
   # C++/WinRT throws hresult_error, which ocr_win.cpp catches at its edge
   # (/EHsc, as CMake's default); /bigobj for the projection's headers.
   set_source_files_properties(${R}/src/addons/ai/ocr_win.cpp PROPERTIES COMPILE_OPTIONS "/bigobj;/EHsc")
-elseif(APPLE)
+elseif(APPLE AND NOT IOS)
   list(APPEND MV_AI_PLATFORM ${R}/src/addons/ai/ocr_mac.mm)
 else()
   list(APPEND MV_AI_PLATFORM ${R}/src/addons/ai/ocr_none.cpp)
@@ -194,7 +273,32 @@ target_link_libraries(mv_infer PUBLIC mv_project_options)
 if(NOT WIN32)
   target_link_libraries(mv_infer PRIVATE ${CMAKE_DL_LIBS})
 endif()
+if(IOS)
+  target_link_libraries(mv_infer PUBLIC mv_ort_static)
+endif()
 set_target_properties(mv_infer PROPERTIES POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+
+# The catalogue's generic half and the shared SHA-256 (src/catalogue).
+include("${CMAKE_CURRENT_LIST_DIR}/catalogue.cmake")
+
+# ---- mv_model_fetch ---------------------------------------------------------------
+# The model downloader (#482 T3): a plain, resumable, verified GET of the
+# Hugging Face files an add-on's signed manifest pins (`remote`). Nothing in it
+# knows about tiers or models: the AI pack and Enhance (#297) link it.
+add_library(mv_model_fetch STATIC
+  ${R}/src/addons/ai/fetch.cpp
+  ${R}/src/addons/ai/fetch.h
+  ${MV_FETCH_PLATFORM}
+)
+target_include_directories(mv_model_fetch PUBLIC "${R}/src")
+target_link_libraries(mv_model_fetch PUBLIC mv_project_options mv_sha256)
+if(APPLE)
+  target_link_libraries(mv_model_fetch PRIVATE "-framework Foundation")
+elseif(WIN32)
+  target_link_libraries(mv_model_fetch PRIVATE winhttp)
+endif()
+set_target_properties(mv_model_fetch PROPERTIES POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 # ---- mv_ai_engine ---------------------------------------------------------------
@@ -203,6 +307,15 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/host.h
   ${R}/src/addons/ai/index_db.cpp
   ${R}/src/addons/ai/index_db.h
+  ${R}/src/addons/ai/catalog.cpp
+  ${R}/src/addons/ai/nfc.cpp
+  ${R}/src/addons/ai/catalog.h
+  ${R}/src/wire/secrets.h
+  # iOS: mv_wire carries secrets_file.cpp and secrets_ios.cpp (linked below).
+  $<$<NOT:$<PLATFORM_ID:iOS>>:${R}/src/wire/secrets_file.cpp>
+  $<$<PLATFORM_ID:Windows>:${R}/src/wire/secrets_win.cpp>
+  $<$<PLATFORM_ID:Darwin>:${R}/src/wire/secrets_mac.cpp>
+  $<$<PLATFORM_ID:Linux>:${R}/src/wire/secrets_linux.cpp>
   ${R}/src/addons/ai/vectors.cpp
   ${R}/src/addons/ai/vectors.h
   ${R}/src/addons/ai/vocabulary.cpp
@@ -219,13 +332,11 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/engine.h
   ${R}/src/addons/ai/pack.cpp
   ${R}/src/addons/ai/pack.h
+  ${R}/src/addons/ai/provider_verdict.cpp
+  ${R}/src/addons/ai/provider_verdict.h
   ${R}/src/addons/ai/tiers.cpp
-  ${R}/src/addons/ai/fetch.cpp
   ${R}/src/addons/ai/machine.cpp
   ${R}/src/addons/ai/machine.h
-  ${R}/src/addons/ai/fetch.h
-  ${R}/src/addons/ai/sha256.cpp
-  ${R}/src/addons/ai/sha256.h
   ${R}/src/addons/ai/tiers.h
   ${R}/src/addons/ai/platform.h
   ${R}/src/addons/ai/photos_source.h
@@ -233,27 +344,40 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/passages.cpp
   ${R}/src/addons/ai/passages.h
   ${R}/src/addons/ai/pdf_reader.h
-  ${R}/src/addons/ai/pdf_pdfium.cpp
+  ${MV_AI_PDF}
   ${MV_AI_PLATFORM}
   ${R}/src/abi/include/mediaviewer/mediaviewer_ai.h
 )
 target_include_directories(mv_ai_engine PUBLIC "${R}/src" "${R}/src/abi/include")
 # PDFium's C headers for pdf_pdfium.cpp alone (the library is loaded at run time).
 set_source_files_properties(${R}/src/addons/ai/pdf_pdfium.cpp PROPERTIES INCLUDE_DIRECTORIES "${MV_PDFIUM_INCLUDE}")
-target_link_libraries(mv_ai_engine PUBLIC mv_infer mv_project_options PRIVATE ${MV_SQLITE_TARGET})
+target_link_libraries(mv_ai_engine PUBLIC mv_infer mv_model_fetch mv_catalogue mv_project_options PRIVATE ${MV_SQLITE_TARGET})
 find_package(Threads REQUIRED)
 target_link_libraries(mv_ai_engine PUBLIC Threads::Threads)
-if(APPLE)
-  target_link_libraries(mv_ai_engine PRIVATE "-framework CoreFoundation" "-framework IOKit"
+# The catalogue's Ed25519 signature (docs/plans/mobile.md §5).
+target_link_libraries(mv_ai_engine PRIVATE ${MV_SODIUM_TARGET})
+if(UNIX AND NOT APPLE)
+  target_link_libraries(mv_ai_engine PRIVATE ${CMAKE_DL_LIBS})  # secrets_linux.cpp
+endif()
+if(APPLE AND NOT IOS)
+  target_link_libraries(mv_ai_engine PRIVATE "-framework Security" "-framework CoreFoundation" "-framework IOKit"
                         "-framework Foundation" "-framework AppKit" "-framework Photos"
                         "-framework AVFoundation" "-framework Network" "-framework Vision"
                         "-framework CoreGraphics")
 endif()
+if(IOS)
+  target_link_libraries(mv_ai_engine PRIVATE mv_wire)  # secrets::os_store
+endif()
 if(WIN32)
-  target_link_libraries(mv_ai_engine PRIVATE winhttp dxgi)  # fetch_win.cpp, machine() (#482)
+  target_link_libraries(mv_ai_engine PRIVATE dxgi advapi32 crypt32)  # machine() (#482); the signing key
 endif()
 set_target_properties(mv_ai_engine PROPERTIES POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+
+# iOS links the engine statically: no add-on module, no pack, no editing-app host.
+if(IOS)
+  return()
+endif()
 
 # ---- mv_ai (the add-on) -----------------------------------------------------------
 add_library(mv_ai MODULE "${R}/src/addons/ai/addon_entry.cpp")
@@ -281,7 +405,7 @@ if(APPLE)
   set_target_properties(mv_ai PROPERTIES PREFIX "lib" SUFFIX ".dylib")
   # ORT ships arm64 only: so does the pack (a universal app loads it on Apple
   # silicon; the Mac chrome never offers it on Intel).
-  set_target_properties(mv_ai mv_ai_engine mv_infer PROPERTIES OSX_ARCHITECTURES "arm64")
+  set_target_properties(mv_ai mv_ai_engine mv_infer mv_model_fetch PROPERTIES OSX_ARCHITECTURES "arm64")
 elseif(WIN32)
   set_target_properties(mv_ai PROPERTIES PREFIX "")
 endif()
@@ -312,13 +436,13 @@ if(WIN32)
 elseif(APPLE)
   add_custom_command(TARGET mv_ai POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${MV_ORT_DIR}/lib/libonnxruntime.${MV_ORT_VERSION}.dylib"
+            "${MV_ORT_DIR}/lib/libonnxruntime.dylib"
             "${CMAKE_BINARY_DIR}/addons/ai/libonnxruntime.dylib"
     COMMENT "Staging ONNX Runtime beside libmv_ai.dylib")
 else()
   add_custom_command(TARGET mv_ai POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${MV_ORT_DIR}/lib/libonnxruntime.so.${MV_ORT_VERSION}"
+            "${MV_ORT_DIR}/lib/libonnxruntime.so"
             "${CMAKE_BINARY_DIR}/addons/ai/libonnxruntime.so"
     COMMENT "Staging ONNX Runtime beside mv_ai")
 endif()
@@ -329,8 +453,10 @@ endif()
 # the piece carries only ORT's MIT files and the self-test falls back to CPU,
 # saying why, when they are missing. Bundling them still needs the review.
 if(WIN32 AND MV_AI_CUDA_PIECE)
-  mv_fetch_ort("onnxruntime-win-x64-gpu_cuda13-${MV_ORT_VERSION}" "zip"
-               "8fa4b08359af682cd605892cb59077049700b640128bb93fd2c7776cf9f55bdc" MV_ORT_CUDA_DIR)
+  # Microsoft.ML.OnnxRuntime.Gpu.Windows 1.30.0 is the CUDA 13 build
+  # (onnxruntime_providers_cuda.dll imports cublas64_13.dll).
+  mv_fetch_ort("Microsoft.ML.OnnxRuntime.Gpu.Windows" "win-x64"
+               "f86f88d2dcdbc1411a5a4f345751c37a85f965300e150da6d882bea41ea7296d" MV_ORT_CUDA_DIR)
   add_custom_target(mv_ai_cuda_piece ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/addons/ai-cuda"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

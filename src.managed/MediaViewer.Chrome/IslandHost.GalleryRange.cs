@@ -1,7 +1,7 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The gallery's shift-click range and its share icon (issues #413, #444; the
-// Mac twin is FolderStore.extendRange and GalleryShareButton).
+// The gallery's shift-click range (issues #413, #444; the Mac twin is
+// FolderStore.extendRange). Share is the command bar's button (IslandHost.Share.cs).
 //
 // Shift-click selects every image from the selected cell (the anchor) to the
 // clicked one, in the order the grid shows them (a file search's filter
@@ -13,7 +13,6 @@
 using System.Text.Json;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 
 namespace MediaViewer.Chrome;
@@ -22,6 +21,12 @@ public static partial class IslandHost
 {
     // Folder indices in the grid's order. Empty: no range.
     private static readonly List<int> _galleryRange = new();
+
+    // The accent ring is the keyboard's tile (docs/design/20 "Craft rules"); the
+    // range is its wash. In a contrast theme that wash is transparent
+    // (IslandHost.Theme.cs), so there the range keeps the ring.
+    private static bool TileRinged(FolderItemVm vm) =>
+        (vm.Selected && _folderCursor < 0) || (vm.InRange && Brush(ChromeColour.RangeWash).Color.A == 0);
 
     private static bool ShiftDown() =>
         InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift)
@@ -56,7 +61,7 @@ public static partial class IslandHost
         // the argument is the anchor, which native checks is still selected.
         _treePending = string.Join(",", range);
         Send(Command.GalleryRange, _selectedIndex);
-        UpdateGalleryShareButton();
+        UpdateBarShareButton();
     }
 
     private static void ClearGalleryRange()
@@ -67,52 +72,6 @@ public static partial class IslandHost
             if (i >= 0 && i < Items.Count) Items[i].InRange = false;
         }
         _galleryRange.Clear();
-        UpdateGalleryShareButton();
-    }
-
-    private static Button BuildGalleryShareButton()
-    {
-        var b = new Button
-        {
-            Content = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 6,
-                Children =
-                {
-                    new FontIcon { Glyph = "\uE72D", FontFamily = SymbolFont, FontSize = 13, Foreground = Brush(Title) },
-                    Text("Share", Title, UiFontSize - 2),
-                },
-            },
-            Padding = new Thickness(8, 3, 8, 3),
-            Background = Brush(Hairline),
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(4),
-            IsTabStop = true,
-        };
-        // Issue #444: the share menu (Driftwire, then Windows Share) for the
-        // selection, through the one share command.
-        ToolTipService.SetToolTip(b, "Share the selection: Driftwire, Mail, Phone Link and more");
-        b.Click += (_, _) =>
-        {
-            try { RequestShare(ShareTargetMenu, ShareFromGallery, -1, b); }
-            catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
-        };
-        UpdateGalleryShareButton(b);
-        return b;
-    }
-
-    private static void UpdateGalleryShareButton(Button? button = null)
-    {
-        Button? b = button ?? _galleryShare;
-        if (b is null) return;
-        int n = _galleryRange.Count;
         UpdateBarShareButton();
-        AutomationProperties.SetName(b, n > 1 ? $"Share {n} files" : "Share the selection");
-        if (b.Content is StackPanel { Children.Count: 2 } row && row.Children[1] is TextBlock t)
-        {
-            t.Text = n > 1 ? $"Share {n}" : "Share";
-        }
-        b.Visibility = Items.Count > 0 && (_selectedIndex >= 0 || n > 0) ? Visibility.Visible : Visibility.Collapsed;
     }
 }

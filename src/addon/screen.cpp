@@ -181,6 +181,30 @@ bool rows(const json::value& v, std::initializer_list<std::string_view> required
   return true;
 }
 
+// A choice's options: id and text required, "disabled" (a boolean) optional;
+// the text keys checked as rows() checks them, ids unique.
+bool choice_rows(const json::value& v, std::size_t& items) {
+  if (v.k != json::kind::array) return false;
+  items += v.a.size();
+  if (items > kMaxItems) return false;
+  std::set<std::string_view> seen;
+  for (const json::value& r : v.a) {
+    if (r.k != json::kind::object) return false;
+    for (const auto& [key, value] : r.o) {
+      if (key == "disabled") {
+        if (value.k != json::kind::boolean) return false;
+      } else if (key != "id" && key != "text") {
+        return false;
+      } else if (!str_max(value, key == "id" ? 256 : kMaxLabel)) {
+        return false;
+      }
+    }
+    const std::string* id = r.str("id");
+    if (!id || !r.find("text") || !seen.insert(*id).second) return false;
+  }
+  return true;
+}
+
 // A tiles node's items (#442): id and text required; detail, initials (a
 // short monogram the host draws in the circle), progress (-1 none, else 0..1,
 // drawn as a ring) and mark ("done" / "failed") optional. Ids unique.
@@ -225,11 +249,13 @@ error check_props(node& n, std::size_t& items) {
       switch (n.type) {
         case node_type::stack:
           // "look": "card" (#442): the host draws the stack on a rounded
-          // surface with padding, as its Settings cards.
+          // surface with padding, as its Settings cards. "reveal" (API 9): a
+          // token; when it first shows or changes, the host scrolls the stack
+          // into view and marks it for a moment.
           ok = (key == "axis" && one_of(v, {"vertical", "horizontal"})) ||
                (key == "spacing" && int_in(v, 0, 64)) ||
                (key == "align" && one_of(v, {"start", "center", "end", "fill"})) ||
-               (key == "look" && one_of(v, {"plain", "card"}));
+               (key == "look" && one_of(v, {"plain", "card"})) || (key == "reveal" && str_max(v, 64));
           break;
         case node_type::grid:
           ok = (key == "columns" && int_in(v, 1, 12)) || (key == "spacing" && int_in(v, 0, 64));
@@ -246,7 +272,10 @@ error check_props(node& n, std::size_t& items) {
           ok = (key == "text" && str_max(v, kMaxText, true)) ||
                (key == "style" &&
                 one_of(v, {"body", "title", "heading", "secondary", "caption", "mono", "display"})) ||
-               (key == "copyable" && v.k == json::kind::boolean) || (key == "lines" && int_in(v, 0, 100));
+               (key == "copyable" && v.k == json::kind::boolean) || (key == "lines" && int_in(v, 0, 100)) ||
+               // "symbol" (contribution API 16, 2026-11-18): a glyph the host
+               // draws before the text, as a section heading's.
+               (key == "symbol" && v.k == json::kind::string && known_symbol(v.s));
           break;
         case node_type::image:
           ok = (key == "src" && package_image(v)) || (key == "width" && int_in(v, 0, 4096)) ||
@@ -303,9 +332,11 @@ error check_props(node& n, std::size_t& items) {
           break;
         case node_type::choice:
           if (key == "options") {
+            // An option may be "disabled": true (2026-11-04, Enhance's quality
+            // above the performance level): shown, never chosen.
             std::size_t ignored = 0;
             ok = v.k == json::kind::array && !v.a.empty() && v.a.size() <= 256 &&
-                 rows(v, {"id", "text"}, {}, "id", ignored);
+                 choice_rows(v, ignored);
           } else {
             ok = key == "value" && str_max(v, 256);
           }
@@ -325,12 +356,24 @@ error check_props(node& n, std::size_t& items) {
                (key == "placeholder" && str_max(v, kMaxLabel)) ||
                (key == "multiline" && v.k == json::kind::boolean) ||
                (key == "pick" && one_of(v, {"folder"})) ||
-               (key == "look" && one_of(v, {"plain", "code"})) || (key == "digits" && int_in(v, 1, 12));
+               (key == "look" && one_of(v, {"plain", "code"})) || (key == "digits" && int_in(v, 1, 12)) ||
+               // "secure" (contribution API 15, 2026-11-14, Phone access): the host
+               // draws a secure field (SecureField, PasswordBox) for a passphrase or
+               // a token. Its value is never kept in the tree, so no snapshot, log
+               // or crash report holds it: a tree may only give it "" (below), and
+               // an event's value goes to the add-on and nowhere else (check_event).
+               (key == "secure" && v.k == json::kind::boolean);
           break;
         case node_type::progress:
           // "look": "ring" (#442): a circle that fills, `size` points across.
-          ok = (key == "value" && num_in(v, -1.0, 1.0)) || (key == "look" && one_of(v, {"bar", "ring"})) ||
-               (key == "size" && int_in(v, 16, 256));
+          // "look": "glow" (contribution API 10, 2026-10-28): a bar in the
+          // host's glow colours, with a shimmer while it moves; from API 13
+          // the hosts draw it as every bar (docs/design/20 "Craft rules").
+          // "detail" (API 13): a few words in place of the percentage on the
+          // bar's line ("48 of 161 MB"); "timed": the host says the time left.
+          ok = (key == "value" && num_in(v, -1.0, 1.0)) || (key == "look" && one_of(v, {"bar", "ring", "glow"})) ||
+               (key == "size" && int_in(v, 16, 256)) || (key == "detail" && str_max(v, kMaxLabel)) ||
+               (key == "timed" && v.k == json::kind::boolean);
           break;
         case node_type::tiles:
           // "static": shown, not chosen (a sender's avatar on an offer): no
@@ -339,7 +382,7 @@ error check_props(node& n, std::size_t& items) {
                (key == "size" && int_in(v, 32, 160)) || (key == "static" && v.k == json::kind::boolean);
           break;
         case node_type::link:
-          ok = (key == "via" && one_of(v, {"bluetooth", "wifi", "internet", "dht", "relay", "server"})) ||
+          ok = (key == "via" && one_of(v, {"bluetooth", "wifi", "internet", "dht", "relay", "server", "tunnel"})) ||
                (key == "state" && one_of(v, {"connecting", "moving", "paused", "done", "failed"})) ||
                (key == "direction" && one_of(v, {"send", "receive"})) ||
                ((key == "from" || key == "to" || key == "through") && str_max(v, 64)) ||
@@ -374,9 +417,16 @@ error check_props(node& n, std::size_t& items) {
                    num_in(*y, 0.0, 1.0) && plain(*text, 64);
             }
           } else {
+            // "glow" (contribution API 10, 2026-10-28, Enhance): the host draws a
+            // soft multicolour edge round the pixels; "moving" turns it slowly
+            // (never with Reduce Motion / animations off), "still" holds it.
             ok = (key == "surface" && v.k == json::kind::string && id_text(v.s)) ||
                  (key == "width" && int_in(v, 0, 4096)) || (key == "height" && int_in(v, 16, 1024)) ||
-                 (key == "pin_label" && str_max(v, kMaxLabel));
+                 (key == "pin_label" && str_max(v, kMaxLabel)) || (key == "glow" && one_of(v, {"moving", "still"})) ||
+                 // "fill" (contribution API 12, the Places world map): the surface
+                 // takes the room its parent gives on both axes; the chrome reports
+                 // that size (MV_SLOT_EVENT_RESIZE) and width / height are ignored.
+                 (key == "fill" && v.k == json::kind::boolean);
           }
           break;
       }
@@ -417,10 +467,19 @@ error check_props(node& n, std::size_t& items) {
       }
       break;
     case node_type::surface:
-      if (!has("surface") || !has("height")) return error::bad_prop;
+      if (!has("surface") || (!has("height") && !p.boolean("fill").value_or(false))) return error::bad_prop;
       break;
     case node_type::link:
       if (!has("via") || !has("state")) return error::bad_prop;
+      break;
+    case node_type::text_field:
+      // A secure field (API 15) carries no value, and is one line, never a code entry.
+      if (p.boolean("secure").value_or(false)) {
+        const std::string* value = p.str("value");
+        if ((value && !value->empty()) || p.boolean("multiline").value_or(false) || has("pick") || has("look")) {
+          return error::bad_prop;
+        }
+      }
       break;
     default:
       break;
@@ -545,6 +604,16 @@ bool item_has(const json::value* items, std::string_view key, std::string_view v
   return std::any_of(items->a.begin(), items->a.end(), [&](const json::value& r) {
     const std::string* s = r.str(key);
     return s && *s == value;
+  });
+}
+
+// A choice's option that is shown but may not be chosen.
+bool option_disabled(const json::value* options, std::string_view id) {
+  if (!options || options->k != json::kind::array) return false;
+  return std::any_of(options->a.begin(), options->a.end(), [&](const json::value& r) {
+    const std::string* s = r.str("id");
+    const json::value* d = r.find("disabled");
+    return s && *s == id && d && d->k == json::kind::boolean && d->b;
   });
 }
 
@@ -742,10 +811,23 @@ error tree::check_event(std::string_view node_id, std::uint32_t kind, std::strin
   if (!root_) return error::no_such_node;
   node* n = find_mut(*root_, node_id);
   if (!n) return error::no_such_node;
-  // A surface takes zoom, pan and double-click only when its tree says so.
+  // A surface takes zoom, pan, double-click and click only when its tree says so.
   const bool live_surface =
       n->type == node_type::surface && n->props.find("interactive") &&
       (n->props.find("interactive")->k == json::kind::object || n->props.boolean("interactive").value_or(false));
+  // A surface that fills reports its laid-out size (API 12), interactive or not.
+  const bool fill_surface = n->type == node_type::surface && n->props.boolean("fill").value_or(false);
+  if (fill_surface && kind == ev_resize) {
+    if (value.empty()) return error::bad_value;
+    const auto r = json::parse(value, 4);
+    if (!r || r->k != json::kind::object || r->o.size() != 3) return error::bad_value;
+    const json::value* w = r->find("width");
+    const json::value* h = r->find("height");
+    const json::value* s = r->find("scale");
+    return w && h && s && num_in(*w, 1.0, 20000.0) && num_in(*h, 1.0, 20000.0) && num_in(*s, 0.5, 8.0)
+               ? error::none
+               : error::bad_value;
+  }
   if (!interactive(n->type) && !live_surface) return error::not_interactive;
   if (const auto d = n->props.boolean("disabled"); d && *d) return error::not_interactive;
   if (n->type == node_type::tiles && n->props.boolean("static").value_or(false)) return error::not_interactive;
@@ -769,6 +851,7 @@ error tree::check_event(std::string_view node_id, std::uint32_t kind, std::strin
         return v->o.size() == 2 && field("dx", -10.0, 10.0) && field("dy", -10.0, 10.0) ? error::none
                                                                                        : error::bad_value;
       case ev_double:
+      case ev_tap:
         return v->o.size() == 2 && field("x", 0.0, 1.0) && field("y", 0.0, 1.0) ? error::none
                                                                                : error::bad_value;
       default:
@@ -784,7 +867,7 @@ error tree::check_event(std::string_view node_id, std::uint32_t kind, std::strin
       return error::none;
     case node_type::choice:
       if (kind != ev_change || !v || v->k != json::kind::string ||
-          !item_has(n->props.find("options"), "id", v->s)) {
+          !item_has(n->props.find("options"), "id", v->s) || option_disabled(n->props.find("options"), v->s)) {
         return error::bad_value;
       }
       set_prop(n->props, "value", *v);
@@ -805,7 +888,8 @@ error tree::check_event(std::string_view node_id, std::uint32_t kind, std::strin
           !plain(v->s, kMaxText, true)) {
         return error::bad_value;
       }
-      set_prop(n->props, "value", *v);
+      // A secure field's value goes to the add-on only: the tree never keeps it.
+      if (!n->props.boolean("secure").value_or(false)) set_prop(n->props, "value", *v);
       return error::none;
     case node_type::list:
     case node_type::table:

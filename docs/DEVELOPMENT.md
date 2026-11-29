@@ -1,163 +1,9 @@
-Build, test and status notes for contributors. The product overview is in the [README](../README.md); links below are relative to the repo root.
+Build, run and test recipes. The product overview is in the [README](../README.md); how things
+work is in [docs/design/](design/README.md). Links are relative to the repo root.
 
 # MediaViewer: development notes
 
-A Windows viewer for a real camera dump — photos and video in one folder. Opens everything
-instantly and pans without a dropped frame. The first release ships the viewer through
-PR 7, packaged in PR 8; metadata tools, photo edits/export, video trimming, and additional
-Windows integration follow in future updates. **v1 is Windows.** From PR 4 the native core is
-kept hostable; macOS is Milestone F (the Mac halves of PRs 1–8), a host of the same core, not a UI-only
-port — see [docs/design/15-platforms.md](design/15-platforms.md).
-
-**One PR number per feature, on both platforms (2026-09-24).** The Mac host, first built as
-PRs 16–20, is now filed as the Mac halves of PRs 1–8, and from PR 9 every PR lands on both, with one shared core change, a WinUI half and a SwiftUI half,
-and a verify line on each platform (D9, amended). The order is:
-
-| PR | What | State |
-|---|---|---|
-| 9 | Metadata read: pane, overlays, AF points, eyedropper, folder tree, date-taken sort | In main, both platforms ([docs/design/10](design/10-roadmap.md#pr-9--metadata-read)) |
-| 10 | Geometry edits + export, lossless JPEG rotate | In main, both platforms |
-| 11 | Colour adjusts, plus Mac crash reporting (Crashpad + the same scrub as Windows) | In main, both platforms |
-| 12–15 | Metadata write · two-path trim · extract & remux · OS integration | In main, both platforms; built and tested in CI (Windows) and on the Mac. Their hands-on verify lines are not recorded as run on either platform |
-| 16–19 | **Import add-on**: copy cards with content-hash duplicate skip, verify, date folders, backup, resume ([docs/design/18-import.md](design/18-import.md)) | In main, optional download, packed and signed by the release workflow; hardware verify owed |
-| 54 | **Find duplicates** in the Import add-on: a folder tree compared by content, one copy at a time to the Recycle Bin / Trash, never the last ([docs/design/18](design/18-import.md#find-duplicates-pr-54)) | Engine tested on the Mac (Release, TSan); Swift and C# compile; Windows native build, both live windows and both gates while scanning owed |
-| 20–24 | Local AI search add-on, both platforms (Core ML on Mac) ([docs/design/17-local-ai-search.md](design/17-local-ai-search.md)) | Built and tested on both with the real pack (PR #59); quiet-machine gates and the Mac in-app walk-through owed. Mac Photos library as a source (issue #72): in main (PR #86). [docs/design/26](design/26-photos-library.md) (2026-10-03): the library as a folder (virtual list items), its backup to a folder or NAS, and the display-matrix fix for clips on both platforms; engine tests pass, the in-app Photos walk-through needs a build with Photos access |
-| 27–28 | **Voice query add-on**: speak a Local search query, on-device, as its own download ([docs/design/19-voice.md](design/19-voice.md)) | Proposed |
-| 29 | **Edit workspace**: an Edit image / Edit video button, a docked Edit pane, crop presets, every metadata tag editable ([docs/design/20-edit-workspace.md](design/20-edit-workspace.md)) | Both halves written and run on their platform (PR 54); Mac build of the merged tree, the quiet-machine present-loop gates, Narrator / VoiceOver owed |
-| 30 | **Video Editor**: its own window with the viewer's canvas as the preview, a timeline (thumbnails, waveform), Split / Delete, marked ranges (`I` `O`, Delete, `X`), Trim start / end (`[` `]`), draggable piece edges, `J K L` shuttle, frame timecode, Undo, Export as keyframe cuts or exact on the hardware encoder; ABI 0.13 `keep_ranges` ([docs/design/21-video-editor.md](design/21-video-editor.md)); the Editor add-on is proposed ([docs/design/22-editor-addon.md](design/22-editor-addon.md)) | Both halves written and run on their platform (PR 55, `MV_EDIT_SELFTEST`, a key walk on Windows); present-loop gates with the editor open, an interactive-desktop pass, Narrator / VoiceOver and encoder spike S1 on Windows owed |
-| 49 | **Fast network copies**: F8 and Import to or from a share keep several requests and files in flight, still verified; `copybench` measures it ([docs/design/24-transfer.md](design/24-transfer.md)) | Engine and Mac F8 built; `mv_import_tests "[io]"` passes, TSan-clean; Windows half compiled by CI only; the 10 GbE share run and the present-loop gates owed |
-| 50 | **Transfer**: a general copier (copy/move any files and folders, verified, resumable) and an SMB link check | Planned |
-| 55 | **Open add-ons**: add-ons anyone can make, one `.mvaddon` file signed by its publisher, installed from a file or a link with a sheet that says what it is; themes as the first thing one can contribute; the author's tool and guide ([docs/design/25-open-addons.md](design/25-open-addons.md), [ADDONS.md](ADDONS.md)); ABI 0.17 | Shared core and SDK tested on the Mac (ASan / UBSan) and cross-checked against each other; both halves run in the app (Mac: `MV_ADDON_SELFTEST`; Windows: by hand, 2026-10-03), launch and pacing measured against the base on both; install from a link, `.mvaddon` double-click on a rebuilt installer, VoiceOver / Narrator and the idle clause of both gates (which fails on the base too) owed. PRs 56–60 are planned; the owner's calls for 57–60 were made 2026-10-03 (docs/design/25 §17) |
-| 56 | **Import described by its manifest** (the first half of [docs/design/25](design/25-open-addons.md)'s declarative contributions): its commands, keys, Settings line and card hint come from `manifest.json`; both chromes drive it through one generic run-command call; an older installed Import keeps working through the built-in rows; ABI 0.18 | Mac: shell and manifest suites, the packer cross-check, the full suite and the rig pass; a signed Import with the new manifest has not been loaded in the app. Windows: both C# projects compile; the native side is CI's |
-| 56 | **Declarative contributions** (the second half; contribution API 2): an add-on's settings page drawn from its manifest on both hosts, its values kept per add-on (and on remove unless asked), key layouts (keymap packs) applied once with Reset back to the defaults, theme shape (radius, density, type scale), and Import / Duplicates / Local search on the host's theme tokens ([docs/design/25](design/25-open-addons.md#pr-56-second-half-declarative-contributions-2026-10-11), [ADDONS.md](ADDONS.md)); ABI 0.24 | Mac: Catch2 (schema, values, keymaps over every built-in command, shape), the SDK cross-check, 2.5 M fuzz inputs, the full suite and the rig's PR 56 leg pass in the app; launch and pacing measured against the base on a loaded machine (no difference; the idle CPU clause fails on base too). Windows: every C# project compiles clean; the native half is CI's; nothing run in the app yet |
-| 57 | **Add-on scripts**: other makers' add-ons run Lua 5.4 (vendored, static) in a sandbox per add-on on its own worker, with commands on keys, permissions in the consent sheet (`folder.read`, `thumbnails`, `selection`; no network) and limits (64 MB, 100 M instructions and 1 s per task, a watchdog) that stop the add-on and say why in Settings ([docs/design/25-open-addons.md](design/25-open-addons.md#implementation-notes-pr-57-2026-10-11), [ADDONS.md](ADDONS.md#scripts)); ABI 0.26 | Mac: built, `mv_script_tests` and the SDK cross-check pass, the key walk runs in the app (`MV_SCRIPT_SELFTEST`), the fuzz harness ran ~15 min clean, Mac PR 1 gate and launch timings measured with a script spinning / installed. Windows: compiled in CI only (shell, ABI, chrome); the Windows key walk, the Windows gate with a script spinning and Narrator / VoiceOver on the new Settings lines owed |
-| 58–59 | **Screens and slots**: MediaViewer's own native add-ons add to pages that exist (an info-pane section at the very bottom of the Metadata pane, file search and Local search providers, command-bar / path-bar / status items, gallery tile badges, context-menu entries) and open windows, docked panes and sheets from a view tree both chromes render ([docs/design/25](design/25-open-addons.md#implementation-notes-prs-58-59-2026-10-11)); host table v3; ABI 0.25 | Mac: the shared suite passes (with a real test add-on through a signed store; also under ASan / UBSan and TSan); the app built and, with the test add-on sideloaded, drew its section at the bottom of the pane and its items. Windows: both C# projects compile; the native side is CI's. Measurements and the keyboard / VoiceOver / Narrator passes are owed ([Where this actually is](#screens-and-slots-prs-58-59-2026-10-11)). Script add-ons wait for PR 57; Places is #344 |
-| #410, #413 | **Driftwire**: send photos, video and audio to a MediaViewer nearby over Wi-Fi or Bluetooth; the receiver shows a code the sender types (#442) and nothing moves until the other person accepts; its window is a view tree both hosts draw ([docs/design/28](design/28-driftwire.md)). The gallery's Shift-click range, drag-out from any gallery cell and one share icon that opens Driftwire; ABI 0.29 | Mac: built; `mv_import_tests "[driftwire]"` (two and three engines over loopback TCP), the full suites and the packer test pass; the window opened offline in a dev copy and the range drove copy path there; the PR 1 gate passed with the add-on installed. Windows: the C# compiles; native (sockets, WinRT Bluetooth, the range) is CI's. Two machines, Bluetooth and the hand checks are owed ([Where this actually is](#driftwire-issues-410-413-2026-10-15)) |
-| #444 | **Share everywhere**: one share command (`Ctrl+Shift+S` / `⌘⇧S`, the gallery's share icon, a share button beside Home, right-click Share ▸ on a gallery cell, a filmstrip cell or the canvas) opens one menu: Driftwire first (or its install), then Windows Share / the macOS picker (Mail, Messages, AirDrop…). A right-click on a selected file shares the selection, on any other file that file; the system sheet gets media only ([docs/design/16 "Share"](design/16-commands.md#share-444)) | Mac: built; `mv_tests "[share]"` passes (file set, wire argument, command row; the `[.perf-bench]` case, 500 of 20 000 stops: 0.12 ms); the macOS picker for 500 files opens in 21 ms warm (was 65) by showing one file per kind past 50 files. Windows: the C# compiles; native is CI's. Owed: Mail with 3 files on both, the right-click menus and bar button by hand, a 500-item open on Windows, both PR 1 gates |
-| #452 | **Driftwire in the background**: opt-in **Receive when MediaViewer is closed** keeps the same process with a menu-bar item (Mac) / notification-area icon (Windows) after every window closes; an offer is a system notification (sender, count, size; never a file name or the code) that opens the window with the code, with Decline; Accept stays in the window ([docs/design/28](design/28-driftwire.md#in-the-background-452)); ABI 0.33 | Mac: built; `"[driftwire]"` and `"[slots]"` pass with new cases, full suites pass; the Mac PR 1 gate's animated soak passes (idle phase failed on base and new alike on a loaded machine). Windows: the C# compiles; native (tray, hide-on-close) is CI's. Owed: the windowless idle measurement in the app, the notification seen and clicked on both, two machines ([Where this actually is](#driftwire-in-the-background-issue-452-2026-10-16)) |
-| #472 PR 1 | **Driftwire protocol 2 on the local bearers**: a Noise handshake (`XXhfs`, X25519 + ML-KEM-768, the Cacophony vectors pass) whose code still cannot be matched by a machine in the middle; a transfer that survives its link: sequence numbers, a 16 MiB replay, rejoin with a fresh `NNhfs+psk0` handshake and `resume_at`, no new code or Accept; Bluetooth ↔ Wi-Fi moves (make before break, suspect at 3 s, 20 s ends, flapping ends); a big set may start on Bluetooth to a protocol 2 peer; protocol 1 peers still work ([docs/design/28](design/28-driftwire.md#the-session-protocol-2-472)) | Mac: built; `"[driftwire]"` 54 cases pass (TSan-clean), with stand-in radios; `[.driftwire-bench]` alternated, no difference within noise; the fuzz harness ran clean; the ProVerif model of the handshake and rejoin holds (`tools/formal`). Windows 11: `"[driftwire]"` passes three runs in a row, the PR 1 gate holds with Driftwire loaded ([Driftwire on Windows](#driftwire-on-windows-issue-472-2026-10-18)). Owed: two real machines, real Bluetooth and Wi-Fi on both hosts, the Mac PR 1 gate ([Where this actually is](#driftwire-protocol-2-issue-472-pr-1-2026-10-18)) |
-| #472 PR 3 | **Driftwire four-word codes over the public DHT**, opt-in, off by default: with no public address, the code is four BIP-39 words; Argon2id keys; BEP 44 items (sealed, padded, four targets per side) found and checked on the DHT by a small read-only client (BEP 5/42/43/44; BEP 42 own-address votes, saved table); one UDP socket for DHT, punching (+ port prediction) and a reliable stream of our own; then CPace + Noise and the session ([docs/design/28](design/28-driftwire.md#four-words-over-the-dht-472-pr-3)) | Mac: built; `"[driftwire]"` passes (TSan-clean) with BEP 44 / 42 / CRC-32C vectors, the stream under 1 % and 5 % loss, a stand-in swarm with a forging node, and two engines over four words; the fuzz harness covers the DHT parsers. Not run: the public DHT (`"[.driftwire-dht-live]"`, owed), real NATs. Windows 11: `"[driftwire]"` passes three runs in a row, the PR 1 gate holds with Driftwire loaded ([Driftwire on Windows](#driftwire-on-windows-issue-472-2026-10-18)) ([Where this actually is](#driftwire-four-word-codes-issue-472-pr-3-2026-10-18)) |
-| #472 relays | **Driftwire relays**, sealed end to end, no server of ours: **Use my other computers to relay** (off by default; both mark each other "is my computer"): a sender whose code's places do not answer meets its own computer over the DHT, which connects onward to those public places only and splices; and **Relay (your own server)**: `mv-driftwire-relay` pairs a waiter that proves the server's key with a sender, by a random token carried in the code. TURN left out; Tor evaluated on paper and dropped for now ([docs/design/28](design/28-driftwire.md#relays-472), [plan](plans/driftwire-tor-spike.md)) | Mac: built; `"[driftwire]"` passes (112 cases) with three engines (A, own relay R, B; A cannot reach B) and two engines through an in-process relay server, files byte for byte, no 32-byte run of a file through either relay in the clear; TSan-clean for the new cases; the fuzz harness covers the hello, the request and the answer. Not run: real networks, the Tor harness (needs the live Tor network: the owner's). Windows 11: `"[driftwire]"` passes three runs in a row, the PR 1 gate holds with Driftwire loaded ([Driftwire on Windows](#driftwire-on-windows-issue-472-2026-10-18)) ([Where this actually is](#driftwire-relays-issue-472-2026-10-18)) |
-| #472 PR 5 | **Driftwire Wi-Fi → internet handover**, opt-in (**Continue over the internet if Wi-Fi drops**, off by default, both sides): during a local protocol 2 transfer the receiver opens a way in (listener, router mapping, IPv6 pinhole) and sends its places over the sealed link (`places`, only to a sender whose offer asked); on a drop the mover races them with the local bearers and rejoins over the internet ([docs/design/28](design/28-driftwire.md#wi-fi--internet-472-pr-5)) | Mac: built; `"[driftwire]"` passes (97 cases) with a Wi-Fi cut and no Bluetooth moving to the internet in 10–14 ms on loopback, the file whole and once, and the toggle off offering nothing; TSan-clean for the new cases; the fuzz harness covers the places parser. The receiver's network going or both moving: the next row. Relays: the #472 relays row (Tor dropped for now). Windows 11: `"[driftwire]"` passes three runs in a row, the PR 1 gate holds with Driftwire loaded ([Driftwire on Windows](#driftwire-on-windows-issue-472-2026-10-18)) ([Where this actually is](#driftwire-wi-fi--internet-issue-472-pr-5-2026-10-18)) |
-| #472 (after PR 5) | **Driftwire handover when both sides move**: with the handover and DHT toggles on (both sides; the offer and `places` say `"dht"`), each side keeps its UDP hub open and the DHT joined while a local protocol 2 transfer runs; when the link drops and the receiver's swapped places are gone too, both meet on the DHT under keys from the session's resume secret (`handover_secret`, `dht_handover`) and the send rejoins over the punched stream ([docs/design/28](design/28-driftwire.md#wi-fi--internet-472-pr-5)) | Mac: built; `"[driftwire]"` passes (102 cases) with a Wi-Fi cut that takes the receiver's way in, moving over the stand-in swarm in 0.81–1.88 s, the file whole and once; a second drop meets again (~5.5–6 s); the DHT toggle off on either side ends the send as before; TSan: 0 reports (one flaky PR 3 case). Not run: the public DHT, real NATs, two machines. Windows 11: `"[driftwire]"` passes three runs in a row, the PR 1 gate holds with Driftwire loaded ([Driftwire on Windows](#driftwire-on-windows-issue-472-2026-10-18)) ([Where this actually is](#driftwire-wi-fi--internet-when-both-sides-move-issue-472-2026-10-18)) |
-| #472 NAT | **Driftwire birthday punch and TCP simultaneous open** (four-word codes): when the DHT's votes show exactly one side behind a NAT that maps each destination apart, that side opens 256 more UDP sockets on the hub (one reader polls them all) and probes the other's public address while the other probes random ports of its address, ≤100 probes/s each way, all extra sockets but the stream's closed after; beside it, both sides connect() from one bound TCP port to the other's while listening on it (`net::tcp_rendezvous`, POSIX and Winsock; word-code meetings only); every probe ≤200/s each way; the sender's pick is now offered and answered (choose / chosen) ([docs/design/28](design/28-driftwire.md#four-words-over-the-dht-472-pr-3)) | Mac: built; `"[driftwire]"` passes (103 cases) with stand-in NATs on loopback (a symmetric one and a port-restricted cone): either side hard meets by the birthday punch, two hard NATs time out over UDP and meet over TCP; TSan and the fuzz harness (the item's new trailer) below. Loopback only: no real NAT, and the SYN-crossing case does not occur on loopback. Windows 11: `"[driftwire]"` passes three runs in a row, the PR 1 gate holds with Driftwire loaded ([Driftwire on Windows](#driftwire-on-windows-issue-472-2026-10-18)) ([Where this actually is](#driftwire-birthday-punch-and-tcp-simultaneous-open-issue-472-2026-10-18)) |
-| #472 PR 4 | **Driftwire remembered devices**: an identity key kept in the Keychain / Credential Manager (a secret-store port); after a protocol 2 transfer **Remember** on both sides keeps the peer's name, key and a pairing secret; a later send is one click, met on the DHT under hourly per-direction keys, CPace + Noise on the pair's secret, the remembered key checked (refused loudly if it changed); "Waiting for … to come online" until Cancel; Forget ([docs/design/28](design/28-driftwire.md#remembered-devices-472-pr-4)) | Mac: built; `"[driftwire]"` passes (TSan-clean for the new cases) with two engines remembering each other over a stand-in swarm, the list and identity across restarts, an impostor holding the pair's secret refused; the fuzz harness covers the record. Keychain and Credential Manager are not exercised by tests (a folder stands in). Not built: the own-device relay. Windows 11: `"[driftwire]"` passes three runs in a row, the PR 1 gate holds with Driftwire loaded ([Driftwire on Windows](#driftwire-on-windows-issue-472-2026-10-18)), Credential Manager included ([Where this actually is](#driftwire-remembered-devices-issue-472-pr-4-2026-10-18)) |
-| #472 PR 2 | **Driftwire over the internet with a code**, opt-in and off by default: the receiver makes a code (works once, for 10 minutes) carrying a router-mapped port (PCP, NAT-PMP, UPnP-IGD; external 443 too; an IGDv2 IPv6 pinhole), its public IPv6 and its LAN address; the sender races them, retries 1/2/5/10/30 s with the reason, proves the code with CPace (ristretto255, the draft's vectors pass) keying Noise `XXhfs+psk0`; both confirm the name and may compare a six-digit check; no server ([docs/design/28](design/28-driftwire.md#over-the-internet-472-pr-2)) | Mac: built; `"[driftwire]"` passes (TSan-clean) with two engines over a code on loopback and the mapper against stand-in routers; the fuzz harness covers the new parsers. Windows 11: `"[driftwire]"` passes three runs in a row, the PR 1 gate holds with Driftwire loaded ([Driftwire on Windows](#driftwire-on-windows-issue-472-2026-10-18)). Owed: real routers, two machines over the internet, both platforms ([Where this actually is](#driftwire-over-the-internet-issue-472-pr-2-2026-10-18)) |
-| Driftwire window, 2026-10-19 | **Simpler Driftwire window**: no address field (a code finds its own); a transfer under way is a card at the top with a picture of its path, its own shape, colour and badge for Wi-Fi, Bluetooth, internet direct, internet met on the DHT, through one of your computers, or through your relay server, dots moving while bytes do; the receive code is selectable with **Copy code** / **Copy link**; the internet part reads receive, send to a code, then options. New screen vocabulary on both hosts: a `link` node and a button's `copy`, contribution API 6 ([docs/design/25](design/25-open-addons.md#implementation-notes-prs-58-59-2026-10-11), [28](design/28-driftwire.md#what-a-person-sees)) | Mac: built; `"[driftwire]"` (124 cases) and `"[addon]"` (60) pass; the Swift chrome builds; the link picture rendered offscreen for every bearer and state, light and dark. Windows: the C# compiles. Owed: the window opened in the app on both hosts with a live transfer, the animation's idle cost measured (it runs only while bytes move), Narrator on the picture |
-| #501 | **Driftwire privacy**: a nearby handshake's static is a key of that link; the identity goes sealed in the offer (after the code) and the accept (after Accept); the beacon and Bluetooth INFO carry the name only while the window is open and a new id while idle (10 min) and at every open and close; the Mac keeps the identity and remembered devices in the data protection keychain in the app's access group, or nowhere; Windows seals each Credential Manager value with DPAPI; key material is wiped when it goes; a ProVerif model of the internet handshake (`tools/formal/internet.pv`) ([docs/design/28](design/28-driftwire.md#privacy-rule-6), [12](design/12-decision-log.md#driftwire)) | Mac: built; `"[driftwire]~[.driftwire-dht-live]"` passes (130 cases) with new ones: a connector never sees the receiver's identity, the sender's goes only in the offer after the right code, both sides remember the other's identity after a nearby send, the id rotates and the name is off the air, a planted login-keychain item is removed and never read. Windows: portable C++ only, CI's. The release adds Driftwire's app group `<team>.<bundle id>.driftwire` when it signs (`macpack.py release --team-id`, `APPLE_TEAM_ID`; `test_macpack.py` covers it); dev builds have no store. Owed: a signed build's Keychain path, two machines, v0.1.35 interop by hand |
-| #512 | **A status item opens its add-on's screen**: "Driftwire: receiving" in the command bar is a flat button that opens the Driftwire window (or brings it forward), on both hosts; any add-on whose status item names a screen, or that has exactly one window / pane / sheet, gets the same; a manifest may name it on a status item from contribution API 7 ([docs/design/25](design/25-open-addons.md#implementation-notes-prs-58-59-2026-10-11)) | Mac: `mv_import_tests` passes (a new `[slots]` case for `status_json`'s `opens`); the Mac app builds. Windows: the C# compiles; the native side is CI's. Owed: the click, hover, hand cursor, keyboard and VoiceOver / Narrator checked in the running app on both hosts |
-| #529, #530, #531 | **Driftwire faster over the DHT, with the time left, and resumable**: the UDP stream paces and follows a model of the path (BBR, simplified) instead of halving on every loss, and acks name the runs past the 256-packet bitmap; both windows show the speed and the time left; a receive that stops keeps what arrived (the partial hidden under `.mvtmp`) and the same sender's next send of the same files resumes it, the whole-file read-back unchanged; "Unfinished transfers" with Discard, gone after 7 days; neither machine sleeps from idleness while bytes move; a transfer's end stays until OK ([docs/design/28](design/28-driftwire.md#resuming-a-receive-that-stopped-530)) | Linux container only: `"[driftwire]"` 166 cases pass (the IPv6 step of the stream case cannot run without IPv6, as on the base); `[.driftwire-stream-bench]` alternated 3 × 15 s, every profile better ([docs/design/28](design/28-driftwire.md#four-words-over-the-dht-472-pr-3)). Not built on either host: the Windows and Mac power requests, the file port's `open_resume` / `set_hidden` on Windows and macOS. Owed: both hosts' builds and suites, both PR 1 gates, a real DHT transfer between two machines, sleep held off (`powercfg /requests`, `pmset -g assertions`), a resume after a real power-off ([Where this actually is](#driftwire-speed-time-left-and-resume-issues-529-530-2026-10-21)) |
-| Driftwire settings page, 2026-10-21 | **Driftwire's settings in Settings → Add-ons → Driftwire**, in the window's cards and controls: Nearby (Keep receiving, Receive when MediaViewer is closed), Received files (Save to), Over the internet and, while on, Remembered devices and Internet options. A new screen place, `settings` (contribution API 8, `MV_SLOT_PLACE_SETTINGS`): an add-on's own tree drawn on its page, opened only while that page shows; Driftwire's manifest asks for 8 ([docs/design/25](design/25-open-addons.md#implementation-notes-prs-58-59-2026-10-11), [28](design/28-driftwire.md), [12](design/12-decision-log.md)) | Mac: `mv_import_tests` passes (296 cases, new `[slots]` and `[driftwire]` cases); the app built and run with a dev-signed Driftwire: the page shows its settings, a switch there changes the window and back, the screen closes when the page does. Windows: the C# compiles; the native side is CI's. Owed: the Windows page seen in the app, Narrator / VoiceOver on the page; no perf run (Settings chrome and the add-on only, nothing on the present or decode path) |
-
-See [docs/design/10-roadmap.md](design/10-roadmap.md). Old Mac numbers in the history below map as
-PR 16 → Mac PR 1, 17 → Mac PR 2/7, 18 → Mac PR 3/4/6, 19 → Mac PR 5, 20 → Mac PR 8.
-
-**Status: PR 7's slices are all merged and pass locally. Its clean-VM HEIC, real
-Live Photo and on-screen no-pop checks now have gates around them
-([Where this actually is](#where-this-actually-is)); what remains of those three
-is a clean VM, a phone and one look at a RAW opening. PR 8 — packaging — is in progress:
-the icon, About, the Inno wizard, the Velopack updater, opt-in telemetry and the bundled
-runtimes are in the tree and build, the wizard installs and uninstalls cleanly on this
-machine, and the signature-rejection suite passes. It has **not** been through the
-clean-VM run its verify line asks for, and no artefact is signed — see
-[Package and install](#package-and-install-pr-8). PRs 9–15 are next, on both platforms at once.
-The owner widened the 2026-09-13 sequencing exception on 2026-09-17
-([docs/design/12-decision-log.md](design/12-decision-log.md)) so Mac work (the Mac halves of PRs 1–8) no longer waits
-on Windows PR 8 shipping; Mac PR 1 (Metal present lab), Mac PR 2 (decode + pan/zoom, folded in the
-PR 7 formats/Crashpad scope) and Mac PR 3 (SwiftUI chrome, folded in the PR 4/PR 6
-folder/filmstrip-backend/keyboard scope) are all in the tree. The Darwin target configures,
-builds and links with a real toolchain (`cmake`+`ninja`+`vcpkg`+`swift build`) and its Catch2
-suite passes (210 assertions, 60 cases). It has been run on a real Mac with a display
-(2026-09-19): the 60 s present-loop gate passes with the chrome on screen, and the window,
-menu bar, filmstrip, gallery and `?` sheet were driven by hand. Still unproven on Mac:
-drag-and-drop, copy/move/Trash and slideshow on real folders, a *by-eye* check of animated
-GIF/APNG/WebP playback (the render loop is traced cycling a 4-frame GIF at its 500 ms delays,
-looping forever, but a screen capture of the Metal layer is not a reliable instrument, so
-nobody has yet watched it), and the tonal step when a RAW's embedded preview is replaced
-by the full decode — see [macOS](#macos-mac-prs-16) below. Mac PR 8 (MediaViewer.app: Finder open,
-Quick Look thumbnails, Sparkle updates, the notarized disk image) is written but **not yet
-built or run on a Mac** — see [MediaViewer.app](#mediaviewerapp-and-a-shippable-mac-build-mac-pr-8).**
-The Windows present lab still owns
-the Win32 window and D3D11 swapchain. WinUI 3 chrome is XAML islands on that
-window: command bar (top) and filmstrip (bottom). Open a folder of JPEG/PNG/BMP/GIF/WebP,
-TIFF/ICO/HEIC/AVIF/camera RAW **or video**; the strip virtualizes, thumbs come from a SQLite + JPEG-512 disk
-cache, arrow keys move the selection. PR 5 puts video on that same swapchain —
-FFmpeg demux and decode, D3D11VA on the lab's own device, NV12/P010 sampled and
-tone-mapped in one shader, a WASAPI audio master clock, and a transport (seek,
-frame step, speed, A-B loop, resume, media keys). Photos and clips are one
-folder and one present path. PR 6 makes browse keyboard-complete: one key
-router over a live command table, `?` shortcuts built from that table, a
-Settings screen that remaps it, marks, copy/move-to, Recycle
-Bin delete, fullscreen, slideshow as a mode, fit/fill/100 %, gallery drag-and-drop,
-and animated GIF/APNG/WebP on the frame clock. PR 7 (in progress) adds the camera-dump
-formats — TIFF and ICO (libtiff), HEIC/HEIF (libheif + libde265; the Windows HEIF codec
-is used for plain HEIC stills only when the Store HEVC pack is present), AVIF still and
-animated (libavif + dav1d), and camera RAW (LibRaw: the embedded preview is first pixel,
-then the full decode) — plus RAW+JPEG and Live Photo pairing, and out-of-process
-Crashpad crash reporting whose dumps are scrubbed of paths, filenames and the
-username before anything could be sent (no upload endpoint exists yet), a
-preview→full refinement that keeps the view and cross-fades instead of refitting,
-and a tiled pyramid for images above 64 MP or wider than 16384 px. A broken-file
-corpus (`mv_broken_tests`) runs in every CI build leg, and per-decoder libFuzzer
-harnesses (`-DMV_FUZZ=ON` under clang-cl, `tools/fuzz/run.ps1`) run briefly on
-pull requests and for longer nightly.
-
-macOS is Milestone F ([docs/design/15-platforms.md](design/15-platforms.md)), a later
-host of the same core — not a UI-only port. Mac PR 1 is the Metal present lab
-(AppKit + `CAMetalLayer` + `CAMetalDisplayLink`). Mac PR 2 adds JPEG/PNG/BMP decode,
-immutable Metal texture upload, fit / wheel-zoom-toward-cursor / drag-pan, and an MSL
-twin of the blit shader, plus (folded in from Windows PR 7) the rest of the D5 still
-formats and RAW+JPEG/Live Photo pairing detection. Crashpad and the Mac minidump scrub,
-planned there, never landed with it; they are in the Mac half of PR 11 (below).
-Mac PR 3 hosts SwiftUI chrome in the same AppKit window (the canvas stays Metal, never
-ported): a command bar, a bottom filmstrip, and a full-grid gallery overlay, all driven
-by an FSEvents-backed folder model and a JPEG-512 SQLite thumbnail cache sharing
-Windows' `jpg512` spec (now `.2`, PR 10), lazy-loading thumbnails so a large folder doesn't stall the
-scroll. Real folder navigation (argv, drag-and-drop-in, arrow keys and the rest of
-docs/design/16-commands.md's Browse table), marks, copy/move-to, Trash delete, fullscreen,
-a stills-only slideshow, and drag-out round out the folded-in Windows PR 4/PR 6 scope.
-It also carries the **PR 9 metadata read** (macOS and Windows): `I` opens a pane with a summary card, a searchable tree of every EXIF/IPTC/XMP tag and, for clips, a per-stream inspector; `O` adds camera, exposure and date lines to the on-canvas info; `Shift+O` draws AF points; `Shift+I` is a one-pixel eyedropper; `⌘⇧E` shows a folder tree; View ▸ Sort By adds date taken. It does **not** yet handle rating/metadata *writes* (PR 12) or RAW-pairing UI. On Windows the same features are in: `I` (or View ▸ Metadata pane) opens the pane on the right, `Ctrl+Shift+E` (or View ▸ Folder tree) the folder tree on the left rooted at the open folder, `O` adds the camera/exposure/date lines, `Shift+O` draws AF points, `Shift+I` is the eyedropper, and `Ctrl+C` copies the eyedropper colour (or, with it off, the marked/current file(s) as a file drop). View ▸ Sort by and Settings offer name, date modified, size, type and EXIF date taken, ascending or descending; the choice is saved. Both panes float over the photo, so opening one never refits it.
-On top of that, the **PR 10 geometry edits** (Windows and macOS, same core): `[` `]` rotate and `H` `V` flip a still — on a JPEG the file itself is rewritten *losslessly* (DCT coefficients rearranged, never re-encoded; atomic swap) — `Shift+C` crops and straightens, `Ctrl+Z` / `Ctrl+R` (`⌘` on Mac) undo / reset, and `Ctrl+S` opens an export dialog (format, quality, size, metadata) that writes `<name>-edit.jpg` beside the original with its metadata carried over (orientation and dimensions corrected). JPEGs are now displayed through their EXIF orientation, so thumbnails regenerate once.
-Then the **PR 11 colour adjusts** (Windows and macOS, same core): `Shift+A` (`⇧A` on Mac) opens an adjust pane with exposure, contrast, saturation, temperature and tint, a histogram and a clipped-highlights / crushed-shadows readout. Slider drags only change shader uniforms — nothing is re-decoded — and the colour is worked in linear light from an FP16 working image; for a RAW the sliders stay disabled ("Preparing…") until LibRaw's full linear develop is ready, never the embedded preview. Export (`Ctrl+S`) bakes the same maths at full resolution. The Mac half also brings **crash reporting**: Crashpad out of process, the Windows privacy scrub (now aware of `/Users/…`-style paths), and uncaught `NSException`s recorded with the id of the native call they happened in.
-Then the **PR 12 metadata writes** (Windows and macOS, same core): keypad `0`–`5` (or `⌘⇧0`–`5`, `Ctrl+Shift+0`–`5` on Windows) rate the photo on screen, and `⌘I` puts the keyboard in the metadata pane (on the Mac, the *All tags* search; on Windows, the comment field). A plain JPEG is rewritten in place, checked against the original before it replaces anything; every other format (RAW, HEIC, PNG, video, …) gets an `IMG_1234.xmp` sidecar beside it and the original is never opened for writing. The pane has clickable stars, the comment and a "Revert metadata" button. **On a Mac, `⌘⇧3`/`4`/`5` are the system's screenshot shortcuts and never reach the app; use the keypad or turn those shortcuts off.** See [docs/design/12](design/12-decision-log.md) 2026-09-25.
-
-And **PR 13 / 14 clip editing** (Windows and macOS, same core): on a clip, `Ctrl+T` (`⌘T`) arms trim — `[` `]` set in and out, the scrub bar shows the keyframe grid and what will be kept, `P` previews the cut as a loop, `Enter` saves an instant keyframe cut (stream copy, no quality loss) and `Shift+Enter` a frame-accurate re-encode on the GPU's hardware encoder (NVENC / Quick Sync / AMF / Media Foundation, VideoToolbox on Mac; labelled slower). `Ctrl+S` on a clip opens the clip tools: lossless rotate, split, remove in–out, MP4 ↔ MKV remux, save the frame as PNG / JPEG, extract the audio (copy, WAV or FLAC), and GIF / WebP. Every result is a new file beside the clip (`<name>_trimmed.mp4`, …); the original is never touched, and jobs run in a Jobs pane (`Ctrl+J`) where they can be cancelled without leaving a partial file. Anything that decodes or encodes runs in a separate helper process (`MediaViewerClipJob`), so a crash in a GPU driver fails that one job and never the viewer. The shared core is also tested headless on Linux ([tools/portable](../tools/portable/README.md)).
-
-**PR 15 OS integration** (Windows and macOS, same command rows): `Ctrl+Shift+C` (`⌘⇧C`) copies the marked or current file's path as text; `Ctrl+Alt+C` (`⌘⌥C`) copies the photo as you see it, edits applied, as a PNG (both a file and an image, so it pastes into Explorer / Finder and into Word, Keynote or a chat; no EXIF rides along); `Ctrl+Shift+S` (`⌘⇧S`) opens the share menu: Driftwire, then the system Share sheet (#444). The folders you open show up as **Recent folders** in the taskbar jump list and in the Dock icon's menu, in File ▸ Open Recent on the Mac, and as clickable rows on the empty window's welcome card (up to six, as many as the window has room for; a folder that has gone is dropped when clicked, and the × on a hovered row removes a folder from every recent list without touching it on disk). The card and the host share one layout (`src/shell/welcome_layout.h`), so the row drawn and the row hit are the same. The taskbar thumbnail gains previous / play-pause / next buttons, and on the Mac, Control Centre, the media keys and AirPods drive a clip through Now Playing. Explorer gets MediaViewer's thumbnails (HEIC, AVIF, RAW and the rest) for the file types you make MediaViewer the default for; the handler runs outside Explorer, so a damaged file can't take Explorer down. Explorer's Details-pane properties need a machine-wide install and are deferred. On the Mac, Spotlight learns the length, size and codecs of MKV, WebM, AVI and TS clips (macOS already indexes photos and MP4/MOV itself). `Ctrl+Alt`-drag (`⌘⌥`-drag) drags out the edited copy, and opening a file while MediaViewer is running opens it in the running window instead of starting a second one (`--new-instance` overrides). `Ctrl+N` (`⌘N`, File ▸ New Window) opens another window as its own process. Several windows grouped as tabs come in a later update ([docs/design/10](design/10-roadmap.md) PR 15). The macOS half is built, its tests pass and the Metal present-loop gate holds; the Windows half builds in CI. Neither platform's hands-on verify (Explorer / Finder, installed builds) has been run yet.
-Windows DXGI soak is not that verify.
-
-PR 1's present-loop verify and PR 3's island-on-screen verify are inherited and
-not yet demonstrated on a quiet GPU runner, and PR 5's and PR 6's own verify
-lines are only partly demonstrated — read
-[Where this actually is](#where-this-actually-is) before believing any of it.
-The keys below come from the command table specified in
-[docs/design/16-commands.md](design/16-commands.md); press `?` in the app for the ones
-that apply to what you are doing.
-
-The Windows and macOS UI follows the system's light or dark appearance,
-including Settings, browsing, editing panels and Import. Appearance changes
-apply while the app is open. There is no separate canvas background: the empty
-window, the welcome card and the area around a photo or a video all take the
-theme in use (Default follows the system), and a built-in theme's ground effect
-moves behind the welcome card. Build and interactive checks are documented in
-[System appearance verification](system-theme-verify.md).
-
-**Licence: GPL-3.0-or-later** ([LICENSE](../LICENSE)). Settled in PR 1; the reasoning is in
-[docs/design/11-licensing.md](design/11-licensing.md).
-
----
-
-## What is here today
-
-| | |
-|---|---|
-| **`mediaviewer_lab.exe`** | A Win32 + DirectComposition window with a flip-model D3D11 swapchain. Open a folder, drop a JPEG/PNG/BMP/GIF/WebP or a clip, or pass a path on the command line. Animated GIF, APNG and WebP play on the render thread's frame clock, frame 0 first. Wheel-zoom toward the cursor, drag-pan, `0` fits, `1` is 100 %, `+`/`-` zoom, Left/Right browse. Video plays on the same swapchain as photos — never a `MediaPlayerElement`. Decode and ICC convert run on the worker pool; pan never re-decodes. `F` / `F3` toggles the frame-time overlay, which grows codec, decoder, A/V drift and present-counter lines while a clip is up. WinUI command bar (top) and filmstrip (bottom) are `DesktopWindowXamlSource` islands; the canvas is not a `SwapChainPanel`. |
-| **`mediaviewer_core.dll`** | The native core behind a flat C ABI: job system, JPEG/PNG/BMP/GIF/WebP decode (giflib, libwebp), TIFF/ICO (libtiff), HEIC/HEIF (libheif + libde265), AVIF (libavif + dav1d) and camera RAW (LibRaw, embedded preview first), scan-time RAW+JPEG / Live Photo pairing, with animated GIF/APNG/WebP fed a frame at a time into a small texture ring, LCMS colour, immutable GPU upload, pan/zoom camera, folder listing, thumbnail cache, ±2 prefetch LRU, and the PR 5 video surface (open, transport, position/state/info/stats, magic-byte video probe). |
-| **`MediaViewer.Chrome.dll`** | C# WinUI 3 chrome, loaded by the lab through hostfxr. Open (image or folder), View (zoom in/out, fit, 50 / 100 / 200 / 400 %, overlay), About, `ItemsRepeater` filmstrip, load indicator. Flyouts are supposed to open over the canvas without clipping — that is part of PR 3's verify. |
-| **`frametime.exe`** | The frame-time regression harness. Runs a soak, writes a JSON report, compares against a rolling baseline, and fails on a dropped frame. |
-| **`mediaviewer_lab` (Darwin)** | Mac PRs 1–6 Metal present lab. AppKit window, `CAMetalLayer` (max drawable 2 — Metal's minimum, see docs/design/12 — 8-bit sRGB), `CAMetalDisplayLink` wait-before-encode, idle → stop presenting, F3 overlay. Decodes a JPEG/PNG/BMP (plus the rest of the D5 stills) onto an immutable Metal texture; wheel-zoom-toward-cursor, drag-pan, `0`–`4` zoom presets, `+`/`-`, keyboard pan when zoomed, hold `Z` loupe, hold `\` previous, `C` clipping blinkies. Real folder browsing: argv/drag-drop opens a folder or a file (selecting it), `←`/`→`/`A`/`D`/`Space`/`Home`/`End`/`PageUp`/`PageDown` navigate it (every key goes through the same command table and key router as Windows, with `⌘` standing for `Ctrl` and the Mac Delete key for `Delete`), an FSEvents watch keeps the listing live. SwiftUI chrome hosted in the same window via a C bridge into the render thread's `input_snapshot`: a Windows-style command bar (Open / View / Settings / About, `?` at the right), a Settings screen (`⌘,`: filmstrip/wrap/sticky-zoom preferences and remappable keys, persisted in `NSUserDefaults`), a bottom filmstrip (`T` toggles) and a full-grid gallery overlay (`G` toggles), both lazy-loading JPEG-512 thumbnails from a shared SQLite cache. **Nested folders (PR 26):** child folders show as tiles. A folder of only folders uses big tiles; one that also holds photos keeps a short folder row above them. A tile says when photos were found further down, when it is only more folders, and when that look stopped early. The path stays on screen while a photo is open. `⌘↑` goes up and returns to the folder you left; `⌘←` / `⌘→` open the folder beside it; `/` on the folder row finds a tile by name. The Windows host matches that chrome. Marks (`Insert`/`Shift+Space`/`Ctrl+A`/`Ctrl+D`), copy/move to a chosen folder (`F7`/`F8`, collision-safe), Trash delete with confirm (`Delete`), fullscreen (`F11`/`F`), a stills-only slideshow (`F5`; `.` blackout, `R` shuffle), and drag-out (`⌘`+drag on the canvas; a plain drag from a gallery, filmstrip or search-result cell, the marks when that cell is marked, as the original files). **Video (Mac PR 5):** FFmpeg + VideoToolbox decode, copied out of the decoder pool into a presentation ring of our own Metal textures, an MSL twin of the video shader (NV12/P010, the stream's matrix/range/transfer, HLG/PQ tone-mapped to SDR), Core Audio as the master A/V clock (no `AVPlayer`), a SwiftUI transport strip and the docs/design/16 video keys, and poster thumbnails for clips. Metadata read (PR 9, see above); no rating/metadata writes or RAW-pairing UI yet. Not on the Mac yet: `⌘G` go to, `;` Live Photo motion, Open RAW / Open JPEG of a pair ([docs/design/16](design/16-commands.md) "Not built"). Builds on Apple Silicon and Intel, macOS 14+ (Intel: unverified for frame pacing). |
-| **`MediaViewer.Interop`** | The C# side of the ABI — `SafeHandle`, struct layouts, completion drain. The filmstrip island borrows the session and drains folder/thumb completions. |
-| **Import add-on** (Milestone G) | An optional add-on installed from Settings → Add-ons ([docs/design/18](design/18-import.md)): copy a card or folder into a library, skip what is already there by content (size, then BLAKE3), verify every copy by reading it back, sort into dated folders with RAW+JPEG / Live Photo pairs and camera sidecars kept together, resume after an unplug, back up to a second drive from one read, verify an old folder for silent corruption, and **find duplicates** in a folder tree (every file, grouped by identical bytes; PR 54), where one copy at a time can be moved to the Recycle Bin / Trash, never the last. Apart from that, never deletes from, formats or overwrites anything. `mv_import.dll` / `libmv_import.dylib` plus its chrome (`MediaViewer.Import.Chrome.dll` / `Import.bundle`) are built beside the app in `build/addons/import` and shipped as a separate signed download that a stable run of the release workflow packs beside the app (RELEASING.md); the base install does not contain them. Settings → Add-ons offers Install only when that download exists and verifies for the running app. With it absent, `Ctrl+Shift+I` / `Ctrl+Shift+F7` do not exist. The shared engine is tested; the Windows and Mac hosts are written but their first platform builds and every hardware verify line are owed (docs/design/10). Also from this work, in the base app: `F8` across drives now deletes the source only after a verified copy. |
+Long file: search for the section you need rather than reading it whole.
 
 ## Build
 
@@ -300,6 +146,88 @@ slideshow / quits, `0`–`4` are the zoom presets, `T`/`G` toggle the filmstrip/
 `F11`/`F` fullscreen, `F5` starts a stills slideshow. Idle (`--static`) must park the
 cursor off the window.
 
+### iOS (the search and Driftwire engines)
+
+The engines the iPhone app links statically (`mv_ai_engine`, `mv_infer`, `mv_driftwire_engine`), from the
+root `CMakeLists.txt` through `cmake/ios.cmake`, with their own small manifest (`tools/ios/vcpkg.json`) and the
+`arm64-ios` / `arm64-ios-simulator` triplets. The iPhone app in `src.ios` links these. Xcode with the iOS SDK and a
+Simulator runtime, CMake ≥ 3.28, Ninja, vcpkg. The minimum iOS is set in the root `CMakeLists.txt` and both
+triplets, so change them together.
+
+```sh
+cmake -S . -B build-ios-sim -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS \
+  -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cmake --build build-ios-sim
+tools/ios/run-simulator-smoke.sh "$PWD/build-ios-sim/bin/mv_ios_core_smoke"
+```
+
+`CMAKE_OSX_SYSROOT=iphoneos` builds for a device. The smoke runs in a Simulator of its own, which it deletes:
+ONNX Runtime without `dlopen` on a real graph, an index and a text search through a fake model, the Driftwire
+engine and its ports over loopback.
+
+The default target runs `tools/ios/licence_check.py` on the installed ports, ONNX Runtime's licence file and the
+smoke program. It fails on a GPL-family or non-permissive licence, an undeclared one, a non-system library or a known
+(L)GPL symbol. It does not see the app until the app's build calls it: `build-ios-*/ios-licence-check.sh --binary
+MediaViewer.app`, before the app is stripped. CI's `ios-core` job builds both SDKs and runs the smoke.
+
+ONNX Runtime's static build carries Microsoft's telemetry uploader. `src/infer/ort_static_ios.cpp` sets
+`ORT_DISABLE_TELEMETRY` before the runtime starts so the uploader is never made. `tools/ios/ort_telemetry_pin.py`
+fails the build if the collector addresses or that variable's name change, or if `MV_ORT_VERSION` moves: on a bump,
+re-read `core/platform/posix/telemetry.cc` and update the pin.
+
+### Linux (Linux PR 1)
+
+The present lab, `frametime` and the portable tests, from the root `CMakeLists.txt` (it includes
+`cmake/linux.cmake`). GCC 13 or newer, CMake ≥ 3.28, Ninja, pkg-config, and the Wayland, xkbcommon
+and glvnd development packages; Weston and Mesa to run the smoke headless. The protocol XML is
+vendored (`tools/linux/protocols/`), so the distribution's wayland-protocols is not needed.
+
+```sh
+# Ubuntu 24.04 (Debian 12's CMake 3.25 and GCC 12 are too old)
+sudo apt-get install build-essential cmake ninja-build pkg-config libwayland-dev libxkbcommon-dev \
+  libegl-dev libgl-dev libopengl-dev weston libegl-mesa0 libgl1-mesa-dri
+
+# with vcpkg (as CI): the root manifest installs catch2 and imgui[opengl3-binding] only
+cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+# or without vcpkg: an imgui 1.92.8 checkout and an installed Catch2 3
+cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DMV_IMGUI_SOURCE_DIR=$HOME/src/imgui -DCMAKE_PREFIX_PATH=$HOME/.local
+cmake --build build-linux
+ctest --test-dir build-linux --output-on-failure   # mv_tests, frametime_harness, and linux_lab_smoke when weston exists
+```
+
+`-DMV_ASAN=ON` with `-DCMAKE_BUILD_TYPE=Debug` is the ASan + UBSan configuration. The lab runs
+in a Wayland session only; it exits 2 without `WAYLAND_DISPLAY` (X11 is not built yet).
+
+```sh
+./build-linux/bin/mediaviewer_lab                    # Space sweep, F3 or F overlay, R reset, Esc quit
+./build-linux/bin/mediaviewer_lab --soak 60 --json report.json --gate
+./build-linux/bin/mediaviewer_lab --soak 60 --static --json idle.json --gate
+./build-linux/bin/frametime --seconds 60             # both soaks, the gate, the baseline check
+```
+
+`frametime` on Linux requires `drop_source` `Wayland presentation feedback`, which only feedback
+with `VSYNC` and `HW_CLOCK` and a refresh count (an msc, or KWin's hardware timestamps over a
+constant refresh) earns; headless Weston's is labelled
+`clock intervals (weaker)` and fails, as it must. `--baseline` / `--update-baseline` work as on
+Windows. For the gate, run it in a real session on a quiet machine with the display awake
+(`systemd-inhibit --what=idle:sleep:handle-lid-switch ./build-linux/bin/frametime --seconds 60`)
+and the pointer off the window for the idle soak.
+
+The headless smoke by hand (what CI's `linux-lab-smoke` runs; `MV_WESTON_RENDERER=pixman` for
+the other renderer):
+
+```sh
+bash tools/linux/lab_smoke.sh build-linux/bin/mediaviewer_lab build-linux/bin/frametime \
+  build-linux/bin/libmv_egl_swap_fault.so   # optional: one failed swap, the lab must go on
+# or by hand:
+export XDG_RUNTIME_DIR=$(mktemp -d); chmod 700 "$XDG_RUNTIME_DIR"
+weston --backend=headless --renderer=gl --socket=wl-test --idle-time=0 &
+WAYLAND_DISPLAY=wl-test ./build-linux/bin/mediaviewer_lab --soak 10 --json /tmp/r.json
+```
+
+Start Weston with `--debug` to take a picture of it with `weston-screenshooter`.
+
 ### MediaViewer.app and a shippable Mac build (Mac PR 8)
 
 `mediaviewer_lab` stays the bare instrument `frametime` drives. The same sources also
@@ -312,7 +240,7 @@ open build-darwin/MediaViewer.app
 ```
 
 The bundle holds the app, `MediaViewerThumbnails.appex` (Finder thumbnails for the D5
-still set, run by Quick Look in its own sandboxed process, never inside Finder), the LGPL
+still set and for MKV, WebM, AVI and TS clips, run by Quick Look in its own sandboxed process, never inside Finder), the LGPL
 dylibs in `Contents/Frameworks`, and, when configured, Sparkle. It registers the D5 still
 and video types at rank *Alternate*: MediaViewer shows up in Finder's **Open With** and never
 makes itself the default merely by being installed. First launch shows a setup sheet with
@@ -467,6 +395,419 @@ copy, and check Finder's **Open With** and a Quick Look thumbnail.
 
 `python3 tools/mac/check_plists.py` and `python3 tools/mac/test_macpack.py` need no Mac and run anywhere.
 
+### Phone access (plans: `docs/plans/mobile.md`, `docs/plans/phone-access-addon.md`)
+
+An add-on since 2026-11-14 (`phone-access`, `src/addons/phone`, built as `build/addons/phone-access/
+libmv_phone_access.dylib` / `mv_phone_access.dll`; packed by `tools/package/addon-pack.py --addon phone-access`).
+Not installed by default: Settings → Add-ons → Phone access offers it (Mac `PhoneAccess.swift`, Windows
+`IslandHost.PhoneAccess.cs`) and, once loaded, draws its card, which is the add-on's own view tree
+(`screens.*`, its QR `qr.*` as a surface). The work is `link.*` (the state machine), `desk.*`
+(claim/codes/devices/nearby), `service.*` (the one link per process; the first window's process holds
+`instance.lock` in the feature's folder) and `self_host.*` (this computer as the server), over `src/wire`
+(Driftwire's protocol) and `src/catalogue`. Local search's catalogue reaches it through the host table's
+`catalogue_*` rows. Keys stay in the OS store under "MediaViewer Phone access"; the library's folder stays
+where the app kept it (`~/Library/Application Support/MediaViewer/Phone Access`,
+`%LocalAppData%\MediaViewer\phone-access`), so a library set up before the add-on keeps its id.
+`MV_PHONE_ACCESS_DIR` points the add-on at another folder (the tests use it).
+
+**This computer** (Set up the service…, [self-hosted.md](plans/self-hosted.md) §16) needs the
+`driftwire` program installed (`brew install longtimeno-c/tap/driftwire`, or `install.ps1`); the add-on finds
+it and runs its `host` commands. To try the card against a local build, put `build/bin/driftwire` on one of
+the places it looks (`~/.local/bin/driftwire`); remove the login entry afterwards with
+`driftwire host start-at-login off`. A local build cannot load its own unsigned add-on in the app; sideload it
+as the AI pack's recipe does (a build with `MV_ADDON_DEV_PUBLIC_KEY`).
+
+Tests, always filtered by tag: `mv_import_tests "[phone-addon]"` (the card's trees against the core's
+vocabulary, the secure field, the catalogue rows, the manifest, the module through a signed store in a
+folder of the test's own), `mv_import_tests "[phone-qr]"` (the encoder against the matrices the C# encoder
+had, read by a phone scanner), `mv_import_tests "[phone-self-host]"` (the setup against the test build of
+`driftwire host` on loopback, the VPN switch included), `mv_import_tests "[phone-pairing]"` (loopback, including a library set up,
+claimed, paired and revoked with no Local search), `mv_import_tests "[phone-pairing-bonjour]"` (this
+machine's mDNSResponder), `mv_ai_tests "[phone-chain]"`, `mv_ai_tests "[phone-link]"` (the link over a Local
+search engine as its source), `swift test` in `src.swift/MediaViewerChrome` (`PhoneAccessTests`). To try it
+without a Synology, run `driftwire serve` on this computer with a `serve.json` naming a folder, and give the
+card that machine's address. Windows advertises the nearby service with `wire/advert_win.cpp` (DnsServiceRegister).
+
+Not done: the add-on's card seen running in the app on either host (the Windows chrome is compiled only;
+the Mac app built, the card drawn only through the core's registry in `[phone-addon]`), the add-on published
+on a release channel, the phone's file mode for a library with no catalogue (step 5 of the plan), a Bonjour advert on Linux, and any
+run against a real Synology or phone.
+
+### Another computer's folders (plan: `docs/plans/desktop-client.md`, #686)
+
+Another desktop pairs with a self-hosted computer or a Synology from its code (the phone's code, no
+password) and sees its folders pinned at the top of the folder tree, read-only. The core is `src/remote`
+(`key.*` the `remote:` keys, `cache.*` originals by content identity, `library.*` servers, pairing,
+listings, tiles and fetches) over the phone's own link (`src/mobile/link.*`, shared through the
+`mv_mobile_route` OBJECT library in `cmake/remote.cmake`, so `libmv_mobile_link.a` keeps its contents for
+the iOS project). The Mac host is `main_mac.mm` (File → Connect to a Server…, `mv_chrome_remote_*`) with the
+rows in `FolderTreeView.swift`; Windows is the core's session (`abi/abi.cpp`, `abi/remote_abi.cpp`,
+`mv_remote_*`, ABI 0.44) with the rows in `IslandHost.Remote.cs`. Servers are in `servers.json`
+(Mac `~/Library/Application Support/MediaViewer/Remote Folders`, Windows `%LocalAppData%\MediaViewer\remote`);
+their keys in the OS store ("MediaViewer Driftwire", `remote_<id>`); the cache in
+`~/Library/Caches/MediaViewer/Remote` / `%LocalAppData%\MediaViewer\remote-cache`.
+
+To try it on one Mac: run `driftwire host` (or `driftwire serve` with a `serve.json`) with a folder shared,
+take the code from `driftwire host pair` or the Phone access card, and paste it in File → Connect to a Server….
+A dev build launched with `MV_DEV_REMOTE_DIR=<folder>` keeps its servers, cache and keys there instead of
+the installed app's list and the Keychain (as `MV_DEV_THUMBS_DIR` does for thumbnails). Changing files
+(plan §6) needs the role: `driftwire serve grant <device key> --role change`, then restart the service.
+
+```bash
+build/bin/mv_tests "[desktop-client]"          # loopback: pairing, listing, tiles, fetches, unreachable / offline / revoked
+build/bin/mv_tests "[.desktop-client-perf]"    # remote first pixel, full resolution, arrow-to-next over loopback
+```
+
+`MV_REMOTE_BENCH_JSON=path` writes the timings. They are also in `"[.perf-bench]"`.
+
+### iPhone and iPad interface (`src.ios/`, plan: `docs/plans/mobile.md`)
+
+Screens are in `src.ios/MobilePackage` (`MobileKit` holds the protocols, `MobileUI` the screens,
+`MobileCore` and `MobileLink` the real library, search and link over `src/mobile`). Two apps share
+them. `MediaViewer` is the real one and links no stand-in data (`App/MediaViewer/LiveServices.swift`).
+`MediaViewerFixtures` runs the screens on generated pictures and a generated clip; its
+`MobileFixtures` package does not compile outside Debug, so it cannot reach a release. Backup
+(release 1.1) is compiled only with the Swift condition `MV_BACKUP`, which no build sets.
+
+Clips: AVPlayer opens MP4/MOV/M4V directly. Transport streams (`.mts`, `.m2ts`, `.m2t`, `.ts`) with
+H.264 video play as HLS from a loopback server in the app (`MobileLink/TsStreams.swift`, parser and
+segmenter in `MobileLinkSupport/MpegTs.swift`); iOS opens none of them as files. MPEG-2 video, HEVC in
+TS, LPCM sound, MKV, WebM, AVI and MPG play when the server converts them (`docs/plans/phone-clip-convert.md`:
+the service lists `convert`, and `MobileLink/ConvertedClips.swift` serves its 4 s segments through the same
+loopback server); a server without it leaves them "can't play here", with the download. Folders show as
+tiles with pictures from inside (`MobileUI/FolderTiles.swift`, `LibraryStore.preview`); each
+folder is a page on a `NavigationStack` (`LibraryModel.stack` of `FolderPage`s, `LibraryScreens.swift`).
+Its tests: `MobileUITests/FolderNavigationTests` (the model) and `UITests/FolderNavigationTests` (the
+fixtures app several folders deep and back), with the hitch figures in
+`ScrollHitchTests/testFolderNavigationHitches`. The fixture state `library.slowLink` lists each folder a second late, to see a slow connection. Changing files (Add, New Folder, Move, Rename, Delete; file mode, a "change" device):
+`MobileUI/LibraryChanges.swift` and `FolderEditing.swift` over `FolderChanges` (`MobileLink/LinkChanges.swift`,
+`mv_files_add`/`_mkdir`/`_move`/`_delete`); the fixture state `library.change` runs it over an in-memory
+server, and `UITests/FolderChangeTests` walks it; in the real app the sample library's demo of it is
+`UITests/SampleChangesTests` (`TEST_RUNNER_MV_SAMPLE_CHANGES=1`; it opens SAMPLE from the release
+when the app has none). The link's side: `mv_mobile_link_tests "change:*"`. A folder walk timed with
+no test attached (XCUITest's own work at each animation's end weighs on any transition it watches):
+`tools/ios/folder-walk.sh <src.ios> <Simulator UDID> <DerivedData> <label> <runs>` prints late frames
+per folder change from the fixtures app's `-fixtureWalk`.
+
+The real app's version, build number, bundle id and signing are in `src.ios/Config/MediaViewer.xcconfig`;
+`DEVELOPMENT_TEAM` is empty there. Put your own in `src.ios/Config/Signing.local.xcconfig` (git
+ignores it), for example `DEVELOPMENT_TEAM = ABCDE12345`. Build a Simulator copy with signing on
+(the Keychain refuses an app without entitlements, and pairing needs it), and check a release
+archive without a team:
+
+```bash
+cd src.ios
+xcodebuild -project MediaViewerMobile.xcodeproj -scheme MediaViewer -configuration Debug \
+  -destination 'platform=iOS Simulator,name=iPhone 18 Pro' build
+xcodebuild archive -project MediaViewerMobile.xcodeproj -scheme MediaViewer \
+  -destination 'generic/platform=iOS' -archivePath /tmp/MediaViewer.xcarchive CODE_SIGNING_ALLOWED=NO
+```
+
+`ITSAppUsesNonExemptEncryption` is false. The link uses standard algorithms (Noise over libsodium), and
+the App Store Connect encryption answers (standard algorithms, not distributed in France) need no
+documents. Before the app is offered in France, a French declaration has to be filed and those answers
+changed. The Acknowledgements screen reads
+`App/MediaViewer/Acknowledgements.txt`; after a dependency changes, regenerate it from the device
+core build with `python3 tools/ios/acknowledgements.py build-ios-iphoneos src.ios/App/MediaViewer/Acknowledgements.txt`.
+
+To walk the real app by hand, `tools/ios/demo-service.sh <folder> [desktop build dir]` makes a
+small sample library, publishes it with `mv_publish_test_library`, runs `driftwire serve
+--test-loopback` on 127.0.0.1:18452 (never the public DHT) and writes the pairing link and its QR
+picture. Add the picture to the Simulator's Photos and use "Choose a picture", or open the link
+with `xcrun simctl openurl booted "$(cat <folder>/pair-link.txt)"`. `demo-service.sh <folder> stop`
+stops it. The code lasts 15 minutes and works once. With `DEMO_FILE_MODE=1` the share keeps only
+`library.json`, so the phone opens the library in file mode (`docs/plans/phone-in-the-app.md` §4);
+`mv_publish_test_library photos nas work 2` in that folder then publishes a catalogue with the same
+key, which the phone takes on its next sync. File mode's core tests: `mv_mobile_link_tests "[mobile-files]"`.
+
+The demo's `photos/Tapes` holds an AVI (MPEG-4 Part 2, MP3), an MKV (VP9, Opus) and an MPG (MPEG-2,
+MP2) that the phone can't play itself. With the desktop build's `bin/MediaViewerClipJob` there, the
+service converts them on this Mac's hardware encoder as the phone plays them (`DEMO_CONVERT=0` leaves
+them as downloads). The conversion's own timings, with the real helper behind the real service:
+
+```bash
+MV_CONVERT_BENCH_HELPER=$PWD/build/bin/MediaViewerClipJob MV_CONVERT_BENCH_DIR=<folder of clips> \
+  build/bin/mv_import_tests "[.convert-bench]"
+```
+
+The fixtures app:
+
+```bash
+cd src.ios
+xcodebuild -project MediaViewerMobile.xcodeproj -scheme MediaViewerFixtures -configuration Debug \
+  -destination 'platform=iOS Simulator,name=iPhone 18 Pro' CODE_SIGNING_ALLOWED=NO build
+```
+
+Every state in the plan's §11 has a name (`FixtureState` in `FixtureStates.swift`). In the running
+fixtures app the ladybug button lists them. To start in one, and without the button for screenshots:
+
+```bash
+xcrun simctl launch --terminate-running-process booted io.github.longtimeno-c.mediaviewer.mobile.fixtures -fixtureState library.stale -fixtureChrome NO
+```
+
+The Simulator has no camera, so the fixtures app's scan screen lists the codes it could have read.
+
+### The `driftwire` command line (docs/design/28)
+
+Every build that includes `cmake/driftwire.cmake` builds it: the Windows root, the Mac build and
+`cmake/portable`. FTXUI (MIT) comes from vcpkg (`vcpkg.json` for Windows and macOS,
+`tools/portable/vcpkg.json` for Linux), or from a checkout of its pinned release with
+`-DMV_FTXUI_SOURCE_DIR`.
+
+```sh
+cmake --build build --target mv_driftwire_cli        # Windows / macOS: build/bin/<cfg>/driftwire.exe, build/bin/driftwire
+cmake --build build-portable --target mv_driftwire_cli   # Linux, with the rest of cmake/portable
+build/bin/driftwire --help
+build/bin/driftwire                       # the session; Ctrl+C twice or /quit closes it
+build/bin/driftwire send ~/Pictures/a.heic --to "Ann's MacBook"
+build/bin/driftwire receive --once --save-to /tmp/in --plain
+build/bin/driftwire update                # a build of your own: says it cannot, exits 1
+build/bin/mv_driftwire_cli_gallery --width 80          # every card and state, made-up data (never packaged)
+build/bin/mv_driftwire_cli_gallery --animate sending   # waiting, sending, receiving, bluetooth, internet, dht, relay, reconnecting, code
+```
+
+Its own data folder is `${XDG_STATE_HOME:-~/.local/state}/driftwire` (Linux), `~/Library/Application
+Support/Driftwire` (macOS) or `%LOCALAPPDATA%\Driftwire` (Windows): settings, the resume file, the
+DHT's table, the session lock and `driftwire_update.json` (the update check's switch and last
+answer). Its identity and remembered devices are not there but under
+"Driftwire CLI" in the Secret Service (Linux) or Credential Manager (Windows); macOS keeps none.
+`mv_driftwire_cli_test` is the same program with `MV_DRIFTWIRE_CLI_TEST_HOOKS` (it runs from a
+pipe, `--test-loopback`, `--test-data DIR`, `--test-events`), for the end-to-end test only.
+
+The update check ([docs/design/28](design/28-driftwire.md#updates-in-the-terminal)) runs only in a
+copy an installer put in place (`%LOCALAPPDATA%\Programs\Driftwire`, a Homebrew Cellar,
+`/usr/bin` on Linux, or an `install.sh` archive prefix with `share/driftwire/install-manifest` on
+Linux or macOS), so a build of your own
+never asks the site and `driftwire update` refuses there. It reads `<site>/latest.json`; the site
+is `MV_DRIFTWIRE_SITE_URL` (CMake cache, the Pages address by default) or `DRIFTWIRE_REPO_URL`
+(https, or http on localhost). `DRIFTWIRE_NO_UPDATE_CHECK=1` skips it. Its tests are
+`tests/test_driftwire_cli_update.cpp` and the session case "a newer driftwire is said once" in
+`"[cli]"`, with a stand-in for the network.
+
+On Linux the packaged program is built by its own small project, `cmake/driftwire-cli`
+([Linux packages](#linux-packages-driftwire)). Without vcpkg (as in a container that cannot
+download), a prefix with libsodium 1.0.21+ built `--disable-shared`, BLAKE3, Catch2 and FTXUI works:
+
+```sh
+PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig cmake -S cmake/driftwire-cli -B build-cli -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$PREFIX -DMV_DRIFTWIRE_CLI_TESTS=ON
+cmake --build build-cli && ctest --test-dir build-cli --output-on-failure
+```
+
+Use GCC there (12 or newer): clang with libstdc++ rejects `core/json.h`.
+
+#### Hosting from this computer (`driftwire host`, plan: `docs/plans/self-hosted.md`)
+
+The service and a relay in one process on your own PC or Mac (slice 2; [docs/design/28](design/28-driftwire.md#on-your-own-computer-driftwire-host)).
+Its folder is `<data dir>/host`; `--data DIR` uses `DIR/host` instead.
+
+```sh
+build/bin/driftwire host setup                               # the guided run: DuckDNS, a folder, the router, a phone's QR, the VPN
+build/bin/driftwire host share ~/Pictures --label Photos     # what phones see; --backup lets them back up into it
+build/bin/driftwire host                                     # runs until Ctrl-C: the service on 7878, the relay on 47614
+build/bin/driftwire host status                              # from another terminal
+build/bin/driftwire host start-at-login on                   # LaunchAgent / systemd --user / Scheduled Task, no admin
+build/bin/driftwire host stay-awake off                      # a laptop: let it sleep
+build/bin/driftwire host name duckdns                        # asks for the subdomain and the token (never arguments)
+build/bin/driftwire host pair                                # a phone's pairing QR (needs a window ~100 columns wide)
+build/bin/driftwire host vpn on                              # prints the relay line for the laptop's Relay (your own server)
+build/bin/mv_import_tests "[host]"                           # loopback only; the supervisor case spawns mv_driftwire_cli_test
+build/bin/mv_import_tests "[host-setup]"                     # setup, pairing redeemed, DuckDNS and router keepers, the VPN through the relay
+build/bin/driftwire host pause                               # Hosting off (the server menu's toggle); resume, quit (start at login stays)
+build/bin/driftwire host status --watch                      # usage today, phones connected, again on each change; Ctrl-C ends it
+build/bin/mv_import_tests "[host-tray]"                      # the server menu, its numbers, the registry entry, the watcher, pause/quit on loopback
+```
+
+**Phone route bench** (the phone's reads from a host on this computer, VPN off and on alternated; one JSON
+line per measurement, loopback, so run base and new alternated as the performance suite says):
+
+```sh
+MV_HOST_BENCH_MB=256 MV_HOST_BENCH_ROUNDS=4 build/bin/mv_import_tests "[.phone-host-bench]"
+```
+
+It reads a 256 MB file whole (8 MB window bulk, and 1 MB) and 200 ranges of 256 KB at random offsets,
+from a session opened after each switch, and prints ms to the first byte, MB/s and p50/p95.
+
+**VPN host bench** (a host's relay with the VPN on and the shipped forwarding, a laptop's Tunnel proxy with
+its line, curl to a public URL through it and directly, alternated; this one reaches the internet):
+
+```sh
+MV_VPN_BENCH_ROUNDS=5 build/bin/mv_import_tests "[.vpn-host-bench]"     # MV_VPN_BENCH_URL to fetch another
+build/bin/mv_import_tests "[nas-vpn]"                                     # the NAS as a VPN host, the code, Connect
+```
+
+While a host runs, MediaViewer shows its own server menu-bar item / notification-area icon
+(plan "Tray"); the app must be running (the host's start at login also turns on the app's own
+login item, hidden). A soak or harness run of the Mac app never starts the watcher.
+
+Try the guided run without the internet or a router with the test build:
+`printf '%s\n' ~/Pictures "" "" "" "" n n n | build/bin/mv_driftwire_cli_test host setup --test-data /tmp/hs --test-loopback`
+(it never reaches duckdns.org or asks a router, and refuses start at login).
+
+#### Users and the LAN share (`driftwire host users`, plan: `docs/plans/self-host-users-smb.md`)
+
+```bash
+build/bin/driftwire host users                               # the list: names and roles (no sign-in)
+build/bin/driftwire host users add anna --role view          # asks the admin passphrase, then anna's password (echo off)
+build/bin/driftwire host users role anna change --folders all
+build/bin/driftwire host users password anna
+build/bin/driftwire host users remove anna
+build/bin/driftwire host users apply                         # a user still waiting for an administrator
+build/bin/mv_import_tests "[host-users]"                     # stand-in OS port; loopback only
+```
+
+Each change ends in one elevated step (`driftwire host smb-apply`, never typed): sudo at a terminal
+or the authorization dialog from the app on macOS, UAC on Windows. It makes sharing-only accounts
+and SMB3-encrypted shares with no guest access, and never changes an account or share it did not
+make. Linux says it is not offered yet (Samba later). The ports (`host_smb_mac.cpp`,
+`host_smb_win.cpp`) have never been run against a real OS: the tests use a recording stand-in and
+never make an account or a share. The Windows C++ only compiles in CI. `host_ports` refuses to
+forward 137–139, 445 and 3389, a test proves it, and `host status` shows the share's addresses and
+the users.
+
+`start-at-login on` from a build of your own points the entry at that build; turn it off before
+deleting the build (`host start-at-login off`). The test build refuses it. The running host asks the
+router for its ports and keeps a DuckDNS name updated; neither has been run against a real router or
+duckdns.org yet (the tests use stand-ins).
+
+### The phone's library and search (`src/mobile`, `MobileCore`; plan: `docs/plans/mobile.md` M5, M6)
+
+The real app links `src/mobile` through `tools/ios/build-core.sh`, a build phase that makes
+`build-ios-<sdk>/` from CMake. It reads an installed generation from
+`Application Support/library/gen/<epoch>-<generation>/`, the one `library/installed.json` names, with
+the manifest's shared files beside `gen/`.
+
+**Live, end to end.** `tools/ios/search-live.sh` runs the same comparison through the real app. It
+copies an indexed folder's stills and short clips onto a disk image of their own (the "NAS"), points a
+copy of the index at it, and publishes with the desktop engine's own `phone_publish` and the installed
+AI pack. That is the code the Mac's Publish runs, so the catalogue carries the phone's real tower. It
+then asks that engine every query (the Mac's answers), serves the image with `driftwire serve
+--test-loopback` on 127.0.0.1, and pairs, copies and searches in the Simulator (`LiveSearchTests`).
+
+```bash
+tools/ios/search-live.sh "$HOME/Library/Application Support/MediaViewer/Add-ons/AI/data" <indexed folder> <Simulator UDID> <out>
+```
+
+Build the app for the Simulator ad hoc signed (`CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO`) and
+copy it to `<out>/MediaViewer.app`. Without a signature it has no keychain and cannot pair. The real
+index is only read. The Mac's side runs with the index's own compute and quality (`MV_LIVE_CPU=1`:
+the CPU at quality High), and needs every AI piece installed. It answers `place:`
+with the Places add-on's own rule (`place_query`); clip routes are not walked. Tiles come from
+ImageIO and AVFoundation, which cannot read every clip. With `MV_LIVE_SOUND=<folder>` (the output of
+`tools/ios/clap_text_phone.py`, below) the folder is served on 127.0.0.1, a Debug app downloads sound
+search's model from it (`MV_SOUND_BASE`) and the queries wait until Settings says Sound search is On;
+without it the phone has no sound tower, and a query the Mac answers by sound differs. The script detaches its disk image on the way out (not with `MV_LIVE_REUSE=1`); afterwards delete
+`<out>` (the image holds copies of the files, `data/` a copy of the index and faces) with
+`hdiutil detach <out>/mnt; rm -rf <out>`. `tools/ios/small-screen.sh <out>` runs every screen on an iPhone SE
+(3rd generation) Simulator at the largest text size.
+
+The parity test runs the desktop engine, over the real AI pack, and the phone engine, in a Simulator
+of its own, on one published generation, and compares rows and order:
+
+```bash
+cmake --build build --target mv_mobile_parity_desktop
+ninja -C build-ios-sim mv_mobile_parity
+build/bin/mv_mobile_parity_desktop publish <copy of the index folder> <root> <pack> <fetched> <places.mvgeo> <work> <nas>
+tools/ios/run-parity.sh <nas>/.mediaviewer/gen/000001 <nas>/.mediaviewer <pack> <Add-ons> \
+  build/bin/mv_mobile_parity_desktop build-ios-sim/bin/mv_mobile_parity tools/ios/parity_queries.txt <work>/queries.local.txt -- <out>
+```
+
+`publish` makes `queries.local.txt` from the catalogue's own names, places and cameras, so those
+stay out of the repo. Numbers from this are Simulator numbers, not phone numbers. Both sides run
+without the sound text tower by default; `MV_PARITY_WITH_SOUND=1` keeps it on the desktop side, and
+`SIMCTL_CHILD_MV_PARITY_SOUND_DIR=<folder>` gives the phone engine sound search's model (a folder the
+phone's download would have verified: the pinned files and `verified.txt`). `mv_mobile_parity` also
+prints the process's physical footprint, the figure iOS holds an app to. The run fails below 200 queries, on a query listed twice, and when the
+two desktop runs disagree. `place:` is covered only through the labels the catalogue stores: the
+desktop app answers it through the Places add-on, which neither half loads. `RealCatalogueTests` drives the real app and is skipped unless
+`TEST_RUNNER_MV_REAL_CATALOGUE` names a folder for its screenshots. MobileCore's own tests (generation
+swaps, tiles and warm-up, over generations the publisher builds) run in a Simulator of their own:
+
+```bash
+tools/ios/run-mobilecore-tests.sh
+```
+
+### Sound search's model for the phone (plan: `docs/plans/mobile.md` §9, "Sound search")
+
+The phone downloads the text half of the Mac's CLAP once, from the GitHub release `clap-text-phone-1`,
+and keeps it only if each file matches the size and SHA-256 in `src/mobile/sound_tower.h`. To make the
+files again (onnxruntime 1.30, onnx and numpy, in a venv of their own; it downloads the pinned 501 MB
+fp32 export from Hugging Face unless `--fp32` names a copy), and print the pin lines:
+
+```bash
+python3 tools/ios/clap_text_phone.py --out <folder>
+```
+
+The same input gives the same bytes. A new export is a new pin: a new release tag, the lines in
+`sound_tower.h`, and an app update; the old release stays for the builds that name it.
+
+### The sample library (code `SAMPLE`; plan: `docs/plans/mobile.md` §11.1)
+
+Every build of the iPhone app opens a sample library from the GitHub release `sample-library` when
+someone enters `SAMPLE` on the Scan screen ("Enter a code") or opens `mediaviewer://sample`. It is
+App Review's way in (`src.ios/AppStore/review-notes.md`). The pictures are listed with their authors
+and licences in `tools/ios/sample-library/SOURCES.md` (made from `sources.json` by
+`python3 tools/ios/sample_library.py table`).
+
+To make it again, and to put it on the release (the second needs `gh` signed in to the repository):
+
+```bash
+cmake --build build --target mv_mobile_parity_desktop
+```
+
+```bash
+tools/ios/sample-library.sh <work folder> <generation>
+```
+
+```bash
+tools/ios/sample-library.sh <work folder> <generation> --upload
+```
+
+`<generation>` must be above the one on the release, or phones that have the sample keep theirs. The
+script downloads each original from Wikimedia Commons (its SHA-1 pinned, its licence rechecked),
+makes 2048 px JPEGs and 1280 px H.264 clips (the OS's encoder, no x264), indexes them on a disk image
+of their own with the AI pack's B/32 on the CPU, publishes with `phone_publish`, refuses a
+catalogue that names this Mac's home folder or user, and signs `files.json` (every original's and
+the JPEG-512 pack's SHA-256) with `mv_mobile_parity_desktop sample-sign`. It signs with
+`~/Dev/.mv-toolchain/devkey/sample-library-publisher.key` (`MV_SAMPLE_KEY`), whose public half is
+pinned in `src/mobile/sample.h`: losing it means a new key and an app update, so keep a copy. The
+upload puts the files first, then `files.json` (the list and its signature in one asset), then `current.json`. It leaves older generations' files on the release; delete them
+by hand once the new one has been out for a day.
+
+In the Simulator, with a Debug build ad hoc signed as for `search-live.sh`: the folder is served on
+127.0.0.1 with ranges, the app is pointed at it (`MV_SAMPLE_BASE`, Debug builds only), and
+`SampleLibraryTests` walks a wrong code, `SAMPLE`, the copy, six searches, a photo, a clip and Forget;
+then the script checks each search's first three answers against the pictures' tags, that Forget
+left nothing in the app's container, and that requests carried no header about the person:
+
+```bash
+tools/ios/sample-library-sim.sh <work folder> <Simulator UDID> <MediaViewer.app> <out>
+```
+
+`MV_SAMPLE_FILE=1` serves it as a `file://` folder instead. The core's side, over a folder of a
+publisher's real `deliver()`, is in `mv_mobile_link_tests "sample*"`.
+
+The same run checks phone backup (1.1) in the sample library: it grants Photos and adds 12 generated
+plain-colour pictures to the Simulator (never anyone's own photos), `test4b` backs them up to "Sample
+NAS on this iPhone", and the script checks that folder (each picture once, whole, no `.mvpart`, the
+ledger copy there) before Forget and that Forget removes it. The backup core alone:
+`mv_mobile_link_tests "backup:*"`; the service's write grant: `mv_import_tests "serve backup*"`.
+
+Typing a search, recorded, so two builds can be compared doing the same thing (the grid flicker,
+2026-11-12). `SearchSmoothnessTests` opens the sample library from the release if the app has none,
+types three queries a letter at a time and refines each; the script records the screen
+(`typing.mp4`), the time from each query's last key to its answer (`latency.txt`), the app's memory
+afterwards (`footprint.txt`) and an Instruments trace. Build each app Release, ad hoc signed as
+above, alternate the runs (base, new, base, new), and keep other work off the Mac: under load
+XCUITest times out synthesizing keys. In the Simulator pass `none` or single instruments
+(`"+SwiftUI,Hangs"`); the Animation Hitches and SwiftUI templates carry the Hitches instrument,
+which runs only on a phone. The fixtures app's frame meter counts hitches while typing in the
+Simulator: `ScrollHitchTests/testSearchTypingHitches`.
+
+```bash
+tools/ios/search-smoothness.sh <Simulator UDID> <MediaViewer.app> <out> none
+```
+
 ## Run
 
 ```powershell
@@ -514,6 +855,7 @@ copy, and check Finder's **Open With** and a Quick Look thumbnail.
 | `F7` / `F8` | copy / move the marked items (or the current one) to the last folder used. `Shift+F7` / `Shift+F8` pick a folder. Never overwrites: a taken name becomes `name (2).ext` |
 | `Delete` | move the marked items (or the current one) to the Recycle Bin, after asking. A drive with no Recycle Bin is refused, never deleted permanently |
 | `F2` | rename the current file (File ▸ Rename… on the Mac). Type the name without its extension; `Enter` renames. Its RAW+JPEG or Live Photo partner and its `.xmp` sidecars are renamed with it. A taken name becomes `name (2)`; nothing is overwritten |
+| `Ctrl+P` | print (`⌘P`, File ▸ Print… on the Mac): the photo on screen with its edits, fit or fill; with two or more marks, a contact sheet (2×2, 3×4 or 4×5, file names optional). The options are in the print dialog |
 
 Drop files or a folder on the window, the gallery, or the filmstrip. Drag a
 thumbnail (gallery, filmstrip, or a Local search result) or the current image
@@ -530,10 +872,10 @@ Files added to or removed from the open folder show up without a restart.
 
 A one-pixel grid appears at 400 % and above.
 | `+` / `-` | zoom in / out (`=` and the numpad keys too) |
-| `Ctrl+O` | open a photo or a clip (JPEG/PNG/BMP/GIF/WebP/TIFF/ICO/HEIC/AVIF/RAW, MP4/MOV/MKV/WebM/AVI/TS) |
+| `Ctrl+O` | open a photo or a clip (JPEG/PNG/BMP/GIF/WebP/TIFF/ICO/HEIC/AVIF/RAW, MP4/MOV/MKV/WebM/AVI/TS/MTS/MPG) |
 | `Ctrl+Shift+O` | open a folder |
 | `Ctrl+E` | show the current file in Explorer, selected (`⌘E`: Finder; a Photos library item opens in Photos, selected). Open menu: **Show in Explorer** (Mac: **Show in Finder**, or **Open in Photos** while a Photos library item is current; `?` and Settings use the same words) |
-| Open ▸ **Recent folders** | the folders you opened lately, the jump list's (File ▸ Open Recent on the Mac). From the keyboard: `Tab` to the command bar, `Enter` on Open, arrow to Recent folders, `Right`. A folder that has gone beeps and leaves the list, as a welcome-card row does. The welcome card writes your profile folder as `~` (`~\Pictures`). With OneDrive set up, a **OneDrive** row leads the card, above Recent folders, as iCloud Photos does on the Mac: it opens OneDrive's Pictures folder (OneDrive itself if there is none) |
+| Open ▸ **Recent folders** | the folders you opened lately, the jump list's (File ▸ Open Recent on the Mac); pinned folders first (#617: right-click a welcome-card row to pin or unpin). From the keyboard: `Tab` to the command bar, `Enter` on Open, arrow to Recent folders, `Right`. A folder that has gone beeps and leaves the list, as a welcome-card row does. The welcome card writes your profile folder as `~` (`~\Pictures`). With OneDrive set up, a **OneDrive** row leads the card, above Recent folders, as iCloud Photos does on the Mac: it opens OneDrive's Pictures folder (OneDrive itself if there is none) |
 | `Space` / `,` / `.` on an animation | play or pause (a finished one plays again) / previous frame / next frame, like a clip. Delays follow browsers: 10 ms or less plays as 100 ms |
 | `?` | the shortcuts for what you are doing right now. Also the `?` button on the right of the command bar |
 | `Ctrl+,` | Settings: **General** has grouped preferences with aligned switches and automatic saving; **Keyboard shortcuts** has the searchable remapping list. Both pages scroll independently of the header and Done button. Search the list by command or shortcut. Choose a shortcut and press its replacement; viewer shortcuts are suspended while Settings is open. Escape or Cancel change cancels capture; Escape otherwise closes Settings. Conflicts swap shortcuts, and Reset to default restores the map. `?` lists whatever you bind |
@@ -564,10 +906,10 @@ original is only ever rewritten by a lossless JPEG rotate / flip.
 |---|---|
 | `[` / `]` | rotate left / right. On a JPEG with no other edit, the file is rewritten losslessly 0.4 s after the last press |
 | `H` / `V` | flip horizontal / vertical (same lossless rule) |
-| `Shift+C` | crop / straighten. Arrows move the crop, `Shift`+arrows resize it, `,` / `.` straighten by 0.5°, `Enter` applies, `Esc` cancels |
+| `Shift+C` | crop / straighten. Drag the rect's handles (or inside it) on the photo, or arrows move the crop and `Shift`+arrows resize it; `,` / `.` straighten by 0.5°, `Enter` applies, `Esc` cancels. Tests: `mv_tests "[crop-drag]"` |
 | `Ctrl+Z` / `Ctrl+R` | undo the last edit / reset to the original |
 | `Ctrl+S` | export dialog: JPEG / PNG, quality, long edge, metadata (all / no GPS / none). `↑` `↓` choose, `←` `→` change, `Enter` exports to `<name>-edit.jpg` beside the original; never overwrites |
-| `Shift+A` | adjust pane (PR 11): exposure, contrast, saturation, temperature, tint, histogram and clipping. It takes the keyboard: on Windows `Tab` walks the sliders and the arrows step them; on Mac `↑` `↓` pick a slider, `←` `→` step it (`⇧` ×10), `0` zeroes it, `R` resets. `Esc` hands the keyboard back to the photo; `Shift+A` again closes the pane. A slider drag is one `Ctrl+Z`. Colour never rewrites the file: a JPEG with a colour edit keeps `[` `]` in the stack for export |
+| `Shift+A` | adjust pane (PR 11, grown by [edit-adjust](plans/edit-adjust.md) slice 1): Light (exposure, highlights, shadows, whites, blacks, contrast), Colour (saturation, vibrance, temperature, tint), Black & White and Vignette sections, each with an Auto (not the vignette) and a reset, histogram and clipping. It takes the keyboard: `↑` `↓` pick a slider of an open section, `←` `→` step it (`⇧` ×10), `0` zeroes it, `A` runs its section's Auto, `R` resets all. `Esc` hands the keyboard back to the photo; `Shift+A` again closes the pane. A slider drag is one `Ctrl+Z`. Colour never rewrites the file: a JPEG with a colour edit keeps `[` `]` in the stack for export |
 
 **Clips (PR 13 / 14, Windows and macOS).** Nothing here changes the
 clip: every result is a new file beside it, and a cancelled job leaves nothing behind.
@@ -596,6 +938,34 @@ Keys go through one router and one table (`src/shell/commands.h`,
 [docs/design/16](design/16-commands.md)). Symbol keys (`?`, `+`, `\`) follow your
 keyboard layout, not a US key position.
 
+Canvas tools (docs/plans/edit-refresh.md S3, [docs/design/20](design/20-edit-workspace.md)
+"Canvas tools"): `B` on a still arms the Remove brush; red-eye is on the Edit rail, the Adjust
+pane and (Mac) Edit ▸ Red-Eye. While one is armed a bar below the photo shows its controls, `[`
+`]` size the ring (Alt / ⌥ + wheel too), Alt / ⌥ held erases, `Space` held pans, `Ctrl/⌘+Z`
+undoes a stroke or fix (`Ctrl/⌘+Shift+Z` redoes; Clear is undoable too), `Enter` removes, `Esc`
+puts the tool down. Rotate, flip, crop and Delete are refused meanwhile, and `A` / `D` while strokes
+are pending; rotate and flip stay refused while strokes are kept with the tool down. Tests: `mv_tests
+"[canvas-tool],[remove-brush],[tool]"`; the brush's snapshot publish and tint build time:
+`mv_tests "perf: the brush's snapshot publish and tint build"` (in `"[.perf-bench]"`, S4a). Red-eye's snap and Find eyes need the AI pack with
+People on. **Extend** (S6; the Enhance tab's card, Edit ▸ Extend Edges): drag the frame's
+edges past the photo (25 % a side warns, 50 % stops), chips for the add-on's frames and a
+Ratio menu with Crop's ratios and its portrait swap (drags then keep the ratio), `Enter`
+fills (the part over the photo is a crop; Enhance fills the rest at once, one click), `Esc`
+cancels. Tests: `mv_tests "[extend]"`, `mv_import_tests "[enhance][extend]"`. **Compare** (the Edit header's
+and rail's; [docs/design/20](design/20-edit-workspace.md) "Compare"): a before/after split with a
+draggable divider, the before being the photo with no edit or, on an Enhance result, its source
+photo; `Y` held shows the before alone; disabled, with the reason, when there is nothing to compare.
+Tests: `mv_tests "[compare-source]"`.
+
+Faces (S8): the rail's Faces, the Enhance tab's Faces card or (Mac) Edit ▸ Faces arm the Faces
+tool: a box per face on the photo (a click chooses it or leaves it out) and the Faces panel first
+in the Enhance tab (each face's thumbnail, People's name, its Open eyes / Improve face, Do all).
+It needs the AI pack with People on; without them the panel says what to turn on. Results are new
+files beside the photo (`-eyes.jpg`, `-faces.jpg`). Tests: `mv_tests "[faces-tool],[eyes]"` (the
+cards, choosing, the boxes, shut-eye detection, the edit region) and `mv_ai_tests "[faces-mask]"`
+(only the chosen faces change: 0 pixels differ outside their boxes; the canvas's boxes matched
+to the run's answer) and `mv_ai_tests "[eyes]"` (the pack's names and counts).
+
 Wheel zooms toward the cursor; drag pans. Zoom-out floors at 50 % (Fit can
 still go smaller on a huge image) and rubber-bands a little past that, then
 springs back to centre. Drop a file on the window. A pinch (touchscreen,
@@ -613,7 +983,10 @@ taking the keyboard, as the soaks do; see "Performance suite"), `--background` (
 the sign-in start: the window is never shown, only the tray / menu-bar icon once Driftwire keeps
 the process; it quits after 60 s if nothing does),
 `--browse-soak` (with `--json` and a folder: time each arrow to the next still, and jumps
-past the prefetched neighbours; 3 s dwell between arrows; the macOS lab has it too. The
+past the prefetched neighbours; 3 s dwell between arrows; the macOS lab has it too, and takes
+`--edit-tab N` to walk with the Edit workspace open on tab N, 5 being Enhance, whose cards measure
+each photo for their time estimate. `--work-glow` (macOS lab): open the Edit workspace on the first still and hold
+one-click Enhance's working glow on, to look at it or to run `--soak 60 --gate` with it up. The
 Windows lab adds `quick` steps — Right as soon as the last photo is on screen — and one
 `held` run — a Right every 50 ms, then the last photo timed to full resolution, with the
 run's decode job counts under `"held"`; every step carries `full_ms`. Those are the cases
@@ -625,6 +998,15 @@ showing it and the full-size page; add `--soak N` to have the canvas pacing meas
 `--av-soak <seconds> --csv <path>` (headless A/V drift soak on a clip — see
 [Test](#test)), `--pan-soak` (with `--soak` and `--open`: pan the still at 100 % across
 the whole frame on a fixed path, to measure cached-image and tiled-pyramid pan),
+`--pane-drag-soak` (both labs, docs/plans/edit-refresh.md S1: with `--json PATH` and a still, not
+`--soak`: opens the Edit workspace and drags the right column's edge 280 ↔ 720 and back every
+4 s for 20 s through the drag's own code, while the still pans at 100 % for 10 s and then refits
+live. The JSON has the present intervals during the drag (`frames`, `p50_ms`, `p99_ms`,
+`max_ms`, `over_2x`), the UI thread's layout time per step (`layout_p95_ms`; Windows also says
+`guide_line_fallback` when that is over 12 ms), the Mac's drawable-size assignments during the
+drag (must be 0) and `presents_after_settle` (2 s after a 1.5 s settle, must be 0); `pass` is
+none over 2× refresh and 0 presents after settle. Compare its `p99_ms` with a base `--pan-soak`
+run's by hand. The width it drags to is never saved),
 `--compare` (start in the two-up compare; add it to `--pan-soak` to pan both halves, the
 left one drawing the same still again since one file has no previous, or to `--browse-soak`
 to walk a folder with the split up; `compare_frames` in the soak JSON counts the two-half
@@ -726,12 +1108,21 @@ owed: [docs/design/17](design/17-local-ai-search.md); the Mac checklist is
    folder's PDFs and DOCX files are read for their words (#354); the status lines then carry
    `"docs":[done,total,locked,failed]`. The pack stages PDFium beside `mv_ai` from its pinned
    download (`cmake/ai.cmake`); set `MV_ORT_ARCHIVE_DIR` to a folder holding
-   `pdfium-<platform>-8066.tgz` (and ORT's archive) to configure offline.
+   `pdfium-<platform>-8066.tgz` (and `microsoft.ml.onnxruntime.1.30.0.nupkg`) to configure offline.
 5. Quit's cost with a pack loaded: `ai-bench --addons <folder> --query dog --quit-after 1`
    quits the way both hosts do (the pack gets half a second to stop, then the exit skips static
    destructors; `src/addon/host.h`, "Quit") and prints the time it took; `--quit-legacy` is the
    old wait of up to 5 s, `--quit-hash` re-verifies the pack meanwhile as Settings does, and a
    larger `--quit-after` quits once the pack is idle.
+
+**Indexed folders are watched** (docs/design/17 "The host watches each folder root"). New,
+removed and moved-in files are found without a rescan. Tests, no pack needed:
+`mv_tests "[tree_watch]"` (the host's `io::tree_watcher`, on real files) and
+`mv_ai_tests "[watch]"` (the engine through the real host table: a file added three folders
+down walks only its folder; removed files and folders moved in or out; a paused folder is not
+watched; a Photos asset that came only in iCloud this session indexes once Photos downloads it).
+In the app, with a sideloaded pack: index a folder, copy a photo into a subfolder of it, and
+search for it within a few seconds without opening that folder.
 
 **An unfinished index waits for Resume** (issue #299; docs/design/17 "Unfinished roots wait for
 Resume"). A root left mid-index is held at the next start, and the window asks "Resume indexing
@@ -768,9 +1159,27 @@ person's fragments and names everyone with 3+ photos, and files the remaining 40
 LFW has only clear faces, so check a clustering or People-speed change on a real library too:
 copy its `faces.db` (`sqlite3 "file:<faces.db>?mode=ro" ".backup <copy>"`; opening migrates, so
 never the live one), then `MV_FACES_DB=<copy> mv_ai_tests "[.people-settle]"` (the settle, with
-people listed before and after) or `"[.people-api]"` (what each People read the chrome makes
-costs, then the copy's unfiled faces offered again through `add`: ms per face and where they
-went; it writes, so use a fresh copy per run). Delete the copy after: it is face data.
+people listed before and after, and the counts that must be 0: faces filed where they were
+rejected, rejections of what is gone, two people of one frame in one person) or `"[.people-api]"`
+(what each People read the chrome makes costs, the sheet's review, suggestions and unknown faces
+included, then the copy's unfiled faces offered again through `add`: ms per face and where they
+went; it writes, so use a fresh copy per run) or `"[.people-heldout]"` (a tenth of the named
+people's clear faces taken out and filed again: how many come back to their person;
+`MV_HELDOUT_WEAK=1` the weak ones, `MV_HELDOUT_SETTLE=1` then settles), `"[.people-unknown-order]"`
+(the unknown-faces queue's right and wrong one-click suggestions on held-out faces) or
+`"[.people-why]"` with `MV_PEOPLE_NAME` (a named person's settle verdicts, tallied). Compare
+with the base commit's `mv_ai_tests`
+built in its own worktree, runs alternated. Delete the copy after: it is face data.
+
+The Faces tool's eyes (docs/design/20, *Eyes closed*): `mv_tests "[eye-state]"` checks the C++
+eye model against its ONNX original; `"[.eye-state-bench]"` with `MV_EYE_STATE_LIST` (lines of
+`"path" x0 y0 x1 y1`, the eye centres in pixels) prints each eye's reading on real photos. A fix on
+a real photo with the pack's own detector: `mv_ai_tests "[.faces-real-bench]"` with
+`MV_AI_PACK_DIR`, `MV_AI_FACES_DIR` (a folder with `models/faces`: `model.json`, `yunet.onnx`,
+`adaface.onnx`), `MV_FACES_PHOTO` (a copy: the result is written beside it), `MV_FACES_PACK` (a
+saved eyes_json answer), `MV_FACES_FIX`, `MV_FACES_MASK`, and `MV_FACES_MOMENT_OF` (the photo's
+real path) to add its same-moment frames as the pack would. The eye model's weights are
+regenerated with `tools/eyes/export_eye_state.py` (needs the `onnx` package).
 
 The People grid (Settings → People, on both platforms) follows the folder
 the viewer has open: **People in · This folder | + Subfolders**, + Subfolders by default;
@@ -860,6 +1269,15 @@ A local app build that should try the library in Settings needs the new `Info.pl
 with `-DMV_MAC_BUNDLE_ID=io.github.longtimeno-c.mediaviewer.dev`, so that the dev app's Photos
 permission and preferences stay apart from an installed MediaViewer.
 
+### The phone's catalogue
+
+`mv_ai_tests "[phone]"` publishes to a local folder and reads the result back as a phone would
+(docs/design/17 "The phone's catalogue"); no NAS is needed. `mv_ai_tests "[.perf-bench][phone-cost]"`
+prints the publisher's idle cost and scan throughput, and `[.perf-bench][phone-scale]` its per-tile
+and per-scan costs (`MV_TILE_DIR` points it at a folder of real JPEG-512s). The NFC table is
+generated: `python3 tools/fold/gen_nfc_table.py > src/addons/ai/nfc_table.inc`, with the newest
+Python, whose `unicodedata` sets the Unicode version.
+
 ### Local search from Final Cut Pro and FCPXML export
 
 Status and verify lines: [docs/design/23](design/23-nle-search.md) (issue #71). Phase 1 (the search
@@ -913,8 +1331,22 @@ File gains *Open Photos Library*: the host lists the library as **virtual items*
 **Back Up Now** runs `shell/photos_backup.h` over PhotoKit into a chosen folder. Tests, no library
 needed: `mv_tests "[folder][photos]"` (virtual entries and tiles over a fake provider),
 `"[photos_backup]"` (the engine over a fake library: each folder layout, verified copies, the
-manifest across a layout change and a remount, a collision, a cancel), `"[write_guard]"` and `"[poster]"` (a clip's display matrix turns its
-poster; the thumbnail spec is `jpg512.4`). A dev build shows the row and the section only when
+manifest across a layout change and a remount, a collision, a cancel, a deleted file held until Copy
+again or Leave deleted, Leave deleted by hash), `mv_import_tests
+"[check_library]"` (Check library over the real engine and `import.db`: a folder against a library
+with renamed copies, duplicates, deletions, an offline share and library scope; the Photos backup
+over the same engine through `mv.import.1` with a fake Photos source; its cost on 20,000 files is
+the hidden `"[.perf-bench][check_library]"`, `MV_CHECK_BENCH_FILES` to change the count),
+`"[write_guard]"` and `"[poster]"` (a clip's display matrix turns its
+poster; the thumbnail spec is `jpg512.4`). Edits of a library photo (docs/design/26 "Edits of a library
+photo", docs/plans/edit-refresh.md S0): `mv_ai_tests "[photos]"`, with the writer audit
+`"[photos][audit]"` (Detail, Remove, Extend, Open closed eyes, Improve faces and Save copy on a
+`photos:` key with fake hooks: one add each, staged outside the library, nothing beside the
+source, the staging folder `$TMPDIR/MediaViewer Saves` left empty), and `mv_tests "[photos]"`. On
+a real library the result lands next to its source in the list and the notice says so; an
+iCloud-only original shows *Downloading from iCloud… N %* while it comes. On Windows a OneDrive
+placeholder shows *Downloading this file from the cloud…* in the title while Save copy or the
+Edit pane reads it. A dev build shows the row and the section only when
 its own bundle id has Photos access and the flag `mv.photosLibrary.added` is set in its
 defaults; the flag is set by the pack's Settings when the library is a root, so a dev build
 without the pack loaded can be pointed at it by hand (`defaults write
@@ -927,6 +1359,28 @@ it Photos access). The viewer's on-view downloads and previews live in
 `~/Library/Caches/MediaViewer/Photos Library/` (write-protected, emptied at launch); a backup's
 fetched originals wait in `~/Library/Caches/MediaViewer/Photos Backup/` and are removed when
 the run ends.
+
+### Add-on log lines
+
+An add-on's `log` lines go to the OS's log on that machine, never a file
+([12](design/12-decision-log.md#crash-reporting-and-privacy)). Driftwire's say where a send or
+receive ended (`driftwire: send ended failed (transfer.cpp:N)`, with the channel's status when a
+read or write failed) and what the link did on the way: `send link suspect (nothing heard for 3
+s)`, `send rescue: racing wifi=1 bluetooth=0 internet=0 handover=0` (which bearers a rescue tried,
+as counts), `send race: no bearer answered`, `send rescue: the peer is not heard on any bearer yet`,
+`send link up again over Wi-Fi` (a rejoin, and the bearer it moved to), and the receiver's
+`receive link …` lines. Watch one add-on live while you retry (in zsh use `/usr/bin/log`, `log` is a builtin):
+
+```bash
+/usr/bin/log stream --level info --predicate 'subsystem == "org.mediaviewer" AND category == "driftwire"'
+```
+
+or look back: `/usr/bin/log show --last 30m --info --predicate '…same…'`. On Windows the lines are
+the MediaViewer provider's `AddonLog` events ({6f4d1b2e-9c3a-4f57-9d21-0a7c4f8e2b16}) and
+`OutputDebugString` (`[addon driftwire] …`): watch with Sysinternals DebugView (Capture Win32), or
+record with `logman start mvaddon -p {6f4d1b2e-9c3a-4f57-9d21-0a7c4f8e2b16} -o mvaddon.etl -ets`,
+`logman stop mvaddon -ets`, then `tracerpt mvaddon.etl -of CSV -o mvaddon.csv`. A build from before
+this change logs nothing.
 
 ## Test
 
@@ -948,8 +1402,8 @@ ctest --test-dir build -C Release --output-on-failure
 $env:MV_REQUIRE_CORPUS = "1"; ctest --test-dir build -C Release --output-on-failure
 
 # the ABI, end to end from C#: SafeHandle, struct layout, completion drain. The
-# second argument is mv_abi_layout's dump: the AI structs' C# mirrors are then
-# compared field for field with the native layout (skipped without it; CI passes it)
+# second argument is mv_abi_layout's dump: the C# mirrors of the AI structs and function
+# table are then compared field for field with the native layout (skipped without it; CI passes it)
 cmake --build build --config Release --target mv_abi_layout
 build\bin\Release\mv_abi_layout.exe > build\abi-layout.txt
 dotnet build src.managed\MediaViewer.AbiSmokeTest\MediaViewer.AbiSmokeTest.csproj -c Release
@@ -999,7 +1453,8 @@ ctest --test-dir build -C Release -R script_ --output-on-failure
 # portable-core job, Ubuntu under ASan + UBSan; SQLite, libsodium, BLAKE3 and Catch2 from vcpkg via
 # tools/portable/vcpkg.json, or the system). With FFmpeg, libspng and libjpeg
 # installed (pkg-config) it also builds the PR 13 / 14 clip suites,
-# mv_clip_tests and mv_trim_tests:
+# mv_clip_tests and mv_trim_tests; with libspng and libjpeg alone, #288's
+# Adjust Size maths and resolution writers, mv_adjust_size_tests:
 #   cmake -S cmake/portable -B build-portable \
 #     -DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake \
 #     -DVCPKG_MANIFEST_DIR=tools/portable
@@ -1008,6 +1463,9 @@ ctest --test-dir build -C Release -R script_ --output-on-failure
 
 # PR 13 / 14 clip editing: the same suites inside the Windows / Mac mv_tests
 ctest --test-dir build -C Release -R "clip|trim" --output-on-failure
+# #288 Adjust Size: the maths, the stack's stated resolution, and export
+# writing it (JFIF, pHYs, EXIF), inside the Windows / Mac mv_tests
+build/bin/mv_tests "[adjust_size]"
 
 # policy gates (all run in CI on every push)
 .\tools\check-module-graph.ps1     # dependencies point downward only
@@ -1060,6 +1518,10 @@ cmake --build build-fuzz --config Release --target mv_fuzzers
 #   /opt/homebrew/opt/llvm/bin/clang++ -std=c++20 -fsanitize=fuzzer,address,undefined -fno-rtti -Isrc \
 #     -Itools/fuzz tools/fuzz/fuzz_meta_location.cpp src/meta/location_edit.cpp -o fuzz_meta_location
 #   ASAN_OPTIONS=detect_leaks=0 ./fuzz_meta_location -max_total_time=600 -max_len=512 corpus tests/data/seeds/location
+# #606: fuzz_meta_gpmf (a GoPro GPMF packet and a DJI subtitle cue) is pure too:
+#   clang++ -std=c++20 -fsanitize=fuzzer,address,undefined -fno-rtti -Isrc -Itools/fuzz \
+#     tools/fuzz/fuzz_meta_gpmf.cpp src/meta/gpmf.cpp -o fuzz_meta_gpmf
+#   ASAN_OPTIONS=detect_leaks=0 ./fuzz_meta_gpmf -max_total_time=600 corpus tests/data/seeds/gpmf
 # On a Mac, Homebrew's LLVM has libFuzzer (Apple clang does not): build
 # tools/fuzz/fuzz_script.cpp, third_party/lua/src/*.c (as C++),
 # src/addon/script_runtime.cpp, script_thread_posix.cpp, open_manifest.cpp and
@@ -1125,6 +1587,7 @@ cmake --build build --target mv_places
 build/bin/mv_tests "[places]"                  # map pixels, cache, gestures, section, search
 build/bin/mv_import_tests "[places]"           # its manifest, then the add-on through a signed store
 build/bin/mv_tests "places: map render time at pane width x 160 pt"   # in "[.perf-bench]"
+build/bin/mv_tests "places: the folder map over 600 geotagged items at 2x"   # #601, in "[.perf-bench]"
 MV_PLACES_MAP_DUMP=<dir> build/bin/mv_tests "[.places-map-dump]"      # BMPs of the map to look at
 # the map's fuzzer is fuzz_places_map in mv_fuzzers (run.ps1 -Harness places_map)
 # Package it (release: the workflow does this after signing the code)
@@ -1135,16 +1598,60 @@ python3 tools/package/addon-pack.py pack --addon places --platform macos --src b
 # Driftwire (docs/design/28): build/addons/driftwire/(lib)mv_driftwire.(dylib|dll)
 cmake --build build --target mv_driftwire
 build/bin/mv_import_tests "[driftwire]"       # wire, Noise (Cacophony vectors), channel, protocol 2's session (rejoin, resume, Bluetooth <-> Wi-Fi), 2-3 engines over loopback TCP, codes, the DHT, remembered devices (a folder stands in for the Keychain), privacy (#501), the add-on through the loader
-build/bin/mv_import_tests "[.driftwire-bench]"   # MB/s against a plain copy over loopback (MV_BENCH_DIR, _BIG_MB, _SMALL, _SMALL_KB, _CASES)
+build/bin/mv_import_tests "[.driftwire-bench]"   # MB/s against a plain copy over loopback, and each side's stages (MV_BENCH_DIR, _BIG_MB, _SMALL, _SMALL_KB, _CASES, _STAGES=0 for no timers)
+# #540: a transfer between two machines, no app (built beside the add-on, never shipped). The receiver
+# measures its disk, prints a secret, and removes what it received after each run (--keep leaves it).
+build/bin/mv-driftwire-bench receive --runs 6 --json driftwire-lan.jsonl --label gige    # --port 54540 --dir D --disk-check-mb 1024
+iperf3 -s                                                                                # on the receiver too, for --iperf3
+build/bin/mv-driftwire-bench send <receiver IP> 54540 <secret> --set big --iperf3 --runs 2 --json driftwire-lan.jsonl --label gige
+#   --set big (1 x --big-mb, default 8192) | small (500 x 2 MiB) | tiny (5,000 x 200 KiB) | <a folder>; --fixture D keeps the set
+#   --iperf3-streams N (default 4), or --line-mb-s X for a reference measured some other way
 build/bin/mv_import_tests "[.driftwire-stream-bench]"   # #529: the DHT stream over emulated internet paths, a JSON line per profile (MV_STREAM_BENCH_S, _PROFILES, _SEED, _TRACE=1 for the sender's state every 100 ms)
+sudo build/bin/mv_import_tests "[.driftwire-vpn-bench]"   # Linux, root: a speed test through the VPN (a real TUN, the relay over an emulated phone path), a JSON line (MV_VPN_BENCH_RTT_MS 40, _MBPS 100, _STREAMS 16, _MB 4, _LOOKUPS 32)
+build/bin/mv_mobile_link_tests "[.backup-bench]"   # Mac: phone backup of many small photos over an emulated path (tests/emulated_path.h), a JSON line (MV_BACKUP_BENCH_RTT_MS 40, _MBPS 50, _ITEMS 80)
 build/bin/mv_import_tests "[.driftwire-idle]"    # CPU while Keep receiving is on, window closed (MV_IDLE_SECONDS)
 python3 -m unittest tools/package/test_addon_pack.py   # DriftwirePackTest among them
 build/bin/mv_import_tests "[.driftwire-send]"    # #452: a sender on this machine (MV_SEND_FILE, MV_SEND_CODE_FILE or MV_SEND_HOLD)
+build/bin/mv_import_tests "[cli]"             # the driftwire command line: keys, the line editor, paths, render goldens, the live region, args, sessions over two engines, the program refusing a pipe
+build/bin/mv_import_tests "[cli][e2e]"        # POSIX: two mv_driftwire_cli_test programs in ptys, a code typed across
+# Linux: the Secret Service case runs against a keyring of its own (as CI's portable-core job),
+# in a throwaway home: --unlock makes the login keyring of $HOME with that password, or unlocks
+# the one there, so never run it in your own. A session bus, gnome-keyring unlocked with a
+# NON-EMPTY password (an empty one makes no login keyring), then MV_SECRET_SERVICE=required makes
+# a skip a failure. The subshell keeps your environment; the two daemons outlive it (kill them).
+(
+  export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
+  export XDG_DATA_HOME=$HOME/.local/share
+  export DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address=1)
+  printf 'any-password' | gnome-keyring-daemon --unlock --components=secrets   # then wait until it owns org.freedesktop.secrets (ci.yml)
+  MV_SECRET_SERVICE=required build-portable/bin/mv_import_tests "[driftwire]"
+)
 # #472 relays: a relay server of your own (built beside the add-on, never shipped with the app).
 # On a machine both ends reach (a VPS, or a home server with the port forwarded); then type
 # "<address or name>:47614#<key>" (it prints the key) in Driftwire's "Your own relay server (optional)" on
 # the receiving computer. Only a holder of the key can wait there.
-build/bin/mv-driftwire-relay --port 47614      # --key K (or MV_RELAY_KEY) --max-pairs 8 --wait-s 600 --max-gb 64 --rate-mbs 0 --idle-s 120
+build/bin/mv-driftwire-relay --port 47614      # --key-file F (or MV_RELAY_KEY; else it makes a key and prints it once) --max-pairs 8 --wait-s 600 --max-gb 64 --rate-mbs 0 --idle-s 120
+# The NAS service (docs/design/28 "The NAS service"), any host; a Mac or Linux box stands in for the NAS here.
+# DIR/serve.json names the port and the folders; DIR/secrets is made 0700. The device key is the phone's public key.
+build/bin/driftwire serve --data DIR init                # prints the identity and, once, the library access key
+build/bin/driftwire serve --data DIR add "My phone" <64-hex-public-key>
+build/bin/driftwire serve --data DIR                     # needs no terminal; revoke with: serve --data DIR revoke "My phone"
+build/bin/mv_import_tests "[driftwire-serve]"            # the service over loopback
+# The Tunnel: key holders' forwards go to ports 80 and 443 unless told otherwise; none turns it off.
+build/bin/mv-driftwire-relay --port 47614 --key-file key.txt --forward-ports 80,443 --max-forwards 64
+# Slice 4: also on 443 behind TLS, a web site to anyone without the key (BoringSSL; brew install nasm go first)
+build/bin/mv-driftwire-relay --port 47614 --key-file key.txt --tls-port 443 --tls-cert fullchain.pem --tls-key privkey.pem --decoy-dir site/
+# Slice 5 (the VPN): DNS to this resolver; UDP ports beyond 53 only if listed
+build/bin/mv-driftwire-relay --port 47614 --key-file key.txt --dns 9.9.9.9 --forward-udp-ports 53
+xcrun swiftc -typecheck -target arm64-apple-macos14.0 -module-name DriftwireTunnel src/addons/vpn/mac_tunnel/*.swift
+# The VPN's provider built and embedded. It runs only from a Developer ID release with both
+# provisioning profiles (RELEASING.md, "the Driftwire VPN's provisioning profiles"):
+cmake -S . -B build -DMV_DRIFTWIRE_PACKET_TUNNEL=ON && cmake --build build --target mediaviewer_app
+python3 tools/mac/macpack.py release --app build/MediaViewer.app --identity "Developer ID Application: …" \
+  --team-id <TEAM> --app-profile <app>.provisionprofile --tunnel-profile <tunnel>.provisionprofile \
+  --skip-notarize --allow-no-updater      # then copy to /Applications and approve the extension once
+# With the VPN add-on's Tunnel on (Settings → Add-ons → VPN, its menu-bar row, or /vpn on), through its proxy:
+curl -p -x http://127.0.0.1:<port> https://example.com/      # or HTTPS_PROXY=http://127.0.0.1:<port>, ALL_PROXY=socks5h://127.0.0.1:<port>
 python3 tools/driftwire-relay/tor_spike.py --tor /opt/homebrew/bin/tor --mb 64 --runs 3 --live-tor   # owner only: joins the live Tor network
 python3 tools/package/addon-pack.py pack --addon driftwire --platform macos --src build/addons/driftwire \
   --version 1.0.0 --key <key file> --out dist/
@@ -1152,7 +1659,7 @@ python3 tools/package/addon-pack.py pack --addon driftwire --platform macos --sr
 # tools/fuzz/fuzz_driftwire.cpp with clang-cl in the fuzz job); S=src/addons/driftwire
 /opt/homebrew/opt/llvm/bin/clang++ -std=c++20 -O1 -g -fsanitize=fuzzer,address -isysroot $(xcrun --show-sdk-path) \
   -Isrc -Ibuild/vcpkg_installed/arm64-osx/include tools/fuzz/fuzz_driftwire.cpp $S/wire.cpp $S/noise.cpp \
-  $S/cpace.cpp $S/channel.cpp $S/transfer.cpp $S/bt_pipe.cpp $S/invite.cpp $S/mapping.cpp $S/net_address.cpp \
+  $S/cpace.cpp $S/channel.cpp $S/serve_wire.cpp $S/serve.cpp $S/transfer.cpp $S/bt_pipe.cpp $S/invite.cpp $S/mapping.cpp $S/net_address.cpp \
   $S/net_posix.cpp $S/machine_mac.cpp $S/bencode.cpp $S/sha1.cpp $S/dht_item.cpp $S/dht.cpp $S/udp_hub.cpp \
   $S/known.cpp $S/secrets_file.cpp $S/splice.cpp $S/relay.cpp $S/internet.cpp $S/meet.cpp \
   src/io/file_port.cpp src/io/file_port_mac.cpp src/io/content_hash.cpp \
@@ -1198,7 +1705,8 @@ python tools/perf/make-charts.py                 # redraw from the committed rep
 
 The published charts are Windows numbers. The macOS lab has `pacing`, `first-pixel`,
 `browse` and `video`; `pan`, `av-sync` and `compare` are Windows-only harnesses, so a Mac
-run draws the charts it has and names the rest as skipped. Inputs are the RAW/HEIC samples
+run draws the charts it has and names the rest as skipped. The README's Mac numbers are a run with
+`--out docs/perf/mac --only pacing,first-pixel,browse,video,bench`. Inputs are the RAW/HEIC samples
 (`tools/testmedia/fetch-raw.ps1`, `fetch-heif.ps1`) and the video corpus
 (`tools/testmedia/generate.sh`); a stage whose inputs are missing is skipped, never faked.
 Soaks open windows and need a visible display and a quiet machine. On macOS a measuring
@@ -1304,6 +1812,28 @@ the settings file was kept.
 The settings / keymap / theme parsers have a libFuzzer harness, `tools/fuzz/fuzz_addon_contributions.cpp`,
 in the Windows clang-cl fuzz build (`mv_fuzzers`, seeds in `tests/data/seeds/addon`); its header
 has the one-line Homebrew LLVM build for a quick run on a Mac.
+
+### "What's new" in the update notice (#620, both hosts)
+
+The release writes a short "What's new" once (`tools/package/whats_new.py`, from the run's
+`whats_new` input or the commit subjects since the last release) and puts it where each app
+already looks: the Windows manifest's signed `notes` and the Mac appcast's embedded plain-text
+description ([docs/design/13](design/13-updates-and-telemetry.md#staging-and-restart)). Both
+bars add it to the "Update ready — restart" tooltip. Tests:
+
+```sh
+python3 tools/package/test_whats_new.py -v        # the rule, fitting, the git history
+python3 tools/package/test_github_release.py -v   # prepare's output, the release page
+python3 tools/mac/test_macpack.py -v              # embedded, never a releaseNotesLink
+dotnet run --project src.managed/MediaViewer.Updater.Tests -c Release   # add -p:EnableWindowsTargeting=true off Windows
+```
+
+Where it is (2026-11-02): the updater suite (112 cases, the notes rule, altered notes failing the
+signature, schema 1 still updating) and the three Python suites pass in a Linux container with
+the .NET 8 SDK; the manifest tool wrote and signed a manifest with notes there. Not built or run:
+the WinUI chrome and the Mac host (`main_mac.mm`, the Swift bar), `generate_appcast` on a real
+feed, a release run. Owed: an update with notes shown in the restart notice on both hosts, a
+proxy log showing no request beyond today's fixed asset URLs, both PR 1 present-loop gates.
 
 ### Add-on restart card (#510, both hosts)
 
@@ -1445,7 +1975,12 @@ $env:MV_EDIT_SELFTEST = "$env:TEMP\mv-edit"
 ```
 
 It quits when done, leaving `s0-viewer` … `s8-closed-reverted` captures (PNG on the Mac, BMP on
-Windows; a clip gives `c0` … `c4`) and `state.txt` in the folder. On the Mac,
+Windows; a clip gives `c0` … `c4`) and `state.txt` in the folder. Since the inspector refresh
+(docs/plans/edit-refresh.md S2) a still also passes the Enhance tab (`s4d-enhance`) and presses
+✦ Auto twice: `state.txt`'s `auto_enhance:` line should read `after` one more than
+`edits_before`, `on=1`, and `after_second_press` back at `edits_before`. The typed request's
+`prompt_temperature:` line (both hosts; "a bit warmer" on Windows, a longer request on the Mac)
+should read `rose=1`. On the Mac,
 `MV_EDIT_SELFTEST_DARK=1` or `0` forces Dark or Light Mode; Windows follows the system theme.
 
 On a clip it opens the Video Editor and, on the Mac, also walks a marked range, a dragged edge,
@@ -1620,13 +2155,269 @@ line. Signing needs credentials the repo does not and must not hold:
   -ManifestKey C:\offline\release.key         # Ed25519, signs the update manifest
 ```
 
+`-NotesFile whats-new.txt` signs a "What's new" into the manifest (#620; write it with
+`python3 tools/package/whats_new.py`, which holds it to the manifest's rule); the release
+workflow passes the one it made. On the Mac, `macpack.py release --release-notes-file` embeds
+the same text in the signed appcast.
+
 Without Authenticode, Windows SmartScreen may warn. Without a correctly signed update
 manifest, clients reject updates. The production public key is already pinned in
 `src.managed/MediaViewer.Updater/UpdateKeys.cs`; preserve its matching private key.
 
+### Linux packages (driftwire)
+
+The `driftwire` command line's packages come from `cmake/driftwire-cli`
+([docs/design/28](design/28-driftwire.md#from-a-terminal-driftwire)); CI and the release build them
+on Ubuntu 22.04 with GCC 12 (`.github/actions/driftwire-cli-linux`), so they run from glibc 2.35 up.
+vcpkg's BoringSSL (the Tunnel's TLS, linked in statically like libsodium; its Apache-2.0 notice is
+in the packages' copyright file) needs `nasm` and Go to build: `sudo apt-get install nasm golang-go`.
+
+```sh
+cmake -S cmake/driftwire-cli -B build-cli -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake -DVCPKG_MANIFEST_DIR=tools/portable
+cmake --build build-cli                 # fails if driftwire NEEDs more than libc, libm and the loader
+(cd build-cli && cpack -G "DEB;RPM;TGZ" -B "$PWD/../dist")
+# dist/driftwire_<ver>_amd64.deb, driftwire-<ver>-1.x86_64.rpm, driftwire-<ver>-linux-x86_64.tar.gz
+# (arm64 / aarch64 on an arm64 machine; cpack needs rpmbuild, Ubuntu's `rpm` package)
+```
+
+Install and remove:
+
+```sh
+sudo apt install ./driftwire_<ver>_amd64.deb      # Debian, Ubuntu; sudo apt remove driftwire
+sudo dnf install ./driftwire-<ver>-1.x86_64.rpm   # Fedora; sudo dnf remove driftwire
+tar -xzf driftwire-<ver>-linux-x86_64.tar.gz --strip-components=1 -C ~/.local   # no root: ~/.local/bin/driftwire
+```
+
+They hold `/usr/bin/driftwire`, `driftwire(1)`, bash and zsh completions, a firewalld service
+(`sudo firewall-cmd --permanent --add-service=driftwire`, the beacon's 47613/udp; the manual page
+has the ufw lines and the TCP a receiver needs) and `/usr/share/doc/driftwire/copyright` with every
+notice. They recommend libsecret (remembered devices need a Secret Service). The packages
+themselves are not signed; people get them from the signed package repository below, which is
+also how they are updated. The tarball is relative (`bin/`, `share/`), so it runs where it is
+unpacked.
+
+### Publishing the command line
+
+How a person installs `driftwire` with no MediaViewer
+([docs/design/28 "Installing"](design/28-driftwire.md#installing), [12](design/12-decision-log.md#driftwire),
+2026-10-24):
+
+```
+Linux    curl -fsSL https://longtimeno-c.github.io/mediaviewer/driftwire/install.sh | sh
+macOS    brew install longtimeno-c/tap/driftwire
+Windows  irm https://longtimeno-c.github.io/mediaviewer/driftwire/install.ps1 | iex
+```
+
+On a Mac without Homebrew, the Linux line unpacks the signed macOS archive into `~/.local`
+(it does not update itself; `sh -s -- --uninstall` removes it).
+
+One repository variable publishes all three from every **stable** release: with
+`MV_DRIFTWIRE_REPO` = `1`, `publish` requires and attaches the macOS archive and the Windows zip
+that the `macos` and `windows` jobs pack on every run, `driftwire-repo` deploys the site (the apt
+and dnf repositories, `install.sh`, the macOS archive, the Windows zip, `install.ps1` and
+`latest.json`, which installed copies read to say a newer one is out) to GitHub Pages, and
+`driftwire-homebrew` writes the tap's formula. Previews, and any release with it off, leave all
+of that alone; the installers publish as before.
+
+**The owner's one-time setup**, all of it (steps 1 and 2 in detail under [Linux package repository](#linux-package-repository) below). Steps 1–5 are one script, run on your own machine signed in to `gh` as an admin of the repository; it skips what is done already and stops at step 4 for the one token GitHub offers no API for:
+
+```sh
+tools/package/setup-driftwire-publishing.sh            # --dry-run shows what it would do
+```
+
+1. **The repository's signing key** (OpenPGP, RSA-4096): made in a throwaway GnuPG home, its
+   armored private half in the repository secret `DRIFTWIRE_REPO_GPG_KEY` (and a passphrase, if
+   any, in `DRIFTWIRE_REPO_GPG_PASSPHRASE`), with an offline backup ([the commands](#linux-package-repository)).
+2. **GitHub Pages**: Settings → Pages → Build and deployment → Source: **GitHub Actions**; then
+   on the `github-pages` environment a deployment rule for tags `v*`, since a release may run from
+   its tag ([details](#linux-package-repository)).
+3. **The tap repository**: a public repository named `homebrew-tap` under the same owner, with a
+   README so it is not empty (the first release replaces a README that does not mention driftwire
+   with `packaging/macos/homebrew-tap-README.md`'s):
+   `gh repo create longtimeno-c/homebrew-tap --public --add-readme --description "Homebrew formulae for MediaViewer's command line"`.
+4. **The tap's token**: a fine-grained personal access token (GitHub → Settings → Developer
+   settings → Personal access tokens → Fine-grained tokens → Generate new token): resource owner
+   `longtimeno-c`, repository access **Only select repositories** → `longtimeno-c/homebrew-tap`,
+   permissions **Contents: Read and write** (Metadata: Read comes with it), nothing else. Put it in
+   the repository secret `HOMEBREW_TAP_TOKEN`:
+   `gh secret set HOMEBREW_TAP_TOKEN --repo longtimeno-c/mediaviewer` (it prompts). An expiry is
+   fine; note the date, since an expired token fails `driftwire-homebrew` after the release is out
+   (the formula then stays at the last version until a new token is set and the job re-run).
+5. **The switch**: Settings → Secrets and variables → Actions → Variables → `MV_DRIFTWIRE_REPO` =
+   `1` (`gh variable set MV_DRIFTWIRE_REPO --body 1 --repo longtimeno-c/mediaviewer`).
+6. **Windows signing, for the signed `driftwire.exe` chosen on 2026-10-24.** The Mac side needs
+   nothing new: the Apple secrets (`MV_MAC_CERT_P12_BASE64`, `MV_MAC_CERT_PASSWORD`, `APPLE_ID`,
+   `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`) that sign and notarize the app also sign and notarize
+   the Mac program. Windows is signed only by the optional Trusted Signing secrets, all six:
+   `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `TRUSTED_SIGNING_ENDPOINT`,
+   `TRUSTED_SIGNING_ACCOUNT`, `TRUSTED_SIGNING_PROFILE` ([RELEASING](../RELEASING.md#optional-windows-publisher-signing)),
+   which sign the Windows installer too. The README says that installer is not Authenticode-signed,
+   so they are not set up yet: without them the first release ships `driftwire.exe` and its DLLs
+   unsigned, and `install.ps1` checks only the zip's SHA-256. With them, the release refuses an
+   unsigned program and `install.ps1` checks every signature.
+
+**What the first stable release then does.** The preflight refuses to start when the variable is
+on and either secret is empty (it is told whether each is set, never its value). `windows` packs
+the zip (signed when Trusted Signing is configured, step 6), `macos` the universal archive (signed
+and notarized), and `publish` attaches both, with the three install lines in the release notes.
+After that, `driftwire-repo` builds the site from the Linux packages and the zip as published,
+checks it on localhost and deploys it, and
+`driftwire-homebrew` downloads the macOS archive as published, writes `Formula/driftwire.rb` with
+its SHA-256 (and the README) into the tap and pushes it as `github-actions[bot]`. From then on
+the three lines above work, and every stable release updates them; `brew upgrade` and running the
+Windows line again pick up the new version, apt and dnf with the system's updates. Neither job
+holds up the installers' release; a failed one can be re-run from the run's page.
+
+#### Linux package repository
+
+Signed apt and dnf repositories, the tarballs and the one-line installer, as a static site on this
+repository's GitHub Pages:
+
+```sh
+curl -fsSL https://longtimeno-c.github.io/mediaviewer/driftwire/install.sh | sh
+curl -fsSL https://longtimeno-c.github.io/mediaviewer/driftwire/install.sh | sh -s -- --uninstall
+```
+
+`tools/package/driftwire_repo.py build` makes the site from one version's packages (and the
+Windows zip, when it is there); release.yml's `driftwire-repo` job builds it from the release's
+`linux-cli` packages and the published zip, checks it (`driftwire_repo.py smoke`) and deploys it,
+after `publish`, on **stable** releases only and only when the repository variable
+`MV_DRIFTWIRE_REPO` is `1`. Each deploy replaces the whole Pages site. The installer's source is
+`packaging/linux/repo/install.sh`, the page's `packaging/linux/repo/index.html`. On macOS
+`install.sh` installs nothing and prints the `brew install` line.
+
+The same deploy carries the site's own pages from `packaging/site`, copied as they are: the front
+page and the iPhone app's privacy and support pages (`/iphone/privacy/`, `/iphone/support/`), whose
+URLs are in its App Store listing (`src.ios/AppStore/listing.md`). A change to them reaches the
+site only with the next stable release's deploy.
+
+**The key** (step 1 above), on a trusted machine with GnuPG 2.2 or newer:
+
+```sh
+export GNUPGHOME=$(mktemp -d)                    # a throwaway home: the key never sits in ~/.gnupg
+gpg --quick-gen-key 'Driftwire packages <longtimeno-c@users.noreply.github.com>' rsa4096 sign never
+gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }'   # the fingerprint
+gpg --armor --export-secret-keys > driftwire-repo-key.asc      # asks for the passphrase, if one was set
+gh secret set DRIFTWIRE_REPO_GPG_KEY --repo longtimeno-c/mediaviewer < driftwire-repo-key.asc
+gh secret set DRIFTWIRE_REPO_GPG_PASSPHRASE --repo longtimeno-c/mediaviewer   # only with a passphrase; prompts
+# Back up driftwire-repo-key.asc and $GNUPGHOME/openpgp-revocs.d/*.rev offline (not in git,
+# not on this machine's disk), then:
+rm -f driftwire-repo-key.asc; gpgconf --kill gpg-agent; rm -rf "$GNUPGHOME"; unset GNUPGHOME
+```
+
+**Pages** (step 2 above): **Settings → Pages → Build and deployment → Source: GitHub
+Actions**. That makes the `github-pages` environment, whose rule deploys from `main` only; a
+stable release may also run from its `v<version>` tag ([RELEASING.md](../RELEASING.md)), and the
+repository job of such a run would be refused after the release is out ("Tag … is not allowed to
+deploy to github-pages due to environment protection rules"), so allow tags too: **Settings →
+Environments → github-pages → Deployment branches and tags → Add deployment branch or tag rule →
+Ref type: Tag**, pattern `v*` (or `gh api --method POST
+repos/longtimeno-c/mediaviewer/environments/github-pages/deployment-branch-policies -f name='v*' -f
+type=tag`). With the variable set (step 5), the next stable release publishes the site; until
+then the address serves nothing. RSA-4096 is what every rpm
+verifies; `ed25519` instead of `rsa4096` also works for apt and current dnf. `never` because an
+apt machine keeps the key it was given: an expiry would break every installed copy until the key
+is fetched again. Losing the private key strands installed copies (they cannot get a signed index
+from a new key without running the installer again); the revocation certificate is for a key that
+leaks.
+
+**What a release then does.** Its preflight refuses a stable release when the variable is on and
+the secret is empty. It is told only whether the secret is set, never the key, which only the
+repository job's signing step gets; it cannot see a secret of the `github-pages` environment, so
+both secrets are repository secrets (`gh secret set --repo`, as above). `configure-pages` fails,
+saying so, when Pages is not set to GitHub Actions. Every secret key in `DRIFTWIRE_REPO_GPG_KEY` signs (one passphrase for all, or none). The apt `Release` carries
+`Valid-Until` a year ahead (`--valid-days`), so **a stable release must come within each year**,
+or `apt update` fails on every installed machine ("Release file … is expired", exit 100) and
+takes nothing new from the repository until the next one.
+
+**Changing the key.** Make the new key as above and put both private keys in the secret, the old
+one first (`{ gpg --armor --export-secret-keys OLD; gpg --armor --export-secret-keys NEW; } >
+both.asc`, with the old key imported from its backup): every index is then signed by both,
+`key.asc` and `key.gpg` hold both, and the `.rpm` files carry the old key's signature. dnf and
+zypper ask to import the new key when they first meet it. An apt machine only learns the new key
+when the installer runs again (or by hand: `curl -fsSL <site>/key.gpg | sudo tee
+/etc/apt/keyrings/driftwire.gpg > /dev/null`), so keep both for at least one stable release and say so in its
+notes; then put only the new key in the secret.
+
+**Testing it here** (Debian or Ubuntu with `apt-utils createrepo-c rpm gnupg`; `smoke` installs
+into this machine's apt and removes it again, so run it in a container or VM):
+
+```sh
+python3 tools/package/test_driftwire_repo.py -v              # tiny packages, throwaway keys
+export GNUPGHOME=$(mktemp -d /tmp/dwg.XXXXXX)                 # short: gpg-agent's socket is in it
+gpg --batch --passphrase '' --quick-gen-key 'Driftwire test <test@invalid>' rsa3072 sign 1d
+fpr=$(gpg --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+python3 tools/package/driftwire_repo.py build --packages dist --out site \
+  --base-url http://127.0.0.1:8765/driftwire --key-id "$fpr"
+python3 tools/package/driftwire_repo.py smoke --site site    # serves it on 127.0.0.1 itself
+# or by hand: python3 -m http.server 8765 --bind 127.0.0.1 --directory site &
+#             curl -fsSL http://127.0.0.1:8765/driftwire/install.sh | sh
+```
+
+`DRIFTWIRE_REPO_URL` makes an installer use another copy of the site (https, or http on 127.0.0.1
+or localhost).
+
+#### The Windows zip and its one-liner
+
+`tools/package/driftwire-windows.ps1` packs the zip from a Windows build (Release): `Stage` reads
+the import tables of `driftwire.exe` and of each DLL it finds, and copies ours from
+`build/bin/Release` and the Visual C++ runtime from the newest Visual Studio's
+`VC\Redist\MSVC\<version>\x64\Microsoft.VC14*.CRT` (or `-RedistDir`); `Pack` checks that the
+program runs from its folder and zips it. Between the two, a release signs `dist/driftwire-cli/sign`.
+
+```powershell
+./tools/package/driftwire-windows.ps1 -Action Stage -BuildDir build      # dist/driftwire-cli/driftwire-<ver>-windows-x64/
+./tools/package/driftwire-windows.ps1 -Action Pack                       # dist/driftwire-cli/driftwire-<ver>-windows-x64.zip
+./tools/package/driftwire-windows.ps1 -Action Imports -Path build/bin/Release/driftwire.exe
+./tools/package/check-driftwire-install.ps1 -Zip (Get-Item dist/driftwire-cli/driftwire-*-windows-x64.zip)
+```
+
+`check-driftwire-install.ps1` serves `install.ps1` and the zip on 127.0.0.1 and runs the one-liner
+as a person would, under the Restricted execution policy (a Windows client's default): it
+installs and uninstalls in Windows PowerShell 5.1 and PowerShell 7, and runs the re-run, the update
+and a changed zip in PowerShell 7 (CI's Build, msvc Release, also installs and uninstalls a build
+signed by a throwaway certificate in each, `-SignedZip`). On Windows it installs into and
+removes from **your own** profile and `Path`, and refuses when driftwire is already installed
+there: run it on a CI runner or a throwaway account. Off Windows it runs the same in
+`install.ps1`'s test mode (a scratch `LOCALAPPDATA`, the user's `Path` in a file, no
+Authenticode), which is what `tools/package/test_driftwire_repo.py` does with stand-in zips; the
+packer's tests are `python3 tools/package/test_driftwire_windows.py` (pwsh needed for both).
+`driftwire_repo.py windows-site --zip Z --out SITE --base-url URL` writes the Windows half of the
+site alone. By hand on a Windows machine, against a local copy:
+
+```powershell
+$env:DRIFTWIRE_REPO_URL = 'http://127.0.0.1:8765/driftwire'      # python -m http.server 8765 --bind 127.0.0.1 --directory SITE
+irm $env:DRIFTWIRE_REPO_URL/install.ps1 | iex
+& ([scriptblock]::Create((irm $env:DRIFTWIRE_REPO_URL/install.ps1))) -Uninstall
+```
+
+#### The macOS archive and the Homebrew tap
+
+`tools/mac/macpack.py cli` signs the program, checks that it says the version, notarizes it in a
+zip unless `--skip-notarize`, and packs `driftwire-<ver>-macos-<universal|arm64>.tar.gz`; the
+release joins the two architectures with `tools/mac/lipo_merge.py` first.
+`tools/package/homebrew_formula.py render` writes the formula for one archive.
+
+```sh
+python3 tools/mac/macpack.py cli --binary build/bin/driftwire --version 0.1.37 --identity - --skip-notarize
+python3 tools/mac/macpack.py cli --binary build/cli/driftwire --version 0.1.37 \
+  --identity "Developer ID Application: …" --notary-profile mediaviewer-notary
+python3 tools/package/homebrew_formula.py render --version 0.1.37 \
+  --archive build/release/cli/driftwire-0.1.37-macos-universal.tar.gz \
+  --url https://github.com/longtimeno-c/mediaviewer/releases/download/v0.1.37/driftwire-0.1.37-macos-universal.tar.gz \
+  --out /tmp/driftwire.rb
+# On a Mac, once that asset is published (Homebrew installs formulae from a tap only):
+brew tap-new --no-git local/test && cp /tmp/driftwire.rb "$(brew --repository local/test)/Formula/"
+brew install local/test/driftwire && brew test local/test/driftwire && brew audit local/test/driftwire
+brew untap local/test
+python3 tools/package/test_homebrew_formula.py -v       # ruby -c, and the formula evaluated against a stand-in
+python3 tools/mac/test_macpack.py -v
+```
+
 ### Continuous integration
 
-Pushes to `main` and pull requests build four Windows variants (MSVC Release, MSVC Debug, clang-cl, ASan), run the C# ABI smoke test, and fuzz each decoder for a minute. On macOS they build the native core on macos-15 (arm64) and run the full `ctest` suite (`mv_tests`, `mv_import_tests`, `mv_ai_tests` and the Mac-only tests), build the three SwiftPM chrome packages, and run `swift test` on `src.swift/AIChrome`. The Mac job shares its vcpkg cache key with the release workflow's arm64 leg, so a cold cache costs the whole Mac manifest once. A newer push to the same branch cancels the run it replaces. Dependencies are installed by one job and reused. The first run after `vcpkg.json` or the pinned vcpkg baseline changes spends about 45 minutes there, mostly building FFmpeg. Later runs restore that cache. The nightly schedule is the long fuzz run, separate from pull requests.
+Pushes to `main` and pull requests build four Windows variants (MSVC Release, MSVC Debug, clang-cl, ASan), run the C# ABI smoke test, and fuzz each decoder for a minute. On macOS they build the native core on macos-15 (arm64) and run the full `ctest` suite (`mv_tests`, `mv_import_tests`, `mv_ai_tests` and the Mac-only tests), build the three SwiftPM chrome packages, and run `swift test` on `src.swift/AIChrome`. The Mac job shares its vcpkg cache key with the release workflow's arm64 leg, so a cold cache costs the whole Mac manifest once. On Linux, `portable-core` runs the shared suites under ASan / UBSan (Driftwire's among them, with a Secret Service of the job's own), and `driftwire-cli-linux` builds the command line's packages on x64 and arm64 (Ubuntu 22.04, GCC 12), runs `"[cli]"`, installs the `.deb`, builds the package repository from the packages with a throwaway key and installs from it on localhost (`driftwire_repo.py smoke`, with `test_driftwire_repo.py` and shellcheck), and uploads the three packages. The Windows MSVC Release leg packs the `driftwire` zip as a release does and runs its one-line installer against it on localhost under the Restricted execution policy: it installs in both PowerShells, unsigned and signed by a throwaway certificate, and uninstalls in both; the re-run, the update and a changed zip run in PowerShell 7 (`check-driftwire-install.ps1`); the Mac job packs the arm64 archive with `macpack.py cli` (ad hoc). Both upload them as artefacts. A newer push to the same branch cancels the run it replaces. Dependencies are installed by one job and reused. The first run after `vcpkg.json` or the pinned vcpkg baseline changes spends about 45 minutes there, mostly building FFmpeg. Later runs restore that cache. The nightly schedule is the long fuzz run, separate from pull requests.
 
 ### Releasing from CI
 
@@ -1639,7 +2430,13 @@ Both platforms use the exact `x.y.z` from `CMakeLists.txt`.
 | `preview` | Both unsigned test installers on GitHub Releases as a prerelease |
 | `stable` | Windows installer, notarized Mac image, both signed update feeds and checksums on Latest |
 
-Windows and macOS build independently; a final job publishes only after both succeed.
+Windows and macOS build independently; a final job publishes only after both succeed. The
+driftwire Linux packages (`linux-cli`, x64 and arm64) build and are tested beside them on every
+run; after a stable release, `driftwire-repo` publishes them in the package repository on GitHub
+Pages once `MV_DRIFTWIRE_REPO` is `1`, and the same switch attaches the command line's macOS
+archive and Windows zip to a stable release, puts the zip and `install.ps1` on the site and
+updates the Homebrew tap ([Publishing the command line](#publishing-the-command-line)). The Linux
+packages are not attached to the release (`MV_RELEASE_LINUX_CLI`, [RELEASING.md](../RELEASING.md)).
 Stable needs the Windows manifest key and six Mac signing/notarization secrets.
 Windows Authenticode remains optional. Preview needs no signing secrets; its Mac app
 must be replaced manually with a stable build later.
@@ -1711,1784 +2508,6 @@ integers. There is no free-text field to put a filename in.
 
 There is no upload endpoint yet, exactly as there is none for crash reports.
 
-## Where this actually is
-
-### Startup time: the boot timeline, the chrome preload, lazy Mac panes (#486, 2026-10-19)
-
-Windows. A boot timeline in the core (`core/boot_timeline.h`, `mv_tests "[boot]"`) records
-each launch stage from process creation; the Windows host marks fifteen stages, logs them once
-ready, and `--boot-report` / `tools/perf/boot.ps1` measure them. Where a warm launch with no file
-spends its time on the RTX 4070 / 5700X3D desktop (median of 10, base):
-
-| Stage (gap from the previous) | ms |
-|---|---|
-| process start → `wWinMain` (loader, imports) | 23 |
-| crash reporter, settings, session, window | 9 |
-| render thread: device + swapchain (UI thread waits) | 203 |
-| show window | 12 |
-| chrome: hostfxr + .NET runtime | 17 |
-| chrome: bind ~50 entry points | 79 |
-| chrome: command bar island (XAML start-up) | 253 |
-| chrome: filmstrip, transport, gallery, panels islands | 63 |
-| → interactive | 663 |
-
-The one cold first launch measured (after a build) took 1,235 ms: entry points 238, command bar 531.
-The change: the chrome's runtime and entry points now load on their own thread, below normal
-priority, while the UI thread makes the window and waits for the device (`chrome_host::preload`,
-docs/design/12 "Launch").
-
-| Warm, alternated, median [min–max] | Base | New |
-|---|---|---|
-| Interactive, no file (10 runs) | 663 [653–690] | 569 [559–608] |
-| Interactive, 42 MP ARW (10) | 735 [723–761] | 622 [606–658] |
-| Interactive, CR3 (12) | 763 [733–814] | 663 [656–708] |
-| First frame, no file | 243 [238–271] | 244 [238–256] |
-| First pixel, ARW / CR3 | 295 / 295 | 297 / 292 |
-| Full resolution, ARW / CR3 | 1,213 / 779 | 1,205 / 795 (ranges overlap: 764–821 vs 781–820) |
-
-- **Checked (Windows):** Ninja Release build; `mv_tests "[boot]"`; the reports above
-  (`docs/perf/boot/`). The PR 1 gate (`--soak 60 --gate`, base / new / base / new) fails on base and
-  new alike on this machine with other work running (max 50.1 ms on one base and one new run, one
-  drop on a new run, idle CPU 2.5–3.2 % on both); a quiet-machine gate run is owed.
-- **Not measured:** a cold launch A/B (only one cold sample), launch with add-ons that load at
-  start versus none, an installed (Velopack) build, a clip or a document as the opened file.
-- **Next contributors, not changed:** the command bar's XAML island (~255 ms warm) and the
-  device wait (~200 ms) are serial on the UI thread; the four other islands (~60 ms) attach at
-  launch though none is shown with no file.
-
-Mac. The host marks the same stages (process age from `kinfo_proc`; no `chrome_runtime` /
-`chrome_loaded`, there is no .NET), `interactive` being the main run loop's first idle wait after
-launch. Where a warm launch with no file spent its time on an M5 MacBook (median of 10, base):
-
-| Stage (gap from the previous) | ms |
-|---|---|
-| process start → `main` (dyld, initialisers) | 22 |
-| crash reporter | 6 |
-| AppKit start-up, run loop start, settings | 72 |
-| add-ons start, window | 26 |
-| command bar and the other chrome views made (not drawn) | 12 |
-| job workers, render thread start | 6 |
-| **show window: SwiftUI lays out every hosting view, hidden or not** | **184** |
-| → interactive | 37 |
-| = interactive | 365 |
-
-The change: the twelve panes created hidden at launch (filmstrip, gallery, transport, badge, help,
-settings, metadata, tree, adjust, jobs, edit strip and pane, page sidebar) host nothing until first
-shown (`LazyHostingView`, docs/design/12 "Launch"). The show now takes ~26 ms.
-
-| Warm, alternated, median [min–max] | Base | New |
-|---|---|---|
-| Interactive, no file (10 runs) | 365 [362–377] | 185 [181–189] |
-| Interactive, 42 MP ARW (10) | 377 [369–384] | 169 [165–172] |
-| Interactive, CR3 (10) | 372 [369–375] | 170 [164–176] |
-| First frame, no file | 155 [152–163] | 156 [149–163] |
-| First pixel, ARW | 176 [168–404] | 193 [170–199] |
-| First pixel, CR3 | 171 [165–398] | 176 [166–200] |
-| Full resolution, ARW / CR3 | 632 / 420 | 624 / 410 |
-
-First pixel is bimodal on both builds: the present lands either before the window is on screen
-(~170 ms) or waits for it. Base waited for its ~330 ms show in 4 of 10 ARW and 2 of 10 CR3 runs
-(~400 ms); new waits for its ~153 ms show (~195 ms). The median rises, the mean falls (ARW ~262 →
-~186 ms) and the worst case drops from ~404 to ~200 ms.
-
-- **Checked (Mac):** Release Ninja build; `mv_tests` and `mv_ai_tests` (full suites); the panes still draw when
-  shown (metadata, settings, help, gallery, tree, filmstrip, transport, driven through
-  `mv_chrome_run_command`); reports `docs/perf/boot/mac-*.json`. Mac PR 1 gate (`--soak 60 --gate`, base / new
-  / base / new) passes on all four: 0 drops in 3,600 frames, p99 16.8 ms, max 16.8–18.1 ms, 0 idle
-  presents, idle CPU 3.7–4.1 % on both builds (`mac-gate-*.json`).
-- **Not measured (Mac):** a cold launch, the bundled `MediaViewer.app` (the runs are the bare lab
-  binary), launch with the AI pack installed, the first-show cost of each lazy pane (one SwiftUI
-  build on the click that opens it).
-- **Next contributors (Mac):** AppKit and the run loop's start (~60 ms) and process start → `main`
-  (~22 ms) are the platform's; settings (~17 ms) and the add-ons' start (~25 ms) run on the main
-  thread before the window exists.
-
-### Local search model tiers (#482, docs/plans/model-tiers.md, 2026-10-18)
-
-Four tiers (Maxxed, Default, Intel, Potato), each a profile in `tools/package/ai-models.json`
-naming a model per role; the add-on names no model ([17](design/17-local-ai-search.md) "Model
-tiers"). Upstream models are fetched from Hugging Face on install (`src/addons/ai/fetch.*`);
-the 5 GB ceiling is retired; the add-on's picker (Mac sheet, Windows window) recommends a tier
-from a local check. New tools: `tools/package/clip-export.py` (our ViT-H/14 export,
-golden-checked) and `tools/ai-eval/calibrate.py` (the PR 20 eval and threshold calibration
-against B/32).
-
-Tests: `mv_ai_tests "[tiers],[contract],[fetch]"`, `mv_tests "[addon][manifest]"` (the
-`remote` list), `python3 -m unittest test_addon_pack` (remote staging, tier checks, no
-ceiling), the AIChrome Swift tests and the Windows chrome's C# compile. Calibration and eval:
-
-```bash
-python3 tools/ai-eval/calibrate.py --eval <coco-1k> --model <staged>/ai-large/models/clip-h14 --tokenizer <clip tokenizer.json> --reference <staged>/ai/models/clip-b32 --write tools/package/ai-models.json --piece ai-large --folder models/clip-h14
-```
-
-Measured and not measured are in the PR and in 17 "Measurements".
-
-### Windows search: the typed space, the resume notice, a result list from an empty window (#443, 2026-10-15)
-
-Three Windows-only fixes; the Mac is unchanged.
-
-- **Space in a search box.** Every type-in field (`Shared/FakeInput.cs`: Local search, file
-  search, rename, Settings, add-on pages) draws its text in TextBlocks either side of the caret,
-  and a TextBlock measures no trailing space, so the caret sat against the last letter until the
-  next one came. The runs now draw spaces as no-break spaces (same advance); the text keeps plain
-  spaces. The key router already left every key but Esc to a focused field
-  (`test_key_router.cpp`, "a focused text control owns every key but Esc").
-- **Resume indexing notice.** It is now an island of its own over the canvas corner, as the AI
-  badge is, instead of a windowed `Popup` of the command bar that never showed. A launch read
-  that lands before the bar is up waits for it.
-- **A result list from an empty window** (a later window's first search, a search from the
-  welcome) left native on "nothing open": no gallery, no strip, no arrows, only the chosen
-  result. FolderReady for a list now moves it to a listing (`main.cpp`), and the chrome sends
-  the panel's Enter / Ctrl+Enter view after FolderReady, not before it.
-- **Checked:** the three C# chromes (Chrome, Ai.Chrome, Import.Chrome) compile on the Mac
-  (`dotnet msbuild -t:Compile`, warnings as errors); no banned WinUI control. Not run on Windows:
-  the native change (`main.cpp`) compiles only in CI, and the verify line, the placement of the
-  notice island (100 % / 200 %, resize, under Settings) and the PR 1 gate are owed to a Windows
-  machine.
-
-### Windows: the "Press T" filmstrip hint shows (#446, 2026-10-15)
-
-The hint card never appeared on Windows. It was the last windowed `Popup` in the chrome, built like
-the resume notice above, and is now an island of its own in the same corner
-(`IslandHost.HintNotice.cs`), made on the first show and parked, not disposed, when it fades. Native
-also asks again when the filmstrip comes up (`main.cpp`, the layout sync): on Windows the strip
-state is what is shown, so a clip or document that opened before its folder had a strip was never
-due. The Mac was already correct; a Mac that has learned the hint (`mv.hint.filmstripT`) shows
-nothing, by design.
-
-- **Checked:** the C# compiles on the Mac (warnings as errors). Not run on Windows: the native line
-  compiles only in CI, and the card's placement, stacking over the resume notice, "Got it" keeping
-  the keyboard on the canvas and the PR 1 gate are owed to a Windows machine.
-
-### The AI badge on the canvas (#345, docs/plans/metadata-search-and-place.md slice 5, 2026-10-12)
-
-A file that says it was AI-made gets a small "AI" badge in the bottom-right of the canvas, with
-"Made with …" and the evidence on hover or focus; *Settings → Viewer* switches it off
-([06-metadata.md](design/06-metadata.md#the-ai-badge-345)). The answer comes from a bounded
-provenance probe (`meta/probe.h`) on the pool, after the metadata pause, so the pane need not be
-open. The probe covers JPEG, PNG, WebP, TIFF, TIFF-based RAW (DNG, CR2, NEF, ARW, PEF, ORF, RW2),
-RAF, CR3, HEIF / AVIF items (Exif, XMP) and clips (moov udta / meta: (C)swr, (C)too, the
-QuickTime software key, XMP), by seeking, under one byte budget. Tests: `mv_tests "[ai-badge]"`
-(the setting's default, the evidence lines, the badge text, the store's probe cache) and
-`"[probe]"` (the probe gives the full read's answer, fixture by fixture — HEIF items in mdat and
-idat, MOV (C)swr, MP4 (C)too, QuickTime keys, clip XMP, DNG / ORF / RW2, CR3 CMT1, RAF — plus
-WebP, truncated and mutated files). `mv_tests "[.perf-meta]"` prints the probe's cost and answer
-beside each full read (`MV_BENCH_DIR=folder` adds every file in it).
-
-- **Mac (M-series, 2026-10-12):** compiles clean, app and SwiftUI chrome included. `mv_tests` 681
-  cases (674 passed, 8 skipped). Probe vs full read, warm, median of 40 (one fuzzer running on
-  another core): camera JPEG 6 MP 38 µs vs 15.0 ms, PNG 2.2 MP 685 µs vs 3.4 ms, HEIC seed 23 vs
-  92 µs, libheif example HEIC 54 vs 691 µs, WebP 23 vs 97 µs, CR3 (Canon EOS R6) 307 µs vs 18.2 ms,
-  NEF 93 µs vs 38.6 ms, DNG 32 µs vs 21.7 ms, ARW 48 µs vs 19.8 ms, 60 s 1080p MP4 / MOV (moov at
-  the end) 42–49 µs vs 12.7–13.1 ms; the MOV with `com.apple.quicktime.software=Sora` reads "Sora,
-  AI" from both. `fuzz_meta_probe` (Homebrew LLVM, ASan + UBSan): 661 s, 8.2 M executions, coverage 4 856, no finding. In a copy of the app
-  under its own bundle id: the badge shows on a ChatGPT-style C2PA JPEG and not on a camera JPEG,
-  is named "AI-generated" in the accessibility tree, and switching the setting off and on hides
-  and restores it with no relaunch. The hover / focus popover and VoiceOver reading it were not
-  checked by hand.
-  `--browse-soak` on a 14-file folder (12 camera JPEGs from the RAW samples, 2 with a C2PA store),
-  base and new alternated, three runs each: cold jumps median 60.1 / 53.6 / 59.6 ms base vs
-  39.6 / 63.6 / 64.7 ms new (the last new run voided: window covered 0.7 s); cached arrows
-  0.38 / 0.41 / 0.48 vs 0.44 / 0.47 / 0.46 ms. First pixel (`--soak 6 --static`, three
-  alternated runs): AI JPEG 61 / 79 / 63 ms base vs 48 / 124 / 57 new, camera JPEG 31 / 39 / 38
-  vs 34 / 40 / 26; full resolution overlaps the same way. Held arrows were not measured: the Mac
-  `--browse-soak` has no held phase (the probe is never submitted while keys repeat; the 90 ms
-  pause restarts on each arrow). Idle with the badge up: on this in-use machine every 20 s
-  static soak presented, base included (badge on 58 / 19 / 14, badge off 27 / 27 / 27, base 53 /
-  13 / 28): the badge's own zero is not established by measurement. PR 1 gate: the animated soak
-  passed once (3 600 frames, p99 16.95 ms, max 22.9 ms) and the idle soak had 0 presents but
-  failed the CPU line (1.9 %), as the base did (1.75 %); a second new run stalled 22 s with the
-  window covered. Owed to a quiet run.
-- **Windows:** the C# chrome compiles on the Mac and passes the WinUI control check by script.
-  The native half (`main.cpp`, `chrome_host.*`, `chrome_ai_badge_args`, the geometry test in
-  `test_chrome_host.cpp`) and the running island are compiled and run only by CI and a Windows
-  machine: not yet. The island's corners are filled with the chrome's canvas colour, not see-
-  through: an island cannot blur the swapchain under it.
-
-### Every tag searchable (#291, docs/plans/metadata-search-and-place.md slice 4, 2026-10-12)
-
-File search (Ctrl/⌘+F, and `/`) matches names, then tags: camera, lens, made-with, software,
-title, caption, keywords, creator ([06](design/06-metadata.md#search-text-291),
-[16](design/16-commands.md)). A folder's tags are read once, in the background, after the first
-image, into `meta_cache.db` next to the thumbnail cache. Date-taken sort rides the same pass. Local
-search gains `camera:`, `lens:`, `ai:` / `made:`, `place:` / `in:` and the AI index schema 4
-([17](design/17-local-ai-search.md)). Place names are the Places add-on's (owner, 2026-10-11).
-The app's search text has none.
-
-- **Tests:** `mv_tests "[search]"` (fold, builder, match / why, cache keying and invalidation,
-  the folder pass, a fake Places provider), `mv_ai_tests "[schema4],[tags]"` (3 → 4 migration,
-  a real kill mid-step via `fork` + `SIGKILL`, the backfill and its resume, the terms) and
-  `"[query]"`. `mv_tests "[.perf-search]"` times one search read against `meta::read` and
-  `read_date_taken`.
-- **Verify fixture:** `MV_SEARCH_FIXTURE_DIR=<dir> [MV_SEARCH_FIXTURE_COPIES=n] mv_tests
-  "[.make-search-fixture]"` writes `camera_r5.jpg`, `chatgpt.jpg`, `plain.jpg` and `nikon.jpg`.
-  For the 20 k folder, hard-link them 20,000 times (no disk cost).
-- **Dependency:** `sqlite3[fts5]` in `vcpkg.json` (both platforms). The first configure
-  rebuilds sqlite3.
-- **Mac (M-series, 2026-10-12):** compiles clean, app and both SwiftUI chromes included. `mv_tests` 688 cases (680
-  passed, 8 skipped); `mv_ai_tests` 114 (106 passed, 8 skipped). Two of four full AI runs had one
-  different engine test time out (`an empty index adopts the file's Quality`, another), and each
-  passed alone. The `[tags]` and `[schema4]` cases passed 5 of 5 runs.
-  - Bridge check: the dev app was driven through lldb on the four-file fixture, with no AI pack.
-    `mv_chrome_tag_search` gave `R5` → camera_r5.jpg ("Canon EOS R5"), `ChatGPT` → chatgpt.jpg,
-    `nikon` → nikon.jpg, `holiday` / `pena` → camera_r5.jpg, and `portugal` → nothing (no
-    place names in the app).
-  - Perf, base (`feature/issue-290-all-tags` eab9f08b, own worktree) vs new, alternated, Release,
-    20,000 hard-linked JPEGs, meta_cache.db deleted before each new run so the pass read all
-    20,000 during it:
-    - First pixel (`--soak 6 --static`, 3 runs each): base 9 / 14 / 10 ms, new 18 / 12 / 0 ms.
-      Full resolution: base 20–26 ms, new 12–21 ms.
-    - `--browse-soak --json` (2 runs each): arrow → next, warm, ready median 0.02 ms in all four
-      runs. The max was 0.03 / 0.10 ms base and 0.06 / 0.02 ms new; warm present median was
-      0.23 / 0.18 ms base and 0.22 / 0.20 ms new. Cold jumps: median 0.02 ms everywhere; max
-      86 / 23 ms base and 24 / 14 ms new.
-    - Limits of this run: the hard-linked fixture is four images, so decode work is light, and
-      first pixel was measured 3 times only. Not measured: a 20 k folder of distinct camera
-      files, the Windows `quick` / `held` steps.
-  - PR 1 gate: the animated soak passes (3,600 frames, p99 16.75 ms, max 16.86 ms). The idle
-    soak's CPU line fails on this machine for new (76.8 %) and base (84.6 %) alike, both with
-    0 presents. That is environmental, as in #290.
-  - Not clicked through the SwiftUI search bar by hand.
-- **Windows:** the C# chromes (Chrome, Ai.Chrome, Interop) compile on the Mac with
-  `dotnet msbuild -t:Compile`. The native half is compiled and run only by CI and a Windows
-  machine, so none of it has run yet: `abi.cpp` (the session's tag pass, `mv_folder_tag_search`,
-  `mv_folder_forget_tags`, date sort from the pass), `addon_abi.cpp` (`tag_facts`),
-  `main.cpp`, and the running WinUI search and `/` find box. Also owed there: the verify line
-  and the PR 1 gate.
-
-### Local search over audio files, slice A1 (#355, docs/plans/audio-search.md, 2026-10-15)
-
-MP3, M4A and M4P are indexed by their tags and cover art, only while Settings → File types
-**Show audio files** is on ([17](design/17-local-ai-search.md) "Audio"). The index goes to schema
-8 (no table change). `meta_cache.db` rows are read again once (`kSearchFactsVersion` 3: album,
-album artist, composer, genre). Sound and speech on audio files are slice A2.
-
-- **Tests:** `mv_ai_tests "[audiofiles],[query]"` (the gate: off adds no row and decodes nothing,
-  on indexes, off drops results at once and rows after, a restart keeps it off; the kind bit,
-  `is:audio`, an older chrome's 3); `mv_tests "[audio]"` (cover art from an M4A the test writes,
-  none is `not_found`; title, artist, album and genre as search fields);
-  `swift test --filter SearchModelTests` (the Audio segment).
-- **Mac (M-series, 2026-10-15):** `mv_ai_tests` 133 cases, 125 passed, 8 skipped (model-backed);
-  `mv_tests` 830 cases, 819 passed, 11 skipped; `mv_import_tests` 112 passed; `MediaViewer`,
-  `mediaviewer_lab`, `mv_ai` and the AI SwiftUI chrome build.
-- **Windows:** both C# chromes compile on the Mac. The native change is portable (pack,
-  `addon_media.cpp`, `edit/clip_sample.cpp`, `meta/search.cpp`) and is compiled on Windows only
-  by CI.
-- **Owed:** the plan's A1 verify on a real folder (300 photos and 200 audio files) in the app on
-  both hosts; both PR 1 gates with the pack indexing audio files; timing the walk with the
-  setting off.
-
-### Local search over documents, slice D4: scanned pages (#354, 2026-10-17)
-
-A PDF page with no text layer is drawn by the host and read by the OS text reader of #403
-(Vision on the Mac, `Windows.Media.Ocr` on Windows), so a quoted phrase finds a scan's page
-([17](design/17-local-ai-search.md) "Documents", "Scanned pages (D4)"). No model, no setting of
-its own (part of Words), no schema change. Its own pass, last of all, 4 pages a claim.
-
-- **Tests:** `mv_ai_tests "[documents],[ocr]"`: only pages without a text layer are drawn (a
-  stamped "- 2 -" counts as none; a text PDF and a DOCX never are), found at their page with the
-  text layer's passages untouched, read once across a restart, no count without an OS reader,
-  read while the tower is still its CPU stand-in for Core ML, and a 100-page scan stopped at a
-  page resumes at the next (each page read once, PDFium asked for 227 page visits rather than
-  about 1,300) while a photo added mid-scan is pictured before most of the scan is read. The
-  SwiftUI chrome's `StatusLineTests` cover the new line. With D3's piece, a scan's read text is
-  embedded by meaning (the meaning pass waits for the scan pass). Mac (M5, 2026-10-17, rebased
-  on main with D3): `mv_ai_tests "[ai]"` 157 cases, 145 passed, 12 skipped (hidden benches);
-  `mv_tests` 900 cases, 889 passed, 11 skipped (one run under load had one failure that two
-  reruns did not repeat); `swift test` on `src.swift/AIChrome` 24 passed; the WinUI AI chrome's
-  C# compiles.
-- **Verify set:** `swift tools/ai-bench/doc-scans/make_doc_scans.swift <out> --photos <dir> 300`
-  types 50 one-page letters, invoices and reports (5 fonts, 9-12 pt body, a 7.5 pt footer),
-  rasterises them at 200 dpi in grey, turns them up to a degree, adds paper tone and noise,
-  JPEG-compresses them and writes image-only PDFs, plus a 100-page scanned book (142 MB),
-  `truth.tsv` and `queries.txt` (every scored word, quoted, and a 4-word phrase a book page).
-  Then `ai-bench --documents --brief --top 200 --query-file queries.txt` and
-  `score_doc_scans.py <output> truth.tsv`. The reader's own cost and recall, without the engine:
-  `MV_OCR_SCAN_DIR=<out>/scans MV_OCR_SCAN_TRUTH=<out>/truth.tsv mv_ai_tests "[.ocr-scans]"`.
-- **Verify line, Mac (M5, 2026-10-17), real Vision, PDFium and host renderer through `ai-bench`
-  on a dev-signed pack:** the 50 scanned pages, every word quoted (1,261 searches, stop words and
-  single letters not scored): **mean 99.4 % of a page's words found, median 100 %, 49 of 50
-  pages at ≥ 90 %**. The worst page, 83.5 %, lost four lines of its first paragraph: Vision
-  skips them at 1,583 × 2,048 and reads them at 1,236 × 1,600 or when the top half is read alone,
-  every time; the other misses are single misread numbers and words. The reader bench agrees
-  (recall 0.995, min 0.839, 49 of 50). Slowest query 0.7 ms.
-- **Cost a page** (`[.ocr-scans]`, default QoS, the 50 pages): the host's draw 60 ms median, the
-  read 640 ms median (614 mean) for a full page of text: about 15 times a photo's (44 ms, #403),
-  so a 100-page scan is about 70 s of one worker. Inside the engine, at background QoS on this
-  machine while other sessions held its load at 35-46, both were far slower: while ViT-B/32 was
-  compiling for Core ML, Vision waited behind it (0 % CPU, in Vision's compute-device query) and
-  the 50 pages took 47 s on the two workers.
-- **Seen, not fixed (D1's words pass):** inside `ai-bench` the 142 MB book's text layer took 51-76 s
-  to read on five of six runs (0.7 s on the other), against 50-190 ms through the same reader in a test
-  process at the same QoS and load; samples put the time in the file reader's `read()` calls. A
-  256 KB read-ahead window in `pdf_pdfium.cpp` measured no better (alternated, 62-76 s against
-  0.7-56 s), so it is not in this change. The scan pass waits on it only for a document whose words
-  are still being read.
-- **A 100-page scan and the photo pass:** shown by the engine test (a photo added while a
-  100-page scan is read is pictured before 60 of its pages are, each page read once), not yet timed
-  on hardware. Timed runs (`ai-bench --documents --add <30 photos> --add-after 15` on a folder
-  holding the scan, alternated with one without it) were started three times, and this Mac stayed at load
-  35-90 from other sessions' work throughout. Background-QoS work crawled: 4 photos and one
-  scanned page in 10 minutes. The photos kept moving on the other worker while the scan's read
-  waited in Vision, but those are not numbers to publish. The timed A/B is owed on a quiet
-  machine.
-- **Not measured:** Windows (the native and WinUI code compiles in CI only; `Windows.Media.Ocr`
-  on scans, the Windows timing and the Windows PR 1 gate are owed). The Mac PR 1 gate with scans
-  being read is owed: the screen was locked through this session, and a soak there gets no
-  frames. The book's 4-word page phrases on hardware (`score_doc_scans.py` prints them; the
-  engine test covers a phrase at its page). Real scans (phone-camera pages, skew past a degree, two columns, handwriting) beyond
-  the synthetic set. The app on either host with a scanned folder.
-### Local search over documents, slice D3: the Documents piece (#354, 2026-10-17)
-
-An optional piece, **Documents** (`ai-docs`, ~91 MB), adds one sentence-embedding model,
-all-MiniLM-L6-v2 (fp32, CPU, 2 threads), so a document's words also match by meaning
-([17](design/17-local-ai-search.md) "Documents": the spike table, the margins, the ranking). Schema
-10 adds `passage_vecs`; `.mvindex` goes to v2, with documents behind the new **Documents** tick
-on export and import (`MV_AI_TRANSFER_DOCUMENTS`, off by default). Both chromes list the piece,
-say "Understanding documents N of M", and add the tick and the "matches by meaning" hint.
-
-- **Spike** (`tools/ai-bench/doc-meaning`): `fetch_corpus.py <out>` fetches the 478 public
-  documents (run it with `python -I`: they are untrusted), `spike.py passages|embed|speed|score|
-  calibrate` scores the candidates (`MV_SPIKE_CAP`, default 64 passages a document), and
-  `queries.json` holds the 50 queries, their relevance and 20 "nothing" queries. Targets were
-  written before the first score (P@5 >= 0.70, R@10 >= 0.80, above BM25).
-- **Model:** all-MiniLM-L6-v2 met them with the best P@5 in the capped spike (0.810 / 0.827 fp32;
-  the other three and their int8 numbers are in 17) and ran 112-119 passages/s at 2 threads
-  against 53-69 for the others (alternated, three rounds, load 10-36).
-- **ORT-Python reference:** `mv_ai_tests "[docs]"` with `MV_AI_PACK_DIR` (the ORT folder) and
-  `MV_AI_DOCS_DIR` (a staged ai-docs: `tools/package/ai-models.py stage --piece ai-docs`).
-  `tests/data/ai/docs_reference.json` comes from `tools/ai-reference/make_docs_reference.py`
-  (tokens and vectors, ORT-Python 1.31 on CPU). Mac (M5, ORT 1.30): every token id equal, worst
-  cosine **0.999999** over 12 passages (accents, Japanese, a 400-word one) and 4 queries, one at a
-  time and batched. The WordPiece rules always run (`"[docs]"`, no model).
-- **Engine, end to end** (M5, 2026-10-17): `ai-bench --addons <sideloaded ai + ai-docs> --index
-  <the 478> --documents --quality 1 --top 10 --query ...` then `doc-meaning/score_bench.py`:
-  - All 478 read for words in 61 s; every passage (93,726) embedded in 838 s from the start; the
-    meaning pass runs while the picture tower compiles for Core ML.
-  - The 50 queries: **P@5 0.731, R@10 0.767** (English 0.748 / 0.784). Words alone (no piece):
-    0.304 / 0.272, 19 queries answer nothing. Queries took up to 94 ms.
-  - **Short of the R@10 target (0.80).** The spike met it over 64 passages a document; uncapped,
-    the model alone scores 0.757 / 0.782, the long IRS publications' passages outranking the
-    forms. Ranking by margin instead of cosine lost a further 0.03 (now cosine).
-- **Ceiling:** `addon-pack.py ceiling` over the installed 0.1.32 AI, AI Audio and AI Faces
-  manifests and a dev-packed AI Documents: 2.419 GB of 5.0 GB (Mac). `ai-models.py check`:
-  Core + People + Sound + Documents + a vendor piece ~3.02 GB (the Windows case, estimated).
-- **Tests:** `mv_ai_tests` 151 cases, 142 passed, 9 skipped (model-backed) on the M5, including
-  the meaning pass (embedded after the words, found at its page, "nothing found", kept through a
-  restart, the reader, gone with Show documents) and `.mvindex` v2 (documents only when ticked,
-  passages and vectors imported with nothing embedded again); `mv_tests` 869 cases, 858 passed,
-  11 skipped; the packaging tests (`test_addon_pack`, `test_github_release`) pass. The SwiftUI AI
-  chrome builds and the WinUI AI chrome's C# compiles (MediaViewer.Chrome stops on
-  `IslandHost.Slots.cs`'s `DownloadSize`, unchanged here and fixed on main by #459).
-- **Not measured:** both present-loop gates (the Mac's screen was locked for every attempt; the
-  Windows gate is CI's), Windows altogether (the ORT-Python cosine, the timing, the ceiling on
-  real manifests), the app on either host with the piece installed, and another language than
-  English beyond the spike's 3 queries.
-
-### Local search over documents, slice D2: pages as pictures (#354, 2026-10-16)
-
-Settings → Local search → Documents gains **Words and pages** (`doc_index` 2, per folder
-`MV_AI_DOCS_PAGES`) on both hosts. A document's first 3 pages, and any page mostly covered by
-images, go through the picture tower already installed, so "a receipt" or "a floor plan" finds the
-page ([17](design/17-local-ai-search.md) "Documents", "Page pictures (D2)"). No new model, no
-schema change.
-
-- **Tests:** `mv_ai_tests "[documents]"`: which pages are drawn (first 3, picture pages, the end of
-  a DOCX, nothing for a locked one), found at their page as a picture match, kept through a
-  restart, dropped by a folder's or Settings' Words and drawn again at Words and pages. Also PDFium's
-  picture-page measure on hand-built PDFs (`[pdfium]`). Mac (M5, 2026-10-17, on D1 with main
-  merged): `mv_ai_tests` 148 cases, 140 passed, 8 skipped (model-backed); `mv_tests` 896 cases,
-  885 passed, 11 skipped; `mv_import_tests` 158 passed; the SwiftUI AI chrome builds; the WinUI AI
-  chrome's C# compiles.
-- **Verify set:** `tools/ai-bench/doc-pages/make_doc_pages.swift <out> <photos>` draws 120 PDFs,
-  6 each of 20 kinds of page (receipt, floor plan, bar / pie chart, line graph, slide, sheet music,
-  calendar, crossword, chessboard, flowchart, map, QR code, barcode, spreadsheet, certificate,
-  sudoku, circuit diagram, a full-page photo, business card). The kind's page sits on page 0-2, or
-  for 4 of the photos on page 7 or 8 of a long document. Names are neutral and the labels go to
-  `labels.tsv`. Run `ai-bench --documents --doc-index 2 --top 10 --query ...` over them beside D1's
-  200 text documents, then `score_doc_pages.py`.
-- **Verify line, Mac (M5, ViT-L/14 on the Neural Engine, 2026-10-16), 320 documents:**
-  - Mean P@5 over the 20 queries: **0.80** as typed (words and pictures) and **0.83** with Match
-    by Picture only (`--kinds 31`).
-  - Every relevant hit was on the labelled page (80 / 80 and 83 / 83). Queries took 10-25 ms, and
-    100 ms for "a receipt" as typed.
-  - 15 queries scored 1.0. "a line graph" and "a calendar" scored 0.8.
-  - "a map" scored 0.4: slides and sudoku pages ranked above two of the maps.
-  - "a spreadsheet" scored 0.0: D1's plain DOCX text pages rank above the drawn spreadsheets.
-  - "a receipt" scored 0.0 as typed: D1's random-word documents contain the word "receipt", and
-    a full word match outranks a picture. With Picture only it scored 0.6.
-  - "a photo of a person" found nothing. So did "a person", "a man", "a portrait" and "a face",
-    tried afterwards, although the 6 photo pages are indexed: the "nothing found" gate turns them
-    away.
-  - All 4 deep photo pages were found by the picture-page rule (pages 7 and 8).
-  - No new model: the pack's files are D1's, and the process opened `clip-l14/image.onnx` alone.
-  - Timing: with the tower in, 316 documents pictured (851 pages) in 49 s. The first start of a
-    freshly sideloaded pack spent about 11 minutes on ViT-L/14's Core ML compile first; words
-    were read meanwhile. The second start loaded in 4.6 s.
-- **Mac PR 1 gate** (`frametime --seconds 60`):
-  - Alone: 3,600 frames, p99 16.80 ms, max 22.4 ms, 0 idle presents, 0.035 % idle CPU, PASS.
-  - With `ai-bench` picturing 1,280 documents' pages in a separate process through both soaks:
-    3,600 frames, p99 17.05 ms, max 23.3 ms, 0 idle presents, 1.0 % idle CPU, PASS.
-- **Not measured:** Windows (the native and WinUI code is compiled by CI only; the Windows timing
-  and the Windows PR 1 gate are owed), the app on either host with a real document folder, and
-  DOCX picture pages beyond page 2.
-
-### Local search over documents, slice D1 (#354, docs/plans/document-search.md, 2026-10-16)
-
-PDFs and DOCX files are indexed for their words while Settings → File types **Show documents**
-is on ([17](design/17-local-ai-search.md) "Documents"): a quoted phrase finds the page, Enter
-opens the document there, plain words rank by the speech rule. PDFium (pinned in
-`cmake/ai.cmake`) ships in the Core pack; the index goes to schema 9.
-
-- **Tests:** `mv_ai_tests "[documents],[query]"` (the gate on, off and through a restart; first
-  and last page phrases, page rows, `is:pdf`, `text:` / `said:`, locked and broken files, a
-  folder's Off and Settings' Off dropping the text, a 600-page PDF stopped mid-way and resumed
-  under the 500-page cap, no PDFium setting PDFs aside; the passage rule; PDFium on hand-built
-  PDFs; the host's DOCX text and page tiles; schema 8 → 9); `mv_tests "[docx]"` (`docx_text`
-  reading order and pages); `swift test --filter SearchModelTests`; `tools/package/test_addon_pack.py`
-  (PDFium and its notices in the pack). Mac (M5, 2026-10-16): `mv_ai_tests` 145 cases, 137
-  passed, 8 skipped (model-backed); `mv_tests` 856 cases, 845 passed, 11 skipped;
-  `mv_import_tests` 151 passed; the SwiftUI chrome's tests 9 passed; everything builds.
-- **Verify line, Mac (M5, 2026-10-16), through `ai-bench --documents` on a dev-signed pack:** a
-  synthetic folder of 200 documents (120 PDFs incl. one of 500 pages, two password-protected and
-  one cut short; 80 DOCX incl. one cut short), made by CoreGraphics / CoreText and a zip writer.
-  All 196 text documents found by a quoted phrase from their first page (page 0) and from their
-  last page (the PDF's last page, checked against CoreGraphics' page count): 392 of 392, slowest
-  query 4.1 ms. The 2 locked and 2 broken are counted, nothing crashed. Indexing the 200: within
-  3 s of the pack loading on three runs (all 200 done at the first 5 s status line), so ≤ 60 s
-  holds. Plain words ("tenant invoice") 70 ms over 190 matches.
-- **Mac PR 1 gate with documents indexing:** `frametime --seconds 60`, alone and then with
-  `ai-bench` reading 4,000 documents (the 200 hard-linked 20 times, about 90 a second, through
-  the first 45 s of the soak, in a separate process, so the viewer's yield never reached it):
-  animated 3,599 frames and 0 dropped both times, p99 16.95 → 16.90 ms, 0 idle presents. The
-  idle-CPU clause failed both times (5.55 % and 5.68 % of a core) on this used machine, as it
-  does on base.
-- **Not measured:** the verify line's 300 photos beside the documents, and Enter in the app (both
-  hosts open a document result on its page in code; only the core tests ran it). Windows: both
-  C# chromes compile on the Mac; `main.cpp`, `addon_abi.cpp`, `abi.cpp` and PDFium's Windows
-  build are compiled by CI only. The Windows timing on the dev box and the Windows PR 1 gate are
-  owed.
-
-### Local search reads more of each file (#403–#407, 2026-10-15)
-
-Five changes to the AI pack's index and query language
-([17](design/17-local-ai-search.md), [12](design/12-decision-log.md)). The index goes from schema
-4 to 7, one transaction a step; nothing already embedded is embedded again.
-
-| Issue | What changed | Schema |
-|---|---|---|
-| #404 | `in:` / `before:` / `after:` / `since:` / `until:` use the date taken, the file's time only when there is none | none |
-| #405 | `rating:`, `rejected`, `label:`, `iso:`, `f:`, `mm:`, `shutter:`; meta_cache.db and the host's `tag_facts` carry them | 5 |
-| #406 | chapter titles and text subtitle lines (host `read_cues`, `meta/cues.h`) match quoted and plain words | 6 |
-| #407 | the People pass decodes the moments the picture pass kept; a Live Photo's movie is sampled onto its still | 7 |
-| #403 | the OS reads the text in each photo (Vision / Windows.Media.Ocr) for quoted and plain words | (uses 6) |
-| #403 follow-up | the text on the moments a clip's picture pass kept, one row per moment; Settings → Local search → **Read text in photos** on both hosts; `mv_ai_status` counts the cue and text passes | (uses 6) |
-
-- **Tests:** `mv_ai_tests "[dates],[exposure],[cues],[moments],[live],[ocr],[schema4],[tags],[query]"`,
-  and `mv_tests "[search],[cues]"` (the cue reader over Matroska / SubRip and MP4 / mov_text
-  files the test writes, `tests/cue_fixture.h`).
-- **OCR recall and cost:** `python3 tools/ai/ocr-fixture.py <dir>` writes 40 labelled photos;
-  `MV_OCR_FIXTURE_DIR=<dir> mv_ai_tests "[.ocr-fixture]"` reads them with the real OS reader and
-  prints recall and per-photo times as JSON (needs Pillow; on Windows, an OCR language).
-  `MV_OCR_CLIP_DIR=<folder of clips> mv_ai_tests "[.ocr-moments]"` prints what a clip moment
-  costs the text pass (the 2,048 px seek and decode, and the read) as JSON.
-- **Mac (M-series, 2026-10-15):** `mv_ai_tests` 127 cases, 119 passed, 8 skipped (the
-  model-backed ones, as before); `mv_tests` 824 cases, 813 passed, 11 skipped; `mv_import_tests`
-  (the add-on host table) 112 passed. The app (`mediaviewer_lab`) and the AI SwiftUI chrome build. Vision over the fixture: 38 of
-  40 phrases, read 44 ms median a photo.
-- **Windows:** the C# chromes compile on the Mac (`dotnet msbuild -t:Compile`). The native
-  half is compiled only by CI: `ocr_win.cpp` (C++/WinRT), the host's `read_cues` and `tag_facts`
-  in `addon_abi.cpp`. The OCR fixture on Windows, the Windows PR 1 gate and the Mac PR 1 gate
-  with the pack indexing are owed.
-- **#403 follow-up, Mac (M-series, 2026-10-15):** `mv_ai_tests` 131 cases, 123 passed, 8 skipped;
-  `mediaviewer_lab`, `mv_ai` and the AI SwiftUI chrome build. Tests: `mv_ai_tests "[ocr]"` (clip
-  moments, resume after a quit, the status counts, `read_text` / `text_available`);
-  `"[.perf-bench]"` times the status counts (14 ms at 25,000 assets, cached between refreshes).
-  A clip moment costs ~0.2 s (`"[.ocr-moments]"`, mostly the seek and decode; machine loaded).
-  **Windows:** the C# chromes compile on the Mac; the engine change is portable and compiled only
-  by CI there. The cue and text counts are appended on `MvAiStatus` (1,672 bytes). `AiApi` does not
-  pin that size (#388); the ABI smoke test compares the C# mirror with the header. Windows OCR on
-  clips, both PR 1 gates with the pack indexing are owed.
-
-### Place terms need Places, and intersect (#441, 2026-10-16)
-
-Without the Places add-on, `place:portugal` in Local search now shows no results and "Place search
-needs the Places add-on". The help line names `place:` only while Places is loaded. With Places,
-the AI pack's engine asks it for each place term through the host table's new `place_matches`
-and intersects: `beach place:portugal` is Portugal's beaches only, and `-place:spain` takes
-Spain's out. The "+ N in Portugal" button no longer appears for place terms
-([17](design/17-local-ai-search.md) "Places over the index", ABI 0.31).
-
-- **Tests:** `mv_import_tests "[slots]"` (`has_place_terms`; Local search asks no provider for a
-  place term; `provider_paths` with no provider, every batch, a failing provider, a caller that
-  stops, a provider removed mid-request; the host table's `place_matches`);
-  `mv_import_tests "[places]"` (the real `mv_places` answering the pack's requests over a fake
-  `locations_of_index`); `mv_ai_tests "[places]"` (no Places: `place:` / `in:` / `-place:` and
-  `blue place:portugal` find nothing; with a fake Places: only its assets, `-place:`, two places,
-  `blue place:portugal` ranks only Portugal's, kinds and scope still apply);
-  `swift test --filter SearchModelTests` (`testPlaceTermsNeedPlaces`).
-- **Mac (M-series, 2026-10-16):** `mv_tests` 860 cases (849 passed, 11 skipped);
-  `mv_import_tests` 155 passed; `mv_ai_tests` 136 cases (128 passed, 8 skipped, model-backed as
-  before); AIChrome `SearchModelTests` 9 passed. `MediaViewer` and the AI chrome bundle build.
-  Not run: the live check with the pack and Places installed, and the PR 1 gate. The change adds
-  no render-thread or UI-thread work: a place-term search now waits on its own search worker for
-  Places' walk of the index's coordinates. That walk used to run after Return instead. Its
-  latency was not measured on a large index.
-- **Windows:** the core change (`slots.cpp`, `host.cpp`, `slots_abi.cpp`) is shared and compiled on
-  the Mac; MSVC builds it only in CI. The C# (`SearchWindow.cs`, `Slots.cs`) compiles on the Mac
-  (dotnet@8, compile-only). The live check is owed on Windows too.
-
-### `place:` over the whole Local search index (#398, 2026-10-15)
-
-`place:portugal` in Local search with no folder open now finds the indexed Portuguese assets.
-Places walks the host table's new `locations_of_index`, which serves the AI pack's index.db
-coordinates (mv.ai.1 `each_location`) and reads no file
-([17](design/17-local-ai-search.md) "Places over the index").
-
-- **Tests:** `mv_import_tests "[slots]"` (the thunk over a fake index: every row once, a visit
-  that stops, a stale generation, a request going stale mid-walk, a removed add-on, publish and
-  retract of the process-wide source with a walk in flight); `mv_import_tests "[places]"` (the
-  real `mv_places` answering `place:portugal` / `in:spain` with no folder, and no index attached);
-  `mv_ai_tests "[places]"` (`index_db::located_assets` batches and `engine::each_location`).
-- **Mac (M-series, 2026-10-15):** `mv_import_tests` 114 passed; `mv_ai_tests` 133 cases, 125
-  passed, 8 skipped (model-backed, as before); `mv_tests "[places]"` 12 passed, 1 skipped.
-  `addons_mac.mm` compiles. Not run: the live verify (the AI pack and Places installed in the
-  app, `place:portugal` with no folder open) and the PR 1 gate, which this change does not touch
-  (no render-thread or UI-thread work).
-- **Windows:** the wiring is in `addon_abi.cpp` (publish on the `ai` load, retract and wait on
-  unload, retract at quit), compiled only by CI; no C# change. The live verify is owed there too.
-
-### Every tag and AI provenance in the Metadata pane (#290, docs/plans/metadata-search-and-place.md slice 1, 2026-10-11)
-
-All tags now lists C2PA / Content Credentials (JPEG APP11, PNG `caBX`, ISO-BMFF `uuid`), every
-PNG text chunk, raw XMP Exiv2 did not list, the ICC profile and JFIF / WebP / HEIF container
-items, all read-only ([06-metadata.md](design/06-metadata.md#beyond-exiv2-290)). Summary gains
-"Made with" from one generator table; `meta::summary` keeps GPS as numbers (`where`, from EXIF,
-XMP or ISO 6709) and `made_with` / `ai_generated` for the map and badge slices.
-
-- **Mac (M-series, 2026-10-11):** compiles clean (`-Werror`), app and SwiftUI chrome included.
-  `mv_tests` 675 cases (667 passed, 8 skipped); `"[provenance]"`, `"[gps]"`, `"[icc]"` cover the
-  ChatGPT (multi-segment APP11), Firefly, Microsoft Designer `caBX`, Stable Diffusion, ComfyUI,
-  Midjourney XMP, DJI XMP GPS, ISO-BMFF, ICC and 2 000-tag fixtures plus truncation / mutation of
-  every reader. The seven `fuzz_meta_*` harnesses ran 600 s each under ASan + UBSan (Homebrew
-  LLVM 23): 0.66–2.3 M executions each, no finding. `mv_tests "[.perf-meta]"`, five alternated
-  base / new runs, 60 reads each: camera JPEG 17.7–20.0 ms base vs 16.9–22.8 ms new, 10 s clip
-  10.3–13.3 vs 11.0–13.8 ms, HEIC 61–71 vs 56–77 µs, PNG and WebP overlapping (the readers alone
-  cost ~2 µs on a JPEG; meta reads run only when the pane or overlay wants a record). PR 1 gate:
-  the animated soak passes (3 599 frames, max 17.2 ms); the idle soak's CPU line failed on this
-  machine for base (95.7 %) and new (74.4 %) alike, 0 presents in both — owed to a quiet run.
-  Not checked in the running app by hand.
-- **Windows:** the C# chrome compiles on the Mac (`dotnet msbuild -t:Compile`). The native side
-  (`chrome_host.*`, `main.cpp`, the 80-byte `chrome_meta_args`), the virtualised All tags list
-  (`ItemsRepeater`, no 400-row cap) and the clang-cl fuzz build are compiled and run only by CI
-  and a Windows machine: not yet.
-
-### Location editing in the Metadata pane (#352, owner 2026-10-12)
-
-Summary's Location row has **Edit** instead of Remove: type decimal or degrees-minutes-seconds
-coordinates, see the parsed point (or the error) under the field, Return saves, Esc cancels. A
-blank save removes the location after a confirmation. Plain JPEGs get EXIF GPS in place;
-everything else an XMP sidecar; RAW originals are never touched
-([06-metadata.md](design/06-metadata.md#the-location-row-352-owner-2026-10-12)). Tests:
-`mv_tests "[location]"` (link or fetch `tools/testmedia/raw` for the RAW case).
-
-- **Mac (M-series, 2026-10-12):** core, bridge, SwiftUI half and `mv_tests` built and run;
-  `fuzz_meta_location` ran 600 s under ASan + UBSan with no finding. The Mac alert's Esc and
-  focus were not driven in the app.
-- **Windows:** the C# chrome compiles on the Mac. `main.cpp`, `chrome_host.*`,
-  `src/abi/meta_abi.cpp` (ABI 0.27) and `test_abi_roundtrip` are compiled only by CI and a
-  Windows machine: not yet run, and neither is the in-pane confirmation's Esc (closes only the
-  confirmation; the field keeps the keyboard).
-### Places: the offline reverse geocoder (issue #344, plan slice 2, 2026-10-11)
-
-The core is built:
-- `src/geo`, `tools/geo/build_places.py` and the place database format;
-- `mv_tests "[geo]"`, including 300 hand-checked coordinates when the full blob exists;
-- the `fuzz_geo` loader fuzzer, which ran 10 minutes clean after its first find was fixed;
-- the perf bench.
-
-Measured on this Mac (Release, warm): open in 11–12 ms; lookup p99 8.4 µs on land and 4 µs on
-a random sweep. The blob is 17.2 MB, or 5.4 MB xz-compressed.
-
-### Places add-on and its map (issue #344, plan slice 3 + place search, 2026-10-12)
-
-Built on `feature/issue-344-places-addon` (merges #348's slots): `src/addons/places`, its
-manifest (the info section, the search provider, the settings page; nothing else), the map
-rasteriser with cursor zoom down to town scale, packaging (`addon-pack.py` entry, `stage-places`,
-the data licences) and both release workflows. A stable release publishes
-`mediaviewer-addon-places-{win-x64,macos}.{zip,json,json.sig}` when that pack is complete. Places
-is preferred, not required: `publish` still publishes when it was not packed, warns, and refuses a
-partial or invalid pack. A staging or pack failure does not fail the release. Preview and
-artifacts runs do not pack it. Settings → Add-ons offers it on both hosts even when it is not
-installed (optional; coordinates still show without it).
-
-- **Mac (M-series):** `mv_tests "[places]"` 9 cases / 261 assertions and `"[geo]"` pass;
-  `mv_import_tests` 94 cases pass, including `"[places]"` (2 cases, the add-on through a signed
-  store); `test_addon_pack.py` 22 tests pass with the C++ verifier. The map renders in 4.5–4.7 ms
-  CPU (median) at 640 × 320 px, max ~20 ms ([27](design/27-places.md#performance)). A dev copy of
-  the app with Places sideloaded showed, at the bottom of the pane opened with `I`, the label, the
-  coordinates and the map with the accent pin and town names; −, double-click and drag re-drew it
-  with the pin held on the photo's point. A 5-minute `fuzz_geo` run with `towns_in` was clean.
-- **Review pass (2026-10-12):** fixed Antarctica drawn as water (a ring round the globe), rings
-  a world away from the view, `wrap180` looping on a huge longitude, a 1600 pt pane at 3× getting
-  no map, search never saying done past the host's 100 000-row cap, `mv_geo` symbols exported from
-  the module, and `mv_addon_verify` checking against host table 1. Now `mv_tests "[places]"`
-  12 cases / 296 assertions (ASan + UBSan clean), the full `mv_tests` 682 cases (8 skipped),
-  `mv_import_tests` 94 cases, `test_addon_pack.py` 22 tests with the verifier; a 5-minute
-  `fuzz_places_map` run (71.8 k executions, ASan + UBSan) was clean. Map CPU time not worse
-  (240 renders, base/new alternated ×3, medians: 1× 0.58/0.58, 0.69/0.69, 0.66/0.64 ms; 2×
-  1.70/1.63, 1.80/1.76, 1.88/1.74 ms).
-- **Static soak, dev copy, alternated base (no add-on) / new (Places):** both present about once a
-  second with the pane closed and about twice a second with it open (30 s: base 54, new 61
-  presents with the pane open, one run each), on a machine at load average 50–85. Places did not
-  add a present pattern of its own, but the base was not at 0 idle presents in this setup either,
-  so **0 presents idle with the section shown is not established**; it is owed to a quiet-machine
-  run with the PR 1 gate.
-- **Not measured:** `--browse-soak` with the pane open (the harness cannot open the pane, and the
-  machine was loaded), launch → first pixel with the add-on installed (alternated), pinch and
-  mouse-wheel zoom by hand (computer use cannot send them; the gesture maths is unit-tested and
-  #348's chrome sends the events), Windows anything: the add-on compiles in CI only.
-
-### Screens and slots (PRs 58-59, 2026-10-11)
-
-What is built is in [docs/design/25](design/25-open-addons.md#implementation-notes-prs-58-59-2026-10-11).
-
-- **Mac (M-series, 2026-10-12):** `mv_import_tests` 92 cases pass, including 19 new ones
-  (`"[screens]"`, `"[slots]"`; the last loads `mv_slots_test_addon` through a signed store and the
-  v3 table). The same suite passes under ASan / UBSan and `"[slots]"` under TSan (the portable
-  build, with `-DCMAKE_EXE_LINKER_FLAGS="-framework CoreFoundation -framework DiskArbitration
-  -framework IOKit"` on a Mac). `mv_tests` 665 cases (657 passed, 8 skipped), the 2 new `"[location]"` among them. The app builds; with the test
-  add-on sideloaded (below) into a dev copy, the Metadata pane showed its section last, under
-  the footer, with the coordinates and a surface carrying the accent pin, and the command bar and
-  path bar showed its items.
-- **Windows:** both C# projects compile (warnings are errors); no `check-winui-controls` word in
-  the new files. `slots_abi.cpp` and `addon_abi.cpp` were syntax-checked with clang on the Mac;
-  MSVC builds them in CI.
-- **Owed, both hosts:** launch → first pixel with a slot add-on installed (alternated runs), 0
-  presents idle with a section shown, both PR 1 gates, the 2,000-tile grid scrolling, file search
-  finding the fixtures in the running app, a screen driven by keyboard alone, VoiceOver and
-  Narrator naming every control, removal from Settings in the running app, Windows' docked pane
-  placement.
-- **Every window, and entries on the filmstrip and canvas (#402, 2026-10-15):** slot add-ons
-  load in every window's process, found by manifest without hashing; context-menu entries show
-  on filmstrip tiles and the canvas as on gallery tiles. Mac: `mv_import_tests` 114 cases pass
-  (`"[slots]"` 14, two new); the app and its Swift chrome build. Windows: the chrome compiles;
-  the native side (`addon_abi.cpp`, `chrome_host.cpp`, `main.cpp`) is CI's. Owed: a second
-  window and the menus tried in the running app on both hosts, the first-pixel cost of a later
-  window loading Places (alternated runs), both PR 1 gates.
-
-**Running the test add-on (developer builds only).** Configure with
-`-DMV_ADDON_DEV_PUBLIC_KEY=<your key's public half>`, build `mediaviewer_app` (Mac) or the core
-and chrome (Windows) and `mv_slots_test_addon`, then:
-
-```sh
-python3 tools/package/slots-test-sideload.py --module build/addons/slots-test/libmv_slots_test_addon.dylib \
-  --key <dev key file> --addons <scratch>/addons --fixtures <scratch>/fixtures    # --platform win-x64 on Windows
-# Mac: a copy with its own bundle id, HOME, add-ons and thumbnails; never the real profile
-open -n --env HOME=<scratch>/home --env MV_DEV_ADDONS_DIR=<scratch>/addons \
-  --env MV_DEV_THUMBS_DIR=<scratch>/thumbs <copy of MediaViewer.app> --args <scratch>/fixtures/inside_a.jpg
-```
-
-Every name in the test add-on is "Slots test"; nothing in it looks like Places. Quit the dev
-copy when done.
-### Add-on log lines (2026-10-21)
-
-An add-on's `log` lines (Driftwire's say where a send or receive ended: `driftwire: send ended
-failed (transfer.cpp:N)`) go to the OS's log on that machine, never a file
-([12](design/12-decision-log.md#crash-reporting-and-privacy)). Watch one add-on live while you
-retry (in zsh use `/usr/bin/log`, `log` is a builtin):
-
-```bash
-/usr/bin/log stream --level info --predicate 'subsystem == "org.mediaviewer" AND category == "driftwire"'
-```
-
-or look back: `/usr/bin/log show --last 30m --predicate '…same…'`. On Windows the lines are the
-MediaViewer provider's `AddonLog` events ({6f4d1b2e-9c3a-4f57-9d21-0a7c4f8e2b16}) and
-`OutputDebugString` (`[addon driftwire] …`): watch with Sysinternals DebugView (Capture Win32), or
-record with `logman start mvaddon -p {6f4d1b2e-9c3a-4f57-9d21-0a7c4f8e2b16} -o mvaddon.etl -ets`,
-`logman stop mvaddon -ets`, then `tracerpt mvaddon.etl -of CSV -o mvaddon.csv`. A build from before
-this change logs nothing.
-
-### Driftwire speed, time left and resume (issues #529, #530, 2026-10-21)
-
-What is built is in [docs/design/28](design/28-driftwire.md) ("The stream", "Resuming a receive
-that stopped", "Staying awake").
-
-- **Measured, in a Linux cloud container only** (4 vCPU, RelWithDebInfo, libsodium built from
-  source, a scratch CMake project around `cmake/driftwire.cmake`): `"[driftwire]"` passes, 166
-  cases, with the stream case's IPv6 step failing as it does on the base (the container has no
-  IPv6; `open_udp_dual` now falls back to IPv4 there). `[.driftwire-stream-bench]` base and new
-  alternated, three runs of 15 s per profile, `docs/perf/driftwire-stream.jsonl`.
-- **Not measured:** any real path; Wi-Fi, Bluetooth or the internet between two machines; the
-  loopback `[.driftwire-bench]` (the receive gained a checkpoint flush every 5 s / 32 MiB while
-  a resumable receive runs, not measured for its cost); the PR 1 gates on either host.
-- **Not built:** `power_win.cpp`, `power_mac.cpp`, and the Windows and macOS halves of
-  `file_writer::open_resume` and `set_hidden` (POSIX `open_resume` is tested here; `UF_HIDDEN`
-  is Apple-only code).
-- **Owed by hand:** a transfer with the receiver's screen locked past its sleep timer; a resume
-  after powering the receiver off; the Unfinished card and Discard, the OK on a sender's end, and
-  the speed and time left in both windows.
-
-### Driftwire (issues #410, #413, 2026-10-15)
-
-What is built is in [docs/design/28](design/28-driftwire.md).
-
-- **Mac (M-series):** the app, the Swift chrome and `libmv_driftwire.dylib` build clean.
-  `mv_import_tests` 138 cases pass, 26 of them `"[driftwire]"`: the path rule, the offer (a
-  wrapping total and an oversized file refused), the beacon, the code, the channel (same code
-  both ends, a machine in the middle shows two codes, a key that does not match its commitment
-  and an altered byte end it, another version is refused, pings never stretch a deadline), a
-  peer that connects and stalls does not hold up shutdown, made-up beacons neither flood the list
-  nor take a peer's address, and two or three engines over loopback TCP
-  found through an in-memory bus (nothing about the files leaves before the sender's person
-  confirms the code; Accept delivers with matching bytes and keeps both on a name clash; a set
-  over 32 MiB to a peer heard only on Bluetooth says so before Send, waits, and sends by itself
-  once the peer's beacon arrives, and Cancel ends the wait; pair half and sidecar ride along; a folder keeps its shape without housekeeping; Decline,
-  closing the window and a third client receive nothing; busy; Cancel from either side keeps what
-  finished and leaves no `.mvtmp`; no room; an offer opens a closed window when receiving is on;
-  no presence with the window closed), then the add-on through a signed store and the v3 table,
-  offline. `mv_tests` 819 cases (808 passed, 11 skipped) and `mv_script_tests` pass;
-  `DriftwirePackTest` passes.
-- **ThreadSanitizer (Mac, 2026-10-15):** `"[driftwire]"` is TSan-clean: 16 runs, 8 one after
-  another and 8 as four at once (load average ~12), every one 23 cases passed, 0 reports. The
-  engine, the channel and its pinger, the transfer's reader, the busy refusals and the accept loop
-  raised nothing. The first run's 4 reports were all the flood test's own fake discovery
-  publishing its callback to the test thread unsynchronised; it now publishes through an atomic.
-  Driftwire is not in `cmake/portable`, so this is the [macOS](#macos-mac-prs-16) configure in
-  its own build directory with `-fsanitize=thread -fno-omit-frame-pointer -g` in
-  `CMAKE_{C,CXX,OBJC,OBJCXX}_FLAGS` and `-fsanitize=thread` in
-  `CMAKE_{EXE,SHARED,MODULE}_LINKER_FLAGS`, then `ninja mv_import_tests` and
-  `TZ=UTC build-tsan/bin/mv_import_tests "[driftwire]"`. Bluetooth (`bt_mac.mm`, `bt_win.cpp`)
-  and the UDP beacon thread (`presence.cpp`) are not exercised by these tests, so TSan says nothing
-  about them.
-- **In a dev copy (offline, `MV_DRIFTWIRE_OFFLINE=1`, sideloaded with the dev key):** its command
-  opened the window with the two files it was given, on the host's theme; the gallery shows the
-  share icon; a range set through the bridge made copy path copy the three files, and Next ended
-  it. The Shift-click itself, the range's tint, the drag out of the grid, the Choose… dialog and
-  the share icon's install offer need a mouse: owed to a hand check.
-- **Measured, Mac, alternated, warm (load average 5–22):** launch → first pixel of a RAW
-  (`mediaviewer_lab --soak 6 --static`) without / with Driftwire installed, 15 runs each:
-  22–76 ms (median 39) / 23–88 ms (median 33). No difference within noise. The PR 1 gate
-  (`frametime --seconds 60`) passed with Driftwire installed (3600 frames, max 17.0 ms, idle
-  0 presents, 0.06 % CPU); the alternated base run failed on a 1.3 s stall on a machine that had
-  just woken, so the base's pass is not shown by this run.
-- **Windows:** the C# compiles (warnings are errors). `net_win.cpp`, `bt_win.cpp` (C++/WinRT,
-  the first use in the tree, under `/W4 /WX /GR-`), `main.cpp`'s range and `slots_abi.cpp` meet a
-  compiler in CI only.
-- **Owed:** the issue's verify on two machines on one Wi-Fi (see each other, same code, Accept
-  delivers the marked files with matching bytes, Cancel mid-way leaves nothing partial, a third
-  machine receives nothing), the same small send with Wi-Fi off and Bluetooth on (Mac–Mac,
-  Mac–Windows, Windows–Windows), the crash-report check after a transfer, Windows anything in
-  the app, both hosts' first-run prompts (local network and Bluetooth on the Mac, Defender
-  Firewall on Windows), VoiceOver and Narrator over the window, the Windows PR 1 gate.
-
-### Driftwire window on Windows (issue #508, 2026-10-20)
-
-How Windows draws an add-on's window now is in [25 §10](design/25-open-addons.md); the tree's
-grouping and empty state in [28](design/28-driftwire.md#what-a-person-sees). Run on a Windows 11
-desktop (MSVC Release, Ninja), one machine.
-
-- **The path picture was squashed on Windows** (owner, after the first round): a centred card
-  centred the `link` node too, so its path column shrank to nothing and the two computers sat
-  against the badge. It now fills the card, as on the Mac; names wrap to two lines and Nearby's
-  circles are top-aligned. Seen in the self-test's captures (`docs/review/508/send-ended.png`,
-  `nearby.png`; the thumbnails are empty there because only `mediaviewer_lab` was built).
-  PR 1 gate, base (`60f0ca1f`) / new / base / new (same native build, each Chrome published from
-  its own source): 0 dropped, p99 16.9 ms, idle presents 0 in all four; all four, base included,
-  miss on one 33.4 ms frame (this machine's ambient miss, with other sessions' labs running).
-- **Screen self-test:** `MV_SCREEN_SELFTEST=<folder>` (with `MV_SCREEN_SELFTEST_FILES=<folder of
-  files>`, `MV_SCREEN_SELFTEST_CYCLES=<n>`, default 20) opens Driftwire's window with up to three
-  of those files, turns the internet on, makes a code, sends to it, scrolls to the bottom and
-  flips two switches back to back, then closes; `log.txt` says what each step saw, and the first
-  and last cycles are captured with PrintWindow (`.bmp`). Needs a folder argument (add-ons start
-  with a folder session), a launch on the interactive desktop (captures are black on the tools'
-  desktop) and a dev-signed Driftwire in `MV_DEV_ADDONS_DIR` (`addon-pack.py pack --addon
-  driftwire`). Environment variables must reach the process (`ProcessStartInfo`, not
-  `Start-Process` through Windows-MCP).
-- **20 cycles: 20 opened and closed, no crash.** The place was kept across back-to-back
-  revisions in 18; in the other two the probe could not read the scroller (it returned -1). One
-  engine cannot send to its own code ("The code did not work … has been used"), so no file moved;
-  and **Make a code** did not finish within 30 s in 15 of the 20 back-to-back cycles (it did in
-  every cycle that followed a fresh toggle): the engine's internet receiver under rapid on / off,
-  not looked into here.
-- **Crash dumps:** Crashpad's folder was empty; WER's `LocalDumps` held two (2026-10-15), both
-  an access violation reading `0x18` in `Microsoft.UI.Xaml.dll` on the UI thread during
-  window-message handling, Driftwire loaded. Not symbolicated (no XAML symbols here). Why
-  Crashpad missed them and what now records them: [12](design/12-decision-log.md#crash-reporting-and-privacy).
-- **`mv_import_tests "[driftwire]"`:** 126 cases pass.
-- **PR 1 gate** (`--soak 60 --gate --json`), base (`f476b29c`) / new / base / new, each in its
-  own build: all four pass, 3597 frames, 0 dropped, p99 16.9 ms, max 17.0 / 16.9 / 17.5 / 17.1 ms,
-  0 idle presents, idle CPU 3.05 / 2.42 / 2.66 / 2.37 %. Two earlier new-only runs: one passed,
-  one missed on a single 33.5 ms frame (0 dropped). In this sequence every lab, base and new,
-  wrote its report and then did not exit (stopped by hand); earlier runs on the same build exited.
-- **Not run:** two machines (nearby send and receive, offers, the receiving and
-  remembered-device states), Narrator over the new rows.
-
-### Updates with Driftwire running (issue #532, 2026-10-21)
-
-What is built is in [13](design/13-updates-and-telemetry.md) and [12](design/12-decision-log.md#driftwire).
-Run on an M-series MacBook Air, Release, one machine.
-
-- **Mac end to end, on a local Sparkle feed.** `build-sparkle` was configured with a throwaway
-  `MV_SPARKLE_PUBLIC_ED_KEY` and the dev add-on key. A copy of the app has its own bundle id, with
-  `HOME`, `MV_DEV_ADDONS_DIR`, `MV_DEV_THUMBS_DIR` and `MV_DRIFTWIRE_OFFLINE` in its
-  `LSEnvironment`, so Sparkle's relaunch keeps them. A dev-signed Driftwire has background
-  receiving on. Version 2 of the same build is signed with `sign_update --ed-key-file` and served
-  from 127.0.0.1 (the copy's `SUFeedURL` default). Bridge calls were made from lldb, since computer
-  use was not granted.
-  - **Reproduced** (before the fix): "Update ready — restart" with background receiving on and
-    idle sent the copy to the menu bar on version 1; nothing installed.
-  - **Fixed:** the same restart installed version 2 in under 5 s and relaunched as a window.
-  - A background-only copy, kept by Driftwire, installed version 2 itself and came back in the
-    background. It was still kept past the 60 s grace.
-  - A background copy holding the receive lock with a second window open: neither installed for
-    over 2 min. The window's restart asked the other copy to quit, it quit within 3 s, and version
-    2 installed with one window back. This held whether the asked copy also had the update staged
-    or not.
-  - Sparkle's install from one copy ended the other running copy (no crash report). That is why
-    the restart waits for them.
-- **`mv_import_tests "[driftwire]"`:** 168 cases pass after merging main (#529, #530), `"[slots]"` 23.
-- **Windows:** the chrome and updater C# compile (`msbuild -t:Compile`). `main.cpp` is compiled
-  only by CI. `tools/package/e2e-update.ps1` has the second-copy case, not run here (needs
-  Windows).
-- **Not run:** a transfer under way during the update (the busy wait is the same `busy_post`
-  state as the add-on restart's), both PR 1 gates (the screen was locked), and #532's Windows
-  reproduction with logs.
-
-### Driftwire window on the Mac (issue #508, 2026-10-20)
-
-The Mac half of the above (`ScreenView.swift`; [25 §10](design/25-open-addons.md)), on an
-M-series MacBook Air, Release, one machine.
-
-- **Seen in the app** (a dev-signed Driftwire sideloaded into a copy with its own bundle id,
-  `HOME`, `MV_DEV_ADDONS_DIR` and `MV_DRIFTWIRE_OFFLINE=1`, opened from Settings → Driftwire →
-  Open Driftwire): the system face, every group a card, switches on the right (a click on the
-  words flips them), Choose… / Clear filled on one row, "No one nearby yet", the offline line
-  under Nearby, the scroll bar on the window's edge. The window opened at 720 × 520 asked and
-  shrank to its content (712 → 602 pt). Scrolled to Internet options and flipped a switch twice
-  back to back: the place was kept. Screenshots: `docs/review/508/mac-*.png`.
-- Without `MV_DRIFTWIRE_OFFLINE` a fresh ad-hoc-signed copy waits on the Keychain (the engine's
-  identity, `secrets::keychain::put`) until its prompt is answered, so the window shows the
-  spinner; started from a shell rather than `open`, TCC ends it (no usage strings in the
-  shell's identity). Both are the test setup, not the product.
-- **`mv_import_tests "[driftwire]"`:** 136 cases pass, `"[slots]"` 22 (rebased on 22d9c8e9). The Swift chrome builds with no new
-  warnings.
-- **Mac PR 1 gate** (`mediaviewer_lab --soak 60 --gate`): 3599 frames, 0 dropped, p99 17.0 ms,
-  max 17.1 ms, 0 idle presents. One run, new build only (the change is the add-on window's
-  SwiftUI, which a soak does not open).
-- **Not run:** two machines; VoiceOver over the new rows.
-
-### Driftwire on Windows (issue #472, 2026-10-18)
-
-The Windows half of the #472 stack, run on a Windows 11 desktop (10.0.26200, MSVC Release, Ninja),
-every PR head in its own worktree and build folder.
-
-- **The bug it found:** Winsock holds a `send()` / `sendto()` back while another thread waits in
-  `WSAPoll` (or `select`) on the same socket. A plain Winsock repro, no MediaViewer code: a TCP
-  send took 120–240 ms on average (1.6 s at worst) with a polling reader, a UDP send 380–530 ms
-  (3.7 s); with the reader on `WSAEventSelect` both took 0.04–0.05 ms. Polling a different socket
-  costs nothing. `net_win.cpp` now waits on each socket's event (`socket_events`): the links and the
-  beacon (#474), the UDP port (#475), the hub's extra sockets (#483, found by handle, since a test
-  wraps them). POSIX is unchanged. Before it, the DHT meeting's internet handshake took 1.8–3.9 s
-  on loopback against `kConnectMs` (8 s), so the DHT, remembered-device and own-relay cases failed
-  now and then on Windows CI, and the relay splice stalled; after it, 1.7–2.1 ms on every head.
-- **`mv_import_tests "[driftwire]"`, three runs in a row per head, all passed** (cases / suite
-  time): #474 54 / 78 s, #475 72 / 90 s, #476 85 / 119 s (366–399 s before the fix), #477 95 /
-  147–151 s, #478 98 / 173 s, #479 102 / 255 s, #481 112 / 212–214 s (the relay test unmodified),
-  #483 103 / 196–198 s. After the leaves were chained (#478 → #479 → #481 → #483): #481 116 /
-  290–295 s, #483 124 / 315–323 s, the three new cases (the opt-in defaults, the retry ladder,
-  Credential Manager) among them. Only the tag filter was used, so `[.driftwire-dht-live]` never
-  ran.
-- **PR 1 gate** (`mediaviewer_lab --soak 60 --gate`): with no add-ons, 3597 frames, 0 dropped, max
-  17.9 ms, 0 idle presents; with Driftwire loaded (#483), passed twice, 0 dropped, p99 16.95 ms, 0
-  idle presents. A game was running on the machine during the loaded runs (idle CPU about 15 % with
-  and without add-ons), and one no-add-on run missed on a single 66 ms frame, so these are not
-  quiet-machine numbers and were not alternated against a base.
-- **Credential Manager** (`secrets_win.cpp`) keeps, replaces, refuses an oversized value and
-  forgets, in its own Windows-only case.
-- **Not run on Windows:** `[.driftwire-idle]` and `[.driftwire-bench]` (POSIX-only harnesses),
-  the fuzz harness (CI's smoke builds it), two machines, real Bluetooth, routers and NATs.
-
-### Driftwire relays (issue #472, 2026-10-18)
-
-What is built is in [docs/design/28 "Relays"](design/28-driftwire.md#relays-472); why, and Tor's
-keep/drop, in [12](design/12-decision-log.md#driftwire) and the
-[Tor plan](plans/driftwire-tor-spike.md).
-
-- **Mac (M-series, Release):** `mv_import_tests "[driftwire]"` passes (112 cases; 14 new). New:
-  the rendezvous hello and the key's proof; a code with a relay place (and one with only the relay);
-  the server pairing a waiter and a sender both ways byte for byte, closing a waiter with the wrong
-  key, a sender with no waiter (at once), a replaced wait, garbage and a waiter that speaks first;
-  per-address caps on handshakes and waits; the splice's byte cap and rate cap (after a second
-  idle, 1 MiB at 2 MB/s still took over 0.2 s: a quarter second of burst); a link over a channel and its cancel; R's answers (off, refused for private
-  addresses, unreachable, ok and spliced); two engines where Ann may reach only the relay server's
-  port, through it, the check the same on both; a relay server that does not answer left out of the
-  code; three engines over the stand-in DHT where Ann cannot reach Bea and goes through Rob (marked
-  as hers on both), and Rob, not marking Ann, saying no; the "my computer" mark in the stored
-  record, a record without one written as before. Through either relay no 32-byte run of the
-  file passed in the clear.
-- **Found in testing:** under load the round's "Nothing answered" note replaced what the person's
-  own computer had said; it now follows it. A relay field typed while the receiver of codes was
-  being made was lost; it is passed on now. Two tests reused a freed port another process could
-  take; they use port 1. A review (2026-10-18) found the server an open relay, fillable from one
-  address, and its waits killed by NATs; R's "public" check let IPv6 back into its own /64; the own
-  relay blocked the round for 45 s; its toggle was keyed by list position; the rate cap let an idle
-  pair burst. All fixed, with cases.
-- **ThreadSanitizer:** after the review's fixes, the full `"[driftwire]"` (112 cases) and the relay
-  cases twice more, 0 reports, all passing. Under TSan the own-relay cases first failed every time:
-  the engine made its receiver of codes before the DHT toggle reached it (a window of every setting
-  copied at that moment: DHT, forwarded port, relay), so the code was direct, not words; each is now
-  passed on once the receiver exists.
-- **Fuzzing:** the harness adds the rendezvous hello, the relay field as typed, the relay request
-  and its answer (a relay code goes through the pasted-code case): 12.9 million inputs in 181 s,
-  clean.
-- `mv-driftwire-relay` is 306 KB (Mac, Release); nothing new is linked (11 unchanged).
-- **Not measured, owed:** real networks (a VPS relay, an own relay behind a real router), throughput
-  through either relay, the Tor harness (the owner's: it joins the live Tor network), the PR 1
-  gates. Windows: [Driftwire on Windows](#driftwire-on-windows-issue-472-2026-10-18) (the relay test needed `net_win.cpp`'s event waits).
-### Driftwire birthday punch and TCP simultaneous open (issue #472, 2026-10-18)
-
-What is built is in [docs/design/28 "Four words over the DHT"](design/28-driftwire.md#four-words-over-the-dht-472-pr-3);
-why in [12](design/12-decision-log.md#driftwire).
-
-- **Mac (M-series, Release):** `mv_import_tests "[driftwire]"` passes (103 cases, 2656
-  assertions). New (`tests/test_driftwire_dht.cpp`, "driftwire nat:"): stand-in NATs that wrap
-  every socket a hub opens (`udp_hub::socket_wrap`), a symmetric one and a port-restricted cone,
-  outside ports in a 1024-port window; with a hard receiver and then a hard sender, the DHT's
-  votes call the right side hard, both meet by the birthday punch, the hard side keeps at most one
-  extra socket and the internet handshake and a chunk go over it; two hard NATs time out over UDP
-  in 2.5 s with no extra socket opened, and meet over TCP when it is allowed; two
-  `tcp_rendezvous` ports connect to each other, bytes both ways, a port nobody is at times out and
-  `shutdown()` cancels; the hub reads 8 extra sockets, answers on the one a probe came in on, runs
-  a 300 KiB stream on one, keeps it after the others close and closes it when the stream ends
-  (after a birthday meeting too: the hub is back to its one socket). The new cases passed 6 runs
-  in a row, before and after the review fixes (below).
-- **Review fixes (#483):** the stream's birthday socket stayed open (and the reader polled every
-  20 ms) for the hub's life; "hard" came from one unverified vote that never aged; the 100/s cap
-  covered birthday probes only; a late TCP answer could leave the sides on different transports;
-  the rendezvous listener could block in `accept()`; TCP listened in background meetings; extras
-  had 4 MB buffers. Each is fixed as doc 28 now says.
-- **Found in testing:** a client that had heard one BEP 42 vote published "easy" and corrected it
-  only after the other side had read the item, so the birthday punch did not start; a meeting now
-  looks up once more first when it has fewer than four votes. The receiver gave up on a TCP
-  connection after 2 s while the sender, which started punching later, had not yet picked it; the
-  receiver now holds every connection open until the punch ends.
-- **ThreadSanitizer:** `TZ=UTC build-tsan/bin/mv_import_tests "[driftwire]"`, 0 reports; the new
-  cases passed under it. One case failed there twice and passes in Release: "four words send files
-  between two engines" got a link code instead of words, in code making (`internet.cpp`), before
-  any meeting; this change does not touch that path, and it was not checked against a TSan build
-  of the base.
-- **Fuzzing:** the harness adds the item's plaintext (`dht::parse_plain`, with the hard flag and
-  the TCP port): 12.3 million inputs in 151 s, clean (before the review fixes, which do not touch
-  that parser).
-- **Not measured, owed:** any real NAT or router (the stand-ins are loopback sockets; the ~97 %
-  birthday odds in doc 28 are arithmetic), the SYN-crossing simultaneous open itself (on loopback
-  a SYN to a port nobody connects from is answered with a reset, so the test's connection is one
-  side's connect accepted by the other's listener), Windows anything (`WSAPoll` over 257 sockets,
-  `SO_REUSEADDR` sharing a listening port), throughput on an extra socket beyond the 300 KiB case,
-  the PR 1 gates. No performance number in this change: the viewer, the canvas and an idle
-  Driftwire are untouched (the extra sockets exist only while a meeting punches a hard NAT, and the stream's one while it runs; the TCP port only during a word code's meeting).
-
-### Driftwire Wi-Fi → internet (issue #472 PR 5, 2026-10-18)
-
-What is built is in [docs/design/28 "Wi-Fi → internet"](design/28-driftwire.md#wi-fi--internet-472-pr-5);
-why in [12](design/12-decision-log.md#driftwire).
-
-- **Mac (M-series, Release):** `mv_import_tests "[driftwire]"` passes (97 cases). New: two engines
-  on Wi-Fi with no Bluetooth; the receiver's places reach the sender while the files go; Wi-Fi is
-  cut and refused and the send is on the internet within 5 s (10, 11, 14 ms on loopback over three
-  runs), done, the file byte for byte, once, nothing temporary left, the way in closed after; with
-  the toggle off nothing is offered. A unit case for the offer's flag and the places parser.
-- **Found in testing:** the channel ended the link on the new message type (it allows only the
-  types it knows), hence the offer's flag: a sender from before never gets one.
-- **ThreadSanitizer:** the handover cases and the Wi-Fi → Bluetooth one, 0 reports.
-- **Fuzzing:** the harness adds the places parser: 12.5 million inputs in 150 s, clean.
-- **Not measured, owed:** a real router's mapping during a transfer, two machines with Wi-Fi turned
-  off on one, the 2 GiB set of #472's verify, the PR 1 gates, Windows anything. Not built: the
-  configured relay, Tor. The DHT path (receiver's network gone, both moved) is
-  [the next section](#driftwire-wi-fi--internet-when-both-sides-move-issue-472-2026-10-18).
-
-### Driftwire Wi-Fi → internet when both sides move (issue #472, 2026-10-18)
-
-What is built is in [docs/design/28 "Wi-Fi → internet"](design/28-driftwire.md#wi-fi--internet-472-pr-5)
-("When both sides move"); why in [12](design/12-decision-log.md#driftwire).
-
-- **Mac (M-series, Release):** `mv_import_tests "[driftwire]"` passes (102 cases). New in
-  `tests/test_driftwire_session.cpp`, on the stand-in swarm (now `tests/driftwire_swarm.h`,
-  shared with the DHT tests): two engines on Wi-Fi with the handover and DHT toggles on; both have
-  joined the DHT before the cut; Wi-Fi is cut and refused and the receiver's swapped places refuse
-  every connect (its network went too); the send meets the receiver on the DHT (one stream met)
-  and is done, the file byte for byte, once, nothing temporary left, both sides' "DHT ready" flags
-  cleared after (the hubs' closing itself is not observed). Then the DHT path is cut too: a second
-  meeting under the next keys, a second stream, the file whole and once. With the DHT toggle off
-  on the receiver only, and on the sender only, nobody joins the DHT and the same cut ends the
-  send ("The connection to Bea was lost") with no file. A unit case for the offer's and the
-  places' `"dht"` and the session's DHT keys (per secret and per rejoin count).
-- **Measured** (cut → the send over the internet, `{"case":"wifi_to_dht"}`, 10 runs one after
-  another): 884, 872, 865, 866, 1334, 1835, 1847, 1868, 1870, 1872 ms; inside `kRejoinMs` (20 s)
-  by a wide margin. Instrumented runs (not committed): the drop is seen and the votes refreshed in
-  ~0 ms, the publish takes 2–6 ms, the lookup finds the other side at ~540 ms (one 500 ms retry),
-  the punch ~130 ms later; the rest is the rejoin's handshake (~200 ms) and, in about half the runs,
-  one 1 s stream retransmit when the receiver's punch completes after the sender's first stream
-  packet. Before the 500 ms retry (a word code's 2 s), the lookup alone was ~2.16 s. After the
-  review fixes (keys per rejoin count, withdraw after every meeting): 826 and 807 ms in the full
-  runs. The second drop (`{"case":"dht_to_dht"}`, cut → rejoined): 5551, 5665, 5962 ms; the
-  receiver notices only by silence, `kSuspectMs` (3 s) after the sender.
-- **ThreadSanitizer:** the whole `"[driftwire]"`: 102 cases, 0 reports. One assertion failure
-  there, in PR 3's "four words send files between two engines" (Bea made a link code, not words);
-  alone it fails 2 runs in 6 under TSan, a timing question about the DHT toggle reaching the
-  receiver before `make_code`, in code this change does not touch; the base branch's own TSan build
-  fails it too (1 run in 8).
-- **Not measured, owed:** the public DHT's publish and lookup times during a drop
-  (`"[.driftwire-dht-live]"` measures lookups only), real NATs and a real change of network, two
-  machines, a suspect-only drop where the sender is the one that only hears silence, rejoin counts
-  that differ, the PR 1 gates, Windows anything. A name filter that matches "DHT" (such as
-  `"*DHT*"`) also runs the hidden live harness, which joins the public DHT: filter by tag. The 1 s retransmit tail could go with a hub that
-  keeps a stream's first packet for an id it does not know yet (`udp_hub.*`, not changed here).
-
-### Driftwire remembered devices (issue #472 PR 4, 2026-10-18)
-
-What is built is in [docs/design/28 "Remembered devices"](design/28-driftwire.md#remembered-devices-472-pr-4);
-why in [12](design/12-decision-log.md#driftwire).
-
-- **Mac (M-series, Release):** `mv_import_tests "[driftwire]"` passes (95 cases). New in
-  `tests/test_driftwire_known.cpp`: the file store (keep, replace, forget, too big refused); the
-  identity made once and kept, or this run's without a store; the records (round trip, every
-  truncation refused, long names cut on a character, 16 at most, under Credential Manager's
-  2560 bytes); the hourly keys (the same on both sides, new each hour and per direction); a
-  protocol 2 session naming each side's key and giving both one pairing secret (protocol 1: none).
-  In `tests/test_driftwire_dht.cpp`: two engines remember each other after a four-word send, then
-  send with one click and no code; the list and the identity outlive the engine and Forget
-  forgets; an impostor holding the pair's secret but another key is refused with the loud note;
-  one-sided remembering waits and Cancel ends it.
-- **Found in testing:** with one key set per pair, a device that both waits and sends met its own
-  item on the DHT; the keys are now per direction.
-- **ThreadSanitizer:** the ten new cases, 0 reports.
-- **Fuzzing:** the harness adds the remembered-devices record: 12.4 million inputs in 150 s, clean.
-- **Not exercised:** the Keychain and Credential Manager themselves (the tests use a folder; the
-  app uses the OS store), two machines over the internet, the waiting side's DHT load over hours,
-  the PR 1 gates, Windows anything. The own-device relay is not built.
-
-### Driftwire four-word codes (issue #472 PR 3, 2026-10-18)
-
-What is built is in [docs/design/28 "Four words over the DHT"](design/28-driftwire.md#four-words-over-the-dht-472-pr-3);
-why in [12](design/12-decision-log.md#driftwire) (the two spikes, decided).
-
-- **Mac (M-series, Release):** the full `mv_import_tests` passes (207 cases). New in
-  `tests/test_driftwire_dht.cpp`: bencoding (round trips, sixteen malformed inputs refused);
-  SHA-1 (FIPS vectors incl. a million `a`), BEP 44's test vectors (the signed buffer, both
-  signatures, the targets with and without salt), BEP 42's node-id vectors and CRC-32C's check
-  value; the four-word codes (typed any way, four letters enough, junk refused); items sealed,
-  padded, refused when old, from the future, altered, or under another code or salt; the UDP
-  stream (16 MiB in order, 5 % loss each way, IPv6 on the same socket) with numbers printed; the
-  Noise handshake and session over it; the hub's dispatch; a DHT client against 16 stand-in nodes
-  on loopback (put by one client, got by another, a newer seq replaces, a node forging every item
-  ignored, its own address from BEP 42 votes, the routing table reused with no seed); meeting on
-  four words (publish, find, punch, then CPace + Noise over the punched path; a wrong code finds
-  nobody); two engines over four words (sent byte for byte, the same check on both screens).
-- **Stream numbers (loopback, Mac, Release):** clean 56–68 MB/s, 1 % loss each way 17–26 MB/s,
-  5 % 6–10 MB/s. No real path, no `iperf3` comparison.
-- **ThreadSanitizer:** 83 cases, 0 reports (two runs). The first run's four reports showed a real
-  race in the hub (a handler cleared while a call to it ran: the DHT client's destructor could
-  meet a late reply); a handler change now waits for a running call.
-- **Fuzzing:** the harness adds bencoding, compact node lists and endpoints, word codes, an item
-  opened under a code's key and item signatures: 9.9 million inputs in 180 s, clean.
-- **The public DHT, not run:** `mv_import_tests "[.driftwire-dht-live]"` joins it from this machine
-  (read only, nothing put) and prints start time, nodes known, lookup p50 / p95 and how many public
-  ports the DHT saw (several: a hard NAT). It was not run for this PR: it shows this machine's
-  address to the DHT, which is the owner's call. `MV_DHT_TABLE=<file>` times a warm start.
-- **Not measured, owed:** two machines behind ordinary home NATs (the issue's DHT case), a hard
-  NAT (no birthday punch here: it fails, and says so), battery and packets a second while waiting,
-  the PR 1 gates, Windows anything.
-
-### Driftwire over the internet (issue #472 PR 2, 2026-10-18)
-
-What is built is in [docs/design/28 "Over the internet"](design/28-driftwire.md#over-the-internet-472-pr-2);
-why in [12](design/12-decision-log.md#driftwire) (the owner's amendment of "no internet relay", and
-the code's shape). One shared change in the add-on plus the two socket ports (`net_posix.cpp`,
-`net_win.cpp`); no chrome or ABI change: the new section and phases are in the view tree.
-
-- **Mac (M-series, Release):** `mv_import_tests "[driftwire]"` passes. New in
-  `tests/test_driftwire_internet.cpp`: address parsing and printing (RFC 5952) and which are
-  public; the code's round trip, link, loose typing, and typos caught; the routers' replies parsed
-  (PCP, NAT-PMP, SSDP, an IGD description, chunked HTTP); the mapper against stand-in routers on
-  loopback (PCP maps and removes; a NAT-PMP-only router answers after PCP gets nothing; a router
-  behind carrier NAT is reported, not used; UPnP-IGD maps, opens an IPv6 pinhole and removes
-  both, plain and chunked); the handshake (the right code opens both ends with the same check, a
-  wrong one is refused at the receiver's first read); two engines over a code (sent and verified
-  byte for byte, the same check on both screens, the code spent at the first attempt; a second
-  sender with it fails; a wrong code kills it; an expired one is refused and the sender says the
-  receiver is not listening and keeps trying until Cancel; junk is caught before anything is
-  tried). In `test_driftwire_noise.cpp`: CPace against draft-irtf-cfrg-cpace-18's ristretto255
-  vectors (generator, both messages, ISK), and `Noise_XXpsk3` against Cacophony.
-- **ThreadSanitizer:** `"[driftwire]~[addon]"`, 70 cases, 0 reports.
-- **Fuzzing:** `tools/fuzz/fuzz_driftwire.cpp` now also takes a pasted code, an address, PCP /
-  NAT-PMP / SSDP / HTTP / XML replies, a CPace message, an internet hello and a sender answered by
-  the input. Mac, Homebrew LLVM: 9.5 million inputs in 180 s over all sixteen entry points, no
-  report, no hang.
-- **Not measured, owed:** a real router for each of PCP, NAT-PMP and UPnP (and an IGDv2 IPv6
-  pinhole); two machines on different networks, Mac ↔ Windows both ways, with a 2 GiB set over a
-  direct IPv6 code and a mapped-port code; an office network that lets only 443
-  out; a packet capture showing traffic only to the peer and the router; throughput against
-  `iperf3` on a real path; the PR 1 gates. No real network was used here: every router and the
-  internet are stand-ins on loopback.
-
-### Driftwire protocol 2 (issue #472 PR 1, 2026-10-18)
-
-What is built is in [docs/design/28 "The wire"](design/28-driftwire.md#the-wire) and
-["The session"](design/28-driftwire.md#the-session-protocol-2-472); why in
-[12](design/12-decision-log.md#driftwire). One shared change in the add-on: no chrome, ABI or host
-table change; the window's new text ("Reconnecting to …", "over Bluetooth") is in the view tree
-both hosts already draw. Bluetooth's bearers changed only to read the INFO's `"p"`.
-
-- **Mac (M-series, Release):** `mv_import_tests "[driftwire]"` 54 cases pass, 10 runs of 10 on
-  the final code (1492 assertions each). New: `tests/test_driftwire_noise.cpp` (the
-  Cacophony vectors for `Noise_XX` and `Noise_NNpsk0` byte for byte; the hybrid patterns agree,
-  carry the ML-KEM secret in their keys, keep fixed-key transcripts, and refuse a tampered key or
-  ciphertext) and `tests/test_driftwire_session.cpp`: a dropped link rejoins and 160 messages
-  arrive once, in order; make before break loses and repeats nothing; another session's rejoin
-  and a replayed one are refused while the session carries on; three rejoins in 10 s and 20 s
-  without a link each end it; a protocol 1 client and a protocol 2 server meet in protocol 1; the
-  beacon keeps `"v":1`. And engines over stand-in radios (a loopback link that says "Bluetooth",
-  slowed to 2 MB/s; Wi-Fi links the test can cut or silence):
-  - a 40 MiB set (over protocol 1's Bluetooth limit) starts on Bluetooth and is on Wi-Fi **110 ms**
-    after the peer's beacon arrives (verify: within 3 s); the ring never went back;
-  - Wi-Fi cut part-way: on Bluetooth in **15 ms** (a closed socket is seen at once); then out of
-    Bluetooth range for 5 s: "Reconnecting to Bea…", and it resumes and finishes;
-  - a Wi-Fi link that goes silent with no error: suspect and moved after **3.1–3.2 s**;
-  - each time the file arrives once, byte for byte, with no `.mvtmp` left.
-- **ThreadSanitizer:** the same configure as [#410's](#driftwire-issues-410-413-2026-10-15),
-  `"[driftwire]~[addon]"` (the loader test loads the uninstrumented module): every report in
-  the first run was the new tests' beacon pump reading the fake discovery without its `ready`
-  handshake; fixed, then 3 runs of 3 on the final code: 52 cases, 0 reports.
-- **Fuzzing:** `tools/fuzz/fuzz_driftwire.cpp` (the beacon, INFO, the offer, the hello, the
-  Noise messages each way, a rejoin without the secret, a whole receiver's open fed from the
-  input), built on the Mac with Homebrew LLVM (`-fsanitize=fuzzer,address`, command above): 16.4
-  million inputs in 180 s, no report, no hang. In CI it joins the non-gating fuzz step until it is
-  seen starting on the runner, as each new harness does.
-- **Formal model:** `tools/formal/` (ProVerif 2.05; what each model shows is in
-  [docs/design/28 "The wire"](design/28-driftwire.md#the-wire)). ProVerif is not in Homebrew and
-  opam's package pulls in GTK for the interactive mode, so build the command-line tool from its
-  source with opam's OCaml:
-
-  ```bash
-  brew install opam && opam init -y --bare --disable-sandboxing && opam switch create default ocaml-base-compiler
-  ```
-
-  ```bash
-  eval $(opam env --switch=default) && opam source proverif.2.05 && (cd proverif.2.05 && ./build -nointeract)
-  ```
-
-  ```bash
-  PROVERIF=$PWD/proverif.2.05/proverif tools/formal/run.sh
-  ```
-
-  `run.sh` runs the seven models in parallel and checks every result against the expected one.
-  On an M-series Mac all seven passed in 5.4 minutes wall time (`handshake_code` 322 s, the three
-  broken-later models 125 s each, `rejoin` 89 s, the other two under a second). Every query came out as expected: the code
-  (injective agreement on h2, nonce, link keys and resume secret; the files and the resume secret
-  secret; the client's nonce secret until its h2 is fixed), broken later (X25519 or ML-KEM-768
-  alone: secret), the rejoin (both injective agreements, no shared link keys, secrecy with the
-  resume secret and then X25519 or ML-KEM leaked later); the three sanity checks find their
-  attacks (the code's on the handshake's skeleton: the full first link without the commitment
-  check does not finish in ProVerif). No attack on protocol 2 was found. Found in passing: `ident` (id and name) goes before
-  the code, so a machine in the middle learns them before a code is typed (as docs/design/28
-  says, nothing about the files does).
-- **Throughput:** `[.driftwire-bench]`, base (the #452 branch head, its own worktree and build)
-  and new alternated three times, warm, load ~4.6: 1 GiB 395.8–397.6 → 392.6–398.2 MB/s; 500 ×
-  2 MiB 178.9–183.3 → 178.0–201.1 MB/s: no difference within noise. (The first alternated set
-  showed 1 GiB 3 % slower, ranges apart; the cause was the receiver's flush reading in 100 ms
-  slices, fixed before these runs.) The handshake's cost is outside this timing (Accept to done).
-- **Windows:** nothing Windows-only beyond `bt_win.cpp`'s INFO field; all of protocol 2 is the
-  portable code above, which CI compiles under MSVC `/W4 /WX` and clang-cl.
-- **Not measured, owed:** two real machines (Mac ↔ Windows, both directions) with a 2 GiB set
-  over real Bluetooth and Wi-Fi: Bluetooth → Wi-Fi within 3 s, out of range and back within
-  20 s; real Bluetooth's goodput; the PR 1 present-loop gate on both
-  platforms with a transfer running (the screen was locked when this ran: no frames, so not
-  run); the external review before anything internet is
-  on by default (#472 PRs 2–5).
-
-### Driftwire in the background (issue #452, 2026-10-16)
-
-What changed is in [docs/design/28 "In the background"](design/28-driftwire.md#in-the-background-452):
-**Receive when MediaViewer is closed** (off by default, implies Keep receiving) keeps the process
-with a menu-bar item / notification-area icon; offers are system notifications that open the
-window; the host table gains `notice_post`, `notice_authorize` and `keep_alive` (ABI 0.33).
-
-- **Mac (M-series):** the app, the Swift chrome and `libmv_driftwire.dylib` build. `mv_tests`
-  (849 passed, 11 skipped) and `mv_import_tests` (154 cases) pass; new cases: the notice names the
-  sender and then the count and size, never the file name or the code, is taken back when the
-  offer ends, and its Decline declines; the toggle implies Keep receiving, keeps the process, is
-  kept across launches and asks for permission only when turned on; the registry's notice and
-  keep-alive tables (bounds, replace, the button's event, detach).
-- **In a dev copy (dev-signed, own bundle id and HOME):** with the toggle kept on, the add-on came
-  up receiving at load (listener and beacon, the lock held) and a quit event was refused as the
-  background path should. The run stopped there: macOS asked the dev copy for local-network
-  access and a first-run alert was open over the viewer, both needing the owner's click, so the
-  hide, the menu-bar item, the windowless idle cost and the notification were not seen.
-- **Measured (Mac, base and new built in their own trees, alternated, load average ~5 with
-  another session's lab at 99 % CPU and a Simulator running):** the PR 1 gate's animated soak
-  passed on both (3600 frames, p99 16.75 ms, max 16.82 ms new / 16.85 ms base); its idle phase
-  failed on both on CPU (8.2 % new, 5.7 % base, 0 presents each): the machine, not the change, so
-  the quiet-machine idle verdict is owed. Launch → first pixel (`--soak 6 --static`, a HEIC
-  fixture, 5 each): base 6–17 ms, new 3–17 ms, no difference within noise.
-- **Windows:** the C# compiles (warnings are errors). `main.cpp` (hide on close, the tray icon and
-  its menu, the `----AppNotificationActivated:` argument) and `chrome_host.cpp` meet a compiler in
-  CI only. Not run: anything in the app.
-- **Owed:** the issue's verify on two machines per platform (notification within ~2 s, click opens
-  the code, Accept saves); the windowless idle measurement in the app against `"[.driftwire-idle]"`
-  (Keep receiving 0.020 %); note that a hidden viewer window is occluded, and the Mac render loop
-  polls occlusion every 200 ms (`k_occlusion_poll_ms`), which is in that number; with it off, no
-  process after quitting and no beacon seen by the other machine.
-- **Start at login (2026-10-17):** built on both hosts ([28](design/28-driftwire.md#in-the-background-452)):
-  `SMAppService.mainApp` on the Mac, the Run value `MediaViewer` = `"<install>\MediaViewer.exe"
-  --background` on Windows (`src/shell/login_item_win.*`), both following the keep-alive list.
-  Try the hidden start without signing out: `mediaviewer_lab.exe --background` (Windows; it exits
-  at once if a viewer is already running) or `MediaViewer.app/Contents/MacOS/MediaViewer
-  --background` (Mac). Installed builds and the bundled app only write the login item.
-  Windows, dev build (2026-10-17): with a viewer running, `--background` exits in 195 ms without
-  bringing it forward; with no add-ons it stays hidden and exits 0 at 60 s; with Driftwire's
-  toggle kept on it stays hidden and kept (`keep=1`); `mv_tests "[login-item]"` and the hidden
-  `"[.login-item]"` (writes and removes the real Run value) pass. Not seen: the tray icon (a
-  tool-launched lab is on another desktop), an installed build writing the value, a real sign-in.
-  The PR 1 gate failed 3 of 3 runs of the new build on a loaded machine (one with 15 dropped
-  frames, one on idle CPU only); the alternating base runs are owed.
-  Mac, MediaViewer.app (M-series, 2026-10-18; a copy with its own bundle id, `HOME` and a
-  dev-signed Driftwire): `--background` with no add-ons has no window and no Dock icon and quits
-  at 60 s; with Receive when closed kept on, Driftwire listens, the menu-bar item appears and
-  nothing else; reopening from Finder or Open MediaViewer shows the window, a Quit event goes
-  back to the menu bar, the menu's Quit ends the process. A kept start registers
-  `SMAppService.mainApp` (status enabled); the toggle off unregisters it, and closing the
-  Driftwire window then quits; a login start with the toggle off quits at 60 s and removes a
-  registered item. Fixed on the way: a Quit event (Dock, AppleScript) while kept closed the
-  menu-bar item's window and then AppKit's last-window check terminated the app. Mac PR 1 gate
-  2 × 60 s PASS (p99 16.80 / 16.75 ms, 0 idle presents). The kept windowless app: 0.12 % of one
-  core over 60 s (`ps`, 10 ms resolution) against 0.047 % for `"[.driftwire-idle]"`'s engine
-  alone. Not seen on the Mac: a real logout/login (`keyAELaunchedAsLogInItem` on a mainApp
-  item), the notification from a second machine.
-
-### Driftwire, AirDrop-smooth (issue #442, 2026-10-15)
-
-What changed is in [docs/design/28](design/28-driftwire.md): the AirDrop-like window on both
-hosts and the screen vocabulary it added (`tiles`, card, ring, code field, display text); the
-sender types the code the receiver shows (three wrong codes end the link); received files go to
-Downloads and Save to is kept; Keep receiving is kept across launches with **Driftwire:
-receiving** in the command bar; the receiver checks file N while N+1 arrives; the share icon no
-longer waits for an earlier selection; Windows screen windows have the app icon, a size floor and
-an owner, and Settings shows each add-on as one card.
-
-- **Mac (M-series, Mac17,4):** `MediaViewer.app`, the Swift chrome and `libmv_driftwire.dylib`
-  build. `mv_import_tests` 150 cases and `mv_tests` 850 (839 passed, 11 skipped) pass;
-  `"[driftwire]"` 33 cases and `"[screens]"` 13. ThreadSanitizer: `"[driftwire]"` four runs at
-  once, 0 reports; `"[screens]"` 0. `test_addon_pack.py` passes.
-- **Measured (Mac):** `"[.driftwire-bench]"` (loopback, alternated with the base three times):
-  500 × 2 MiB 124–141 → 158–180 MB/s, 1 GiB unchanged (crypto-bound); `"[.driftwire-idle]"`
-  Keep receiving on, window closed: 0.020 % CPU, 6.4 switches a second, no present (off 0.0003 %).
-  The PR 1 gate (`frametime --seconds 60`) passed alone (3599 frames, p99 16.8 ms, max 16.9 ms,
-  idle 0 presents, 0.042 %) and with Driftwire sending over loopback in another process the whole
-  time (p99 16.8 ms, max 16.8 ms, idle 0 presents, 0.037 %).
-- **Seen on the Mac:** every state of the window drawn by the chrome's own `ScreenNodeView` (light
-  and dark) in a scratch render harness, and the window opened in a dev copy of the app, offline
-  (`MV_DRIFTWIRE_OFFLINE=1`, dev-signed, files handed over through `mv_chrome_slots_invoke`).
-- **Windows:** the C# compiles (warnings are errors). `net_win.cpp`'s Downloads lookup and lock
-  meet a compiler in CI only. Not run: the window's look, its icon, Settings' cards, the stall fix
-  in the app.
-- **Owed:** two machines (Wi-Fi and Bluetooth MB/s against a plain copy, typing the code, Keep
-  receiving after a relaunch seen from the other machine), Bluetooth's idle cost with Keep
-  receiving on, Windows screenshots and an ETW trace of the share icon on 500 items, the Windows
-  PR 1 gate, VoiceOver and Narrator over the new tiles and code field.
-
-### Local search: ask before resuming an interrupted index (issue #299, 2026-10-11)
-
-A quit or a kill part-way through indexing no longer carries on, or loads the pack, at the next
-launch. The window asks in a bottom-right notice (Resume / Dismiss), and Settings' folder rows
-offer Resume. Built on both hosts; the shipped pack holds unfinished roots.
-
-- **Mac (M-series):** `MediaViewer`, the Swift chromes and `mv_ai` build clean. `mv_ai_tests`
-  (`[engine]`, `[nle]`, `[search-agent]`, `[infer]`, `[photos]`, `[cloud]`, `[query]`: 77
-  passed, 7 skipped for no pack), `mv_import_tests` (75 cases, `"[ai-resume]"` new) and the
-  AIChrome Swift tests pass. Not run in the app: the dev build loads no AI pack, so the notice,
-  its Resume and the rows' Resume are unexercised with a real pack.
-- **Windows:** both C# chromes compile (warnings as errors). The notice is a windowed `Popup` of
-  the command-bar island; its placement (window corner, above the filmstrip, after a resize or a
-  window move, at 100 % and 200 % scaling) is unchecked on Windows.
-- **Owed on both:** launch → first pixel and idle CPU with a root left mid-index, against no pack
-  work, with an installed pack (the same measurement #292 owes).
-
-### Local search: cloud folders and folder adds (docs/plans/document-search.md slice 0, 2026-10-05)
-
-A folder moved to OneDrive now indexes. The folder walk steps into OneDrive's reparse points but
-never follows a link or junction, and it reaches past `MAX_PATH`. Online-only files are counted
-("N only in OneDrive") and never read. *Index online-only OneDrive files* (off by default) brings a
-couple down at a time, indexes them, and makes them online-only again; the Mac does the same for
-evicted iCloud Drive files. Failed folder adds now say why, Settings offers Pictures and Videos
-while they are not indexed, and an unreadable folder says so.
-
-- **Windows:** `mv_ai_tests` (97 cases, 8 skipped for absent model files; `"[cloud]"` is the new
-  set, with a fake provider) and `mv_import_tests` (`"[port]"`: links and junctions skipped, a
-  file past 260 characters listed) pass. The WinUI chrome compiles. Not yet run against real
-  OneDrive placeholders or in the running app.
-- **Mac (M-series, 2026-10-05):** compiles clean (`-Werror`). `mv_ai_tests` 101 cases (93 passed, 8
-  skipped), `"[cloud]"` 10 of 10 runs, `mv_import_tests` 70 of 70, `mv_tests` 611 passed (8
-  skipped). Against real iCloud Drive (a scratch folder, 4 of 8 photos evicted): the walk flags
-  exactly the 4 `SF_DATALESS` files without faulting them in. With a dev-sideloaded pack the row
-  read "4 of 4 · 4 only in iCloud Drive" and nothing was downloaded. With the switch on, all 4
-  came down, were indexed (search finds them), and were evicted again, and `cache/cloud-fetched`
-  was gone. A leftover marker plus a hydrated file was given back at the next launch. An ejected
-  disk-image root read "Couldn't read this folder…". *Index Pictures* / *Index Movies* showed
-  while uncovered. Mac PR 1 gate: 2 × 60 s, 0 dropped, p99 16.9 ms, 0 idle presents.
-  **Not run:** the power and Low Data Mode waits on hardware (the fake provider covers them),
-  the two-at-a-time cap (4 small files fetched too fast to observe), the "An import is running"
-  add error, and another File Provider client's files (none installed).
-- **Building on a machine where the Visual Studio installer has lost its Build Tools registration**
-  (`vswhere` lists nothing; the VS generator and vcpkg both refuse): configure with
-  `-G "NMake Makefiles"` from a `vcvars64.bat` shell, with `-DVCPKG_MANIFEST_INSTALL=OFF`,
-  `-DVCPKG_INSTALLED_DIR` pointing at an existing `vcpkg_installed` tree, and
-  `-DMSVC_REDIST_DIR=<BuildTools>/VC/Redist/MSVC/<version>`. A Visual Studio Installer *Repair* is
-  the real fix.
-
-### Audio and documents (docs/plans/audio-and-documents.md, 2026-10-04)
-
-**Audio (slice 1):** MP3, M4A and M4P are listed and open as audio-only clips on both platforms:
-the cover art or a music card is the picture, the transport and keys are the clip's, `,` `.` jump
-5 s, and a FairPlay M4P shows a padlock and does not play. Measured on the Mac only (`mv_tests
-"[audio]"`, `playprobe` on MP3/M4A with and without art: seek, pause, play-out). The Windows half
-(dir scan, installer, `main.cpp`) is compiled by CI only, and has not been run.
-
-**Pages (slice 2) and PDF (slice 3):** `Ctrl+PageUp` / `Ctrl+PageDown` turn the pages of a TIFF or
-PDF on both platforms ("Page n of m" in the notice line). PDF renders through the OS — CoreGraphics
-on the Mac, Windows.Data.Pdf on Windows — at 3200 px, with a 1024 px first pixel and thumbnail; a
-PDF that needs a password shows the locked card. Measured on the Mac (`mv_tests "[pdf],[pages]"`,
-the full suite: 597 cases, 8 skipped for the absent RAW corpus). `pdf_win.cpp`,
-`mv_folder_select_page` and the Windows page keys are compiled by CI only.
-
-**DOCX (slices 4–5):** pages laid out and drawn by `codec/docx.cpp` over HarfBuzz and FreeType
-(new vcpkg ports), with fonts found through CoreText / DirectWrite. Text, styles, lists, tables,
-pictures and breaks; since issue #429 also headers and footers with page fields, footnotes and
-endnotes, columns, floating pictures and shapes with text wrap, text boxes and right-to-left text
-(the shared layout is `codec/doclayout`); not comments (docs/design/04). Measured on the Mac
-(`mv_tests "[docx]"`; a `textutil`-written DOCX rendered by
-`MV_DOCX_DUMP=out.jpg MV_DOCX_FILE=x.docx mv_tests "[.docx-dump]"` and looked at; the #429 verify
-report by `MV_DOCX_REPORT=1 MV_DOCX_PAGE=0 MV_DOCX_DUMP=out.jpg`, its bytes kept with
-`MV_DOCX_SAVE=report.docx`; `mv_tests "[.docx-mutate]"` damages a package's bytes and its XML).
-The Windows font lookup (`fonts_win.cpp`) and the DLLs' packaging are compiled and staged by CI
-only.
-
-**PPTX (issue #429, D5 amended 2026-10-15):** a slide a page, drawn by `codec/pptx.cpp` over the
-DOCX zip / XML / `codec/doclayout` path; what is and is not drawn is in docs/design/04 and the
-file's header. Only the slide being drawn is parsed (with its layout, master and theme). Tests:
-`mv_tests "[pptx]"`, `"[.pptx-mutate]"` (package bytes and slide XML, also clean under
-`-DMV_ASAN=ON`), the seed `tests/data/seeds/pptx/small.pptx` (`make-seeds.py pptx_small()`) for
-`tools/fuzz/fuzz_pptx.cpp` and the Windows broken-corpus sweep. A slide is looked at with the DOCX
-dump: `MV_DOCX_DUMP=out.jpg MV_DOCX_FILE=deck.pptx MV_DOCX_PAGE=n mv_tests "[.docx-dump]"`.
-
-**Page sidebar (issue #429):** both hosts, `Shift+T`, docs/design/04 "Page sidebar" and
-docs/design/16. Core: `codec::decode_pages` (PDF opened once, DOCX laid out once, PPTX slides
-parsed one by one), `image::make_page_thumbs` / `page_thumb_book`; Windows ABI 0.32
-`mv_folder_page_thumbs`. Tests: `mv_tests "[page-sidebar]"`. Numbers:
-`MV_BENCH_DOC=file mv_tests "[.perf-bench][page-sidebar]"` prints a JSON line (8 thumbnails cold
-at the top and at the far end, and a jump to page 250: the cached thumbnail's first pixel, then the
-full page). Measured 2026-10-16 on the Mac (M-series, release build), medians of 5:
-
-| Document | 8 thumbnails cold | jump: first pixel | jump: full page |
-|---|---|---|---|
-| PDF, 300 pages (`cupsfilter` text) | 5.3 ms | 0.22 ms | 3.4 ms |
-| DOCX, 78 pages (`textutil`) | 56 ms | 0.11 ms | 40 ms |
-| PPTX, 100 slides (pictures, table) | 5.3 ms | 0.22 ms | 7.3 ms |
-
-The machine was shared with other builds (load average 18–33) for later runs, which spread the
-DOCX numbers to 190–300 ms; the table is the first, quietest run. A DOCX page past the first lays
-out the whole document, as before #429. **Not done yet:** the Windows half (native `main.cpp`,
-`chrome_host`, ABI) is compiled by CI only and has not been run; the PR 1 present-loop soak while
-flinging the sidebar has not been run on either platform; first pixel of a document open is
-unchanged in code (the open path does not touch the sidebar) but was not re-measured.
-
-**Culling (issue #207):** `X` reject, colour labels on keypad / `Ctrl+Shift` `6`–`9`, `U`
-to clear, and the pane's Label swatches, on both hosts through PR 12's writer and sidecar rule
-(`shell::reject_toggled`, `label_toggled`, `label_fields`; `meta::summary::label`). View ▸ Show
-filters on them (Picks, Not rejected, a colour), stacked on #206's kind filter: each file's rating
-and label is read on a worker (`meta::read_cull_marks`) and cached by path + size + mtime, in the
-core on Windows (ABI 0.20 cull bits, `mv_folder_note_metadata_written` after a write) and in
-`shell::meta_store` on the Mac. Tests: `mv_tests "[cull]"` (both platforms; the ABI case in
-`test_folder.cpp` is Windows-only). Not driven interactively in the app on either platform yet.
-
-**Settings → File types:** "Show audio files" and "Show documents" are off by default, which leaves
-MP3/M4A/M4P and PDF/DOCX out of folder listings; the file a folder was opened on, and the current
-stop, stay, so Open With still shows one. Windows filters in the core (`mv_folder_set_hidden_kinds`,
-ABI 0.19, `[view] show_audio` / `show_documents` in settings.ini); the Mac host filters its folder
-model's listing (`mv.viewFlags` bits 12–13). Test: `mv_tests "[settings]"`. Gallery folder-tile counts still include hidden kinds.
-
-**View ▸ Show (issue #206):** the kind filter, Windows and macOS. Windows filters in the core
-(`mv_folder_set_kind_filter`, ABI 0.20, the marks passed in for Marked); the Mac host filters its
-folder model's listing with the same rule (`io::keeps_stop`). The Mac does not pair RAW+JPEG, so
-there the RAW half shows under RAW and the JPEG half under Photos. Tests: `mv_tests "[filter]"`
-(both platforms; the ABI case is Windows-only).
-
-### Performance pass (2026-09-26)
-
-Open and navigation latency, measured on an Apple M5 (60 Hz) with the macOS lab and the
-headless bench (`mv_tests "[.perf-bench]"`), before and after, same build configuration:
-
-| | Before | After |
-|---|---|---|
-| Launch → first pixel of an opened RAW/HEIC (`--soak 6 --static`, 6 samples) | 227–287 ms | 20–50 ms |
-| Launch → full-resolution image, same runs | 261–861 ms | 43–618 ms |
-| Arrow to the next photo (`--browse-soak`, 12 RAWs, median) | 60–64 ms | 0.3–0.4 ms (full resolution, prefetched) |
-| Jump past the prefetched neighbours (median) | 54–61 ms | 52–61 ms |
-| 24 MP JPEG decode (codec) | 137 ms | 116 ms |
-| 24 MP Adobe RGB JPEG, decode + colour | 296 ms | 174 ms |
-| Sub-folder scan, 3,000 files + 40 folders | 5.9 ms | 0.7 ms |
-
-What changed. Shared core: JPEG decodes straight to RGBA through libjpeg-turbo's SIMD path
-with no final copy; ICC transforms are cached by profile, applied in place and in bands
-across up to four threads (`core/parallel.h`); date-taken sort looks each key up once.
-macOS: an opened file starts decoding beside the folder listing instead of after it and a
-0.2 s poll; the listing runs in the open job and notifies the UI directly; a relist no longer
-re-decodes the photo on screen; ±2 neighbours are prefetched into a budgeted GPU still cache
-once the current photo is full (the Windows LRU's twin); view-tied jobs run at
-`USER_INITIATED` instead of on efficiency cores; folder scans skip `stat` for plain files;
-a lost render-thread wake-up, the first spring step after idle, and video frame choice
-before the display-link wait are fixed. The Mac lab gained `--browse-soak` and first-pixel
-fields in its soak report, and measuring runs no longer take the keyboard.
-
-Verified: the Mac PR 1 gate on the result (3,600 frames, 0 dropped, p99 16.85 ms; idle 0
-presents, 0.28 % CPU) and the Mac test suites. **Not verified on Windows**: the shared-core
-changes are built for Windows by CI only; the Windows charts in the README are the earlier
-measurements until `tools/perf/regenerate.py` is re-run there. Still open on Windows: a
-neighbour decode in flight when the user lands on it is cancelled and restarted
-(`abi.cpp` `claim_decode`), and the folder open waits for the .NET chrome to attach.
-
-PR 1's verify line is:
-
-> **Presents at exactly display refresh, 0 dropped frames over 60 s, ~0 % CPU idle.**
-
-The earlier measurements do not establish this verify line: review found an assumed
-60 Hz refresh rate, incomplete statistics coverage, and an idle-input bug. A 2026-09-07
-re-run of the corrected instrument on the development box passed one 60 s animated soak
-and dropped frames on another the same night; idle zero-presents was not established
-while the window could receive mouse input. The harness must pass both soaks on the
-intended GPU runner before PR 1 is considered verified. See
-[docs/design/12-decision-log.md](design/12-decision-log.md).
-
-`frametime.exe` runs an animated soak and a static idle soak, each with one second of
-warm-up followed by at least 60 seconds of measurement. It writes
-`frametime-report.json` and `frametime-idle-report.json` beside the executable.
-The animated soak opens a generated BMP so the cached-image blit is on the
-swapchain, not the sweep bar.
-
-- Animated: zero missed refreshes, continuous DXGI presentation statistics, frame counts
-  and mean cadence within 2% of the current display rate, and p50 within 2% plus the
-  histogram's 0.05 ms resolution. No interval may exceed twice the refresh interval.
-- Idle: zero presents and no input during the measured window, with process CPU time at
-  most 1% of **one CPU core**. This makes ~0% independent of the machine's core count.
-  A cursor in the lab window counts as input and fails the idle gate; park it off the
-  client area. When a run does fail, read `idle_input_events` before calling it a
-  regression: observed failures on the development box have had it exactly equal to
-  `idle_presents` — one present per real input event and none otherwise, which is the
-  loop working correctly while somebody's mouse crossed the window. A genuine idle
-  regression presents with `idle_input_events` at zero. This is the "quiet machine"
-  caveat in [docs/design/12-decision-log.md](design/12-decision-log.md) showing up in practice.
-- Missing refresh information, statistics gaps, interrupted runs, device rebuilds, and
-  failing child exit codes cannot pass. Short `--seconds` runs are diagnostic only.
-- A saved baseline additionally gates p99 regressions greater than 10%. Use a separate
-  baseline path for a different display mode. Old schema-1 baselines are not accepted.
-
-To save the exact animated report after both soaks and the regression check pass:
-
-```powershell
-.\build\bin\Release\frametime.exe --seconds 60 --update-baseline
-```
-
-CI runs the gate on PRs and main **only when a GPU runner is configured**. Provision an
-interactive Windows runner labelled `self-hosted`, `windows`, `gpu`, with a visible
-desktop, fixed refresh, pinned power profile, and no competing GPU work. Set repository
-variable `MV_GPU_RUNNER_ENABLED` to `true` **only after provisioning it**. Leave it unset
-when no runner is available: the job is skipped. That is not a D6 pass and not a hosted
-measurement — hosted Windows cannot see dropped frames. Skipping avoids a 24-hour queue
-for a nonexistent runner and avoids failing every PR on a machine that does not exist
-yet. An enabled runner that later goes offline is still subject to GitHub's queue
-timeout. Fork PRs skip this job; they do not execute on the persistent GPU runner.
-
-The Mac PR 1 gate is the **Frame-time gate (self-hosted Mac)** job: an interactive
-Apple Silicon runner labelled `self-hosted`, `macOS`, `ARM64`, `gpu`, logged in with the
-display on and nothing else drawing (Homebrew at `/opt/homebrew`; the job installs the
-vcpkg trees itself). Set `MV_MAC_GPU_RUNNER_ENABLED` to `true` only after provisioning it.
-
-Requiring either gate job directly does not protect anything: GitHub treats a skipped
-job as success for merge. Require **Present-loop gates (Windows PR 1 + Mac PR 1)**
-instead. It always runs, fails when a gate failed or was cancelled, and puts a warning on
-the run when a gate was skipped. Once both runners exist, set repository variable
-`MV_REQUIRE_PRESENT_GATES` to `true` so a skip on this repository's own branches fails
-too (fork PRs still only warn; they never run on the persistent runners). Baseline cache entries use unique keys and
-only successful main pushes publish a new baseline; PR runs compare against the restored
-main baseline. The repository changes cannot provision a runner or configure branch
-protection by themselves.
-
-Every later PR inherits this verify line.
-
-PR 3's verify line is:
-
-> **Zero dropped frames while panning a cached image at the display's refresh rate,
-> unchanged from PR 2 now that chrome is on screen — if hosting chrome costs frames,
-> that is the bug. Focus and tab traversal cross the island boundary correctly; a
-> flyout opens over the canvas without clipping.**
-
-The island is a command bar, not a `SwapChainPanel`. `--no-chrome` is a diagnostic
-escape, not the shipped shape. Focus/tab and flyout-over-canvas still need a human
-pass; the unit tests cover hostfxr load and struct layout, not those.
-
-PR 4's verify line is:
-
-> **2000 mixed JPEGs — filmstrip scrolls without a hitch, second folder visit has
-> near-instant thumbnails, arrow-key browse shows the next image in < 40 ms warm.**
-
-Folder listing + sort (name, mtime, size, type; EXIF date taken arrived with PR 9, see the sort menu).
-Portable `io/dir.h`, Windows impl in `io/dir_win.cpp`. The filmstrip is a second
-XAML island on the same HWND (bottom strip), not a full-client island and not
-thumbs blitted onto the photo swapchain. SQLite + on-disk JPEG-512 cache keyed
-by `(path, mtime, size, spec)` with spec `jpg512.1`. Visible-first generation,
-directional prefetch of +/-2 into a byte-budgeted GPU LRU (512 MB, 3-12 entries --
-five 45 MP stills and five phone JPEGs are the same count and a 10x difference in
-VRAM). On-disk BC7 waits; DirectXTex is not a PR 4 dependency. Completions are
-drained by C# once the island is attached.
-
-Browsing is view-tied work. Selecting an item bumps the job generation, so the
-decodes and prefetches a held arrow key ran past are abandoned rather than
-finished for an image nobody is looking at, and the pool serves foreground work
-ahead of the background thumbnail sweep. A selection that has to wait on a decode
-raises a load indicator under the command bar after 150 ms; a hit in the viewer
-LRU publishes in the same drain and never shows one.
-
-The 2000-JPEG scroll and under-40 ms warm-browse clauses are interactive, not CI.
-`ctest` covers listing, cache hits, ABI folder/thumb jobs, and — from PR 5 —
-container probing by magic bytes, the presentation ring, colour mapping, the
-presenter's show/hold/drop rules, transport policy, the drift tracker, the audio
-sink, and two real-clip integration tests over seek, frame step, resume and the
-video ABI.
-`tools/check-hostable-core.ps1` is the D9 gate. PR 1's present-loop verify is
-inherited.
-
-PR 6's verify line is:
-
-> **Keyboard-only browse of a real folder — open, next/prev, zoom/fit/100 %, mark,
-> copy-to a destination, delete to Recycle Bin, fullscreen, slideshow start/stop —
-> without the mouse, with `?` listing those bindings; a file dropped into the folder
-> appears without restart; animation timing matches a browser; PR 1's present-loop
-> still holds.**
-
-What is demonstrated, on the same developer box:
-
-- Every verify binding is in the one command table, and the table the `?` sheet
-  receives lists each of them (`test_key_router.cpp`); no command is
-  left pending.
-- Copy/move never overwrite (`name (n).ext`), a cross-volume move is copy,
-  verify, delete, and a drive with no Recycle Bin refuses rather than deleting
-  permanently — `test_file_ops.cpp`, `test_file_jobs.cpp`. The selection survives
-  a watcher refresh (`test_folder_reselect.cpp`).
-- Animation delays follow browsers (10 ms or less plays as 100 ms), and the frame
-  schedule, ring and seek are unit-tested. A 2048² 60-frame GIF and a 2048²
-  ICC-tagged animated WebP each soak 20 s at refresh with 0 dropped frames and a
-  p99 of 17.0 ms at 60 Hz.
-- The 60 s present-loop gate passes, and 30 consecutive launches exit cleanly
-  with the chrome attached.
-- Display colour (review 43): an 8-bit LittleCMS LUT matches the previous float
-  pipeline within one code per channel, sRGB-in-effect profiles copy through, and
-  a 2048² tagged frame converts in under 80 ms in Release (`test_gif_webp.cpp`).
-- The lab JSON report (schema 2) includes animation frames shown/made, late
-  frames, mean delay and last make/ICC times (review 44), so an animation soak
-  can fail on a stalled decode, not only on dropped presents.
-
-What is **not** demonstrated, and should not be claimed:
-
-- The mouse-free walk of the whole line by a person, and "animation timing
-  matches a browser" side by side. Both are human checks for the PR.
-- A file dropped into the folder by Explorer appearing without restart, as
-  opposed to the watcher and reselect unit tests.
-
-Slipped from PR 6, recorded in [docs/design/12-decision-log.md](design/12-decision-log.md):
-the folder-tree island to PR 9 (landed there: a left-hand island, floating over the canvas), and hiding companion files to PR 7.
-
-PR 7 (in progress) pairs files at scan time: a camera's `DSC_0001.JPG` +
-`DSC_0001.NEF` (or HEIC + RAW) and an iPhone Live Photo (`IMG_0001.HEIC` or
-`.JPG` + `IMG_0001.MOV`) are **one** filmstrip entry and one arrow-key stop,
-badged RAW or LIVE. `;` plays a Live Photo's motion once and returns to the
-still. Copy, move and delete act on both files of a pair. "Open RAW of pair" /
-"Open JPEG of pair" have no default key; assign one in Settings (`Ctrl+,`).
-`.xmp`, `.thm`, `.aae`, `.wav`, hidden and system files are never listed.
-
-PR 7's decoders are in. Measured on five CC0 raw.pixls.us samples (CR2, NEF,
-ARW, CR3, DNG): the embedded preview is on screen in 11–69 ms, about a JPEG's
-first pixel, and the full LibRaw decode takes 0.8–1.7 s — slower than docs/design/09's
-500 ms target, recorded as open in [docs/design/12](design/12-decision-log.md)
-(2026-09-14). The original file's hash and mtime are unchanged after both. Test
-media is not in git: `tools/testmedia/fetch-raw.ps1` and `fetch-heif.ps1`
-download pinned, hash-checked samples, and the tests that need them skip
-visibly without them (`MV_REQUIRE_CORPUS=1` makes that a failure). Generated
-HEIC/AVIF fixtures live in `tests/data/`; `MV_OS_CODEC=0` forces the bundled HEIC
-decoder, as on a clean VM.
-
-The three clauses that used to be "a person must squint at it" are now measured
-as far as they can be without a clean VM and a phone:
-
-- **Clean VM.** `mv_clean_vm_tests` (`ctest -L cleanvm`) decodes a HEIC with
-  `MV_OS_CODEC=0` and then reads the process module list: `heif.dll` and
-  `libde265.dll` must be mapped, and Media Foundation, the WIC codec extensions
-  and anything under `\WindowsApps\` must not be. The disabled path is also
-  asserted to load *no* module at all, so the `MFTEnumEx` probe cannot creep
-  back in. It is a separate executable: inside `mv_tests` an earlier video case
-  has already loaded `mfplat.dll` and "absent" could never be shown again.
-  What is left for a person: open an iPhone HEIC on a genuinely clean VM.
-- **Live Photo.** `tests/test_live_photo.cpp` lists a *real* directory shaped
-  like a camera roll — `IMG_0001.HEIC` + `.MOV`, the "Most Compatible" JPG pair,
-  the `.AAE` sidecar, the `IMG_E####` edited copy, an iCloud `(1)` duplicate, a
-  still whose motion half never came down, a plain clip — with real HEIC bytes,
-  and checks the stops, their order and which half is primary. A *hidden* motion
-  half must not be attached to a still. With the corpus present, the pair's MOV
-  is a real playable clip and `;`'s own ABI calls are asserted to put motion on
-  the canvas. What is left for a person: confirm a file straight off a phone
-  carries these names, and that an iPhone's HEVC motion track plays.
-- **No pop.** The lab counts what a pop is made of — the worst corner shift of
-  the picture's on-screen rectangle across the swap, the worst step in its
-  on-screen size, whether every cross-fade reached alpha 1, and any frame
-  dropped inside a fade — in the `--json` report and on `F3`.
-  `frametime --no-pop <image>` gates them together with PR 1's cadence.
-  Measuring it found a real pop: a still refines twice (`full_top`, then `full`
-  with its mips) and the second publish used to restart the cross-fade, snapping
-  the outgoing preview out at alpha 0.6 — on a RAW, most of the
-  preview-to-render brightness difference in one frame. A same-size refinement
-  arriving mid-fade now swaps the incoming texture under the running fade. A
-  62 s soak on the Canon CR2 then passed both gates on the development box: one
-  fade, started and completed, 15 frames, no drops, 0.70 px of view shift. The
-  PR 1 caveat above still applies — this is a developer box, not the quiet GPU
-  runner. What is left for a person: look at a RAW opening, once.
-
-PR 5's verify lines are:
-
-> **5a —** 4K 10-bit HEVC and AV1 play at full rate with GPU video decode > 0 in
-> Task Manager, on a clean VM with no Store codec packs; an iPhone HLG clip looks
-> correct rather than washed out; the decoder never stalls waiting for a surface
-> over a 10-minute play; photo → video → photo leaks no textures.
->
-> **5b —** A/V drift flat over 30 minutes, with the overlay to prove it;
-> unplugging the audio device mid-playback recovers without stopping video; a
-> clip with no audio track plays at correct speed.
->
-> **5c —** Scrubbing feels instant; frame step lands on exact frames in both
-> directions; media keys and the OS overlay work; resume returns to the right
-> position.
-
-What is actually demonstrated, on a developer box with an NVIDIA GPU:
-
-- 4K 10-bit HEVC and 4K 10-bit AV1 open on **D3D11VA**, asserted by `ctest`
-  rather than eyeballed in Task Manager — `avcodec_open2` keeping the
-  `hw_device_ctx` is the honest test, and the software fallback fails it instead
-  of passing slowly. Not yet run on a clean VM.
-- Frame step lands on exact frames in **both** directions, and **resume** returns
-  to the right position — both against a real clip in `test_video_transport.cpp`.
-- A silent clip plays at **correct speed** on the host-clock fallback (5b's third
-  clause), measured with `--av-soak`.
-- **No texture leak** across four photo → video → photo cycles, by device
-  refcount.
-
-What is **not** demonstrated, and should not be claimed:
-
-- **The 30-minute A/V drift soak has not been run.** The corpus now contains a
-  31-minute clip with an audio track so that it *can* be — before that, every
-  clip but one was silent and the soak ran on the QPC fallback, proving nothing
-  about the audio master. Note the caveat: a synthetic sine against synthetic
-  video exercises the drift-slope gate, not endpoint-crystal versus
-  container-timebase mismatch. A real 30-minute phone clip is worth more.
-  The README's playback numbers come from runs of one to two minutes.
-- The 10-minute no-stall soak. The `ctest` case is a 5-second smoke test of the
-  same design and says so.
-- HLG "looks correct rather than washed out". The transfer, OOTF, BT.2408 white
-  point and tone-map are implemented and the colour *description* is asserted end
-  to end, but no golden-image test reads the shader's pixels back, and no human
-  has recorded a verdict. All the clips are synthetic; none is an iPhone HLG clip.
-- Audio device unplug/recovery on real hardware (covered only through the fake
-  sink), media keys and the OS overlay, and "scrubbing feels instant".
-
-The corpus is the load-bearing part of all of that: without
-`tools/testmedia/generate.sh` having been run, twelve cases skip and every
-hardware-decode, colour, seek, frame-step, texture-leak and video-ABI assertion
-above disappears. `ctest` reports those as **Skipped**, not passed, and
-`MV_REQUIRE_CORPUS=1` turns them into failures. CI's Build job sets it, over media
-the test-media job generates; without that, a build that proves nothing about video
-looks exactly like one that proves all of it. Hosted runners have no GPU (only the
-Basic Render Driver), so the cases that assert hardware decode — D3D11VA on the 4K
-HEVC/AV1 clips, the no-stall ring, and the ones that need an `mv::gfx::device` — SKIP
-there and are proved only on a machine with a GPU.
-
-PR 2's verify line is:
-
-> **A 12 MP JPEG pans at refresh with zero decode on mouse move; dragging the window
-> while a 60 MP PNG loads stays smooth; a tagged AdobeRGB JPEG renders correctly and
-> an untagged one is treated as sRGB, with no tone-map applied to either (D6).**
-
-Colour is covered by the unit tests (untagged mid-grey stays mid-grey; tagged AdobeRGB
-does not decode as sRGB). `frametime.exe` still soaks the **empty** present loop — an
-animated bar, then idle. It does not `--open` an image, so the pan-at-refresh clause is
-not measured yet. Pan itself does not start a decode (mouse move only updates the
-camera); that is architectural, not a 12 MP soak. TIFF is not in until PR 7.
-
-Known holes on this slice, recorded in [docs/design/03-rendering.md](design/03-rendering.md) and
-[docs/design/04-image-pipeline.md](design/04-image-pipeline.md): an idle renderer must be woken
-when a decode completes; CPU mip sizes must match D3D11's floor chain; LittleCMS needs a
-per-job context on the pool.
-
-PR 8's verify line is:
-
-> clean VM → run the wizard (no UAC) → Start Menu shortcut shows the app icon → Launch
-> from the finish page → open a real camera dump → browse photos, play video with audio
-> and transport, pan/zoom, fullscreen, and slideshow using the PR 1–7 feature set, with no
-> SmartScreen block and **no missing-codec dialog anywhere**. […] An update downloads and
-> stages without showing the wizard. Uninstall from Apps & features removes the shortcuts
-> and install directory. […] Exercise update signature rejection and rollback, and confirm
-> telemetry stays off unless explicitly enabled.
-
-**None of the clean-VM half has been run.** What is demonstrated, on this development
-machine:
-
-- The wizard compiles, installs per-user with **no UAC**, and produces the layout docs/design/13
-  specifies (root stub, `Update.exe`, `current\`, `packages\`). One Start Menu shortcut,
-  no desktop shortcut, exactly one Apps & features entry. Uninstall exits 0 and leaves no
-  directory, no shortcut and no registry entry.
-- The app icon is a single `.ico` with all eight required sizes (16/20/24/32/40/48/64/256),
-  and all eight reach the Velopack stub, the payload exe and the wizard. The Start Menu
-  shortcut takes its icon from the stub.
-- The installed build launches and exits cleanly.
-- The updater's signature-rejection suite passes (46 cases: tampered and missing
-  signatures, the unconfigured placeholder key, wrong channel, downgrade, blocklist,
-  a version already rolled back on this machine, and package hash/size mismatch).
-- Telemetry is off, never-asked, and records nothing by default, asserted in tests.
-- The payload needs nothing pre-installed: it carries the Windows App SDK runtime and the
-  .NET runtime, and an installed copy provably loads `hostfxr`, `coreclr` and
-  `Microsoft.UI.Xaml` **from its own directory** rather than from Program Files or a
-  framework package.
-
-**Not yet demonstrated, and needed before the verify can be attempted:**
-
-- A clean VM. Everything above ran on a machine that already has the Windows App SDK
-  runtime, .NET, and every codec DLL in a build tree. "Provably prefers ours" on a machine
-  that has both is weaker evidence than "works on a machine that has neither", and only a
-  clean VM settles the "no missing-codec dialog anywhere" clause.
-- **No SmartScreen block** cannot be true of an unsigned artefact, and cannot be tested
-  without a signing credential. See [Package and install](#package-and-install-pr-8).
-- `tools/package/e2e-update.ps1` passes **16 of 16**. A tampered manifest stages nothing;
-  a signed one downloads while the viewer runs, keeps the previous package for rollback,
-  and applies on exit **without showing the wizard**; a good version clears its trial
-  record; and a build that never finishes starting is counted twice, rolled back on the
-  third start, recorded as failed, and not offered again. That covers the verify line's
-  "an update downloads and stages without showing the wizard" and "exercise update
-  signature rejection and rollback" — on this machine, not on a clean VM.
-- The browse/play/pan/fullscreen/slideshow pass over a real camera dump, on the installed
-  build rather than the build tree, and PR 1's present-loop verify against it.
-
-PR 8's wizard registers the file associations ("Open with", a Default Apps candidate) and
-removes every key on uninstall. PR 15's thumbnail handler is registered by the app on first
-start (`src/shell/shellext_install.cpp`); the wizard creates its keys so uninstall deletes them,
-and removes the versioned copies under `shellext\` (`tools/package/mediaviewer.iss`).
-
 ## Layout
 
 ```
@@ -3516,6 +2535,10 @@ src/addon       the add-on host: MediaViewer's own add-ons (signed manifests, st
                 script sandbox, its limits and commands, script_*; docs/design/25)
 third_party/lua Lua 5.4.8, vendored, static (MIT); without io/os/package/debug
                 (third_party/lua/VENDOR.txt)
+src/addons/driftwire/cli
+                the driftwire command line: terminal port (term_posix / term_win),
+                keys, line editor, paths, the look (FTXUI), the live region, the
+                session over the engine, main() (docs/design/28)
 src/abi         the flat C ABI — the top of the native graph; animation session
 src/shell       Win32 window, render thread, present lab, hostfxr island host,
                 key router and live command table, marks, slideshow, file jobs,
@@ -3529,6 +2552,10 @@ tools/          frametime harness, module-graph, hostable-core, and licence gate
                 addon-sdk (MIT): the tool people make add-ons with; geo/build_places.py
                 (the place database from pinned Natural Earth + GeoNames data)
 examples/       an add-on that packs and installs as it is (MIT)
+cmake/driftwire-cli  the driftwire Linux packages (CPack, the NEEDED gate)
+packaging/linux the driftwire manual page, completions, firewalld service, copyright;
+                repo/: the one-line installer and the package repository's page
+tools/package/driftwire_repo.py  the signed apt and dnf repository site, and its smoke check
 docs/design/    how each subsystem works (design reference)
 docs/plans/     forward plans not built yet
 ```
@@ -3540,28 +2567,18 @@ and nothing may depend on `shell`. That is what keeps the core testable with no 
 
 ## Design reference
 
-[docs/design/](design/README.md) describes how each subsystem works today: architecture,
-rendering, the image and video pipelines, metadata, editing, the ABI, platforms, commands and the
-add-ons. Code comments cite it as `docs/design/NN §section`. It replaced the original `plan/` spec
-on 2026-10-03; the spec's full text is in git history. Forward plans that are not built yet are in
-[docs/plans/](plans/).
+[docs/design/](design/README.md) describes how each subsystem works; code comments cite it as
+`docs/design/NN §section`. Forward plans are in [docs/plans/](plans/).
 
-The parts worth knowing before touching anything:
+## The iPhone app's link (src/mobile, src.ios)
 
-- **[01-decisions.md](design/01-decisions.md)** — the stack and the settled decisions D1–D9.
-- **[10-roadmap.md](design/10-roadmap.md)** — what each PR number delivered on both platforms, with
-  its verify line.
-- **[12-decision-log.md](design/12-decision-log.md)** — why current behaviour is the way it is.
-- **[14-abi.md](design/14-abi.md)** — the C ABI between the hosts and the core.
-- **[15-platforms.md](design/15-platforms.md)** — Windows and macOS hosts over one core.
-- **[18-import.md](design/18-import.md)** — the Import add-on and how add-ons install.
-- **[25-open-addons.md](design/25-open-addons.md)** — add-ons from other makers: the package,
-  the trust model and the contribution points ([ADDONS.md](ADDONS.md) is the author's guide).
-- **[20-edit-workspace.md](design/20-edit-workspace.md)** and
-  **[21-video-editor.md](design/21-video-editor.md)** — the Edit pane and the Video Editor window.
-
-Rules that do not bend: nothing blocking touches the UI or render thread; the canvas is a
-native swapchain C++ owns (D3D11 on Windows), never XAML; first pixel is never the full
-decode; zero dropped frames panning a cached image, measured rather than eyeballed; never
-modify an original; nothing about a user's files leaves the machine; never require a Store
-codec pack.
+The core: `mv_mobile_link_tests "[mobile-link]"` (the Mac build's `build/bin`), filter by tag. The app:
+build `build-ios-sim/` (`cmake/ios.cmake`), then the `MediaViewer` scheme. End to end against
+`driftwire serve` on loopback in a Simulator of your own: `tools/ios/link-e2e.sh <udid> <folder>`
+after copying the built `MediaViewer.app` into `<folder>`. Codes for a service come from
+`driftwire serve pair-code [SECONDS]` (`--for 24h` for a guest code) until the desktop claim lands.
+The owner's passphrase and timed phones on the service: `driftwire serve init --passphrase-stdin` or
+`--no-passphrase` when no terminal can ask, `serve status`, `serve passphrase set|reset`,
+`serve grant NAME --for D|--forever` (`docs/design/28-driftwire.md` "The owner's passphrase"). Tests:
+`mv_import_tests "[driftwire-serve],[phone-pairing]"`; the iOS copy in `MobileUITests` (the package's
+test scheme links the iOS core from `build-ios-iphonesimulator/`).

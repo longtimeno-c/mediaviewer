@@ -1,0 +1,433 @@
+// Copyright (C) 2026 longtimeno-c
+// SPDX-License-Identifier: GPL-3.0-or-later
+// §11.1 Viewer: one photo, pinch and swipe. It opens as one object: the tile grows into it and
+// sharpens in place. Details share the file: Details is a column on an iPad and a sheet on an iPhone.
+import MobileKit
+import SwiftUI
+
+struct ViewerScreen: View {
+  let request: ViewerRequest
+  let namespace: Namespace.ID
+
+  @Environment(AppModel.self) private var model
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  @State private var index: Int
+  @State private var chromeShown = true
+  @State private var zoomed = false
+  @State private var pulling = false
+  @State private var jump: PagerJump?
+  @AppStorage(Preferences.filmstrip) private var showsFilmstrip = true
+  @State private var pageStates: [MediaID: PageState] = [:]
+  @State private var showDetails: Bool
+  /// The clip open on its page (ClipLive, ClipScreen.swift): one at a time, swiped past like a photo.
+  @State private var live = ClipLive()
+  /// Where the controls end at the top and the filmstrip starts at the bottom, and the screen's
+  /// safe area: the room an open clip's page leaves them.
+  @State private var headerBottom: CGFloat = 0
+  @State private var stripTop: CGFloat?
+  /// The top of the card above the filmstrip (a download's progress), when one shows.
+  @State private var slotTop: CGFloat?
+  @State private var screen = ScreenEdges()
+  /// Save to Photos and Share: the original, one at a time (OriginalActions.swift).
+  @State private var transfer = OriginalTransfer()
+
+  private struct ScreenEdges: Equatable {
+    var bottom: CGFloat = 0
+    var safe = EdgeInsets()
+  }
+
+  init(request: ViewerRequest, namespace: Namespace.ID) {
+    self.request = request
+    self.namespace = namespace
+    _index = State(initialValue: request.startIndex)
+    _showDetails = State(initialValue: request.showDetails)
+  }
+
+  private var current: GridEntry { request.entries[index] }
+
+  var body: some View {
+    ZStack {
+      Color.black.ignoresSafeArea()
+      PagerView(entries: request.entries, startIndex: request.startIndex, images: model.services.images,
+                onIndex: pageChanged, onTap: toggleChrome, onZoomed: { zoomed = $0 },
+                onPlay: { openClip(at: $0) }, onState: { pageStates[$0] = $1 },
+                onPullChanged: { pulling = $0 }, onClose: close,
+                onSettled: { model.viewerFocus = "\(request.context)/\($0)" }, jump: jump,
+                live: live, liveIndex: live.index, transfer: transfer, model: model)
+        .ignoresSafeArea()
+      if chromeShown && !pulling {
+        chrome.transition(.opacity)
+      }
+    }
+    .onGeometryChange(for: ScreenEdges.self) { proxy in
+      ScreenEdges(bottom: proxy.frame(in: .global).maxY + proxy.safeAreaInsets.bottom, safe: proxy.safeAreaInsets)
+    } action: { screen = $0 }
+    .onChange(of: clipInsets, initial: true) { _, insets in live.insets = insets }
+    // A pull to close leaves the page as it is: only a tap shows or hides the controls for it.
+    .onChange(of: chromeShown, initial: true) { _, shown in live.chromeShown = shown }
+    .task {
+      // Opened from a clip's tile: it plays at once, on its page.
+      if request.playClip, current.item.kind == .clip, live.index == nil { openClip(at: index) }
+    }
+    .onDisappear { live.close() }
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: chromeShown && !pulling)
+    .statusBarHidden(!chromeShown)
+    .persistentSystemOverlays(chromeShown ? .automatic : .hidden)
+    .inspector(isPresented: $showDetails) {
+      DetailsScreen(item: current.item, clip: live.index == index ? live.clip : nil)
+        .presentationDetents([.medium, .large])
+        .inspectorColumnWidth(min: 300, ideal: 340, max: 420)
+    }
+    .navigationTransition(.zoom(sourceID: "\(request.context)/\(index)", in: namespace))
+    .interactiveDismissDisabled(zoomed)
+    .sharesOriginals(transfer)
+    .presentationBackground(.black)
+  }
+
+  private func pageChanged(_ new: Int) {
+    index = new
+    guard live.index != new else { return }
+    // Watching one clip and swiping to the next plays it, as Photos does; from a photo, a clip
+    // waits for its Play button (each one streams from the server).
+    let watching = live.clip.map { $0.isPlaying || $0.phase == .reading } ?? false
+    live.close()
+    if watching, request.entries[new].item.kind == .clip { openClip(at: new) }
+  }
+
+  private func openClip(at position: Int) {
+    guard request.entries.indices.contains(position), request.entries[position].item.kind == .clip else { return }
+    live.open(request.entries[position], at: position, clips: model.services.clips)
+  }
+
+  /// The room an open clip's page leaves the controls: below the top bar and above the filmstrip
+  /// while they show, the screen's safe area while they are hidden.
+  private var clipInsets: EdgeInsets {
+    let shown = chromeShown
+    let top = shown && headerBottom > 0 ? headerBottom + 8 : screen.safe.top
+    let edge = [stripTop, slotTop].compactMap { $0 }.min()
+    let bottom: CGFloat
+    if shown, let edge, screen.bottom > edge { bottom = screen.bottom - edge + 8 }
+    else { bottom = screen.safe.bottom }
+    return EdgeInsets(top: top, leading: screen.safe.leading, bottom: bottom, trailing: screen.safe.trailing)
+  }
+
+  private func toggleChrome() { chromeShown.toggle() }
+
+  private func close() {
+    model.viewerFocus = "\(request.context)/\(index)"
+    model.closeViewer(reduceMotion: reduceMotion)
+  }
+
+  private var chrome: some View {
+    VStack(spacing: 0) {
+      controls
+      if showsFilmstrip {
+        Filmstrip(entries: request.entries, current: index, images: model.services.images) { target in
+          jump = PagerJump(index: target)
+        } scrub: { target in
+          jump = PagerJump(index: target, animated: false)
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { stripTop = $0 }
+        .onDisappear { stripTop = nil }
+      }
+    }
+  }
+
+  private var controls: some View {
+    VStack(spacing: 0) {
+      ZStack(alignment: .top) {
+        HStack(alignment: .top, spacing: 8) {
+          Button(action: close) { Image(systemName: "xmark") }
+            .buttonStyle(ChromeIconStyle())
+            .accessibilityLabel("Close")
+            .accessibilityIdentifier(zoomed ? "viewer-close-zoomed" : "viewer-close")
+          ShareOriginalButton(item: current.item, transfer: transfer)
+          Spacer(minLength: 0)
+          SaveOriginalButton(item: current.item, transfer: transfer)
+          Button { showDetails = true } label: { Image(systemName: "info") }
+            .buttonStyle(ChromeIconStyle())
+            .accessibilityLabel("Details")
+        }
+        // Centred on the screen whatever sits at either end, kept clear of the buttons.
+        Text(current.item.capturedAt.formatted(date: .abbreviated, time: .shortened))
+          .font(.footnote.monospacedDigit())
+          .foregroundStyle(.white)
+          .multilineTextAlignment(.center)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 6)
+          .background(Capsule().fill(.black.opacity(0.5)))
+          .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+          .padding(.top, 7)
+          .padding(.horizontal, 96)
+      }
+      .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { headerBottom = $0 }
+      Spacer(minLength: 0)
+      bottomSlot
+        .frame(maxWidth: Theme.readableWidth)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+          slotTop = frame.height > 0 ? frame.minY : nil
+        }
+    }
+    .padding(12)
+  }
+
+  @ViewBuilder
+  private var bottomSlot: some View {
+    if transfer.state(for: current.item) != nil {
+      slotCard { OriginalProgress(item: current.item, transfer: transfer) }
+    } else {
+      switch pageStates[current.item.id] {
+      case .refining(let done, let total):
+        slotCard {
+          ProgressLine(verb: "Loading original",
+                       fraction: fraction(done, total),
+                       detail: done.flatMap { d in total.map { ProgressWords.amounts(d, of: $0) } },
+                       key: "original-\(current.id)")
+        }
+      case .failed(let failure):
+        slotCard {
+          Text(FailureCopy.line(for: failure, sample: model.connection.isSample))
+            .font(.footnote)
+            .foregroundStyle(Theme.title)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityAddTraits(.isStaticText)
+        }
+      default:
+        EmptyView()
+      }
+    }
+  }
+
+  private func fraction(_ done: Int64?, _ total: Int64?) -> Double? {
+    guard let done, let total, total > 0 else { return nil }
+    return Double(done) / Double(total)
+  }
+
+  private func slotCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    content()
+      .padding(Theme.inset)
+      .background(RoundedRectangle(cornerRadius: Theme.cardRadius).fill(Theme.surface))
+      .arrives(reduceMotion: reduceMotion)
+  }
+
+}
+
+// MARK: Filmstrip
+
+/// The Mac's bottom strip, for a phone, scrubbed as Photos' is: dragging it shows the photo whose
+/// cell is in the middle, one cut per cell, and it comes to rest on a cell. A tap goes to that
+/// photo. It follows the page once a swipe has settled, and shows and hides with the rest of the
+/// viewer's controls.
+private struct Filmstrip: View {
+  let entries: GridSource
+  let current: Int
+  let images: ImageLadder
+  let choose: (Int) -> Void
+  /// The cell in the middle while the person moves the strip: the pager cuts to it.
+  let scrub: (Int) -> Void
+
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  /// The cell in the middle of the strip.
+  @State private var centred: Int?
+  /// The person is moving the strip (a drag, or the coast after one): what comes to the middle
+  /// leads the pager, rather than the pager leading the strip.
+  @State private var scrubbing = false
+  private static let cellSide: CGFloat = 48
+  private static let spacing: CGFloat = 4
+
+  var body: some View {
+    GeometryReader { space in
+      ScrollView(.horizontal, showsIndicators: false) {
+        // Lazy, so a very large library builds only the cells on screen.
+        LazyHStack(spacing: Self.spacing) {
+          ForEach(entries.indices, id: \.self) { index in
+            Button { choose(index) } label: {
+              FilmstripCell(entry: entries[index], images: images, side: Self.cellSide, isCurrent: index == current)
+            }
+            .buttonStyle(TileButtonStyle())
+            .accessibilityLabel(entries[index].accessibilityName)
+            .accessibilityAddTraits(index == current ? .isSelected : [])
+            .id(index)
+          }
+        }
+        .scrollTargetLayout()
+        .padding(.vertical, 8)
+      }
+      // Margins of half the strip less half a cell: the first and the last photo reach the middle
+      // too, and a cell at rest sits there.
+      .contentMargins(.horizontal, max(0, (space.size.width - Self.cellSide) / 2), for: .scrollContent)
+      .scrollTargetBehavior(.viewAligned)
+      .scrollPosition(id: $centred, anchor: .center)
+      .onScrollPhaseChange { _, phase in
+        scrubbing = phase == .interacting || phase == .decelerating
+        // At rest on a cell the scrub has already shown: nothing more to do.
+        if !scrubbing, let centred, centred != current { scrub(centred) }
+      }
+      .onChange(of: centred) { _, new in
+        guard scrubbing, let new, new != current, entries.indices.contains(new) else { return }
+        scrub(new)
+      }
+      .onAppear { centred = current }
+      .onChange(of: current) { _, new in
+        // The strip leads while it is being moved; otherwise it follows the page.
+        guard !scrubbing, new != centred else { return }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { centred = new }
+      }
+    }
+    .accessibilityIdentifier("scrolls-sideways")  // a test may let its last item sit past the edge
+    .frame(height: Self.cellSide + 16)
+    .background(Color.black.opacity(0.55).ignoresSafeArea(edges: .bottom))
+  }
+}
+
+private struct FilmstripCell: View {
+  let entry: GridEntry
+  let images: ImageLadder
+  let side: CGFloat
+  let isCurrent: Bool
+  @State private var loaded: UIImage?
+  @State private var missing = false
+
+  var body: some View {
+    Theme.surface
+      .overlay {
+        if let image = loaded ?? images.cachedImage(for: entry.item.id) {
+          Image(uiImage: image).resizable().interpolation(.medium).scaledToFill()
+        } else if missing {
+          Image(systemName: entry.item.kind == .clip ? "film" : "photo")
+            .font(.system(size: 14))
+            .foregroundStyle(Theme.body.opacity(0.6))
+        }
+      }
+      .frame(width: side, height: side)
+      .clipped()
+      .overlay(alignment: .bottomTrailing) {
+        if entry.item.kind == .clip {
+          Image(systemName: "play.fill")
+            .font(.system(size: 9))
+            .foregroundStyle(.white)
+            .padding(3)
+            .shadow(radius: 1)
+        }
+      }
+      // Selection lifts: the one on screen is bright, the others recede.
+      .opacity(isCurrent ? 1 : 0.55)
+      .scaleEffect(isCurrent ? 1.08 : 1)
+      .animation(.easeOut(duration: 0.15), value: isCurrent)
+      .task(id: entry.item.id) {
+        missing = false
+        loaded = nil
+        if images.cachedImage(for: entry.item.id) == nil {
+          loaded = await images.placeholder(for: entry.item)
+        }
+        if let sharper = await images.thumbnail(for: entry.item) { loaded = sharper }
+        if loaded == nil, images.cachedImage(for: entry.item.id) == nil, !Task.isCancelled { missing = true }
+      }
+  }
+}
+
+// MARK: Details
+
+/// A card: one fill, its rows inside.
+struct InfoCard<Content: View>: View {
+  @ViewBuilder var content: Content
+
+  var body: some View {
+    VStack(spacing: 12) { content }
+      .padding(Theme.inset)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(RoundedRectangle(cornerRadius: Theme.cardRadius).fill(Theme.surface))
+  }
+}
+
+/// A label and its value on one line, or stacked once type is too large to fit both.
+struct InfoRow: View {
+  let label: String
+  let value: String
+
+  var body: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text(label).font(.subheadline).foregroundStyle(Theme.body).fixedSize()
+        Spacer(minLength: 8)
+        Text(value).font(.subheadline.monospacedDigit()).foregroundStyle(Theme.title).fixedSize()
+      }
+      VStack(alignment: .leading, spacing: 2) {
+        Text(label).font(.subheadline).foregroundStyle(Theme.body)
+        Text(value).font(.subheadline.monospacedDigit()).foregroundStyle(Theme.title)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .accessibilityElement(children: .combine)
+  }
+}
+
+struct DetailsScreen: View {
+  let item: MediaItem
+  /// The clip open on this page, when it is one: its stream's facts.
+  var clip: ClipModel? = nil
+  @Environment(AppModel.self) private var model
+  @State private var details: MediaDetails?
+  @State private var video: VideoFacts?
+
+  var body: some View {
+    ScrollView {
+      VStack(spacing: 12) {
+        InfoCard {
+          InfoRow(label: "Date", value: item.capturedAt.formatted(date: .long, time: .shortened))
+          if let place = details?.place { InfoRow(label: "Place", value: place) }
+          if let duration = item.duration { InfoRow(label: "Length", value: .clockFrom(duration)) }
+        }
+        if item.kind == .clip { videoCard }
+        if let details, details.camera != nil || details.lens != nil || details.exposure != nil {
+          InfoCard {
+            if let camera = details.camera { InfoRow(label: "Camera", value: camera) }
+            if let lens = details.lens { InfoRow(label: "Lens", value: lens) }
+            if let exposure = details.exposure { InfoRow(label: "Exposure", value: exposure) }
+          }
+        }
+        InfoCard {
+          InfoRow(label: "File", value: item.fileName)
+          if let details {
+            InfoRow(label: "Folder", value: details.folderPath)
+            InfoRow(label: "Format", value: details.formatName)
+            InfoRow(label: "Size", value: ProgressWords.size(details.fileBytes))
+          }
+          if item.pixelWidth > 0 {
+            InfoRow(label: "Dimensions", value: "\(item.pixelWidth) × \(item.pixelHeight)")
+          }
+        }
+      }
+      .padding(Theme.inset)
+    }
+    .background(Theme.ground)
+    .task(id: item.id) { details = try? await model.services.library.details(for: item) }
+    // The stream's facts come once it plays: asked again when its phase changes.
+    .task(id: "\(item.id.raw)|\(clip.map { "\($0.phase)" } ?? "")") { video = await clip?.videoFacts() }
+  }
+
+  @ViewBuilder
+  private var videoCard: some View {
+    InfoCard {
+      if let video {
+        if let resolution = video.resolution { InfoRow(label: "Resolution", value: resolution) }
+        if let frameRate = video.frameRate { InfoRow(label: "Frame rate", value: frameRate) }
+        if video.converted {
+          InfoRow(label: "Playing as", value: "Converted by your server for this phone")
+        } else {
+          if let codec = video.codec { InfoRow(label: "Codec", value: codec) }
+          if let range = video.dynamicRange { InfoRow(label: "Range", value: range) }
+          if let bitRate = video.bitRate { InfoRow(label: "Bit rate", value: bitRate) }
+          if let audio = video.audio { InfoRow(label: "Audio", value: audio) }
+        }
+      } else {
+        Text(clip == nil ? "Play the clip to see its resolution, frame rate and codec." : "Reading the clip…")
+          .font(.subheadline)
+          .foregroundStyle(Theme.body)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+  }
+}

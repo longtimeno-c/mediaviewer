@@ -5,8 +5,9 @@
 // Portable header; io/file_port_win.cpp (CreateFileW, FlushFileBuffers,
 // FILE_FLAG_NO_BUFFERING, MoveFileExW without REPLACE_EXISTING) and
 // io/file_port_mac.cpp (open O_EXCL, F_FULLFSYNC, F_NOCACHE, renamex_np
-// RENAME_EXCL; the Linux core test build uses the same file) implement it. No
-// HANDLE or fd in the interface (D9).
+// RENAME_EXCL; Linux uses the same file, with fsync, renameat2
+// RENAME_NOREPLACE and posix_fadvise where the Mac has its own call)
+// implement it. No HANDLE or fd in the interface (D9).
 //
 // Worker threads only, never the UI or render thread (rule 1). Nothing here
 // logs a path (rule 6). Nothing here overwrites: create is exclusive and the
@@ -62,10 +63,42 @@ struct file_stat {
   // macOS birth time), seconds since the Unix epoch. 0 = the filesystem keeps
   // none. Comes with the same call as the size: no extra syscall.
   std::int64_t created_unix = 0;
+  // S0 (docs/plans/edit-refresh.md §5): the sync client keeps the bytes in the
+  // cloud only (Windows: FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS / _ON_OPEN /
+  // OFFLINE, a OneDrive or iCloud placeholder; macOS: SF_DATALESS, an evicted
+  // iCloud Drive file). Reading it downloads it. From the same call.
+  bool cloud_placeholder = false;
+};
+
+// #498: which file a path names: the volume and the file's number on it
+// (st_dev and st_ino on POSIX; the volume serial and the 128-bit file id on
+// Windows). Another file put at the same path, or a link to one, has another.
+// All zero: not known (the filesystem gives none).
+struct file_id {
+  std::uint64_t volume = 0;
+  std::uint64_t high = 0;
+  std::uint64_t low = 0;
+  [[nodiscard]] bool known() const noexcept { return volume != 0 || high != 0 || low != 0; }
+  friend bool operator==(const file_id&, const file_id&) = default;
 };
 
 // status::io when nothing is there or it cannot be read.
+// status::not_found when nothing is at the path (or a folder on it is
+// missing); io for any other failure (refused, a share that did not answer).
 [[nodiscard]] result<file_stat> stat_path(std::string_view utf8_path);
+
+// #498: the file at `utf8_path` itself, never through a link: a symlink,
+// junction or other name-surrogate reparse point there is
+// status::permission_denied, a directory status::io. Does not read the file
+// (a cloud placeholder is not downloaded). The id may be unknown (all zero).
+[[nodiscard]] result<file_id> identify(std::string_view utf8_path);
+// The same for a regular file or a directory (`driftwire serve`'s moves: whether two folders
+// are one volume, whether one is inside another whatever the case or normalisation of the
+// names). A link there is status::permission_denied, anything else status::io.
+[[nodiscard]] result<file_id> identify_entry(std::string_view utf8_path);
+// A directory's entries to stable storage (fsync of the directory on POSIX), so the names made
+// in it survive a power cut. Windows: nothing to do (its renames are written through).
+[[nodiscard]] expected sync_directory(std::string_view utf8_dir);
 
 // Creates `utf8_dir` and any missing parents. Succeeds if it already exists.
 [[nodiscard]] expected make_directories(std::string_view utf8_dir);
@@ -77,6 +110,29 @@ struct file_stat {
 // Only for the app's own folders (an add-on version, a download staging
 // folder); never pointed at anything of the user's.
 [[nodiscard]] expected remove_tree(std::string_view utf8_dir);
+
+// #612: the plain files directly in `utf8_dir` (and, with `with_directories`,
+// its child directories), with size and mtime from the listing itself (no
+// open per file). Links are always left out, as are "." and "..". A missing
+// directory is an empty list, not an error. Worker threads only.
+struct dir_child {
+  std::string name;
+  std::uint64_t size = 0;
+  std::int64_t mtime_unix = 0;
+  bool is_directory = false;
+};
+[[nodiscard]] result<std::vector<dir_child>> list_children(std::string_view utf8_dir,
+                                                           bool with_directories = false);
+
+// #612 (Settings -> Storage): the bytes and files under `utf8_path`, walked
+// without following a link out of it (a link counts as nothing). A file is
+// its own size; a missing path is zero, not an error. Worker threads only:
+// on a big add-on folder this is thousands of directory entries.
+struct tree_usage {
+  std::uint64_t bytes = 0;
+  std::uint64_t files = 0;
+};
+[[nodiscard]] tree_usage tree_size(std::string_view utf8_path);
 
 enum class rename_outcome : std::uint8_t { renamed, name_taken };
 
@@ -104,8 +160,36 @@ enum class rename_outcome : std::uint8_t { renamed, name_taken };
 // UF_HIDDEN), or shows it again. A transfer's kept temporary is hidden so
 // nobody takes it for the finished file; it is shown again before its rename,
 // since the flag travels with a rename. status::unsupported_format where the
-// OS has no such flag (the Linux core test build).
+// OS has no such flag (Linux: there a name that starts with a dot is what file
+// managers and ls leave out, so a transfer names its temporary that way).
 [[nodiscard]] expected set_hidden(std::string_view utf8_path, bool hidden);
+// Whether set_hidden can hide a file on this OS.
+#if defined(_WIN32) || defined(__APPLE__)
+inline constexpr bool kHasHiddenFlag = true;
+#else
+inline constexpr bool kHasHiddenFlag = false;
+#endif
+
+// A phone's backup: stamps a file with the time its photo was taken, so a file
+// manager sorts and dates it by that and not by the day it was copied. Sets the
+// modified time, and the created time where the OS lets it be set (Windows; on
+// the Mac a modified time before the created one moves the created one back
+// too). Never follows a link at the last part. Seconds since 1970, which may be
+// negative.
+[[nodiscard]] expected set_file_times(std::string_view utf8_path, std::int64_t unix_seconds);
+
+// `driftwire serve`: what `relative_slash` ('/'-separated; empty is `root`
+// itself) names under `root`, reached one part at a time from `root` and never
+// through a link at any part (status::permission_denied). A part that is ".",
+// ".." or empty is status::invalid_arg, and anything missing status::io. Each
+// part is resolved against the folder already reached, so swapping a folder
+// for a link after it was checked changes nothing (POSIX: openat on open
+// descriptors; Windows: every folder of the walk held open, which keeps it
+// from being renamed). `root` itself is trusted. A cloud placeholder is not
+// downloaded.
+[[nodiscard]] result<file_stat> stat_beneath(std::string_view root, std::string_view relative_slash);
+[[nodiscard]] result<std::vector<dir_child>> list_beneath(std::string_view root, std::string_view relative_slash,
+                                                          bool with_directories = false);
 
 enum class read_mode : std::uint8_t {
   sequential,  // the source read: the OS may read ahead
@@ -125,6 +209,16 @@ class file_reader {
   // different threads (an overlapped handle on Windows; any fd on POSIX).
   [[nodiscard]] expected open(std::string_view utf8_path, read_mode mode,
                               bool concurrent = false);
+  // #498: a sequential open of exactly the file identify() (or a walk) saw:
+  // a link at the last part is never followed (status::permission_denied),
+  // and a file whose id is not `expect` (swapped since, or reached through a
+  // folder swapped for a link) is status::corrupt. An unknown `expect` checks
+  // only the link.
+  [[nodiscard]] expected open_same(std::string_view utf8_path, const file_id& expect);
+  // `driftwire serve`: a sequential open of the regular file `relative_slash`
+  // names under `root`, as stat_beneath reaches it. Nothing but a regular file
+  // opens (a folder, a device or a pipe is status::io, and never blocks).
+  [[nodiscard]] expected open_beneath(std::string_view root, std::string_view relative_slash);
   // Fills up to `into.size()` bytes; 0 at end of file. For read_mode::uncached
   // `into` must be an aligned_buffer's memory (aligned, a kIoAlign multiple).
   [[nodiscard]] result<std::size_t> read(std::span<std::uint8_t> into);
@@ -188,6 +282,9 @@ struct tree_entry {
   // Opening it for reading downloads it, so a caller that must not touch the
   // network skips it (docs/plans/document-search.md slice 0, 2026-10-05).
   bool cloud_only = false;
+  // #498: from the walk's own lstat on POSIX; unknown on Windows (its listing
+  // gives none: identify() it when needed).
+  file_id id;
 };
 
 // Every regular file under `utf8_root`, recursively, hidden and system entries
@@ -197,8 +294,17 @@ struct tree_entry {
 // with `cloud_only` set on those not on this machine. `max_depth` bounds recursion
 // (a card is shallow; a network share might not be). `visit` returning false
 // stops the walk and the call returns status::cancelled.
+//
+// A subfolder that cannot be opened is skipped. `incomplete`, when given, says
+// whether the listing can be trusted to be everything there is (2026-11-09):
+// it is set when a folder failed to list for any reason but a refused
+// permission or a folder that has really gone (a share dropping mid-walk, a
+// read error, a timeout). What was listed is still visited, and the call still
+// succeeds: the caller decides. One that deletes what the walk did not list
+// must not do so while this is set.
 [[nodiscard]] expected walk_files(std::string_view utf8_root, int max_depth,
-                                  const std::function<bool(const tree_entry&)>& visit);
+                                  const std::function<bool(const tree_entry&)>& visit,
+                                  bool* incomplete = nullptr);
 
 enum class entry_kind : std::uint8_t {
   file,       // a regular file
@@ -228,6 +334,9 @@ enum class entry_kind : std::uint8_t {
 [[nodiscard]] std::string native_relative(std::string_view relative_slash);
 
 namespace detail {
+// `relative_slash` split at '/' into parts for the *_beneath calls; false for
+// an empty, "." or ".." part or one with a backslash. Empty gives no parts.
+[[nodiscard]] bool relative_parts(std::string_view relative_slash, std::vector<std::string_view>& parts);
 // Bench only (tools/copybench --rtt-us): each request the port sends (open,
 // read, write, flush, rename, stat ...) first waits `micros`, as it would on
 // a network share, so the deep copy path's effect shows on a local disk. 0,

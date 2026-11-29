@@ -18,8 +18,10 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "addon/slots.h"
+#include "core/json.h"
 #include "shell/addons_mac.h"
 #include "shell/present_busy.h"
 
@@ -80,6 +82,10 @@ extern "C" int32_t mv_chrome_slots_info(char* buf, int32_t size) {
 extern "C" int32_t mv_chrome_slots_screens(char* buf, int32_t size) {
   return copy_out(mv::addon::default_slots().screens_json(), buf, size);
 }
+// 0.38: the last list an add-on window asked the viewer to show (open_list).
+extern "C" int32_t mv_chrome_slots_open_list(char* buf, int32_t size) {
+  return copy_out(mv::addon::default_slots().open_list_json(), buf, size);
+}
 extern "C" int32_t mv_chrome_slots_search_results(uint32_t scope, char* buf, int32_t size) {
   return copy_out(mv::addon::default_slots().search_json(scope), buf, size);
 }
@@ -95,6 +101,9 @@ extern "C" int32_t mv_chrome_slots_notices(char* buf, int32_t size) {
 }
 extern "C" bool mv_chrome_slots_notice_action(const char* addon, const char* notice, const char* action) {
   return mv::addon::default_slots().notice_action(str(addon), str(notice), str(action)) == mv::status::ok;
+}
+extern "C" bool mv_chrome_slots_menu_action(const char* addon, const char* item, const char* value_json) {
+  return mv::addon::default_slots().menu_action(str(addon), str(item), str(value_json)) == mv::status::ok;
 }
 
 extern "C" uint64_t mv_chrome_slots_request_info(const char* path, const char* location_text,
@@ -123,9 +132,30 @@ extern "C" bool mv_chrome_slots_event(const char* addon, const char* screen, con
   return mv::addon::default_slots().send_event(str(addon), str(screen), str(node), kind, str(value_json)) ==
          mv::status::ok;
 }
+// main_mac.mm: Enhance's context entry on the photo on screen opens the Edit
+// pane's Enhance tab (one-click, owner 2026-11-05) instead of its sheet.
+bool MvEnhanceTakesItem(const std::vector<std::string>& paths);
+
 extern "C" bool mv_chrome_slots_invoke(const char* addon, const char* item, const char* paths_json) {
+  if (str(addon) == "enhance" && str(item) == "enhance") {
+    std::vector<std::string> paths;
+    if (const auto doc = mv::json::parse(paths_json ? paths_json : "[]", 4); doc && doc->k == mv::json::kind::array) {
+      for (const mv::json::value& v : doc->a) {
+        if (v.k == mv::json::kind::string) paths.push_back(v.s);
+      }
+    }
+    if (MvEnhanceTakesItem(paths)) return true;
+  }
   return mv::addon::default_slots().invoke_item(str(addon), str(item),
                                                 paths_json ? std::string(paths_json) : "[]") == mv::status::ok;
+}
+
+extern "C" bool mv_chrome_slots_editor_item(const char* addon, const char* item, const char* path,
+                                            const int64_t* ranges_ns, uint32_t range_count) {
+  if (range_count > 0 && !ranges_ns) return false;
+  return mv::addon::default_slots().invoke_editor_item(
+             str(addon), str(item), str(path),
+             std::span<const std::int64_t>(ranges_ns, std::size_t{range_count} * 2)) == mv::status::ok;
 }
 
 extern "C" bool mv_chrome_slots_command(const char* addon, const char* command, const char* paths_json) {

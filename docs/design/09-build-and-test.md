@@ -20,6 +20,15 @@ Windows shell integration works, and how the app is distributed. Commands live i
   Windows lab runs `--no-chrome`.
 - **Portable core:** `cmake/portable` builds the Import engine and the clip suites headless on
   Linux / any POSIX machine from `tools/portable/vcpkg.json`.
+- **Linux host (Linux PR 1):** the root `CMakeLists.txt` includes `cmake/linux.cmake` on Linux and
+  builds the OpenGL present lab, `frametime` and the portable core tests. GCC 13 (the one compiler
+  measured; clang with libstdc++ trips on `core/json.h`), `-Wall -Wextra -Werror -fno-rtti`, an
+  ASan + UBSan configuration (`-DMV_ASAN=ON`). System libraries through pkg-config and
+  `FindOpenGL`: `wayland-client` ≥ 1.20, `wayland-egl`, `xkbcommon`, glvnd's `libEGL` and
+  `libOpenGL`, and `wayland-scanner`, which generates the protocol code at build time from the XML
+  vendored in `tools/linux/protocols/` (wayland-protocols 1.45). With vcpkg the root manifest
+  installs only `catch2` and `imgui[opengl3-binding]` on Linux; without it, `MV_IMGUI_SOURCE_DIR`
+  names an imgui 1.92.8 tree and Catch2 comes from `CMAKE_PREFIX_PATH`.
 
 Linkage: on Windows the vcpkg triplet is `x64-windows`, so dependencies ship as DLLs beside
 the exe (Crashpad's client and imgui are static). On macOS permissive libraries link
@@ -36,8 +45,8 @@ still compiled from source at startup.
 
 | Library | Platforms | Used for |
 |---|---|---|
-| imgui (`dx11-binding` / `metal-binding`) | Win / Mac | Present lab and F3 overlay only. No `win32-binding`: the overlay is fed from the published `input_snapshot`, never from the window procedure |
-| catch2 | both | Native tests |
+| imgui (`dx11-binding` / `metal-binding` / `opengl3-binding`) | Win / Mac / Linux | Present lab and F3 overlay only. No `win32-binding` (or any platform backend): the overlay is fed from the published `input_snapshot`, never from the window procedure |
+| catch2 | all three | Native tests |
 | libjpeg-turbo, libspng, lcms, sqlite3 | both | JPEG, PNG, colour, thumbnail cache |
 | giflib, libwebp, tiff | both | GIF, WebP, TIFF/ICO |
 | libavif[dav1d] | both | AVIF |
@@ -63,8 +72,9 @@ Suites are registered with CTest and run by `ctest` on both platforms; see
    Mac-only.
 2. **ABI smoke test from C#** (`src.managed/MediaViewer.AbiSmokeTest`): `SafeHandle`
    lifetimes, struct layouts, completion drain against the built core. Structs C# mirrors by
-   hand (`MvAiStatus`, `MvAiResult`) are compared field for field with `tools/abi-layout`'s
-   dump of the native layout, so a mirror that misses an appended field fails CI.
+   hand (`MvAiStatus`, `MvAiResult`, the `MvAiApi` function table) are compared field for field
+   with `tools/abi-layout`'s dump of the native layout, so a mirror that misses an appended
+   field fails CI.
    **Chrome contract tests** (issue #153). Neither chrome is linked into a test: the WinUI
    chrome is a class library the host loads through hostfxr, and the SwiftUI package calls
    bridge functions that resolve only in the app's final link. So
@@ -121,6 +131,10 @@ Suites are registered with CTest and run by `ctest` on both platforms; see
    built from `src/meta/location_edit.cpp` alone): an accepted point is finite, in range and
    never `-0`, a refusal is one UTF-8 line that fits the ABI's 128 bytes, and the editor's
    starting text reads back to the point. Seeds: `tests/data/seeds/location`.
+   #606 adds `fuzz_meta_gpmf` (a clip's telemetry: one GoPro GPMF packet through
+   `meta::read_gpmf`, and the same bytes as a DJI subtitle cue through `meta::parse_dji_text`;
+   built from `src/meta/gpmf.cpp` alone): every fix finite, on the globe and never 0, 0, the
+   route within its cap, sampling it keeping its ends. Seeds: `tests/data/seeds/gpmf`.
    #345 adds `fuzz_meta_probe` (the AI badge's provenance probe). #291 adds `fuzz_meta_search`
    (the folder tag pass's bounded read and the search text it builds; it links `mv_meta`, so
    Exiv2 and FFmpeg come in as uninstrumented DLLs) and `fuzz_ai_query` (the Local search query
@@ -170,7 +184,7 @@ Run on every push by the `policy` CI job:
 | Script | Fails when |
 |---|---|
 | `tools/check-module-graph.ps1` | A dependency points upward or sideways in `shell → abi → {canvas, edit, player, image, meta, addon} → {codec, gfx, io} → core`, or `addons → infer → core` ([architecture](02-architecture.md)); `.mm` / `#import` included |
-| `tools/check-hostable-core.ps1` | `windows.h` / `d3d11.h` appear above `gfx/` and the hosts outside `*_win.cpp`, or Foundation / AppKit / Metal / CoreVideo / AVFoundation outside the `*_mac.*` ports ([platforms](15-platforms.md)) |
+| `tools/check-hostable-core.ps1` | `windows.h` / `d3d11.h` appear above `gfx/` and the hosts outside `*_win.cpp`, Foundation / AppKit / Metal / CoreVideo / AVFoundation outside the `*_mac.*` ports, or Wayland / EGL / GL / X11 / Qt / PipeWire and Linux's own headers outside the `*_linux.*`, `*_posix.*`, `*_gl.*`, `*_egl.*` and `*_wayland.*` ports (Qt's `<QString>` style matched case-sensitively); a Vulkan header anywhere under `src/` ([platforms](15-platforms.md)) |
 | `tools/check-vcpkg-baseline.ps1` | The vcpkg baseline differs between `vcpkg.json`, `tools/mac/dependencies/vcpkg.json`, `tools/portable/vcpkg.json` and `VCPKG_COMMIT` in `ci.yml` / `release.yml` |
 | `tools/check-winui-controls.ps1` | The chrome uses a WinUI control that fail-fasts in the island host (`ProgressBar`, `ProgressRing`, `DropDownButton`, `InfoBar`, `TextBox`, …) |
 | `tools/licence-check.ps1` | FFmpeg was configured with `--enable-gpl` / `--enable-nonfree`, or a software HEVC/H.264/AAC encoder is present ([licensing](11-licensing.md)) |
@@ -186,21 +200,25 @@ it replaces.
 |---|---|---|
 | `policy` | windows-latest | The policy gates above |
 | `windows-deps` | windows-latest | Installs the vcpkg manifest once and caches it (≈45 min after a manifest/baseline change, mostly FFmpeg) |
-| `build` | windows-latest | MSVC Release, MSVC Debug, clang-cl, ASan; full `ctest`; uploads broken-corpus reproducers |
+| `build` | windows-latest | MSVC Release, MSVC Debug, clang-cl, ASan; full `ctest`; uploads broken-corpus reproducers; the MSVC Release leg packs the `driftwire` zip as a release does (`tools/package/driftwire-windows.ps1`: every DLL the program loads, the Visual C++ runtime beside it) and runs its one-line installer against it on localhost under the Restricted execution policy (a Windows client's default): installs in Windows PowerShell 5.1 and PowerShell 7, unsigned and signed by a throwaway certificate the runner trusts, and uninstalls in both; the re-run, the update and a changed zip in PowerShell 7 (`tools/package/check-driftwire-install.ps1`); and uploads the zip (an artefact) |
 | `abi-smoke` | windows-latest | The C# ABI smoke test |
+| `ios-core` | macos | The iPhone engines (`cmake/ios.cmake`) for iphoneos and iphonesimulator, and `tools/ios/run-simulator-smoke.sh`. Nothing in `src.ios` (the app, its package tests, its UITests) runs in CI |
+| `test-media` | ubuntu | Generates the clip corpus and fetches the RAW / HEIF samples once, cached for every build leg |
 | `windows-chrome`, `mac-chrome` | windows-latest, macos-14 | WinUI and SwiftUI chrome compile; the chrome contract tests (`dotnet test`, `swift test`) |
-| `mac-build` | macos-15 | The native core on macOS (arm64): vcpkg trees cached under release.yml's key, the licence gate over both Mac trees, the full build and `ctest --no-tests=error` (`mv_tests`, `mv_import_tests`, `mv_ai_tests`, the Mac-only Metal pacer / AVFoundation / PDFKit / Photos-folder / write-guard tests) |
-| `mac-packaging` | ubuntu-latest | Release tooling tests and macOS bundle policy (`tools/mac/*`) |
-| `portable-core` | ubuntu-latest | `cmake/portable` under ASan + UBSan: the Import engine, add-on host and verified copy (`mv_import_tests`), the add-on packer and SDK cross-checks against the C++ verifier, and the clip and trim suites against the distro FFmpeg |
+| `mac-build` | macos-15 | The native core on macOS (arm64): vcpkg trees cached under release.yml's key, the licence gate over both Mac trees, the full build and `ctest --no-tests=error` (`mv_tests`, `mv_import_tests`, `mv_ai_tests`, the Mac-only Metal pacer / AVFoundation / PDFKit / Photos-folder / write-guard tests); packs the macOS `driftwire` archive as a release does (`macpack.py cli`, ad hoc, arm64) and uploads it (an artefact) |
+| `mac-packaging` | ubuntu-latest | Release tooling tests and macOS bundle policy (`tools/mac/*`), the release publisher's tests, and the `driftwire` Windows packer's (pwsh) and Homebrew formula's (ruby) tests |
+| `portable-core` | ubuntu-latest | `cmake/portable` under ASan + UBSan: the Import engine, add-on host and verified copy (`mv_import_tests`), Driftwire's suite with the command line's (`"[driftwire]"`, a Secret Service of the job's own), the add-on packer and SDK cross-checks against the C++ verifier, and the clip and trim suites against the distro FFmpeg |
+| `linux-lab-smoke` | ubuntu-24.04 | Linux PR 1: the root CMake build on Linux (vcpkg for imgui and Catch2), `ctest` (the portable `mv_tests`, `frametime_harness` against synthetic reports, and `linux_lab_smoke`), and the smoke again with Weston's pixman renderer. The smoke runs the lab under a headless Weston with Mesa llvmpipe and asserts that it presents, writes reports `frametime` parses, labels its source "clock intervals (weaker)", fails the gate, and presents nothing at ~0 % CPU in the static soak, and that it goes on presenting after one `eglSwapBuffers` fails (an `LD_PRELOAD` module, `tests/linux/egl_swap_fault.cpp`): plumbing, never pacing |
+| `driftwire-cli-linux` | ubuntu-22.04 (x64), ubuntu-22.04-arm (arm64) | The `driftwire` command line's Linux packages ([28](28-driftwire.md#from-a-terminal-driftwire)): `cmake/driftwire-cli` with GCC 12 and the pinned vcpkg, the `"[cli]"` suites, the `NEEDED` gate (libc, libm and the loader only), CPack's `.deb`, `.rpm` and tarball, the `.deb` installed and run; then the package repository built from them with a throwaway key, `test_driftwire_repo.py`, shellcheck on the installer, and `driftwire_repo.py smoke` (installed from on localhost with apt, a changed index refused and its leftovers in `partial/` removed, removed, then the tarball route); `test_driftwire_repo.py` also runs the Windows installer in its test mode where the runner has pwsh; uploads the packages. The same build steps (`.github/actions/driftwire-cli-linux`) make the release run's packages, and release.yml's `driftwire-repo` publishes the repository on GitHub Pages after a stable release |
 | `frametime` | self-hosted `[windows, gpu]` | Swapchain recovery, then the 60 s animated + idle gates against the rolling baseline (cached per runner; updated only on `main`). Runs only when `MV_GPU_RUNNER_ENABLED` is set and never for fork PRs; hosted runners have no usable GPU, so a skip is not a pass |
 | `frametime-mac` | self-hosted `[macOS, ARM64, gpu]` | Mac PR 1: the 60 s animated + idle gates on Metal (`frametime --seconds 60`, under `caffeinate`). Runs only when `MV_MAC_GPU_RUNNER_ENABLED` is set and never for fork PRs |
-| `present-gates` | ubuntu-latest | Always runs. Fails if either frame-time gate failed or was cancelled; a skipped gate is a warning annotation and a line in the run summary, or a failure on this repository's own branches when `MV_REQUIRE_PRESENT_GATES` is set. This is the check to require in branch protection, since GitHub treats a skipped job as passing |
+| `frametime-linux` | self-hosted `[linux, gpu]` | Linux PR 1: the 60 s animated + idle gates on OpenGL/EGL, judged from `wp_presentation` feedback (`frametime --seconds 60`, under `systemd-inhibit`), against a rolling baseline as on Windows. The runner must run inside a real Wayland session (Mutter or KWin, Mesa on Intel or AMD). Runs only when `MV_LINUX_GPU_RUNNER_ENABLED` is set and never for fork PRs; no such runner exists yet |
+| `present-gates` | ubuntu-latest | Always runs. Fails if any frame-time gate (Windows PR 1, Mac PR 1, Linux PR 1) failed or was cancelled; a skipped gate is a warning annotation and a line in the run summary, or a failure on this repository's own branches when `MV_REQUIRE_PRESENT_GATES` is set (for Linux, once `MV_LINUX_GPU_RUNNER_ENABLED` is too). This is the check to require in branch protection, since GitHub treats a skipped job as passing |
 | `fuzz` | windows-latest | 60 s per harness on PRs; 20 min per harness nightly. Uploads crash / timeout / OOM inputs |
 | `broken-corpus-full` | windows-latest | Nightly / dispatch: the exhaustive broken-corpus sweep |
 
-There is no macOS native job: CI on macOS compiles the SwiftUI chrome packages only. The Mac
-core, its `ctest` suites and the Metal present-loop gate run on a developer Mac
-([DEVELOPMENT](../DEVELOPMENT.md)).
+The Mac core and its `ctest` suites run on a hosted Mac (`mac-build`); the Metal present-loop gate
+needs the self-hosted Mac (`frametime-mac`) or a developer Mac ([DEVELOPMENT](../DEVELOPMENT.md)).
 
 Release packaging is a separate manual workflow (`release.yml`; see
 [RELEASING.md](../../RELEASING.md)).
@@ -250,16 +268,28 @@ Velopack keeps one full package for rollback. `build-release.ps1` fails above 25
   and wizard. On macOS the equivalent is `MvSetDefaultViewer` (`NSWorkspace
   setDefaultApplicationAtURL`).
 - **Explorer thumbnails** (`src/shellext`, `MediaViewerThumbs.dll`): an `IThumbnailProvider`
-  over `IInitializeWithStream`, registered on the `MediaViewer.Image` ProgId only, so it never
-  replaces another vendor's handler. It runs **out of process**: stream-initialised handlers run
-  in the shell's isolated surrogate, and the class also declares its own `DllSurrogate` AppID
-  (`shell/shellext_install.cpp`). A decoder crash on a malformed file takes down `dllhost.exe`,
-  not Explorer. Limits (`shellext/thumb_request.h`): ≤ 512 MB read per request, ≤ 1024 px long
-  edge, 4 s deadline, 4 in flight; it answers "no thumbnail" rather than working hard. No state
-  is shared with the app process and nothing process-wide is changed (the surrogate may host
-  other handlers). The entry point has its own fuzz harness. No property handler: it needs an
-  HKLM registration a per-user install cannot make (macOS has a Spotlight importer instead).
-- **Jump list** of recent folders (`ICustomDestinationList`, honouring user removals).
+  over `IInitializeWithStream`, registered on the `MediaViewer.Image` and `MediaViewer.Video`
+  ProgIds only, so it never replaces another vendor's handler. It runs **out of process**:
+  stream-initialised handlers run in the shell's isolated surrogate, and the class also declares
+  its own `DllSurrogate` AppID (`shell/shellext_install.cpp`). A decoder crash on a malformed file
+  takes down `dllhost.exe`, not Explorer. It reads the first 4 KiB and picks a path by magic bytes
+  (`shellext::classify`): a **still** is read whole (≤ 512 MB) and decoded as the filmstrip's
+  thumbnail is; anything else is a **clip** (#610), whose stream is kept and read by FFmpeg through
+  a seekable reader (`shellext/thumb_poster.h` over `player::poster_frame`'s `byte_source`
+  overload), so a 4 GB MKV costs a few reads near its head and index, never 4 GB of memory. The
+  clip gets the filmstrip's poster: the same frame, sample aspect and display matrix, software
+  decode on one thread, no GPU. Both paths share one runner (`shellext/thumb_runner.h`): ≤ 1024 px
+  long edge, 4 s deadline (a clip's reads and FFmpeg's interrupt callback poll it), 4 in flight;
+  it answers "no thumbnail" rather than working hard. FFmpeg's DLLs join the versioned handler
+  folder through the PE import closure, so `avcodec` is mapped in `dllhost`, never in Explorer.
+  The stream is marshalled to the decode thread (`CoMarshalInterThreadInterfaceInStream`), which
+  joins the MTA to read it. No state is shared with the app process and nothing process-wide is changed (the
+  surrogate may host other handlers). The entry point has its own fuzz harness, with stills and
+  clips (`tests/data/seeds/video`). No property handler: it needs an HKLM registration a per-user
+  install cannot make (macOS has a Spotlight importer instead).
+- **Jump list** of pinned and recent folders (`ICustomDestinationList`, honouring user removals),
+  and Tasks: New window, Open folder…, Import… while Import is installed (`AddUserTasks`, #617).
+  Committed on the pool, only when it changes.
 - **SMTC** (`SystemMediaTransportControls`) for media keys and the OS overlay during video.
   The chrome's 150 ms playback poll runs only while a clip is open, and it pushes SMTC's title,
   status and timeline only when one changes or the position jumps (a seek); the OS runs the
@@ -289,6 +319,18 @@ Direct download only; the app is GPL-3.0-or-later and has no Store channel
   (Windows App SDK AI / ONNX / DirectML / WebView2).
 - **macOS:** a notarized `MediaViewer.app` in a disk image, built by `tools/mac/macpack.py`,
   with a signed appcast feed.
+- **The `driftwire` command line** ([28](28-driftwire.md#installing),
+  [12](12-decision-log.md#driftwire), 2026-10-24), published by each stable release once
+  `MV_DRIFTWIRE_REPO=1` (RELEASING.md) and live once the owner has set it up:
+  - Linux: a `.deb`, an `.rpm` and a tarball per architecture from `cmake/driftwire-cli` (CPack),
+    in signed apt and dnf repositories on GitHub Pages with a one-line installer; the system's
+    package manager updates them. Not attached to the release (`MV_RELEASE_LINUX_CLI`).
+  - macOS: a universal program, signed and notarized (`macpack.py cli`), in
+    `driftwire-<version>-macos-universal.tar.gz` on the release page, installed and updated by the
+    Homebrew tap `longtimeno-c/homebrew-tap`, whose formula the release writes.
+  - Windows: `driftwire-<version>-windows-x64.zip` (`driftwire-windows.ps1`), signed when Trusted
+    Signing is configured, on the release page and on the same site, installed per user by
+    `install.ps1` (`irm <site>/install.ps1 | iex`), which also updates it when run again.
 
 Code signing, the update manifest, staged rollout, crash reports and telemetry are in
 [13](13-updates-and-telemetry.md); release mechanics in [RELEASING.md](../../RELEASING.md).

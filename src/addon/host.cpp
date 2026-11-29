@@ -7,11 +7,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <optional>
 #include <string_view>
 #include <span>
 #include <thread>
 #include <vector>
 
+#include "core/keep_ranges.h"
+#include "addon/catalogue_port.h"
 #include "addon/settings_values.h"
 #include "core/trace.h"
 #include "io/content_hash.h"
@@ -85,13 +88,15 @@ mv_status MV_CALL t_walk(void*, const char* root, int32_t depth, mv_addon_walk_f
 mv_status MV_CALL t_walk2(void*, const char* root, int32_t depth, mv_addon_walk2_fn visit, void* user) {
   return guarded([&] {
     if (!root || !visit) return MV_ERR_INVALID_ARG;
+    bool incomplete = false;
     auto r = io::walk_files(root, depth, [&](const io::tree_entry& e) {
       mv_addon_file_entry2 fe{sizeof(mv_addon_file_entry2), e.cloud_only ? MV_ADDON_FILE_CLOUD_ONLY : 0u,
                               e.path_utf8.c_str(), e.relative_utf8.c_str(), e.name_utf8.c_str(),
                               e.size, e.mtime_unix};
       return visit(user, &fe) != 0;
-    });
-    return r ? MV_OK : to_mv(r.error());
+    }, &incomplete);
+    if (!r) return to_mv(r.error());
+    return incomplete ? MV_ERR_IO : MV_OK;  // what could be listed has been
   });
 }
 
@@ -267,6 +272,49 @@ mv_status MV_CALL t_watch(void* host, void(MV_CALL* cb)(void*, std::uint32_t, co
       w.running = true;
     }
     return MV_OK;
+  });
+}
+
+void on_io_tree(void* user, std::uint32_t root, std::string_view dir, std::uint32_t flags) {
+  auto& t = *static_cast<host_table::tree_state*>(user);
+  void(MV_CALL* cb)(void*, std::uint32_t, const char*, std::uint32_t) = nullptr;
+  void* cb_user = nullptr;
+  {
+    std::lock_guard lock(t.m);
+    cb = t.cb;
+    cb_user = t.user;
+  }
+  if (!cb) return;
+  const std::string z(dir);
+  cb(cb_user, root, z.c_str(), flags);
+}
+
+mv_status MV_CALL t_watch_tree(void* host, const char* const* roots, uint32_t count,
+                               void(MV_CALL* cb)(void*, uint32_t, const char*, uint32_t), void* user,
+                               uint8_t* out_ok) {
+  return guarded([&] {
+    if (out_ok) std::fill(out_ok, out_ok + count, std::uint8_t{0});
+    if (count == 0 || !cb) {
+      self(host).stop_trees();
+      return MV_OK;
+    }
+    if (!roots) return MV_ERR_INVALID_ARG;
+    std::vector<std::string> list;
+    list.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) list.emplace_back(roots[i] ? roots[i] : "");
+    auto& t = self(host).trees;
+    std::lock_guard control(t.control);
+    {
+      std::lock_guard lock(t.m);
+      t.cb = cb;
+      t.user = user;
+    }
+    std::vector<bool> ok;
+    const auto started = t.watcher.start(list, &on_io_tree, &t, ok);
+    if (out_ok) {
+      for (uint32_t i = 0; i < count && i < ok.size(); ++i) out_ok[i] = ok[i] ? 1 : 0;
+    }
+    return started ? MV_OK : to_mv(started.error());
   });
 }
 
@@ -735,6 +783,31 @@ mv_status MV_CALL t_screen_show(void* host, const char* screen, uint32_t show) {
   });
 }
 
+// #601: a Places folder-map dot asks the viewer to show its file.
+mv_status MV_CALL t_open_item(void* host, const char* screen, uint64_t g, const char* path) {
+  return guarded([&] {
+    if (!screen || !path) return MV_ERR_INVALID_ARG;
+    host_table& t = self(host);
+    return to_mv(t.slots().open_item(t.addon_id(), screen, g, path));
+  });
+}
+
+// 0.38: a window asks the viewer to show files as a list (the Places world map).
+mv_status MV_CALL t_open_list(void* host, const char* screen, uint64_t g, const char* title, const char* const* paths,
+                              uint32_t count, uint32_t select) {
+  return guarded([&] {
+    if (!screen || !title || !paths || count == 0 || count > 10000) return MV_ERR_INVALID_ARG;
+    std::vector<std::string> list;
+    list.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!paths[i]) return MV_ERR_INVALID_ARG;
+      list.emplace_back(paths[i]);
+    }
+    host_table& t = self(host);
+    return to_mv(t.slots().open_list(t.addon_id(), screen, g, title, std::move(list), select));
+  });
+}
+
 mv_status MV_CALL t_location_of(void* host, const char* path, mv_addon_location* out) {
   return guarded([&] {
     if (!path || !out) return MV_ERR_INVALID_ARG;
@@ -811,7 +884,13 @@ mv_status MV_CALL t_locations_of_index(void* host, uint64_t g, mv_addon_location
       return false;
     };
     const auto& svc = t.services().index_locations;
-    const expected r = svc ? svc(each) : each_index_location(each);
+    // No index attached yet (the pack loads on demand): ask the host to start
+    // it and wait for it, a bounded time, while the request is current.
+    const expected r =
+        svc ? svc(each)
+            : each_index_location_or_wait(
+                  each, [&] { return !t.slots().is_stale(t.addon_id(), g); }, std::chrono::seconds(60));
+    if (!r && r.error() == status::cancelled && t.slots().is_stale(t.addon_id(), g)) return MV_ERR_CANCELLED;
     if (stale) return MV_ERR_CANCELLED;
     if (r || stopped) return MV_OK;
     // Cancelled by neither: the index went mid-walk (the pack is going).
@@ -875,10 +954,623 @@ mv_status MV_CALL t_keep_alive(void* host, uint32_t on, const char* screen, cons
   });
 }
 
+mv_status MV_CALL t_keep_menu(void* host, const char* menu_json) {
+  return guarded([&] {
+    host_table& t = self(host);
+    return to_mv(t.slots().keep_menu(t.addon_id(), menu_json ? std::string_view(menu_json) : std::string_view()));
+  });
+}
+
 mv_status MV_CALL t_busy_post(void* host, const char* what) {
   return guarded([&] {
     host_table& t = self(host);
     return to_mv(t.slots().post_busy(t.addon_id(), str_of(what)));
+  });
+}
+
+// ---- sound (#297, Enhance slice 4) ----------------------------------------------
+
+struct sound_box {
+  std::unique_ptr<sound_stream> s;
+  // The Video Editor's cut (sound_keep): what is read is filtered through it.
+  keep_ranges keep;
+  bool read = false;
+  std::uint64_t position = 0;  // frames read from the source so far
+  std::vector<float> held;     // kept frames not yet handed out
+  bool ended = false;
+};
+
+mv_status MV_CALL t_sound_open(void* host, const char* path, uint32_t rate, uint32_t channels,
+                               mv_addon_sound_info* info, void** out) {
+  return guarded([&] {
+    if (!path || !out || rate < 8000 || rate > 192000 || channels > 8) return MV_ERR_INVALID_ARG;
+    if (info && info->struct_size < sizeof(mv_addon_sound_info)) return MV_ERR_INVALID_ARG;
+    *out = nullptr;
+    const auto& fn = self(host).services().open_sound;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto s = fn(path, rate, channels);
+    if (!s) return to_mv(s.error());
+    if (info) {
+      const sound_facts& f = (*s)->facts();
+      const uint32_t size = info->struct_size;
+      std::memset(info, 0, sizeof *info);
+      info->struct_size = size;
+      info->channels = f.channels;
+      info->sample_rate = f.sample_rate;
+      info->source_rate = f.source_rate;
+      info->source_channels = f.source_channels;
+      info->has_picture = f.has_picture ? 1 : 0;
+      info->duration_ms = f.duration_ms;
+    }
+    auto box = std::make_unique<sound_box>();
+    box->s = std::move(*s);
+    *out = box.release();
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_sound_read(void*, void* sound, float* out, uint32_t max_frames, uint32_t* frames) {
+  return guarded([&] {
+    if (!sound || !out || !frames || max_frames == 0) return MV_ERR_INVALID_ARG;
+    auto* box = static_cast<sound_box*>(sound);
+    box->read = true;
+    auto& s = *box->s;
+    if (box->keep.active()) {
+      // Read the source until enough is kept (or it ends); hand out at most
+      // max_frames, keeping the rest for the next call.
+      const std::size_t ch = std::max<std::uint32_t>(1, s.facts().channels);
+      const std::uint32_t rate = s.facts().sample_rate;
+      while (!box->ended && box->held.size() < static_cast<std::size_t>(max_frames) * ch) {
+        auto r = s.read(max_frames);
+        if (!r) return to_mv(r.error());
+        if (r->empty()) {
+          box->ended = true;
+          break;
+        }
+        const std::int64_t base_ns = s.first_ms() * 1'000'000;
+        box->keep.keep_sound(*r, box->position, base_ns, rate, static_cast<std::uint32_t>(ch), box->held);
+        box->position += r->size() / ch;
+        const std::uint64_t r1 = std::max<std::uint32_t>(1, rate);
+        const auto now_ns = base_ns + static_cast<std::int64_t>(box->position / r1 * 1'000'000'000 +
+                                                                box->position % r1 * 1'000'000'000 / r1);
+        if (box->keep.past_end(now_ns)) box->ended = true;  // the rest is cut
+      }
+      const std::size_t n = std::min(box->held.size(), static_cast<std::size_t>(max_frames) * ch);
+      std::memcpy(out, box->held.data(), n * sizeof(float));
+      box->held.erase(box->held.begin(), box->held.begin() + static_cast<std::ptrdiff_t>(n));
+      *frames = static_cast<uint32_t>(n / ch);
+      return MV_OK;
+    }
+    auto r = s.read(max_frames);
+    if (!r) return to_mv(r.error());
+    const std::size_t ch = std::max<std::uint32_t>(1, s.facts().channels);
+    if (r->size() > static_cast<std::size_t>(max_frames) * ch) return MV_ERR_INTERNAL;
+    std::memcpy(out, r->data(), r->size() * sizeof(float));
+    *frames = static_cast<uint32_t>(r->size() / ch);
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_sound_keep(void*, void* sound, const int64_t* ranges, uint32_t count) {
+  return guarded([&] {
+    auto* box = static_cast<sound_box*>(sound);
+    if (!box || box->read || (count > 0 && !ranges)) return MV_ERR_INVALID_ARG;
+    if (count == 0) return MV_OK;
+    return box->keep.set(std::span<const std::int64_t>(ranges, std::size_t{count} * 2)) ? MV_OK : MV_ERR_INVALID_ARG;
+  });
+}
+
+void MV_CALL t_sound_close(void*, void* sound) {
+  try {
+    delete static_cast<sound_box*>(sound);
+  } catch (...) {
+  }
+}
+
+struct sound_writer_box {
+  std::unique_ptr<sound_sink> w;
+  std::uint32_t channels = 1;
+  bool finished = false;
+};
+
+mv_status MV_CALL t_sound_write_open(void* host, const char* source, uint32_t rate, uint32_t channels,
+                                     const char* suffix, uint32_t* with_picture, void** out) {
+  return guarded([&] {
+    if (!source || !suffix || !out || channels < 1 || channels > 8) return MV_ERR_INVALID_ARG;
+    *out = nullptr;
+    const auto& fn = self(host).services().open_sound_writer;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto w = fn(source, rate, channels, suffix);
+    if (!w) return to_mv(w.error());
+    if (with_picture) *with_picture = (*w)->with_picture() ? 1 : 0;
+    auto box = std::make_unique<sound_writer_box>();
+    box->w = std::move(*w);
+    box->channels = channels;
+    *out = box.release();
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_sound_write(void*, void* writer, const float* pcm, uint32_t frames) {
+  return guarded([&] {
+    auto* box = static_cast<sound_writer_box*>(writer);
+    if (!box || !pcm || box->finished) return MV_ERR_INVALID_ARG;
+    if (frames == 0) return MV_OK;
+    const auto r = box->w->write(std::span<const float>(pcm, static_cast<std::size_t>(frames) * box->channels));
+    return r ? MV_OK : to_mv(r.error());
+  });
+}
+
+mv_status MV_CALL t_sound_write_finish(void*, void* writer, char* out, uint32_t cap) {
+  return guarded([&] {
+    auto* box = static_cast<sound_writer_box*>(writer);
+    if (!box || box->finished) return MV_ERR_INVALID_ARG;
+    box->finished = true;
+    auto r = box->w->finish();
+    if (!r) return to_mv(r.error());
+    return out ? copy_out(*r, out, cap) : MV_OK;
+  });
+}
+
+void MV_CALL t_sound_write_close(void*, void* writer) {
+  try {
+    delete static_cast<sound_writer_box*>(writer);
+  } catch (...) {
+  }
+}
+
+// ---- a clip's picture (#297, Enhance slice 5) -------------------------------------
+
+struct frames_box {
+  std::unique_ptr<picture_source> s;
+  std::vector<std::uint8_t> rgb;
+  keep_ranges keep;  // the Video Editor's cut (frames_keep)
+  bool read = false;
+};
+
+mv_status MV_CALL t_frames_open(void* host, const char* path, mv_addon_frames_info* info, void** out) {
+  return guarded([&] {
+    if (!path || !out) return MV_ERR_INVALID_ARG;
+    if (info && info->struct_size < sizeof(mv_addon_frames_info)) return MV_ERR_INVALID_ARG;
+    *out = nullptr;
+    const auto& fn = self(host).services().open_frames;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto s = fn(path);
+    if (!s) return to_mv(s.error());
+    if (info) {
+      const picture_facts& f = (*s)->facts();
+      const uint32_t size = info->struct_size;
+      std::memset(info, 0, sizeof *info);
+      info->struct_size = size;
+      info->width = f.width;
+      info->height = f.height;
+      info->rotation = f.rotation;
+      info->hdr = f.hdr ? 1 : 0;
+      info->fps = f.fps;
+      info->duration_ms = f.duration_ms;
+      info->frame_count = f.frame_count;
+    }
+    auto box = std::make_unique<frames_box>();
+    box->s = std::move(*s);
+    *out = box.release();
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_frames_read(void*, void* frames, uint8_t* out, uint64_t cap, int64_t* pts_us, uint32_t* got) {
+  return guarded([&] {
+    auto* box = static_cast<frames_box*>(frames);
+    if (!box || !out || !got) return MV_ERR_INVALID_ARG;
+    const picture_facts& f = box->s->facts();
+    if (cap < static_cast<uint64_t>(f.width) * f.height * 3) return MV_ERR_INVALID_ARG;
+    box->read = true;
+    std::int64_t t = 0;
+    auto more = box->s->next(box->rgb, t);
+    if (!more) return to_mv(more.error());
+    if (box->keep.active()) {
+      // Frames in a cut are decoded and dropped; past the last piece, the end.
+      std::optional<std::int64_t> program;
+      while (*more && !(program = box->keep.program_of(t * 1000))) {
+        if (box->keep.past_end(t * 1000)) {
+          *more = false;
+          break;
+        }
+        more = box->s->next(box->rgb, t);
+        if (!more) return to_mv(more.error());
+      }
+      if (*more) t = *program / 1000;
+    }
+    *got = *more ? 1 : 0;
+    if (*more) {
+      if (box->rgb.size() > cap) return MV_ERR_INTERNAL;
+      std::memcpy(out, box->rgb.data(), box->rgb.size());
+      if (pts_us) *pts_us = t;
+    }
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_frames_keep(void*, void* frames, const int64_t* ranges, uint32_t count) {
+  return guarded([&] {
+    auto* box = static_cast<frames_box*>(frames);
+    if (!box || box->read || (count > 0 && !ranges)) return MV_ERR_INVALID_ARG;
+    if (count == 0) return MV_OK;
+    return box->keep.set(std::span<const std::int64_t>(ranges, std::size_t{count} * 2)) ? MV_OK : MV_ERR_INVALID_ARG;
+  });
+}
+
+void MV_CALL t_frames_close(void*, void* frames) {
+  try {
+    delete static_cast<frames_box*>(frames);
+  } catch (...) {
+  }
+}
+
+struct clip_writer_box {
+  std::unique_ptr<picture_sink> w;
+  std::uint32_t channels = 0;
+  bool finished = false;
+};
+
+mv_status MV_CALL t_clip_write_open(void* host, const char* source, const mv_addon_clip_out* o, void** out) {
+  return guarded([&] {
+    if (!source || !o || !out || o->struct_size < sizeof(mv_addon_clip_out) || !o->suffix_ascii) {
+      return MV_ERR_INVALID_ARG;
+    }
+    *out = nullptr;
+    const auto& fn = self(host).services().open_clip_writer;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    picture_out po;
+    po.width = o->width;
+    po.height = o->height;
+    po.sound_rate = o->sound_rate;
+    po.sound_channels = o->sound_channels;
+    po.suffix = o->suffix_ascii;
+    auto w = fn(source, po);
+    if (!w) return to_mv(w.error());
+    auto box = std::make_unique<clip_writer_box>();
+    box->w = std::move(*w);
+    box->channels = o->sound_rate ? o->sound_channels : 0;
+    *out = box.release();
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_clip_write_frame(void*, void* writer, const uint8_t* rgb, uint32_t stride, int64_t pts_us) {
+  return guarded([&] {
+    auto* box = static_cast<clip_writer_box*>(writer);
+    if (!box || !rgb || box->finished) return MV_ERR_INVALID_ARG;
+    const auto r = box->w->write_frame(rgb, stride, pts_us);
+    return r ? MV_OK : to_mv(r.error());
+  });
+}
+
+mv_status MV_CALL t_clip_write_sound(void*, void* writer, const float* pcm, uint32_t frames) {
+  return guarded([&] {
+    auto* box = static_cast<clip_writer_box*>(writer);
+    if (!box || !pcm || box->finished || box->channels == 0) return MV_ERR_INVALID_ARG;
+    if (frames == 0) return MV_OK;
+    const auto r = box->w->write_sound(std::span<const float>(pcm, static_cast<std::size_t>(frames) * box->channels));
+    return r ? MV_OK : to_mv(r.error());
+  });
+}
+
+mv_status MV_CALL t_clip_write_finish(void*, void* writer, char* out, uint32_t cap) {
+  return guarded([&] {
+    auto* box = static_cast<clip_writer_box*>(writer);
+    if (!box || box->finished) return MV_ERR_INVALID_ARG;
+    box->finished = true;
+    auto r = box->w->finish();
+    if (!r) return to_mv(r.error());
+    return out ? copy_out(*r, out, cap) : MV_OK;
+  });
+}
+
+void MV_CALL t_clip_write_close(void*, void* writer) {
+  try {
+    delete static_cast<clip_writer_box*>(writer);
+  } catch (...) {
+  }
+}
+
+// ---- a photo (#297, Enhance slice 3) ------------------------------------------------
+
+struct still_box {
+  rgb_image img;
+};
+
+mv_status MV_CALL t_still_open(void* host, const char* path, mv_addon_still_info* info, void** out) {
+  return guarded([&] {
+    if (!path || !out) return MV_ERR_INVALID_ARG;
+    if (info && info->struct_size < sizeof(mv_addon_still_info)) return MV_ERR_INVALID_ARG;
+    *out = nullptr;
+    const auto& fn = self(host).services().full_still;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto img = fn(path);
+    if (!img) return to_mv(img.error());
+    if (info) {
+      info->width = img->width;
+      info->height = img->height;
+    }
+    auto box = std::make_unique<still_box>();
+    box->img = std::move(*img);
+    *out = box.release();
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_still_pixels(void*, void* still, uint8_t* out, uint64_t cap) {
+  return guarded([&] {
+    auto* box = static_cast<still_box*>(still);
+    if (!box || !out) return MV_ERR_INVALID_ARG;
+    if (cap < box->img.rgb.size()) return MV_ERR_INVALID_ARG;
+    std::memcpy(out, box->img.rgb.data(), box->img.rgb.size());
+    return MV_OK;
+  });
+}
+
+void MV_CALL t_still_close(void*, void* still) {
+  try {
+    delete static_cast<still_box*>(still);
+  } catch (...) {
+  }
+}
+
+mv_status MV_CALL t_still_mask(void* host, const char* path, float* out, uint32_t cap, uint32_t* count) {
+  return guarded([&] {
+    if (!path || !count || (cap > 0 && !out)) return MV_ERR_INVALID_ARG;
+    const auto& fn = self(host).services().still_mask;
+    const std::vector<float> dabs = fn ? fn(path) : std::vector<float>{};
+    *count = static_cast<uint32_t>(dabs.size() / 3);
+    const std::size_t n = std::min<std::size_t>(cap, *count) * 3;
+    if (n > 0) std::memcpy(out, dabs.data(), n * sizeof(float));
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_still_faces(void* host, const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride,
+                                const uint8_t* other, char* out, uint32_t cap, uint32_t* needed) {
+  return guarded([&] {
+    if (!rgb || !needed || w == 0 || h == 0 || w > 16384 || h > 16384 ||
+        std::uint64_t{w} * h > 100'000'000ull || stride < w * 3 || (cap > 0 && !out)) {
+      return MV_ERR_INVALID_ARG;
+    }
+    const auto& fn = self(host).services().still_faces;
+    if (!fn) return MV_ERR_NOT_FOUND;
+    auto r = fn(rgb, w, h, stride, other);
+    if (!r) return static_cast<mv_status>(r.error());
+    *needed = static_cast<uint32_t>(r->size() + 1);
+    if (cap < *needed) return MV_ERR_INVALID_ARG;
+    std::memcpy(out, r->data(), r->size());
+    out[r->size()] = '\0';
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_still_extend(void* host, const char* path, float* out) {
+  return guarded([&] {
+    if (!path || !out) return MV_ERR_INVALID_ARG;
+    const auto& fn = self(host).services().still_extend;
+    const std::array<float, 4> f = fn ? fn(path) : std::array<float, 4>{};
+    std::memcpy(out, f.data(), sizeof(float) * 4);
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_jpeg_shrink(void* host, const uint8_t* jpeg, uint64_t size, uint32_t max_edge, uint32_t quality,
+                                uint8_t* out, uint64_t capacity, uint64_t* out_size) {
+  return guarded([&] {
+    if (!jpeg || size == 0 || !out_size || max_edge < 8 || max_edge > 512 || quality < 1 || quality > 100) {
+      return MV_ERR_INVALID_ARG;
+    }
+    const auto& fn = self(host).services().jpeg_shrink;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto made = fn(std::span<const std::uint8_t>(jpeg, static_cast<std::size_t>(size)), max_edge, quality);
+    if (!made) return to_mv(made.error());
+    *out_size = static_cast<uint64_t>(made->size());
+    if (!out || made->size() > capacity) return MV_ERR_INVALID_ARG;
+    std::memcpy(out, made->data(), made->size());
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_jpeg_face_crop(void* host, const uint8_t* jpeg, uint64_t size, const float box[4], uint32_t max_edge,
+                                   uint32_t quality, uint8_t* out, uint64_t capacity, uint64_t* out_size) {
+  return guarded([&] {
+    if (!jpeg || size == 0 || !box || !out_size || max_edge < 8 || max_edge > 512 || quality < 1 || quality > 100) {
+      return MV_ERR_INVALID_ARG;
+    }
+    const auto& fn = self(host).services().jpeg_face_crop;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto made = fn(std::span<const std::uint8_t>(jpeg, static_cast<std::size_t>(size)), {box[0], box[1], box[2], box[3]},
+                   max_edge, quality);
+    if (!made) return to_mv(made.error());
+    *out_size = static_cast<uint64_t>(made->size());
+    if (!out || made->size() > capacity) return MV_ERR_INVALID_ARG;
+    std::memcpy(out, made->data(), made->size());
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_face_hints(void* host, const char* path, mv_addon_face_hint* out, uint32_t capacity,
+                               uint32_t* out_count) {
+  return guarded([&] {
+    if (!path || !out_count || (capacity > 0 && !out)) return MV_ERR_INVALID_ARG;
+    *out_count = 0;
+    const auto& fn = self(host).services().face_hints;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    const std::vector<mv_addon_face_hint> hints = fn(path);
+    const std::size_t n = std::min<std::size_t>(hints.size(), capacity);
+    if (n > 0) std::memcpy(out, hints.data(), n * sizeof(mv_addon_face_hint));
+    *out_count = static_cast<uint32_t>(n);
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_addon_request(void* host, const char* addon_id, const char* method, const char* request_json,
+                                  mv_addon_reply_fn reply, void* user) {
+  return guarded([&] {
+    if (!addon_id || !method || !reply) return MV_ERR_INVALID_ARG;
+    host_table& t = self(host);
+    const std::string json = request_json ? request_json : "{}";
+    auto got = t.services().addon_request ? t.services().addon_request(addon_id, method, json)
+                                          : t.slots().addon_request(addon_id, t.addon_id(), method, json);
+    if (!got) return to_mv(got.error());
+    reply(user, got->c_str());
+    return MV_OK;
+  });
+}
+
+uint32_t MV_CALL t_ai_models_held(void* host) {
+  return self(host).services().ai_hold_models ? 1u : 0u;
+}
+
+mv_status MV_CALL t_thumbnail_make(void* host, const char* path, int64_t pts_ms, uint8_t* out, uint64_t capacity,
+                                   uint64_t* out_size) {
+  return guarded([&] {
+    if (!path || !out_size) return MV_ERR_INVALID_ARG;
+    const auto& fn = self(host).services().thumbnail_make;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto made = fn(path, pts_ms);
+    if (!made) return to_mv(made.error());
+    *out_size = static_cast<uint64_t>(made->size());
+    if (!out || made->size() > capacity) return MV_ERR_INVALID_ARG;
+    std::memcpy(out, made->data(), made->size());
+    return MV_OK;
+  });
+}
+
+// docs/plans/phone-access-addon.md §2: Local search's catalogue, for Phone access.
+mv_status MV_CALL t_catalogue_publish(void*, const char* destination) {
+  return guarded([&] {
+    if (!destination) return MV_ERR_INVALID_ARG;
+    const expected r = catalogue::publish(destination);
+    return r ? MV_OK : to_mv(r.error());
+  });
+}
+
+mv_status MV_CALL t_catalogue_cancel(void*) {
+  return guarded([&] {
+    const expected r = catalogue::cancel();
+    return r ? MV_OK : to_mv(r.error());
+  });
+}
+
+mv_status MV_CALL t_catalogue_json(void*, char* out, uint32_t capacity, uint32_t* out_size) {
+  return guarded([&] {
+    if (!out_size) return MV_ERR_INVALID_ARG;
+    auto r = catalogue::json();
+    if (!r) return to_mv(r.error());
+    const auto need = static_cast<uint32_t>(r->size() + 1);
+    *out_size = need;
+    if (!out || capacity < need) return MV_ERR_INVALID_ARG;
+    std::memcpy(out, r->c_str(), need);
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_place_labels(void* host, const mv_addon_route_point* points, uint32_t count,
+                                 mv_addon_label_fn visit, void* user) {
+  return guarded([&] {
+    if ((!points && count != 0) || !visit) return MV_ERR_INVALID_ARG;
+    host_table& t = self(host);
+    std::vector<std::pair<double, double>> at;
+    at.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) at.emplace_back(points[i].lat, points[i].lon);
+    std::vector<std::string> labels;
+    if (const auto& fn = t.services().place_labels) {
+      auto got = fn(at);
+      if (!got) return to_mv(got.error());
+      labels = std::move(*got);
+    } else if (const expected got = t.slots().provider_labels("place:", at, labels); !got) {
+      return to_mv(got.error());
+    }
+    for (uint32_t i = 0; i < count && i < labels.size(); ++i) {
+      if (visit(user, i, labels[i].c_str()) == 0) return MV_ERR_CANCELLED;
+    }
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_still_write(void* host, const char* source, const uint8_t* rgb, uint32_t w, uint32_t h,
+                                uint32_t stride, const char* suffix, char* out, uint32_t cap) {
+  return guarded([&] {
+    if (!source || !rgb || !suffix || w == 0 || h == 0 || w > 65535 || h > 65535 || stride < w * 3) {
+      return MV_ERR_INVALID_ARG;
+    }
+    const auto& fn = self(host).services().write_still;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    rgb_image img;
+    img.width = w;
+    img.height = h;
+    img.rgb.resize(static_cast<std::size_t>(w) * h * 3);
+    for (uint32_t y = 0; y < h; ++y) {
+      std::memcpy(img.rgb.data() + static_cast<std::size_t>(y) * w * 3, rgb + static_cast<std::size_t>(y) * stride,
+                  static_cast<std::size_t>(w) * 3);
+    }
+    auto r = fn(source, img, suffix);
+    if (!r) return to_mv(r.error());
+    return out ? copy_out(*r, out, cap) : MV_OK;
+  });
+}
+
+// #606: the last routes asked for, by path + size + mtime + cap. Places asks
+// for the file on screen on every info request (a theme change, a settings
+// change), and search asks again for a clip a later query passes over; the
+// telemetry read is a few hundred small reads, so a repeat is a lookup.
+struct route_entry {
+  std::string path;
+  std::uint64_t size = 0;
+  std::int64_t mtime = 0;
+  std::uint32_t cap = 0;
+  std::vector<mv_addon_route_point> points;
+};
+std::mutex& route_cache_m() {
+  static std::mutex m;
+  return m;
+}
+std::vector<route_entry>& route_cache() {
+  static std::vector<route_entry> c;  // most recent last
+  return c;
+}
+constexpr std::size_t kRouteCacheEntries = 32;
+
+mv_status MV_CALL t_route_of(void* host, const char* path, mv_addon_route_point* out, uint32_t capacity,
+                             uint32_t* out_count) {
+  return guarded([&] {
+    if (!path || !out_count || (capacity > 0 && !out)) return MV_ERR_INVALID_ARG;
+    *out_count = 0;
+    if (capacity == 0) return MV_OK;
+    const auto& fn = self(host).services().route;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto st = io::stat_path(path);
+    if (!st || st->is_directory) return MV_ERR_IO;
+    const auto give = [&](const std::vector<mv_addon_route_point>& pts) {
+      const auto n = static_cast<uint32_t>(std::min<std::size_t>(pts.size(), capacity));
+      std::copy_n(pts.begin(), n, out);
+      *out_count = n;
+      return MV_OK;
+    };
+    {
+      std::lock_guard lock(route_cache_m());
+      auto& c = route_cache();
+      for (auto it = c.begin(); it != c.end(); ++it) {
+        if (it->path == path && it->size == st->size && it->mtime == st->mtime_unix && it->cap == capacity) {
+          route_entry e = std::move(*it);
+          c.erase(it);
+          c.push_back(std::move(e));
+          return give(c.back().points);
+        }
+      }
+    }
+    // Read outside the lock: another add-on's ask for another file goes on.
+    auto r = fn(path, capacity);
+    if (!r) return to_mv(r.error());
+    std::lock_guard lock(route_cache_m());
+    auto& c = route_cache();
+    if (c.size() >= kRouteCacheEntries) c.erase(c.begin());
+    c.push_back(route_entry{path, st->size, st->mtime_unix, capacity, std::move(*r)});
+    return give(c.back().points);
   });
 }
 
@@ -961,11 +1653,75 @@ host_table::host_table(host_services services) : svc_(std::move(services)) {
   api_.notice_authorize = &t_notice_authorize;
   api_.keep_alive = &t_keep_alive;
   api_.busy_post = &t_busy_post;
+  if (svc_.open_sound) {
+    api_.sound_open = &t_sound_open;
+    api_.sound_read = &t_sound_read;
+    api_.sound_close = &t_sound_close;
+    api_.sound_keep = &t_sound_keep;
+  }
+  if (svc_.open_sound_writer) {
+    api_.sound_write_open = &t_sound_write_open;
+    api_.sound_write = &t_sound_write;
+    api_.sound_write_finish = &t_sound_write_finish;
+    api_.sound_write_close = &t_sound_write_close;
+  }
+  if (svc_.open_frames) {
+    api_.frames_open = &t_frames_open;
+    api_.frames_read = &t_frames_read;
+    api_.frames_close = &t_frames_close;
+    api_.frames_keep = &t_frames_keep;
+  }
+  if (svc_.open_clip_writer) {
+    api_.clip_write_open = &t_clip_write_open;
+    api_.clip_write_frame = &t_clip_write_frame;
+    api_.clip_write_sound = &t_clip_write_sound;
+    api_.clip_write_finish = &t_clip_write_finish;
+    api_.clip_write_close = &t_clip_write_close;
+  }
+  if (svc_.full_still) {
+    api_.still_open = &t_still_open;
+    api_.still_pixels = &t_still_pixels;
+    api_.still_close = &t_still_close;
+  }
+  if (svc_.write_still) api_.still_write = &t_still_write;
+  api_.open_item = &t_open_item;
+  if (svc_.route) api_.route_of = &t_route_of;  // #606
+  api_.watch_tree = &t_watch_tree;
+  if (svc_.still_mask) api_.still_mask = &t_still_mask;
+  api_.open_list = &t_open_list;  // 0.38
+  if (svc_.still_faces) api_.still_faces = &t_still_faces;  // edit-refresh S10
+  if (svc_.still_extend) api_.still_extend = &t_still_extend;  // edit-refresh S6
+  api_.keep_menu = &t_keep_menu;  // 0.40
+  if (svc_.jpeg_shrink) api_.jpeg_shrink = &t_jpeg_shrink;      // the phone's catalogue
+  api_.place_labels = &t_place_labels;
+  api_.addon_request = &t_addon_request;
+  if (svc_.thumbnail_make) api_.thumbnail_make = &t_thumbnail_make;
+  api_.catalogue_publish = &t_catalogue_publish;
+  api_.catalogue_cancel = &t_catalogue_cancel;
+  api_.catalogue_json = &t_catalogue_json;
+  api_.ai_models_held = &t_ai_models_held;
+  if (svc_.jpeg_face_crop) api_.jpeg_face_crop = &t_jpeg_face_crop;  // the phone's People covers
+  if (svc_.face_hints) api_.face_hints = &t_face_hints;  // People: faces the camera marked
 }
 
 void host_table::set_negotiated(std::uint32_t version) noexcept { api_.host_api = version; }
 
-host_table::~host_table() { stop_watch(); }
+host_table::~host_table() {
+  stop_watch();
+  stop_trees();
+}
+
+void host_table::stop_trees() noexcept {
+  std::lock_guard control(trees.control);
+  {
+    std::lock_guard lock(trees.m);
+    trees.cb = nullptr;
+    trees.user = nullptr;
+  }
+  // Not under `m`: stop() drains the watcher thread, which may be inside
+  // on_io_tree waiting for `m`.
+  trees.watcher.stop();
+}
 
 void host_table::stop_watch() noexcept {
   std::lock_guard control(watch.control);
@@ -1005,9 +1761,12 @@ loaded_addon::~loaded_addon() {
   // The add-on stops its threads before its code goes away, and the host
   // table (whose thunks it calls) outlives both.
   if (api_.shutdown && api_.addon) api_.shutdown(api_.addon);
-  // An add-on that left its volume callback registered must not be called
-  // after its code is unmapped.
-  if (table_) table_->stop_watch();
+  // An add-on that left its volume or tree callback registered must not be
+  // called after its code is unmapped.
+  if (table_) {
+    table_->stop_watch();
+    table_->stop_trees();
+  }
   lib_.close();
   table_.reset();
 }
@@ -1072,7 +1831,7 @@ result<std::unique_ptr<loaded_addon>> loaded_addon::load(const store& s, const s
       slot_registry& reg = out->table_->slots();
       contributions c = info.m.slots;
       for (const manifest_command& cmd : info.m.commands) c.commands.push_back(cmd.id);
-      if (reg.attach(info.id, info.m.name, std::move(c), native_slot_client(api.addon, table), info.dir) ==
+      if (reg.attach(info.id, info.m.name, std::move(c), native_slot_client(api.addon, table, static_cast<const mv_addon_place_labels*>(out->query(MV_PLACE_LABELS_INTERFACE)), static_cast<const mv_addon_request_api*>(out->query(MV_REQUEST_INTERFACE))), info.dir) ==
           status::ok) {
         out->slots_ = &reg;
       }
@@ -1090,6 +1849,18 @@ void forget_outside_data(const store& s, const std::string& id) noexcept {
     if (!lib) return;
     auto forget = reinterpret_cast<mv_addon_forget_fn>(lib->symbol(MV_ADDON_FORGET_SYMBOL));
     if (forget) (void)forget(info->data_dir.c_str());
+  } catch (...) {
+  }
+}
+
+void tell_removed(const store& s, const std::string& id, bool keep_data) noexcept {
+  try {
+    auto info = s.find(id);
+    if (!info || info->state != install_state::ok || info->m.native.empty()) return;
+    auto lib = shared_library::open(io::join_path(info->dir, io::native_relative(info->m.native)));
+    if (!lib) return;
+    auto removed = reinterpret_cast<mv_addon_removed_fn>(lib->symbol(MV_ADDON_REMOVED_SYMBOL));
+    if (removed) (void)removed(info->data_dir.c_str(), keep_data ? 1u : 0u);
   } catch (...) {
   }
 }

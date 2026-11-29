@@ -373,6 +373,120 @@ class DriftwirePackTest(unittest.TestCase):
         self.assertIn("libsodium", notice)
         self.assertIn("No account, no cloud", notice)
 
+    # docs/plans/phone-access-addon.md: Phone access, code only, one settings screen.
+    def test_phone_access_carries_the_code_and_one_settings_screen(self):
+        (self.src / "mv_phone_access.dll").write_bytes(b"MZ" + os.urandom(1024))
+        (self.src / "libmv_phone_access.dylib").write_bytes(b"\xcf\xfa\xed\xfe" + os.urandom(1024))
+        (self.src / "host").mkdir()
+        (self.src / "host" / "driftwire").write_bytes(b"\xcf\xfa\xed\xfe" + os.urandom(1024))
+        (self.src / "host" / "driftwire.exe").write_bytes(b"MZ" + os.urandom(1024))
+        for platform, native in (("win-x64", "mv_phone_access.dll"), ("macos", "libmv_phone_access.dylib")):
+            addon_pack.main(["pack", "--addon", "phone-access", "--platform", platform, "--src", str(self.src),
+                             "--version", "1.0.0", "--key", str(self.key_file), "--out", str(self.out)])
+            m = json.loads((self.out / f"mediaviewer-addon-phone-access-{platform}.json").read_bytes())
+            self.assertEqual(m["id"], "phone-access")
+            self.assertEqual(m["native"], native)
+            self.assertEqual(m["chrome"], "")
+            paths = sorted(f["path"] for f in m["files"])
+            self.assertIn(native, paths)
+            self.assertTrue(any(p.startswith("host/driftwire") for p in paths))
+            c = m["contributes"]
+            self.assertEqual(c["api"], {"min": 16, "max": 16})
+            self.assertEqual(c["screens"], [{"id": "settings", "title": "Phone access", "place": "settings"}])
+        with zipfile.ZipFile(self.out / "mediaviewer-addon-phone-access-macos.zip") as z:
+            notice = z.read("LICENSES/NOTICE.txt").decode()
+        self.assertIn("Project Nayuki", notice)
+        self.assertIn("BoringSSL (Apache-2.0)", notice)
+
+    # docs/plans/vpn-addon.md: the VPN, code only, one settings screen.
+    def test_vpn_carries_the_code_and_one_settings_screen(self):
+        (self.src / "mv_vpn.dll").write_bytes(b"MZ" + os.urandom(1024))
+        (self.src / "libmv_vpn.dylib").write_bytes(b"\xcf\xfa\xed\xfe" + os.urandom(1024))
+        for platform, native in (("win-x64", "mv_vpn.dll"), ("macos", "libmv_vpn.dylib")):
+            addon_pack.main(["pack", "--addon", "vpn", "--platform", platform, "--src", str(self.src),
+                             "--version", "1.0.0", "--key", str(self.key_file), "--out", str(self.out)])
+            m = json.loads((self.out / f"mediaviewer-addon-vpn-{platform}.json").read_bytes())
+            self.assertEqual(m["id"], "vpn")
+            self.assertEqual(m["native"], native)
+            self.assertEqual(m["chrome"], "")
+            self.assertEqual(sorted(f["path"] for f in m["files"] if not f["path"].startswith("LICENSES/")), [native])
+            c = m["contributes"]
+            self.assertEqual(c["api"], {"min": 16, "max": 16})
+            self.assertEqual(c["screens"], [{"id": "settings", "title": "VPN", "place": "settings"}])
+        with zipfile.ZipFile(self.out / "mediaviewer-addon-vpn-macos.zip") as z:
+            notice = z.read("LICENSES/NOTICE.txt").decode()
+        self.assertIn("BoringSSL (Apache-2.0)", notice)
+        self.assertIn("No VPN company", notice)
+
+
+class EnhancePackTest(unittest.TestCase):
+    """#297: Enhance carries its code and each kind's model.json; the weights are
+    pinned in the signed manifest, never shipped, and none is over 5 GB."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        key = Ed25519PrivateKey.generate()
+        seed = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                 serialization.NoEncryption())
+        self.key_file = self.tmp / "addon.key"
+        self.key_file.write_text(seed.hex())
+        self.out = self.tmp / "dist"
+        self.src = self.tmp / "enhance"
+        (self.src / "models" / "audio").mkdir(parents=True)
+        (self.src / "libmv_enhance.dylib").write_bytes(b"\xcf\xfa\xed\xfe" + os.urandom(1024))
+        (self.src / "libonnxruntime.dylib").write_bytes(b"\xcf\xfa\xed\xfe" + os.urandom(1024))
+        (self.src / "models" / "audio" / "model.json").write_text('{"kind": "audio"}')
+        self.pin = {"url": "https://huggingface.co/org/denoise/resolve/0123abcd/denoise.onnx",
+                    "path": "audio/denoise.onnx", "size": 8_000_000, "sha256": "ab" * 32, "licence": "MIT"}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def pack(self):
+        addon_pack.main(["pack", "--addon", "enhance", "--platform", "macos", "--src", str(self.src),
+                         "--version", "0.1.0", "--key", str(self.key_file), "--out", str(self.out)])
+        return json.loads((self.out / "mediaviewer-addon-enhance-macos.json").read_bytes())
+
+    def test_the_weights_are_pinned_not_shipped(self):
+        (self.src / "remote.json").write_text(json.dumps([self.pin]))
+        m = self.pack()
+        self.assertEqual(m["id"], "enhance")
+        self.assertEqual(m["chrome"], "")
+        shipped = {f["path"] for f in m["files"]}
+        self.assertIn("models/audio/model.json", shipped)
+        self.assertNotIn("audio/denoise.onnx", shipped)
+        self.assertNotIn("remote.json", shipped)
+        self.assertEqual(m["remote"], [self.pin])
+        c = m["contributes"]
+        self.assertEqual([s["place"] for s in c["screens"]], ["sheet", "settings", "edit"])
+        self.assertEqual(c["commands"][0]["windows"], "Ctrl+Shift+R")  # docs/design/16
+
+    def test_a_pin_over_5_gb_fails_the_pack(self):
+        (self.src / "remote.json").write_text(json.dumps([dict(self.pin, size=5_000_000_001)]))
+        with self.assertRaises(ValueError):
+            self.pack()
+
+    def test_no_models_yet_still_packs_the_code(self):
+        shutil.rmtree(self.src / "models")
+        m = self.pack()
+        self.assertEqual([f["path"] for f in m["files"] if not f["path"].startswith("LICENSES/")],
+                         ["libmv_enhance.dylib", "libonnxruntime.dylib"])
+
+    def test_the_shipped_pins_pass_the_pack(self):
+        # The committed pins (src/addons/enhance/remote.json) and model specs.
+        shutil.copy(ROOT / "src/addons/enhance/remote.json", self.src / "remote.json")
+        shutil.rmtree(self.src / "models")
+        shutil.copytree(ROOT / "src/addons/enhance/models", self.src / "models")
+        m = self.pack()
+        self.assertEqual(m["arch"], "arm64")
+        for r in m["remote"]:
+            # Each pin is a weights file of one of its kind's models (models/<kind>/<id>.json).
+            kind, name = r["path"].split("/", 1)
+            weights = [w for f in (ROOT / "src/addons/enhance/models" / kind).glob("*.json")
+                       for w in json.loads(f.read_text())["weights"]]
+            self.assertIn(name, weights)
+            self.assertLessEqual(r["size"], 5_000_000_000)
+
 
 class PlacesPackTest(unittest.TestCase):
     """docs/design/27: Places carries its own code and its own data."""
@@ -417,8 +531,12 @@ class PlacesPackTest(unittest.TestCase):
             self.assertEqual(lic["data/places.mvgeo"], "CC-BY-4.0 AND LicenseRef-PublicDomain")
             self.assertIn("LICENSES/NOTICE.txt", lic)
             self.assertNotIn("mv_places.pdb", lic)
-            # Owner, 2026-10-12: the Place section, search and settings; no bar item, no window.
-            self.assertEqual(sorted(m["contributes"]), ["api", "info_sections", "search_providers", "settings"])
+            # Owner, 2026-10-12: the Place section, search and settings; no bar item.
+            # #652: the World Map, one window and the command that opens it.
+            self.assertEqual(sorted(m["contributes"]),
+                             ["api", "commands", "info_sections", "screens", "search_providers", "settings"])
+            self.assertEqual([c["id"] for c in m["contributes"]["commands"]], ["world"])
+            self.assertEqual([(s["id"], s["place"]) for s in m["contributes"]["screens"]], [("world", "window")])
             self.assertEqual(m["contributes"]["info_sections"][0]["id"], "place")
             self.assertEqual(m["contributes"]["search_providers"][0]["prefixes"], ["place:", "in:"])
             keys = [i["key"] for s in m["contributes"]["settings"]["sections"] for i in s["items"]]
@@ -485,6 +603,21 @@ class PlacesPackTest(unittest.TestCase):
             r = subprocess.run([tool, str(staged), raw_public(self.key), "win-x64"], capture_output=True, text=True)
             self.assertEqual(r.stdout.strip().splitlines()[0] if r.stdout.strip() else r.stdout, "ok")
 
+
+    def test_openrail_is_allowed_for_remote_weights_only(self):
+        """Restyle's weights (OpenRAIL-M, owner 2026-11-03) may be pinned under
+        `remote`; a shipped file under that licence still fails the gate."""
+        self.assertFalse(addon_pack.licence_allowed("CreativeML-OpenRAIL-M"))
+        with tempfile.TemporaryDirectory() as d:
+            pin = {"url": "https://huggingface.co/owner/repo/resolve/0123abc/unet.onnx",
+                   "path": "restyle/unet.onnx", "size": 10, "sha256": "0" * 64,
+                   "licence": "CreativeML-OpenRAIL-M"}
+            Path(d, "remote.json").write_text(json.dumps([pin]), encoding="utf-8")
+            self.assertEqual(addon_pack.read_remote(Path(d))[0]["licence"], "CreativeML-OpenRAIL-M")
+            pin["licence"] = "CC-BY-NC-4.0"
+            Path(d, "remote.json").write_text(json.dumps([pin]), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                addon_pack.read_remote(Path(d))
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,8 +5,8 @@
 // Update available · 1.3.0, Restart to finish updating, Not installed), and
 // each row opens that add-on's own page in Settings: its line, Install /
 // Update / Open / Remove, its progress and messages, and its settings. The
-// order is Import, Local search, Places, Driftwire, any other installed add-on
-// of MediaViewer's, then From other makers.
+// order is Import, Local search, Places, Driftwire, Enhance (Apple silicon), Phone access, any
+// other installed add-on of MediaViewer's, then From other makers.
 //
 // The pages are the views the add-ons always had (ImportAddonPage,
 // LocalSearchSection, SlotAddonsSection showing one add-on, OpenAddonsSection).
@@ -63,6 +63,16 @@ final class AddonNav: ObservableObject {
   static let importPage = "import"
   static let localSearchPage = "ai"
   static let othersPage = "others"
+  /// A pack's chrome asks for an add-on's page (its Install button): the
+  /// notification's object is the add-on id. Packs link nothing of the app.
+  static let showRequest = Notification.Name("MVShowAddonPage")
+
+  private init() {
+    NotificationCenter.default.addObserver(forName: Self.showRequest, object: nil, queue: .main) { note in
+      guard let id = note.object as? String else { return }
+      MainActor.assumeIsolated { AddonNav.shared.show(id) }
+    }
+  }
 
   @Published private(set) var page: String?
   /// Asked for while Settings was closed: shown when it opens.
@@ -99,6 +109,7 @@ struct AddonsSection: View {
   @ObservedObject private var slots = SlotAddonsSection.Installed.shared
   @ObservedObject private var places = SlotAddonOffer.places
   @ObservedObject private var driftwire = DriftwireStore.shared
+  @ObservedObject private var phone = PhoneAccessStore.shared
   @ObservedObject private var others = OpenAddonStore.shared
   @ObservedObject private var restart = AddonRestart.shared
   @ObservedObject private var nav = AddonNav.shared
@@ -142,7 +153,30 @@ struct AddonsSection: View {
     list.append(Entry(id: DriftwireStore.addonID, name: "Driftwire",
                       line: slotLine(dw, SlotAddonOffer.channel(id: DriftwireStore.addonID, name: "Driftwire"),
                                      "Driftwire")))
-    let rest = slots.rows.filter { $0.id != "places" && $0.id != DriftwireStore.addonID }
+    if SlotAddonOffer.enhanceSupported {
+      list.append(Entry(id: SlotAddonOffer.enhanceID, name: "Enhance",
+                        line: slotLine(slots.rows.first { $0.id == SlotAddonOffer.enhanceID },
+                                       SlotAddonOffer.channel(id: SlotAddonOffer.enhanceID, name: "Enhance"),
+                                       "Enhance")))
+    }
+    // Installed by its own store (PhoneAccess.swift), updated by its channel like the others.
+    let phoneRow = slots.rows.first { $0.id == PhoneAccessStore.addonID }
+    let phoneOffer = SlotAddonOffer.channel(id: PhoneAccessStore.addonID, name: "Phone access")
+    list.append(Entry(id: PhoneAccessStore.addonID, name: "Phone access",
+                      line: AddonListWords.line(
+                        known: slots.known, installed: phoneRow != nil, version: phoneRow?.version ?? "",
+                        state: phoneRow?.state ?? "",
+                        update: phoneRow.flatMap { r in
+                          phoneOffer.offer?.version.flatMap { v in AddonChannel.isNewer(v, than: r.version) ? v : nil }
+                        },
+                        restart: restarting("Phone access"), busy: phone.busy || phoneOffer.phase != nil)))
+    list.append(Entry(id: SlotAddonOffer.vpnID, name: "VPN",
+                      line: slotLine(slots.rows.first { $0.id == SlotAddonOffer.vpnID },
+                                     SlotAddonOffer.channel(id: SlotAddonOffer.vpnID, name: "VPN"), "VPN")))
+    let rest = slots.rows.filter {
+      $0.id != "places" && $0.id != DriftwireStore.addonID && $0.id != SlotAddonOffer.enhanceID
+        && $0.id != PhoneAccessStore.addonID && $0.id != SlotAddonOffer.vpnID
+    }
       .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     for row in rest {
       list.append(Entry(id: row.id, name: row.name,
@@ -155,27 +189,13 @@ struct AddonsSection: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: MVTheme.space(8)) {
-      Text(AddonListWords.heading).font(MVTheme.font(20)).foregroundStyle(MVTheme.title)
+      // A group of the General page like the others: its heading is a section's.
+      SettingsSectionTitle(title: AddonListWords.heading)
       AddonsRestartMarker()  // #510: "Restart to finish updating …"
       VStack(spacing: MVTheme.space(6)) {
         ForEach(entries) { e in
-          Button { nav.open(e.id) } label: {
-            HStack(spacing: MVTheme.space(12)) {
-              Text(e.name).font(MVTheme.font()).foregroundStyle(MVTheme.title)
-              Spacer(minLength: MVTheme.space(12))
-              Text(e.line).font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
-              Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(MVTheme.body)
-            }
-            .padding(.horizontal, MVTheme.space(14)).padding(.vertical, MVTheme.space(12))
-            .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: MVTheme.radius(8)).fill(MVTheme.surface))
-            .overlay(RoundedRectangle(cornerRadius: MVTheme.radius(8)).stroke(MVTheme.hairline, lineWidth: 1))
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("\(e.name), \(e.line)")
-          .id(AddonNav.rowAnchor(e.id))
+          AddonListRow(name: e.name, line: e.line) { nav.open(e.id) }
+            .id(AddonNav.rowAnchor(e.id))
         }
       }
     }
@@ -192,9 +212,51 @@ struct AddonsSection: View {
     slots.reload()
     places.probe()
     guard !mv_addon2_elsewhere() else { return }
+    if SlotAddonOffer.enhanceSupported && !slots.rows.contains(where: { $0.id == SlotAddonOffer.enhanceID }) {
+      SlotAddonOffer.channel(id: SlotAddonOffer.enhanceID, name: "Enhance").probe()
+    }
+    if !slots.rows.contains(where: { $0.id == SlotAddonOffer.vpnID }) {
+      SlotAddonOffer.channel(id: SlotAddonOffer.vpnID, name: "VPN").probe()
+    }
     for row in slots.rows where row.id != "places" {
       SlotAddonOffer.channel(id: row.id, name: row.name).probe()
     }
+  }
+}
+
+/// A row of the list: one surface (no hairline around it), a lighter step of
+/// it under the pointer, eased; the state changes in its own slot with a
+/// crossfade (docs/design/20 "Craft rules"). The Windows twin is AddonListRow
+/// in IslandHost.AddonList.cs.
+private struct AddonListRow: View {
+  let name: String
+  let line: String
+  let open: () -> Void
+  @State private var hover = false
+
+  var body: some View {
+    Button(action: open) {
+      HStack(spacing: MVTheme.space(12)) {
+        Text(name).font(MVTheme.font()).foregroundStyle(MVTheme.title)
+        Spacer(minLength: MVTheme.space(12))
+        Text(line).font(MVTheme.font(12).monospacedDigit()).foregroundStyle(MVTheme.body)
+          .contentTransition(.opacity)
+          .animation(.easeOut(duration: 0.15), value: line)
+        Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(MVTheme.body)
+          .accessibilityHidden(true)
+      }
+      .padding(MVTheme.space(12))
+      .frame(maxWidth: .infinity)
+      .background(RoundedRectangle(cornerRadius: MVTheme.radius(8)).fill(MVTheme.surface))
+      .overlay(RoundedRectangle(cornerRadius: MVTheme.radius(8)).fill(hover ? MVTheme.hoverWash : .clear))
+      .settingsCardOutline(MVTheme.radius(8))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .animation(.easeOut(duration: 0.15), value: hover)
+    .accessibilityLabel("\(name), \(line)")
   }
 }
 
@@ -214,6 +276,9 @@ struct AddonPageView: View {
     case AddonNav.othersPage: return AddonListWords.fromOthers
     case "places": return "Places"
     case DriftwireStore.addonID: return "Driftwire"
+    case SlotAddonOffer.enhanceID: return "Enhance"
+    case PhoneAccessStore.addonID: return "Phone access"
+    case SlotAddonOffer.vpnID: return "VPN"
     default: return installed.rows.first { $0.id == id }?.name ?? id
     }
   }
@@ -240,10 +305,13 @@ struct AddonPageView: View {
         default: SlotAddonsSection(only: id)
         }
       }
-      .padding(MVTheme.space(14))
+      // The page's one surface: everything of the add-on inside it, no box
+      // inside it (its settings page and an install question draw none).
+      .padding(MVTheme.space(12))
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(RoundedRectangle(cornerRadius: MVTheme.radius(8)).fill(MVTheme.surface))
-      .overlay(RoundedRectangle(cornerRadius: MVTheme.radius(8)).stroke(MVTheme.hairline, lineWidth: 1))
+      .settingsCardOutline(MVTheme.radius(8))
+      AddonStorageBlock(page: id)
       // The add-on's own settings (place "settings"), its cards under this one:
       // never a card in a card.
       if let screen = slots.settingsScreens[id] {
@@ -283,5 +351,38 @@ struct AddonSettingsScreen: View {
     }
     // The add-on loaded again (an update): ask again, a no-op while still open.
     .onChange(of: slots.settingsScreens) { _, _ in if settings.visible { slots.openSettingsScreen(address) } }
+  }
+}
+
+/// What an add-on keeps on this Mac, on its own page (owner 2026-11-04): one line
+/// a store folder, Local search's pieces together. Absent when it keeps nothing.
+private struct AddonStorageBlock: View {
+  let page: String
+  @ObservedObject private var storage = StorageStore.shared
+  @ObservedObject private var settings = SettingsStore.shared
+
+  var body: some View {
+    let rows = storage.rows(forPage: page)
+    VStack(alignment: .leading, spacing: MVTheme.space(6)) {
+      if !rows.isEmpty {
+        HStack {
+          Text("On this Mac").font(MVTheme.font(15)).foregroundStyle(MVTheme.title)
+          Spacer()
+          Text(StorageStore.sizeText(rows.reduce(Int64(0)) { $0 + $1.bytes }))
+            .font(MVTheme.font(15).monospacedDigit()).foregroundStyle(MVTheme.title)
+        }
+        ForEach(rows) { row in
+          let folder = StorageStore.addonFolder(row.id) ?? ""
+          HStack(spacing: MVTheme.space(12)) {
+            Text(StorageStore.pieceWords(folder)).font(MVTheme.font(13)).foregroundStyle(MVTheme.body)
+            Spacer(minLength: 0)
+            Text(StorageStore.sizeText(row.bytes)).font(MVTheme.font(13).monospacedDigit())
+              .foregroundStyle(MVTheme.body)
+          }
+        }
+      }
+    }
+    .onAppear { storage.refresh() }
+    .onChange(of: settings.visible) { _, visible in if visible { storage.refresh() } }
   }
 }

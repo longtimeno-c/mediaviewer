@@ -48,8 +48,15 @@
 #include "addons/ai/vectors.h"
 #include "addons/ai/vocabulary.h"
 #include "core/json.h"
+#include "import_fixture.h"
+#include "image/linear.h"
+#include "codec/decode.h"
+#include "edit/eyes.h"
+#include "edit/encode.h"
 #include "infer/clip_tokenizer.h"
+#include "edit/eye_state.h"
 #include "infer/models.h"
+#include "io/file.h"
 #include "infer/ort.h"
 #include "infer/preprocess.h"
 
@@ -133,6 +140,28 @@ TEST_CASE("the tokenizer normalises and splits like CLIP's", "[ai][infer]") {
   CHECK(p == want);
   CHECK(clip_tokenizer::pieces("they're") == std::vector<std::string>{"they", "'re"});
 }
+
+#if !defined(_WIN32)
+// Rule 6: outside Windows, official ORT builds create Microsoft's 1DS uploader
+// unless this is set before the library starts. The folder does not exist, so
+// nothing here depends on a pack, or on ORT's own CI check (CI=true turns the
+// uploader off by itself, which would hide a regression in a run of the real one).
+TEST_CASE("the runtime's telemetry uploader is switched off before the library loads", "[ai][infer]") {
+  static constexpr const char* kOff = "ORT_DISABLE_TELEMETRY";
+  const std::string nowhere = utf8(fs::temp_directory_path() / "mv-no-such-ort-folder");
+
+  ::unsetenv(kOff);
+  CHECK_FALSE(mv::infer::runtime::load(nowhere));
+  REQUIRE(std::getenv(kOff) != nullptr);
+  CHECK(std::string(std::getenv(kOff)) == "1");
+
+  // A value that would leave the uploader on is replaced.
+  ::setenv(kOff, "0", 1);
+  CHECK_FALSE(mv::infer::runtime::load(nowhere));
+  REQUIRE(std::getenv(kOff) != nullptr);
+  CHECK(std::string(std::getenv(kOff)) == "1");
+}
+#endif
 
 TEST_CASE("half floats and int8 vectors round-trip within their precision", "[ai][infer]") {
   for (float f : {0.0f, 1.0f, -2.5f, 0.1f, 65504.0f, 1e-5f, -0.333f}) {
@@ -497,6 +526,87 @@ TEST_CASE("precision 2 is the calibrated rule, bit for bit; the levels nest", "[
     CHECK(answered > 0);
     CHECK(empty > 0);
   }
+}
+
+// CLAP's case (2026-10-28): the generic prompts sit far from everything, so
+// any query beats them by a wide margin and the margin rule answers gibberish
+// with hundreds of rows. The stand-out rule answers only a query whose best
+// assets stand out, with the rows that do; below kMinAssets it is the margin
+// rule, as before.
+TEST_CASE("sounds: a query answers only when its best assets stand out", "[ai][infer][vectors]") {
+  constexpr std::uint32_t dim = 32;
+  std::mt19937 rng(20261028);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  const auto unit = [&](std::vector<float> v) {
+    mv::infer::l2_normalise(v);
+    return v;
+  };
+  const auto random_unit = [&] {
+    std::vector<float> v(dim);
+    for (float& x : v) x = normal(rng);
+    return unit(v);
+  };
+  const std::vector<float> common = random_unit();
+  const std::vector<float> subject = random_unit();
+  const auto mix = [&](float c, const std::vector<float>& with, float w, float spread) {
+    std::vector<float> v(dim);
+    for (std::uint32_t i = 0; i < dim; ++i) v[i] = c * common[i] + w * with[i] + spread * normal(rng) / 6.0f;
+    return unit(v);
+  };
+  const std::vector<float> generic = random_unit();
+  mv::ai::text_thresholds sound;
+  sound.query_z = 0;
+  sound.result_z = 3.0f;
+  sound.stand_out = 1.06f;
+  mv::ai::text_thresholds margin_only = sound;
+  margin_only.stand_out = 0;
+  margin_only.result_z = 0;
+  const auto fill = [&](mv::ai::vector_store& store, std::size_t assets) {
+    for (std::size_t a = 1; a <= assets; ++a) {
+      // One in twenty holds the subject; the rest only what every clip shares.
+      const auto v = a % 20 == 0 ? mix(0.9f, subject, 0.8f, 0.5f) : mix(0.9f, random_unit(), 0.3f, 1.0f);
+      std::vector<std::int8_t> q;
+      float scale = 0;
+      mv::ai::quantise(v, q, scale);
+      store.add(static_cast<std::int64_t>(a), -1, mv::infer::dot(v, generic), scale, q);
+    }
+  };
+  const auto real = mix(0.9f, subject, 0.8f, 0.0f);
+  const auto gibberish = mix(1.0f, random_unit(), 0.0f, 0.3f);
+  const auto level = mv::ai::precision_scale::at(mv::ai::kPrecisionDefault);
+
+  mv::ai::vector_store store(dim);
+  fill(store, 400);
+  // The margin rule answers both, gibberish with most of the index.
+  CHECK(mv::ai::find_text(store, gibberish, {}, margin_only, level, true, 2000).size() > 100);
+  CHECK_FALSE(mv::ai::find_text(store, real, {}, margin_only, level, true, 2000).empty());
+  // The stand-out rule: gibberish nothing, the subject its own assets.
+  mv::ai::vector_store::scan_stats stats;
+  CHECK(mv::ai::find_text(store, gibberish, {}, sound, level, true, 2000, &stats).empty());
+  CHECK(stats.assets == 400);
+  const auto found = mv::ai::find_text(store, real, {}, sound, level, true, 2000, &stats);
+  REQUIRE_FALSE(found.empty());
+  for (const auto& h : found) {
+    CHECK(h.asset % 20 == 0);
+    CHECK(h.score >= stats.mean + sound.result_z * stats.sd);
+  }
+  // The levels nest.
+  std::vector<std::int64_t> looser;
+  for (std::uint32_t l = 0; l < mv::ai::kPrecisionLevels; ++l) {
+    std::vector<std::int64_t> rows;
+    for (const auto& h : mv::ai::find_text(store, real, {}, sound, mv::ai::precision_scale::at(l), true, 2000)) {
+      rows.push_back(h.asset);
+    }
+    std::sort(rows.begin(), rows.end());
+    if (l > 0) CHECK(std::includes(looser.begin(), looser.end(), rows.begin(), rows.end()));
+    looser = std::move(rows);
+  }
+
+  // Too few assets to say: the margin rule, row for row.
+  mv::ai::vector_store small(dim);
+  fill(small, mv::ai::vector_store::scan_stats::kMinAssets - 1);
+  CHECK(same_hits(mv::ai::find_text(small, gibberish, {}, margin_only, level, true, 2000),
+                  mv::ai::find_text(small, gibberish, {}, sound, level, true, 2000)));
 }
 
 TEST_CASE("YuNet's outputs decode to boxes and landmarks, then NMS", "[ai][infer][faces]") {
@@ -1770,5 +1880,400 @@ TEST_CASE("the face model separates labelled people at its own thresholds", "[ai
   CHECK(worst_agree >= 0.99f);
 #else
   SKIP("a build without the host decoders");
+#endif
+}
+
+// docs/plans/edit-adjust.md slice 6 with the real People model (hidden: it
+// needs the staged pieces and real photos). Two photos of one person
+// (MV_AI_EYES_PERSON, an LFW folder): the first gets its eyes shut, painted
+// with its own skin at the landmarks the real YuNet finds; the real AdaFace
+// must call the second the same person; then the shipped job
+// (open_closed_eyes) must give the first the second's open eyes.
+// MV_AI_EYES_OUT, if set, keeps the three pictures there to look at.
+TEST_CASE("eyes: real YuNet and AdaFace on real photos of one person", "[.eyes-real]") {
+#if defined(MV_AI_TEST_DECODE)
+  const std::string pack = env("MV_AI_PACK_DIR");
+  const std::string faces = env("MV_AI_FACES_DIR");
+  const std::string person = env("MV_AI_EYES_PERSON");
+  if (pack.empty() || faces.empty() || person.empty()) {
+    SKIP("MV_AI_PACK_DIR, MV_AI_FACES_DIR and MV_AI_EYES_PERSON not set");
+  }
+  auto rt = mv::infer::runtime::load(pack);
+  REQUIRE(rt);
+  auto spec = mv::infer::read_face_spec(utf8(fs::path(faces) / "models" / "faces"));
+  REQUIRE(spec);
+  mv::infer::session_options cpu;
+  auto model = mv::infer::face_models::open(**rt, *spec, cpu);
+  REQUIRE(model);
+  std::vector<fs::path> photos;
+  for (const auto& f : fs::directory_iterator(person)) photos.push_back(f.path());
+  std::sort(photos.begin(), photos.end());
+  REQUIRE(photos.size() >= 2);
+  const fs::path out = env("MV_AI_EYES_OUT").empty() ? fs::temp_directory_path() / "mv_eyes_real" : fs::path(env("MV_AI_EYES_OUT"));
+  fs::create_directories(out);
+
+  // The face nearest the centre, as the pack's ort_faces reports it (0..1).
+  struct found {
+    mv::infer::face_box box;
+    std::vector<float> emb;
+    std::uint32_t w = 0, h = 0;
+  };
+  auto analyse = [&](const fs::path& p) -> found {
+    auto still = mv::addon::media::decode_still(utf8(p), 1024);
+    REQUIRE(still);
+    const mv::infer::rgb_view view{still->rgb.data(), still->width, still->height};
+    auto boxes = (*model)->detect(view);
+    REQUIRE(boxes);
+    REQUIRE_FALSE(boxes->empty());
+    const float cx = static_cast<float>(still->width) / 2, cy = static_cast<float>(still->height) / 2;
+    const auto near = std::min_element(boxes->begin(), boxes->end(), [&](const auto& a, const auto& b) {
+      return std::hypot(a.x + a.w / 2 - cx, a.y + a.h / 2 - cy) < std::hypot(b.x + b.w / 2 - cx, b.y + b.h / 2 - cy);
+    });
+    auto e = (*model)->embed(view, *near);
+    REQUIRE(e);
+    return {*near, std::move(*e), still->width, still->height};
+  };
+  auto lm_json = [](const found& f) {
+    std::string s = "[";
+    for (std::size_t k = 0; k < 10; ++k) {
+      if (k) s += ",";
+      s += std::to_string(f.box.landmarks[k] / static_cast<float>(k % 2 == 0 ? f.w : f.h));
+    }
+    return s + "]";
+  };
+
+  // Shut the first photo's eyes: each eye's almond filled with the skin just
+  // below it, and a line of lashes, at the real detector's eye centres.
+  const fs::path target = out / "target_shut.jpg", donor = out / "donor.jpg";
+  fs::copy_file(photos[1], donor, fs::copy_options::overwrite_existing);
+  {
+    const found open = analyse(photos[0]);
+    auto bytes = mv::test::read_bytes(photos[0]);
+    auto pic = mv::codec::decode(bytes);
+    REQUIRE(pic);
+    const float sx = static_cast<float>(pic->width) / static_cast<float>(open.w);
+    const float sy = static_cast<float>(pic->height) / static_cast<float>(open.h);
+    const float d = std::hypot((open.box.landmarks[2] - open.box.landmarks[0]) * sx,
+                               (open.box.landmarks[3] - open.box.landmarks[1]) * sy);
+    for (int eye = 0; eye < 2; ++eye) {
+      const float ex = open.box.landmarks[eye * 2] * sx, ey = open.box.landmarks[eye * 2 + 1] * sy;
+      int skin[3] = {0, 0, 0}, n = 0;
+      for (int y = static_cast<int>(ey + 0.3f * d); y < static_cast<int>(ey + 0.4f * d); ++y) {
+        for (int x = static_cast<int>(ex - 0.1f * d); x < static_cast<int>(ex + 0.1f * d); ++x) {
+          const std::uint8_t* p = &pic->rgba[(static_cast<std::size_t>(y) * pic->width + static_cast<std::size_t>(x)) * 4];
+          for (int k = 0; k < 3; ++k) skin[k] += p[k];
+          ++n;
+        }
+      }
+      REQUIRE(n > 0);
+      for (int y = static_cast<int>(ey - 0.16f * d); y <= static_cast<int>(ey + 0.16f * d); ++y) {
+        for (int x = static_cast<int>(ex - 0.3f * d); x <= static_cast<int>(ex + 0.3f * d); ++x) {
+          const float ux = (static_cast<float>(x) - ex) / (0.3f * d), uy = (static_cast<float>(y) - ey) / (0.16f * d);
+          if (ux * ux + uy * uy > 1.0f) continue;
+          std::uint8_t* p = &pic->rgba[(static_cast<std::size_t>(y) * pic->width + static_cast<std::size_t>(x)) * 4];
+          const bool lash = std::abs(static_cast<float>(y) - ey - 0.04f * d) < std::max(1.0f, 0.02f * d) && std::abs(ux) < 0.85f;
+          for (int k = 0; k < 3; ++k) p[k] = lash ? static_cast<std::uint8_t>(skin[k] / n / 4) : static_cast<std::uint8_t>(skin[k] / n);
+        }
+      }
+    }
+    mv::edit::encode_options o;
+    o.quality = 95;
+    auto shut = mv::edit::encode(*pic, o, {});
+    REQUIRE(shut);
+    mv::test::write_bytes(target, *shut);
+  }
+
+  const found t = analyse(target), dn = analyse(donor);
+  const float sim = mv::infer::dot(t.emb, dn.emb);
+  std::printf("eyes-real: %s: same-person similarity %.3f (model's line %.2f)\n", person.c_str(), sim,
+              spec->same_person);
+  CHECK(sim >= spec->same_person);  // eyes shut, still the same person to the model
+
+  mv::json::writer quoted;
+  quoted.string(utf8(donor));  // escaped, as the pack writes it
+  const std::string json = "{\"faces\":[{\"lm\":" + lm_json(t) + ",\"donors\":[{\"path\":" + quoted.take() +
+                           ",\"lm\":" + lm_json(dn) + ",\"sim\":" + std::to_string(sim) + "}]}]}";
+  auto r = mv::addon::media::open_closed_eyes(utf8(target), json);
+  REQUIRE(r);
+  CHECK(r->fixed == 1);
+  REQUIRE_FALSE(r->written.empty());
+  auto before = mv::image::decode_linear(mv::test::read_bytes(target));
+  auto after = mv::image::decode_linear(mv::test::read_bytes(fs::path(r->written)));
+  auto open_img = mv::image::decode_linear(mv::test::read_bytes(photos[0]));
+  REQUIRE(before);
+  REQUIRE(after);
+  REQUIRE(open_img);
+  mv::edit::face_landmarks lm{};
+  for (std::size_t k = 0; k < 10; ++k) lm[k] = t.box.landmarks[k] / static_cast<float>(k % 2 == 0 ? t.w : t.h);
+  const float shut_score = mv::edit::eye_openness(*before, lm), fixed_score = mv::edit::eye_openness(*after, lm),
+              orig_score = mv::edit::eye_openness(*open_img, lm);
+  std::printf("eyes-real: openness original %.3f, shut %.3f, fixed %.3f -> %s\n", orig_score, shut_score, fixed_score,
+              r->written.c_str());
+  CHECK(fixed_score > shut_score * mv::edit::kEyesBetter);
+#else
+  SKIP("needs the decode path (MV_AI_TEST_DECODE)");
+#endif
+}
+
+// 2026-11-08: what edit::aim_irises reads, over every open-eyed face of the
+// folders in MV_AIM_DIRS (separated by ':'), one line a face, to set
+// kSocketHalf and kGazeFollow from real eyes. Shut faces are marked. Needs
+// MV_AI_PACK_DIR and MV_AI_FACES_DIR as below (the embedder is not used).
+TEST_CASE("faces: what the eye aim reads over folders of photos", "[.iris-aim-bench]") {
+#if defined(MV_AI_TEST_DECODE)
+  const std::string pack_dir = env("MV_AI_PACK_DIR"), faces = env("MV_AI_FACES_DIR"), dirs = env("MV_AIM_DIRS");
+  if (pack_dir.empty() || faces.empty() || dirs.empty()) SKIP("set the MV_ variables");
+  auto rt = mv::infer::runtime::load(pack_dir);
+  REQUIRE(rt);
+  auto spec = mv::infer::read_face_spec(utf8(fs::path(faces) / "models" / "faces"));
+  REQUIRE(spec);
+  mv::infer::session_options cpu;
+  auto model = mv::infer::face_models::open(**rt, *spec, cpu);
+  REQUIRE(model);
+  mv::infer::face_models* m = model->get();
+  mv::addon::media::set_face_redetect(
+      [m](const std::uint8_t* rgb, std::uint32_t w, std::uint32_t h, std::uint32_t) -> mv::result<std::string> {
+        auto found = m->detect(mv::infer::rgb_view{rgb, w, h});
+        if (!found) return mv::err(found.error());
+        mv::json::writer out;
+        out.begin_object().key("faces").begin_array();
+        for (const auto& f : *found) {
+          out.begin_object();
+          out.key("x").number(f.x / w).key("y").number(f.y / h).key("w").number(f.w / w).key("h").number(f.h / h);
+          out.key("lm").begin_array();
+          for (int i = 0; i < 10; ++i) out.number(f.landmarks[i] / static_cast<float>(i % 2 ? h : w));
+          out.end_array().end_object();
+        }
+        out.end_array().end_object();
+        return out.take();
+      });
+  std::stringstream list(dirs);
+  for (std::string dir; std::getline(list, dir, ':');) {
+    for (const auto& entry : fs::directory_iterator(fs::path(dir))) {
+      const std::string name = utf8(entry.path().filename());
+      std::string ext = utf8(entry.path().extension());
+      std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if ((ext != ".jpg" && ext != ".jpeg" && ext != ".heic") || name.find("-eyes") != std::string::npos ||
+          name.find("-faces") != std::string::npos || name.find("-extended") != std::string::npos ||
+          name.find("-enhance") != std::string::npos) {
+        continue;
+      }
+      const std::string path = utf8(entry.path());
+      auto st = mv::addon::media::decode_still(path, 1024);
+      if (!st) continue;
+      auto found = m->detect(mv::infer::rgb_view{st->rgb.data(), st->width, st->height});
+      if (!found || found->empty()) continue;
+      mv::json::writer w;
+      w.begin_object().key("faces").begin_array();
+      for (const auto& f : *found) {
+        const float W = static_cast<float>(st->width), H = static_cast<float>(st->height);
+        w.begin_object().key("x").number(f.x / W).key("y").number(f.y / H).key("w").number(f.w / W).key("h").number(f.h / H);
+        w.key("lm").begin_array();
+        for (int i = 0; i < 10; ++i) w.number(f.landmarks[i] / (i % 2 ? H : W));
+        w.end_array().key("quality").number(0.3).key("donors").begin_array().end_array().end_object();
+      }
+      w.end_array().end_object();
+      auto bytes = mv::io::read_all(path);
+      if (!bytes) continue;
+      auto still = mv::image::decode_linear(*bytes);
+      if (!still) continue;
+      auto rd = mv::json::parse(mv::addon::media::with_eyes_read(w.take(), *still));
+      if (!rd) continue;
+      for (const auto& f : rd->find("faces")->a) {
+        const mv::json::value* e = f.find("eyes");
+        if (!e || e->a.size() != 2 || e->a[0].d < 0 || e->a[1].d < 0) continue;  // unreadable
+        mv::edit::face_landmarks lm{};
+        const auto& v = f.find("lm")->a;
+        for (std::size_t i = 0; i < 10; ++i) lm[i] = static_cast<float>(v[i].d);
+        const float dist = std::hypot((lm[2] - lm[0]) * still->width, (lm[3] - lm[1]) * still->height);
+        const auto r = mv::edit::read_eye_lines(*still, lm);
+        std::printf("AIMREAD %s x %.3f y %.3f d %.1f open %.2f %.2f turn %.3f R %.3f %.3f L %.3f %.3f\n", name.c_str(),
+                    f.find("x")->d, f.find("y")->d, dist, e->a[0].d, e->a[1].d, r.turn, r.right_end, r.right_iris,
+                    r.left_end, r.left_iris);
+      }
+    }
+  }
+  mv::addon::media::set_face_redetect(nullptr);
+#else
+  SKIP("needs MV_AI_TEST_DECODE");
+#endif
+}
+
+// 2026-11-07: a face fix on a real photo with the pack's own YuNet as the
+// re-detect (media::set_face_redetect), as the app runs it. MV_AI_PACK_DIR
+// (ONNX Runtime), MV_AI_FACES_DIR (a folder with models/faces: model.json and
+// its files), MV_FACES_PHOTO (a copy to fix: the result is written beside
+// it), MV_FACES_PACK (a saved eyes_json answer for it), MV_FACES_FIX (0 open
+// eyes, 1 improve, -1 do all) and MV_FACES_MASK (the faces' bits).
+TEST_CASE("faces: a fix on a real photo with the real detector", "[.faces-real-bench]") {
+#if defined(MV_AI_TEST_DECODE)
+  const std::string pack_dir = env("MV_AI_PACK_DIR"), faces = env("MV_AI_FACES_DIR");
+  const std::string photo = env("MV_FACES_PHOTO"), answer_path = env("MV_FACES_PACK");
+  if (pack_dir.empty() || faces.empty() || photo.empty()) SKIP("set the MV_ variables");
+  auto rt = mv::infer::runtime::load(pack_dir);
+  REQUIRE(rt);
+  auto spec = mv::infer::read_face_spec(utf8(fs::path(faces) / "models" / "faces"));
+  REQUIRE(spec);
+  mv::infer::session_options cpu;
+  auto model = mv::infer::face_models::open(**rt, *spec, cpu);
+  REQUIRE(model);
+  mv::infer::face_models* m = model->get();
+  mv::addon::media::set_face_redetect(
+      [m](const std::uint8_t* rgb, std::uint32_t w, std::uint32_t h, std::uint32_t) -> mv::result<std::string> {
+        auto found = m->detect(mv::infer::rgb_view{rgb, w, h});
+        if (!found) return mv::err(found.error());
+        mv::json::writer out;
+        out.begin_object().key("faces").begin_array();
+        for (const auto& f : *found) {
+          out.begin_object();
+          out.key("x").number(f.x / w).key("y").number(f.y / h).key("w").number(f.w / w).key("h").number(f.h / h);
+          out.key("lm").begin_array();
+          for (int i = 0; i < 10; ++i) out.number(f.landmarks[i] / static_cast<float>(i % 2 ? h : w));
+          out.end_array().end_object();
+        }
+        out.end_array().end_object();
+        return out.take();
+      });
+  std::stringstream ss;
+  if (!answer_path.empty()) {
+    std::ifstream in(answer_path);
+    ss << in.rdbuf();
+  } else {
+    // No saved answer: this photo's faces from the detector, as the pack lists them.
+    auto st = mv::addon::media::decode_still(photo, 1024);
+    REQUIRE(st);
+    auto found = m->detect(mv::infer::rgb_view{st->rgb.data(), st->width, st->height});
+    REQUIRE(found);
+    mv::json::writer w;
+    w.begin_object().key("faces").begin_array();
+    for (const auto& f : *found) {
+      const float W = static_cast<float>(st->width), H = static_cast<float>(st->height);
+      w.begin_object().key("x").number(f.x / W).key("y").number(f.y / H).key("w").number(f.w / W).key("h").number(f.h / H);
+      w.key("lm").begin_array();
+      for (int i = 0; i < 10; ++i) w.number(f.landmarks[i] / (i % 2 ? H : W));
+      w.end_array().key("quality").number(0.3).key("donors").begin_array().end_array().end_object();
+    }
+    w.end_array().end_object();
+    ss << w.take();
+  }
+  // MV_FACES_MOMENT_OF (the photo's real path): add, as the pack does, the
+  // faces of its same-moment frames (media::burst_neighbours) that the face
+  // model calls the same person, as donors.
+  if (const std::string of = env("MV_FACES_MOMENT_OF"); !of.empty()) {
+    auto doc = mv::json::parse(ss.str());
+    REQUIRE(doc);
+    auto here = mv::addon::media::decode_still(of, 1024);
+    REQUIRE(here);
+    auto here_faces = m->detect(mv::infer::rgb_view{here->rgb.data(), here->width, here->height});
+    REQUIRE(here_faces);
+    struct other_face {
+      std::string path;
+      std::uint32_t w, h;
+      mv::infer::face_box box;
+      std::vector<float> emb;
+    };
+    std::vector<other_face> others;
+    for (const std::string& n : mv::addon::media::burst_neighbours(of)) {
+      auto st = mv::addon::media::decode_still(n, 1024);
+      if (!st) continue;
+      const mv::infer::rgb_view v{st->rgb.data(), st->width, st->height};
+      auto fs2 = m->detect(v);
+      if (!fs2) continue;
+      for (const auto& f : *fs2) {
+        auto e = m->embed(v, f);
+        if (e) others.push_back({n, st->width, st->height, f, *e});
+      }
+    }
+    std::printf("moment: %zu faces in %zu frames\n", others.size(), mv::addon::media::burst_neighbours(of).size());
+    mv::json::writer w;
+    w.begin_object().key("faces").begin_array();
+    const mv::json::value* faces_v = doc->find("faces");
+    for (const mv::json::value& f : faces_v->a) {
+      const float fx = static_cast<float>(f.find("x")->d), fy = static_cast<float>(f.find("y")->d);
+      const float fw = static_cast<float>(f.find("w")->d), fh = static_cast<float>(f.find("h")->d);
+      // This face in the detector's own answer (nearest centre), embedded.
+      const mv::infer::face_box* mine = nullptr;
+      float best = 1e9f;
+      for (const auto& g : *here_faces) {
+        const float d = std::hypot((g.x + g.w / 2) / here->width - (fx + fw / 2), (g.y + g.h / 2) / here->height - (fy + fh / 2));
+        if (d < best) best = d, mine = &g;
+      }
+      std::vector<float> emb;
+      if (mine) {
+        if (auto e = m->embed(mv::infer::rgb_view{here->rgb.data(), here->width, here->height}, *mine)) emb = *e;
+      }
+      w.begin_object();
+      for (const auto& [k, v] : f.o) {
+        if (k == "donors") continue;
+        w.key(k);
+        if (v.k == mv::json::kind::number) {
+          if (v.is_integer) w.integer(v.i); else w.number(v.d);
+        } else if (v.k == mv::json::kind::string) {
+          w.string(v.s);
+        } else if (v.k == mv::json::kind::array) {
+          w.begin_array();
+          for (const auto& e : v.a) w.number(e.d);
+          w.end_array();
+        } else {
+          w.null();
+        }
+      }
+      w.key("donors").begin_array();
+      // The frames' faces of this person (each frame's most alike), then the pack's own.
+      std::vector<std::pair<float, const other_face*>> mine_others;
+      for (const other_face& o : others) {
+        double sim = 0;
+        for (std::size_t i = 0; i < std::min(emb.size(), o.emb.size()); ++i) sim += emb[i] * o.emb[i];
+        if (sim >= (*spec).same_person) mine_others.push_back({static_cast<float>(sim), &o});
+      }
+      std::sort(mine_others.begin(), mine_others.end(), [](auto& a, auto& b) { return a.first > b.first; });
+      std::vector<std::string> taken;
+      for (const auto& [sim, o] : mine_others) {
+        if (std::find(taken.begin(), taken.end(), o->path) != taken.end()) continue;
+        taken.push_back(o->path);
+        w.begin_object().key("path").string(o->path).key("lm").begin_array();
+        for (int i = 0; i < 10; ++i) w.number(o->box.landmarks[i] / static_cast<float>(i % 2 ? o->h : o->w));
+        w.end_array().key("quality").number(0.5).key("sim").number(sim).end_object();
+      }
+      if (const mv::json::value* lib = f.find("donors")) {
+        for (const auto& d : lib->a) {
+          w.begin_object().key("path").string(d.find("path")->s).key("lm").begin_array();
+          for (const auto& e : d.find("lm")->a) w.number(e.d);
+          w.end_array().key("quality").number(d.find("quality") ? d.find("quality")->d : 0.5).key("library").boolean(true).end_object();
+        }
+      }
+      w.end_array().end_object();
+      std::printf("face: %zu same-moment donors\n", taken.size());
+    }
+    w.end_array().end_object();
+    ss.str(w.take());
+  }
+  const std::string fix_env = env("MV_FACES_FIX"), mask_env = env("MV_FACES_MASK");
+  const auto fix = static_cast<mv::addon::media::face_fix>(fix_env.empty() ? 0 : std::atoi(fix_env.c_str()));
+  const std::uint64_t mask = mask_env.empty() ? mv::addon::media::kAllFaces : std::strtoull(mask_env.c_str(), nullptr, 10);
+  // The eyes the scan reads, then the fix.
+  auto bytes = mv::io::read_all(photo);
+  REQUIRE(bytes);
+  auto still = mv::image::decode_linear(*bytes);
+  REQUIRE(still);
+  {
+    auto rd = mv::json::parse(mv::addon::media::with_eyes_read(ss.str(), *still));
+    REQUIRE(rd);
+    int i = 0;
+    for (const auto& f : rd->find("faces")->a) {
+      const mv::json::value* e = f.find("eyes");
+      const auto& lmv = f.find("lm")->a;
+      std::printf("eyes %d x=%.2f lm %.4f %.4f %.4f %.4f %.3f %.3f nm %.4f %.4f %.4f %.4f %.4f %.4f%s\n", i++,
+                  f.find("x")->d, lmv[0].d, lmv[1].d, lmv[2].d, lmv[3].d, e ? e->a[0].d : -1.0, e ? e->a[1].d : -1.0,
+                  lmv[4].d, lmv[5].d, lmv[6].d, lmv[7].d, lmv[8].d, lmv[9].d,
+                  e && std::max(e->a[0].d, e->a[1].d) < mv::edit::kEyeOpen && e->a[0].d >= 0 && e->a[1].d >= 0 ? " SHUT" : "");
+    }
+  }
+  const auto r = mv::addon::media::fix_faces(photo, ss.str(), fix, mask);
+  REQUIRE(r);
+  std::printf("faces %d fixed %d written %s\n", r->faces, r->fixed, r->written.c_str());
+  mv::addon::media::set_face_redetect(nullptr);
+#else
+  SKIP("needs MV_AI_TEST_DECODE");
 #endif
 }

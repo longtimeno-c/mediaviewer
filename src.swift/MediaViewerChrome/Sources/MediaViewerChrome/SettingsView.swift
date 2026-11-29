@@ -156,6 +156,8 @@ final class SettingsStore: ObservableObject {
     updateAutoCheck = mv_chrome_update_auto_check()
   }
 
+  func checkForUpdates() { mv_chrome_check_for_updates() }
+
   func beginCapture(_ row: Int32) { mv_chrome_key_capture_begin(row); generation = .max; poll() }
   func cancelCapture() { mv_chrome_key_capture_cancel(); generation = .max; poll() }
   func resetKeys() { mv_chrome_keys_reset(); generation = .max; poll() }
@@ -165,28 +167,69 @@ final class SettingsStore: ObservableObject {
 }
 
 // A separate label column keeps every switch on the same trailing edge,
-// including rows whose descriptions wrap at smaller window sizes.
-private struct SettingsRow<Content: View>: View {
+// including rows whose descriptions wrap at smaller window sizes. One surface:
+// the fill marks the row, no hairline around it, words 12 pt from its edge
+// (docs/design/20 "Craft rules"; IslandHost.Settings.cs SettingsRow).
+struct SettingsRow<Content: View>: View {
   let title: String
   let detail: String
+  /// False when the content names itself ("Remove Pixel", two buttons).
+  var labelsContent = true
   @ViewBuilder let content: () -> Content
 
   var body: some View {
     HStack(spacing: MVTheme.space(24)) {
       VStack(alignment: .leading, spacing: MVTheme.space(4)) {
         Text(title).font(MVTheme.font()).foregroundStyle(MVTheme.title)
-        Text(detail).font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
-          .fixedSize(horizontal: false, vertical: true)
+        if !detail.isEmpty {
+          Text(detail).font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      content()
-        .labelsHidden()
-        .accessibilityLabel(title)
+      if labelsContent {
+        content()
+          .labelsHidden()
+          .accessibilityLabel(title)
+      } else {
+        content().labelsHidden()
+      }
     }
-    .padding(MVTheme.space(14))
+    .padding(MVTheme.space(12))
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(RoundedRectangle(cornerRadius: MVTheme.radius(8)).fill(MVTheme.surface))
-    .overlay(RoundedRectangle(cornerRadius: MVTheme.radius(8)).stroke(MVTheme.hairline, lineWidth: 1))
+    .settingsCardOutline(MVTheme.radius(8))
+  }
+}
+
+/// Settings' cards are a fill, no hairline (docs/design/20 "Craft rules"); under
+/// Increase Contrast the outline comes back, as add-on screen cards do. The
+/// Windows twin is CardOutline (IslandHost.Settings.cs), a high-contrast theme's.
+struct SettingsCardOutline: ViewModifier {
+  let radius: CGFloat
+  @Environment(\.colorSchemeContrast) private var contrast
+
+  func body(content: Content) -> some View {
+    content.overlay {
+      if contrast == .increased {
+        RoundedRectangle(cornerRadius: radius).stroke(MVTheme.hairline, lineWidth: 1)
+      }
+    }
+  }
+}
+
+extension View {
+  func settingsCardOutline(_ radius: CGFloat) -> some View { modifier(SettingsCardOutline(radius: radius)) }
+}
+
+/// A group's title on the General page: 16 semibold, 12 pt above (Windows'
+/// SettingsSection). Add-ons' heading is one too (AddonListView.swift).
+struct SettingsSectionTitle: View {
+  let title: String
+  var body: some View {
+    Text(title).font(MVTheme.font(16)).fontWeight(.semibold)
+      .foregroundStyle(MVTheme.title).padding(.top, MVTheme.space(12))
+      .accessibilityAddTraits(.isHeader)
   }
 }
 
@@ -208,7 +251,7 @@ private struct SettingsToggle: View {
   }
 }
 
-private struct SettingsButton: View {
+struct SettingsButton: View {
   let title: String
   let action: () -> Void
   var body: some View {
@@ -216,15 +259,284 @@ private struct SettingsButton: View {
   }
 }
 
+// A filled button: the text colour at 0.08 at rest, one step of its own fill
+// under the pointer (0.12, eased) and 0.16 pressed, as Windows' SettingsButton.
 private struct SettingsButtonStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
+    SettingsButtonBody(configuration: configuration)
+  }
+}
+
+private struct SettingsButtonBody: View {
+  let configuration: ButtonStyleConfiguration
+  @State private var hover = false
+  @Environment(\.isEnabled) private var enabled
+
+  var body: some View {
     configuration.label
       .font(MVTheme.font())
-      .foregroundStyle(MVTheme.title)
+      .foregroundStyle(enabled ? MVTheme.title : MVTheme.disabled)
       .padding(.horizontal, MVTheme.space(12)).padding(.vertical, MVTheme.space(7))
       .background(RoundedRectangle(cornerRadius: MVTheme.radius(6))
-        .fill(Color.primary.opacity(configuration.isPressed ? 0.16 : 0.08)))
+        .fill(MVTheme.title.opacity(configuration.isPressed ? 0.16 : hover && enabled ? 0.12 : 0.08)))
       .contentShape(Rectangle())
+      .onHover { hover = $0 }
+      .animation(.easeOut(duration: 0.15), value: hover)
+  }
+}
+
+// #612 (docs/design/04 "Thumbnail cache upkeep"), Settings -> Storage, the twin
+// of IslandHost.Storage.cs: what MediaViewer keeps on disk with sizes, the
+// thumbnail cache's limit and Clear. Sizes are measured and Clear runs on a
+// background task, never the main thread (rule 1).
+struct StorageRow: Identifiable, Equatable {
+  let id: String
+  let bytes: Int64
+}
+
+@MainActor
+final class StorageStore: ObservableObject {
+  static let shared = StorageStore()
+
+  /// The limit's choices. 0, the default, is none: a cap too small brings back
+  /// cold thumbnails, so none smaller than 1 GB is offered.
+  static let capChoices: [UInt64] = [0, 1_000_000_000, 2_000_000_000, 5_000_000_000, 10_000_000_000,
+                                     20_000_000_000]
+
+  @Published private(set) var rows: [StorageRow] = []
+  @Published private(set) var measuring = false
+  @Published private(set) var clearing = false
+  @Published private(set) var cap: UInt64 = 0
+
+  private init() {}
+
+  func refresh() {
+    cap = mv_chrome_thumb_cache_cap()
+    guard !measuring else { return }
+    measuring = true
+    Task.detached(priority: .utility) {
+      // One walk when it fits: asking for the size first would walk twice.
+      var size = 64 * 1024
+      var json = ""
+      for _ in 0..<3 {
+        var buf = [CChar](repeating: 0, count: size)
+        let need = Int(mv_chrome_storage_report(&buf, Int32(buf.count)))
+        if need < size { json = String(cString: buf); break }
+        size = need + 4096
+      }
+      let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+      let rows = (obj["rows"] as? [[String: Any]] ?? []).compactMap { r -> StorageRow? in
+        guard let id = r["id"] as? String else { return nil }
+        return StorageRow(id: id, bytes: (r["bytes"] as? NSNumber)?.int64Value ?? 0)
+      }
+      await MainActor.run {
+        self.rows = rows
+        self.measuring = false
+      }
+    }
+  }
+
+  func clear() {
+    guard !clearing else { return }
+    clearing = true
+    Task.detached(priority: .userInitiated) {
+      _ = mv_chrome_thumb_cache_clear()
+      await MainActor.run {
+        self.clearing = false
+        self.refresh()
+      }
+    }
+  }
+
+  func setCap(_ bytes: UInt64) {
+    mv_chrome_set_thumb_cache_cap(bytes)
+    cap = mv_chrome_thumb_cache_cap()
+  }
+
+  /// What each row is called (io/storage.h has the ids).
+  static func words(_ id: String) -> (title: String, detail: String)? {
+    switch id {
+    case "thumbnails":
+      return ("Thumbnails", "Previews of the photos and videos you have browsed. They tidy themselves; Clear removes them all, and they are made again as you browse.")
+    case "search_cache":
+      return ("File search", "The tags of files in folders you have searched or sorted by date taken.")
+    case "clipboard":
+      return ("Clipboard copies", "Images copied with ⌘⌥C.")
+    case "metadata_snapshots":
+      return ("Metadata snapshots", "What a file's details were before you changed them, so you can revert. Never removed automatically.")
+    case "crash_reports":
+      return ("Crash reports", "Kept on this Mac. Nothing is sent without your answer.")
+    case "addon_settings":
+      return ("Add-on settings", "What you chose on add-ons' settings pages.")
+    default:
+      break
+    }
+    if id.hasPrefix("addon:") {
+      let folder = String(id.dropFirst("addon:".count))
+      switch folder {
+      case "ai": return ("AI search", "The add-on and its index of your photos.")
+      case "places": return ("Places", "The add-on and its place database.")
+      case "import": return ("Import", "The add-on.")
+      case "driftwire": return ("Driftwire", "The add-on.")
+      case "vpn": return ("VPN", "The add-on.")
+      case "enhance": return ("Enhance", "The add-on and the models it downloaded.")
+      default: return (folder, "An add-on and its data.")
+      }
+    }
+    if id.hasPrefix("open_addon:") {
+      return (String(id.dropFirst("open_addon:".count)), "An add-on from another maker.")
+    }
+    return nil
+  }
+
+  /// An add-on store folder ("addon:AI Audio"), or nil for the app's own rows.
+  static func addonFolder(_ id: String) -> String? {
+    id.hasPrefix("addon:") ? String(id.dropFirst("addon:".count)) : nil
+  }
+
+  /// The add-on page a store folder belongs to (owner 2026-11-04: each add-on's
+  /// storage on its own page; Local search's pieces "AI Audio", "AI Documents",
+  /// "AI Faces" with it). On the Mac a folder is the add-on's manifest name.
+  static func page(ofFolder folder: String) -> String {
+    if folder == "AI" || folder.hasPrefix("AI ") { return AddonNav.localSearchPage }
+    switch folder {
+    case "Import": return AddonNav.importPage
+    case "Places": return "places"
+    case "Driftwire": return DriftwireStore.addonID
+    case "Enhance": return SlotAddonOffer.enhanceID
+    default: return folder.lowercased()
+    }
+  }
+
+  /// What a folder holds, in the add-on page's words.
+  static func pieceWords(_ folder: String) -> String {
+    switch folder {
+    case "AI": return "Photo and video search: the add-on, its models and the index"
+    case "AI Audio": return "Sound and speech search models"
+    case "AI Documents": return "Document search model"
+    case "AI Faces": return "People: the face models"
+    case "AI Large": return "The large picture model (Maxxed)"
+    case "Enhance": return "The add-on and the models it downloaded"
+    case "Places": return "The add-on and its place database"
+    default: return "The add-on and its data"
+    }
+  }
+
+  /// The rows on an add-on's page.
+  func rows(forPage page: String) -> [StorageRow] {
+    rows.filter { row in
+      guard let folder = Self.addonFolder(row.id) else { return false }
+      return Self.page(ofFolder: folder) == page
+    }
+  }
+
+  static func sizeText(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+  }
+}
+
+/// A paired server's SMB shares, mounted in the Finder when it answers at home (on by default).
+/// The File menu has the same Mount and Unmount, for the keyboard.
+private struct ServerSharesSection: View {
+  // Settings stays built while hidden: read again each time it shows, so a server paired (or
+  // loaded) since is seen.
+  @ObservedObject var settings = SettingsStore.shared
+  @State private var paired = ServerSharesSection.hasServers()
+  @State private var auto = mv_chrome_lan_share_auto()
+
+  var body: some View {
+    // A view that is always there: an empty Group never appears, so it could not read again.
+    VStack(alignment: .leading, spacing: 0) {
+      if paired {
+        VStack(alignment: .leading, spacing: MVTheme.space(8)) {
+          SettingsSectionTitle(title: "Servers")
+          SettingsRow(title: "Mount shares in the Finder at home",
+                      detail: "When a paired server answers on your home network, its shared folders appear in the Finder too, signed in with what your Keychain has. Never over the internet.") {
+            Toggle("Mount shares in the Finder at home", isOn: Binding(
+              get: { auto },
+              set: { auto = $0; mv_chrome_set_lan_share_auto($0) }))
+              .toggleStyle(.switch).fixedSize()
+          }
+          SettingsRow(title: "Shares now", detail: "Mount signs in with macOS's own dialog the first time; tick \"Remember this password in my keychain\" to mount by itself after that.",
+                      labelsContent: false) {
+            HStack(spacing: MVTheme.space(8)) {
+              SettingsButton(title: "Mount") { mv_chrome_lan_share_mount() }
+                .accessibilityLabel("Mount server shares")
+              SettingsButton(title: "Unmount") { mv_chrome_lan_share_unmount() }
+                .accessibilityLabel("Unmount server shares")
+            }
+          }
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .onAppear(perform: read)
+    .onChange(of: settings.visible) { if $0 { read() } }
+  }
+
+  private static func hasServers() -> Bool {
+    var buf = [CChar](repeating: 0, count: 4096)
+    return buf.withUnsafeMutableBufferPointer { mv_chrome_remote_servers($0.baseAddress, Int32($0.count)) } > 0
+  }
+
+  private func read() {
+    paired = Self.hasServers()
+    auto = mv_chrome_lan_share_auto()
+  }
+}
+
+private struct StorageSection: View {
+  @ObservedObject var storage = StorageStore.shared
+  @ObservedObject var settings = SettingsStore.shared
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: MVTheme.space(8)) {
+      if storage.rows.isEmpty {
+        Text(storage.measuring ? "Measuring…" : "Sizes are not available.")
+          .font(MVTheme.font()).foregroundStyle(MVTheme.body)
+      }
+      // Add-ons' storage is on each add-on's page (Settings → Add-ons); here,
+      // their total.
+      let addonBytes = storage.rows.filter { StorageStore.addonFolder($0.id) != nil }.reduce(Int64(0)) { $0 + $1.bytes }
+      ForEach(storage.rows.filter { StorageStore.addonFolder($0.id) == nil }) { row in
+        if let w = StorageStore.words(row.id) {
+          SettingsRow(title: w.title, detail: w.detail) {
+            HStack(spacing: MVTheme.space(12)) {
+              Text(StorageStore.sizeText(row.bytes)).font(MVTheme.font().monospacedDigit())
+                .foregroundStyle(MVTheme.body)
+                .contentTransition(.numericText())
+                .animation(.easeOut(duration: 0.15), value: row.bytes)
+              if row.id == "thumbnails" {
+                SettingsButton(title: storage.clearing ? "Clearing…" : "Clear") { storage.clear() }
+                  .disabled(storage.clearing || row.bytes == 0)
+                  .accessibilityLabel("Clear thumbnails")
+              }
+            }
+          }
+        }
+      }
+      if addonBytes > 0 {
+        SettingsRow(title: "Add-ons", detail: "Each add-on's page (Settings → Add-ons) shows what it keeps.") {
+          Text(StorageStore.sizeText(addonBytes)).font(MVTheme.font().monospacedDigit())
+            .foregroundStyle(MVTheme.body)
+            .contentTransition(.numericText())
+            .animation(.easeOut(duration: 0.15), value: addonBytes)
+        }
+      }
+      SettingsRow(title: "Thumbnail cache limit",
+                  detail: "The cache already removes thumbnails of files that are gone or changed. A limit also removes the oldest; with a small one, folders open slower.") {
+        Picker("Thumbnail cache limit", selection: Binding(get: { storage.cap },
+                                                           set: { storage.setCap($0) })) {
+          ForEach(StorageStore.capChoices, id: \.self) { choice in
+            Text(choice == 0 ? "No limit" : StorageStore.sizeText(Int64(choice))).tag(choice)
+          }
+        }
+        .pickerStyle(.menu).frame(width: 180)
+      }
+    }
+    .onAppear { storage.refresh() }
+    // Settings stays built while hidden: each opening measures again.
+    .onChange(of: settings.visible) { _, visible in if visible { storage.refresh() } }
   }
 }
 
@@ -253,10 +565,7 @@ struct SettingsView: View {
       : "Choose a shortcut to change it. Conflicts swap shortcuts."
   }
 
-  private func section(_ title: String) -> some View {
-    Text(title).font(MVTheme.font(16)).fontWeight(.semibold)
-      .foregroundStyle(MVTheme.title).padding(.top, MVTheme.space(12))
-  }
+  private func section(_ title: String) -> some View { SettingsSectionTitle(title: title) }
 
   private static let topAnchor = "settings.top"
 
@@ -330,6 +639,11 @@ struct SettingsView: View {
                 .help("Asks GitHub for a newer version at launch and every 6 hours. The request reveals your IP address and app version, nothing about your files.")
             }
           }
+          // Windows' row (issue #220): the app menu's "Check for Updates…".
+          SettingsRow(title: "Check for updates", detail: "Ask GitHub for a new version now.") {
+            Button("Check now") { store.checkForUpdates() }
+              .help("Asks GitHub for a newer version now. The request reveals your IP address and app version, nothing about your files.")
+          }
           SettingsRow(title: "Update channel",
                       detail: "Preview gets signed test builds before they become stable. Switching back to Stable keeps this version until a newer stable one is released.") {
             Picker("Update channel", selection: Binding(get: { store.updateChannel },
@@ -340,13 +654,20 @@ struct SettingsView: View {
             .pickerStyle(.menu).frame(width: 180)
           }
         }
+        // docs/plans/desktop-client.md §6a: a paired server's shares in the Finder; absent
+        // until a server is paired (File → Connect to a Server…).
+        ServerSharesSection()
+        // #612: what MediaViewer keeps on disk, the thumbnail cache's limit and Clear.
+        section("Storage")
+        StorageSection()
         // docs/design/26: the Photos library's backup, once the library was added
         // (Local search -> Add Photos Library); absent otherwise.
         PhotosBackupSection()
           .id(PhotosBackupStore.anchor)
         // Import and (Milestone H, docs/design/17) Local search, as items of one
-        // Add-ons section; Local search is absent on an Intel Mac.
-        AddonsSection().padding(.top, MVTheme.space(20))
+        // Add-ons section; Local search is absent on an Intel Mac. Its heading
+        // is a section's, as every other group's.
+        AddonsSection()
       }
       }
       }

@@ -65,6 +65,10 @@ struct view_settings {
   // PR 9: the folder sort, packed by io::pack_sort (key in bits 0-2, descending
   // in bit 3). Not part of flags(): the chrome gets it beside them.
   std::int32_t sort = 0;
+  // docs/plans/edit-refresh.md §2.1: the right column's preferred width in DIPs,
+  // rounded to 4 (shell/pane_width.h stored_width); 0 = the default, 360. Not
+  // part of flags(); it travels beside `sort`. Saved when the edge is let go.
+  std::int32_t right_pane_dip = 0;
 
   [[nodiscard]] std::int32_t flags() const noexcept {
     return (filmstrip_for_folder ? kSettingFilmstripFolder : 0) |
@@ -111,6 +115,12 @@ void save_key_overrides(std::span<const key_override> list) noexcept;
 void save_key_remaps(settings_store& store, std::span<const key_remap> list) noexcept;
 [[nodiscard]] std::vector<key_remap> load_key_remaps() noexcept;
 void save_key_remaps(std::span<const key_remap> list) noexcept;
+// Contributed add-on rows' remaps (commands.h live_addon_key_remaps), in their
+// own [addon_keys] section: "k,mods,<add-on id>/<command id>" each.
+[[nodiscard]] std::vector<addon_key_remap> load_addon_key_remaps(const settings_store& store) noexcept;
+void save_addon_key_remaps(settings_store& store, std::span<const addon_key_remap> list) noexcept;
+[[nodiscard]] std::vector<addon_key_remap> load_addon_key_remaps() noexcept;
+void save_addon_key_remaps(std::span<const addon_key_remap> list) noexcept;
 
 // Never fails loudly: a missing or unreadable file is the defaults above.
 [[nodiscard]] view_settings load_view_settings(const settings_store& store) noexcept;
@@ -149,6 +159,14 @@ void save_destinations(const std::vector<std::string>& list) noexcept;
 void save_recent_folders(settings_store& store, const std::vector<std::string>& list) noexcept;
 [[nodiscard]] std::vector<std::string> load_recent_folders() noexcept;
 void save_recent_folders(const std::vector<std::string>& list) noexcept;
+
+// Issue #617: the pinned folders, oldest pin first, at most kMaxPinnedFolders
+// (`[recent] pinned0`..`pinned4`, beside the MRU's f0..f9; os_integration.h
+// owns the rule). Saved only when a pin changes.
+[[nodiscard]] std::vector<std::string> load_pinned_folders(const settings_store& store) noexcept;
+void save_pinned_folders(settings_store& store, const std::vector<std::string>& list) noexcept;
+[[nodiscard]] std::vector<std::string> load_pinned_folders() noexcept;
+void save_pinned_folders(const std::vector<std::string>& list) noexcept;
 
 // Pure: the list after `utf8_dir` was used. Moves it to the front, drops an
 // earlier spelling of the same folder (Windows paths ignore ASCII case and a
