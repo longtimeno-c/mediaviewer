@@ -18,7 +18,9 @@ public enum LinkServices {
     let connection = LinkConnection()
     connection.becomeShared()
     let images = LinkImages(connection: connection)
+    let backup = LinkBackup(connection: connection)
+    backup.becomeShared()
     return Bundle(connection: connection, images: images, clips: LinkClips(connection: connection, images: images),
-                  library: InterimLibrary(connection: connection), backup: LinkBackup(connection: connection))
+                  library: InterimLibrary(connection: connection), backup: backup)
   }
 }

@@ -15,6 +15,8 @@
 #include <sodium.h>
 
 #include "wire/net.h"
+#include "io/content_hash.h"
+#include "io/file_port.h"
 #include "wire/serve_wire.h"
 #include "wire/splice.h"
 
@@ -29,8 +31,10 @@ namespace {
 constexpr int kConnectEachMs = 2500;  // a dead address, at most
 constexpr int kStallMs = 15000;       // a read that has stopped moving
 constexpr int kConvertStallMs = 60000;  // a converted segment's first bytes: behind the server's queue
-// The relay starts this long after the direct routes (Driftwire's own race
-// delay), so a working direct path always wins and costs the relay nothing.
+// The relay starts service_config::relay_delay_ms (1.5 s) after the direct routes (Driftwire's
+// own race delay), so a working direct path always wins and costs the relay nothing; once this
+// session's link was relayed (direct SYNs dropped where the phone is now), relay_again_ms
+// (300 ms), still long enough for a direct route that now works (home again) to win first.
 constexpr int kRelayDelayMs = 1500;
 // A read's window: what the service may send before the phone's credit comes back. A viewer or a
 // seek keeps it small, so a seek's bytes are never far behind; a whole-file pull takes the most
@@ -46,7 +50,9 @@ serve::client::options options_for(const service_config& c) {
   o.id = c.device_id;
   o.name = c.device_name;
   // Backup (1.1) as well: a service from before it leaves `write` out of its caps.
-  o.ops = serve::kAllOps | serve::kWriteOp | serve::kConvertOp;
+  // Changing the shared folders (docs/design/28 "Changing files"): asked for always; a
+  // service older than them, or a "view" device, leaves them out or refuses each request.
+  o.ops = serve::kAllOps | serve::kWriteOp | serve::kWritesAtOnceOp | serve::kConvertOp | serve::kChangeOps;
   if (c.upgrade) o.ops |= serve::kUpgradeOp;  // granted only on a relayed link
   return o;
 }
@@ -139,17 +145,18 @@ struct race_state {
 // timeout, so it owns everything it touches (a value and a shared_ptr).
 template <typename T, typename Work>
 result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_flag* cancel,
-               std::vector<route_failure>& failures, route_report& report, Work work) {
+               std::vector<route_failure>& failures, route_report& report, Work work,
+               int relay_delay_ms = kRelayDelayMs) {
   auto st = std::make_shared<race_state<T>>();
   st->running = static_cast<int>(targets.size());
   const auto started = clock::now();
   for (const target& t : targets) {
-    std::thread([st, t, work, started, timeout_ms]() mutable {
+    std::thread([st, t, work, started, timeout_ms, relay_delay_ms]() mutable {
       if (t.relay) {
         // Last: only when the direct routes have not answered by now, or
         // at once when every one of them has already failed.
         std::unique_lock lock(st->m);
-        st->cv.wait_until(lock, started + std::chrono::milliseconds(kRelayDelayMs),
+        st->cv.wait_until(lock, started + std::chrono::milliseconds(relay_delay_ms),
                           [&] { return st->over || st->winner || st->running <= 1; });
         if (st->over || st->winner) {
           --st->running;
@@ -169,7 +176,7 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
         }
       }
       for (const auto& a : addresses) {
-        std::thread([st, t, a, work, started, timeout_ms]() mutable {
+        std::thread([st, t, a, work, started, timeout_ms, relay_delay_ms]() mutable {
           const auto finish = [&](std::optional<route_problem> problem) {
             std::lock_guard lock(st->m);
             if (problem && !st->over) st->failures.push_back({t.text, *problem});
@@ -193,7 +200,7 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
           }
           if (t.relay) {
             // Joined to this phone's waiter; the handshake past it is end to end.
-            const int left = timeout_ms + kRelayDelayMs -
+            const int left = timeout_ms + relay_delay_ms -
                              static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - started).count());
             auto joined = dw::relay::join(std::make_unique<shared_hop>(l), t.token, std::max(500, left), [st] {
               std::lock_guard lock(st->m);
@@ -238,7 +245,7 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
   }
   // The relay starts late: it gets the whole time after its start, not what is left of it.
   const bool relayed = std::any_of(targets.begin(), targets.end(), [](const target& t) { return t.relay; });
-  const auto until = clock::now() + std::chrono::milliseconds(timeout_ms + (relayed ? kRelayDelayMs : 0));
+  const auto until = clock::now() + std::chrono::milliseconds(timeout_ms + (relayed ? relay_delay_ms : 0));
   std::unique_lock lock(st->m);
   while (!st->winner && st->running > 0 && clock::now() < until) {
     if (cancel && cancel->stopped()) break;
@@ -322,6 +329,9 @@ link_session::~link_session() {
   stop_upgrades(false);
   disconnect();
   stop_upgrades(true);
+  // Stopped here, not by whichever thread lets go of it last: a retired client's pinger may hold
+  // it, and ~udp_hub on that thread would join a thread waiting on that client's own lock.
+  stop_udp_hub();
 }
 
 expected link_session::connect(route_report& report, const cancel_flag* cancel, int timeout_ms) {
@@ -351,13 +361,19 @@ expected link_session::race_locked(route_report& report, const cancel_flag* canc
   const auto targets = targets_of(config_);
   if (targets.empty()) return err(status::invalid_arg);
   const auto opts = options_for(config_);
+  bool was_relayed = false;
+  {
+    std::lock_guard lock(m_);
+    was_relayed = last_report_.relayed;
+  }
   auto c = race<std::shared_ptr<serve::client>>(
       targets, timeout_ms, cancel, report.failures, report,
       [opts](std::shared_ptr<dw::link> l, serve::refusal& why) -> result<std::shared_ptr<serve::client>> {
         auto opened = serve::client::open(std::move(l), opts, &why);
         if (!opened) return err(opened.error());
         return std::shared_ptr<serve::client>(std::move(*opened));
-      });
+      },
+      was_relayed ? config_.relay_again_ms : config_.relay_delay_ms);
   if (!c) {
     for (const auto& f : report.failures) {
       if (f.problem == route_problem::wrong_service || f.problem == route_problem::not_paired ||
@@ -378,6 +394,7 @@ expected link_session::race_locked(route_report& report, const cancel_flag* canc
     }
     // Swapped, never closed here: reads already running on the old client hold
     // it and finish on it; it closes when the last of them lets go.
+    if (live_ && live_->closed()) udp_ending_locked();  // it died idle: dropped() never saw it
     previous = std::move(live_);
     if (previous) {
       std::erase_if(retired_, [](const auto& w) { return w.expired(); });
@@ -385,8 +402,19 @@ expected link_session::race_locked(route_report& report, const cancel_flag* canc
     }
     live_ = std::move(*c);
     last_report_ = report;
+    // The service's word on where it is now: the next race, and the host's saved copy, use it.
+    // Its key was pinned by this handshake, so these lead nowhere but here.
+    const auto& caps = live_->caps();
+    if (!caps.local.empty()) config_.local = caps.local;
+    if (!caps.public_name.empty()) config_.public_name = caps.public_name;
+    if (!caps.relay.empty()) config_.relay = caps.relay;
   }
-  if (report.relayed && config_.upgrade && (live_caps_ops() & serve::kUpgradeOp) != 0) start_upgrades();
+  bool udp = false;
+  {
+    std::lock_guard lock(m_);
+    udp = wants_udp_locked();
+  }
+  if ((report.relayed && config_.upgrade && (live_caps_ops() & serve::kUpgradeOp) != 0) || udp) start_upgrades();
   return {};
 }
 
@@ -455,10 +483,17 @@ void link_session::upgrade_loop() {
     if (!up_now_ && clock::now() < next) continue;
     up_now_ = false;
     lock.unlock();
-    bool relayed = false;
+    bool relayed = false, udp = false;
     {
       std::lock_guard l(m_);
       relayed = live_ && !live_->closed() && last_report_.relayed && !shut_;
+      udp = wants_udp_locked();
+    }
+    if (udp) {
+      (void)try_udp();  // once for this client: TCP stays if it fails
+      lock.lock();
+      if (up_now_) continue;  // reconnected meanwhile: start_upgrades found this thread running
+      break;
     }
     bool moved = false;
     if (relayed && upgrade_allowed()) moved = try_upgrade();
@@ -582,6 +617,115 @@ bool link_session::upgrade_now_for_test() {
   return upgrade_allowed() && try_upgrade();
 }
 
+// ---- the same address over UDP (service_config::udp) ------------------------------------------
+
+// A UDP client that drops within kUdpShortLived of moving: TCP for kUdpHold before UDP again.
+constexpr auto kUdpShortLived = std::chrono::minutes(2);
+constexpr auto kUdpHold = std::chrono::minutes(10);
+
+bool link_session::wants_udp_locked() const {
+  if (!config_.udp || shut_ || !live_ || live_->closed() || live_->caps().udp == 0) return false;
+  if (last_report_.relayed || last_report_.upgraded || last_report_.udp) return false;
+  if (udp_tried_.lock() == live_) return false;  // once for each TCP client
+  return clock::now() >= udp_hold_until_;
+}
+
+bool link_session::try_udp() {
+  std::shared_ptr<serve::client> c;
+  std::string address;
+  {
+    std::lock_guard lock(m_);
+    if (!wants_udp_locked()) return false;
+    c = live_;
+    udp_tried_ = live_;
+    address = last_report_.address;
+  }
+  // Where the TCP session went, the same address and port over UDP: the service listens on its TCP
+  // port's number (caps' "udp" says it does), and through a router the outside port is the one the
+  // host's router keeper forwards for UDP too (host_ports' port_wanted::udp), whatever the inside one.
+  std::string host;
+  std::uint16_t udp_port = 0;
+  if (!split_host_port(address, host, udp_port)) return false;
+  std::vector<dw::net::endpoint> to;
+  if (const auto literal = dw::net::parse_address(host)) {
+    to.push_back({dw::net::address_text(*literal), udp_port});
+  } else {
+    for (const auto& a : dw::net::resolve(host)) {
+      if (to.size() >= 2) break;
+      to.push_back({dw::net::address_text(a), udp_port});
+    }
+  }
+  if (to.empty()) return false;
+  std::shared_ptr<dw::udp_hub> hub;
+  {
+    std::lock_guard lock(up_m_);
+    if (up_stop_) return false;
+    if (!udp_hub_) {
+      auto opened = dw::udp_hub::open(0, config_.loopback_only);
+      if (!opened) return false;
+      udp_hub_ = std::move(*opened);
+    }
+    hub = udp_hub_;
+  }
+  std::shared_ptr<serve::client> fresh;
+  for (const auto& e : to) {
+    std::shared_ptr<dw::link> l(hub->stream(e, randombytes_random()));
+    {
+      std::lock_guard lock(up_m_);
+      if (up_stop_) return false;
+      up_link_ = l;
+    }
+    auto opened = serve::client::open(l, options_for(config_));
+    {
+      std::lock_guard lock(up_m_);
+      up_link_.reset();
+    }
+    if (opened) {
+      fresh = std::move(*opened);
+      break;
+    }
+    l->shutdown();
+  }
+  if (!fresh) return false;
+  std::lock_guard single(connect_m_);
+  std::lock_guard lock(m_);
+  if (shut_ || live_ != c) {
+    fresh->close();  // reconnected meanwhile: that one stands
+    return false;
+  }
+  // As a reconnect swaps: reads running on the TCP client finish there; new ones go over UDP.
+  std::erase_if(retired_, [](const auto& w) { return w.expired(); });
+  retired_.push_back(live_);
+  live_ = std::move(fresh);
+  last_report_.udp = true;
+  udp_since_ = clock::now();
+  return true;
+}
+
+void link_session::udp_ending_locked() {
+  if (last_report_.udp && clock::now() - udp_since_ < kUdpShortLived) udp_hold_until_ = clock::now() + kUdpHold;
+}
+
+void link_session::stop_udp_hub() noexcept {
+  std::shared_ptr<dw::udp_hub> hub;
+  {
+    std::lock_guard lock(up_m_);
+    hub = std::move(udp_hub_);
+  }
+  if (hub) hub->stop();
+}
+
+bool link_session::udp_settled_for_test() {
+  std::thread t;
+  {
+    std::lock_guard lock(up_m_);
+    t = std::move(upgrader_);
+  }
+  if (t.joinable()) t.join();  // a direct link's thread returns after its one try
+  std::lock_guard lock(m_);
+  return last_report_.udp;
+}
+
 void link_session::shut_down() noexcept {
   stop_upgrades(false);
   std::vector<std::shared_ptr<serve::client>> still_reading;
@@ -597,6 +741,68 @@ void link_session::shut_down() noexcept {
   disconnect();
   streams_cv_.notify_all();
   stop_upgrades(true);
+  stop_udp_hub();
+  std::vector<std::shared_ptr<link_session>> lanes;
+  {
+    std::lock_guard lock(m_);
+    for (auto& w : lanes_) {
+      if (auto l = w.lock()) lanes.push_back(std::move(l));
+    }
+    lanes_.clear();
+  }
+  for (auto& l : lanes) l->shut_down();
+}
+
+namespace {
+
+// What open_lane hands out: the copy owns the lane, the session that opened it can still shut it.
+class lane_handle final : public remote_file {
+ public:
+  explicit lane_handle(std::shared_ptr<link_session> s) : s_(std::move(s)) {}
+  result<std::vector<serve::root_info>> roots() override { return s_->roots(); }
+  result<std::vector<serve::list_entry>> list(const std::string& root, const std::string& rel) override {
+    return s_->list(root, rel);
+  }
+  result<serve::stat_info> stat(const std::string& root, const std::string& rel) override { return s_->stat(root, rel); }
+  expected read_range(const std::string& root, const std::string& rel, std::uint64_t at, std::uint64_t length,
+                      const byte_sink& sink, const cancel_flag* cancel, bool bulk) override {
+    return s_->read_range(root, rel, at, length, sink, cancel, bulk);
+  }
+
+ private:
+  std::shared_ptr<link_session> s_;
+};
+
+}  // namespace
+
+std::unique_ptr<remote_file> link_session::open_lane(const cancel_flag* cancel) {
+  service_config c;
+  {
+    std::lock_guard lock(m_);
+    // Relayed: the relay holds one waiter per phone, and a second sender would only wait for it.
+    // Upgraded: the direct path was punched for this connection; the addresses may not answer.
+    // UDP: one stream that keeps its speed through loss; more would only share the same line.
+    if (shut_ || !live_ || live_->closed() || last_report_.relayed || last_report_.upgraded || last_report_.udp) {
+      return nullptr;
+    }
+    c = config_;
+  }
+  c.relay.clear();
+  c.udp = false;  // a lane is a second TCP session, the case UDP does not reach
+  c.upgrade = false;
+  auto lane = std::make_shared<link_session>(std::move(c));
+  route_report report;
+  if (!lane->connect(report, cancel)) return nullptr;
+  {
+    std::lock_guard lock(m_);
+    if (!shut_) {
+      std::erase_if(lanes_, [](const std::weak_ptr<link_session>& w) { return w.expired(); });
+      lanes_.push_back(lane);
+      return std::make_unique<lane_handle>(std::move(lane));
+    }
+  }
+  lane->shut_down();  // Forget came while it connected
+  return nullptr;
 }
 
 void link_session::disconnect() noexcept {
@@ -625,11 +831,32 @@ int link_session::storage(std::string& word) const {
   return 1;
 }
 
+int link_session::lock_required() const {
+  std::lock_guard lock(m_);
+  if (!live_ || live_->closed()) return -1;
+  return live_->caps().lock ? 1 : 0;
+}
+
 int link_session::role(std::string& word) const {
   std::lock_guard lock(m_);
   if (!live_ || live_->closed()) return -1;
   word = live_->caps().role;
   return 1;
+}
+
+bool link_session::share_login(std::string& user, std::string& password) const {
+  std::lock_guard lock(m_);
+  if (!live_ || live_->closed() || live_->caps().share_user.empty()) return false;
+  user = live_->caps().share_user;
+  password = live_->caps().share_password;
+  return true;
+}
+
+void link_session::addresses(std::string& local, std::string& public_name, std::string& relay) const {
+  std::lock_guard lock(m_);
+  local = config_.local;
+  public_name = config_.public_name;
+  relay = config_.relay;
 }
 
 bool link_session::connected() const {
@@ -640,6 +867,9 @@ bool link_session::connected() const {
 void link_session::dropped(const std::shared_ptr<serve::client>& c) noexcept {
   std::lock_guard lock(m_);
   if (live_ != c) return;
+  // A UDP client lost soon after it began: a network that let the handshake through, then stopped
+  // UDP. The next connects stay on TCP a while (one that ran long was lost as TCP would have been).
+  udp_ending_locked();
   // Other reads may still be on it: Forget must be able to cut them, as for a swapped-out client.
   std::erase_if(retired_, [](const auto& w) { return w.expired(); });
   retired_.push_back(live_);
@@ -837,18 +1067,175 @@ result<bool> link_session::can_write() {
   return ((*c)->caps().ops & serve::kWriteOp) != 0;
 }
 
+result<bool> link_session::writes_at_once() {
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  return ((*c)->caps().ops & serve::kWritesAtOnceOp) != 0;
+}
+
 result<serve::client::write_done> link_session::write(const std::string& root, const std::string& rel, std::uint64_t size,
                                                       const std::string& hash_hex, std::uint64_t at,
                                                       const serve::client::read_fn& read,
                                                       const std::function<void(std::uint64_t)>& progress,
                                                       const cancel_flag* cancel, serve::client::write_refused* why,
-                                                      bool meta) {
+                                                      bool meta, std::int64_t taken) {
   stream_slot slot(*this, cancel);
   if (!slot.held()) return err(status::cancelled);
   auto c = client(cancel);
   if (!c) return err(c.error());
   const std::atomic<bool>* stop = cancel ? &cancel->stop : nullptr;
-  auto r = (*c)->write(root, rel, size, hash_hex, at, read, progress, stop, why, meta);
+  auto r = (*c)->write(root, rel, size, hash_hex, at, read, progress, stop, why, meta, taken);
+  if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+  return r;
+}
+
+result<bool> link_session::changes_files() {
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  return (*c)->changes_files();
+}
+
+result<serve::client::change_done> link_session::add(const std::string& root, const std::string& rel,
+                                                    std::uint64_t size, const std::string& hash_hex,
+                                                    std::uint64_t at, const serve::client::read_fn& read,
+                                                    const std::function<void(std::uint64_t)>& progress,
+                                                    const cancel_flag* cancel, serve::client::change_refused* why) {
+  stream_slot slot(*this, cancel);
+  if (!slot.held()) return err(status::cancelled);
+  auto c = client(cancel);
+  if (!c) return err(c.error());
+  const std::atomic<bool>* stop = cancel ? &cancel->stop : nullptr;
+  auto r = (*c)->add(root, rel, size, hash_hex, at, read, progress, stop, why);
+  if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+  return r;
+}
+
+result<serve::client::change_done> link_session::add_file(const std::string& root, const std::string& rel,
+                                                          const std::string& local_path,
+                                                          const std::function<void(std::uint64_t, std::uint64_t)>& progress,
+                                                          const cancel_flag* cancel, serve::client::change_refused* why) {
+  // The phone's own file not there or unreadable is invalid_arg: never "not on the server", and
+  // never a lost link (which would cut browsing and backup on the same link).
+  io::file_reader in;
+  if (auto o = in.open(local_path, io::read_mode::sequential); !o) return err(status::invalid_arg);
+  const std::uint64_t size = in.size();
+  // The hash the service checks what reached its disk against (BLAKE3, as serve::backup::hash_file),
+  // read here so a stop ends a big file's hashing too.
+  std::string hashed;
+  {
+    io::hasher h;
+    std::vector<std::uint8_t> buf(1u << 20);
+    for (std::uint64_t at = 0; at < size;) {
+      if (cancel && cancel->stopped()) return err(status::cancelled);
+      auto got = in.read_at(at, std::span<std::uint8_t>(buf.data(), static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), size - at))));
+      if (!got || *got == 0) return err(status::invalid_arg);  // shorter than it said, or unreadable
+      h.update(std::span<const std::uint8_t>(buf.data(), *got));
+      at += *got;
+    }
+    hashed = h.finish().hex();
+  }
+  // A read of the phone's file that fails (or comes up short of its size) is remembered here: the
+  // client reports it as io, which is not the link's fault.
+  bool local_failed = false;
+  const serve::client::read_fn read = [&in, &local_failed, size](std::uint64_t at,
+                                                                  std::span<std::uint8_t> into) -> result<std::size_t> {
+    auto got = in.read_at(at, into);
+    if (!got || (*got == 0 && at < size)) {
+      local_failed = true;
+      return err(status::io);
+    }
+    return got;
+  };
+  serve::client::change_refused refused;
+  std::uint64_t at = 0;
+  bool reconnected = false;
+  bool resent = false;
+  int busy_waits = 0;
+  result<serve::client::change_done> done = err(status::io);
+  const std::atomic<bool>* stop = cancel ? &cancel->stop : nullptr;
+  for (int attempt = 0; attempt < 12; ++attempt) {
+    refused = {};
+    // On the live client directly (not add()), so a local read error does not drop the link.
+    stream_slot slot(*this, cancel);
+    if (!slot.held()) return err(status::cancelled);
+    auto c = client(cancel);
+    if (!c) return err(c.error());
+    done = (*c)->add(root, rel, size, hashed, at, read,
+                     [&](std::uint64_t sent) {
+                       if (progress) progress(sent, size);
+                     },
+                     stop, &refused);
+    if (done) break;
+    if (local_failed) return err(status::invalid_arg);
+    if (refused.why == serve::client::change_why::offset) {
+      at = refused.have;
+      continue;
+    }
+    if (refused.why == serve::client::change_why::hash && !resent) {
+      resent = true;  // once; a second is the server's disk, said as such
+      at = 0;
+      continue;
+    }
+    // "busy": the service still holds the stream a dropped link left on that name, until it
+    // notices it is gone. Asked again after a short wait (a second or two in all).
+    if (refused.why == serve::client::change_why::busy && reconnected && busy_waits < 6) {
+      ++busy_waits;
+      const auto until = clock::now() + std::chrono::milliseconds(100 * busy_waits);
+      while (clock::now() < until) {
+        if (cancel && cancel->stopped()) return err(status::cancelled);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      continue;
+    }
+    // The link dropped mid-file (or was closed under it, which ends the stream as cancelled though
+    // nobody asked): once more on a new one, from where the service's copy ends. add() has already
+    // A closed client is gone from live_ already.
+    const bool stopped = cancel && cancel->stopped();
+    const bool lost = done.error() == status::io || done.error() == status::timeout ||
+                      (done.error() == status::cancelled && !stopped);
+    if (done.error() == status::io || done.error() == status::timeout) dropped(*c);
+    if (lost && !reconnected) {
+      reconnected = true;
+      continue;
+    }
+    break;
+  }
+  if (why) *why = refused;
+  // A link that stayed lost is unreachable, never a cancel nobody asked for.
+  if (!done && done.error() == status::cancelled && !(cancel && cancel->stopped())) return err(status::io);
+  return done;
+}
+
+result<serve::client::change_done> link_session::make_folder(const std::string& root, const std::string& rel,
+                                                            serve::client::change_refused* why) {
+  stream_slot slot(*this, nullptr);
+  if (!slot.held()) return err(status::cancelled);
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  auto r = (*c)->make_folder(root, rel, why);
+  if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+  return r;
+}
+
+result<serve::client::change_done> link_session::move(const std::string& root, const std::string& rel,
+                                                     const std::string& to_root, const std::string& to_rel,
+                                                     serve::client::change_refused* why) {
+  stream_slot slot(*this, nullptr);
+  if (!slot.held()) return err(status::cancelled);
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  auto r = (*c)->move(root, rel, to_root, to_rel, why);
+  if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+  return r;
+}
+
+result<serve::client::change_done> link_session::remove(const std::string& root, const std::string& rel,
+                                                       serve::client::change_refused* why) {
+  stream_slot slot(*this, nullptr);
+  if (!slot.held()) return err(status::cancelled);
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  auto r = (*c)->remove(root, rel, why);
   if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
   return r;
 }

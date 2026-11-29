@@ -6,11 +6,17 @@
 // from iCloud first if need be, sent and removed, so the phone never holds more than the largest
 // file. With the sample library the server is "Sample server on this iPhone", a folder in the app's own
 // storage: nothing is sent anywhere, and Forget removes it.
+// A run the person started goes on after they leave the app on iOS 26, as a
+// BGContinuedProcessingTask with the system's progress on the Lock Screen and in the Dynamic
+// Island; an automatic run gets the short time iOS gives an app that was just left, unless the
+// person asks for it to keep going (Apple's rule: that time is for work the person started).
 import AVFoundation
+import BackgroundTasks
 import CMobileLink
 import Foundation
 import ImageIO
 import MobileKit
+import MobileLinkSupport
 import Network
 import Photos
 import UIKit
@@ -29,6 +35,9 @@ final class BackupHandle: @unchecked Sendable {
   deinit { mv_backup_close(raw) }  // stored properties (the link) go after this body
 }
 
+/// Registered in Info.plist's BGTaskSchedulerPermittedIdentifiers.
+private let backupTaskIdentifier = "io.github.longtimeno-c.mediaviewer.mobile.backup"
+
 public final class LinkBackup: BackupService, @unchecked Sendable {
   private let connection: LinkConnection
   private let lock = NSLock()
@@ -44,6 +53,11 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   private var runAllowsNetwork = false       // iCloud downloads only on Wi-Fi, or when asked
   private var localIDs: [String: String] = [:]  // ledger key -> Photos local identifier, from the last listing
   private var onWiFi = false
+  /// Time to go on after the app is left, while a run is under way (main thread only).
+  private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+  private let continued = ContinuedCopy()  // the BGContinuedProcessingTask's bookkeeping (iOS 26)
+  private var continuedLine = ""            // the subtitle last shown in the system's progress
+  private let listingCache = BackupListingCache(file: LinkBackup.root.appendingPathComponent("listing.json"))
   private let monitor = NWPathMonitor()
   // Concurrent: a run blocks one thread for as long as it lasts, while the screen still asks for folders.
   private let queue = DispatchQueue(label: "mediaviewer.backup", qos: .utility, attributes: .concurrent)
@@ -51,7 +65,6 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
 
   private enum Key {
     static let folderID = "backup.folderID", folderLabel = "backup.folderLabel", layout = "backup.layout"
-    static let subfolder = "backup.subfolder"
     static let automatic = "backup.automatic", allowsSleep = "backup.allowsSleep", library = "backup.library"
   }
 
@@ -73,7 +86,6 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     if defaults.string(forKey: Key.library) == LinkConnection.storedLibraryID,
        let id = defaults.string(forKey: Key.folderID), let label = defaults.string(forKey: Key.folderLabel) {
       s.folder = BackupFolder(id: id, label: label, writable: true)
-      s.subfolder = defaults.string(forKey: Key.subfolder) ?? ""
     }
     s.isSample = connection.current.isSample
     snapshot = s
@@ -81,12 +93,15 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     monitor.pathUpdateHandler = { [weak self] path in self?.pathChanged(path) }
     monitor.start(queue: DispatchQueue(label: "mediaviewer.backup.path"))
     let center = NotificationCenter.default
-    center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
-      self?.startIfAutomatic()
+    center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.endBackgroundTime() }
+      self?.startIfAutomatic()  // a run that went on while the app was away is still running: nothing to start
     }
-    // Leaving the app stops the copy; the service keeps the unfinished file to go on from (§10b).
-    center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
-      self?.stop()
+    // Leaving the app for a moment (a message, the camera) does not stop the run: it goes on for
+    // the time iOS gives an app that was just left, and stops only when that runs out. The backup
+    // still runs only while the app is in use (§10b); the service keeps an unfinished file to go on from.
+    center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.beginBackgroundTime() }
     }
     Task.detached { [weak self] in
       guard let self else { return }
@@ -128,12 +143,14 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       switch status {
       case Int32(MV_LINK_OK.rawValue): return box.list
       case Int32(MV_LINK_TOO_OLD.rawValue): throw BackupState.serviceTooOld
+      // None because this phone is limited to other folders (mv_backup_folders).
+      case Int32(MV_LINK_NO_FOLDER.rawValue): throw BackupState.folderNotAllowed
       default: throw BackupState.unreachable
       }
     }
   }
 
-  public func subfolders(of folder: BackupFolder) async throws -> [String] {
+  public func subfolders(of folder: BackupFolder) async throws -> [BackupFolder] {
     guard let h = await openHandle() else { throw BackupState.unreachable }
     return try await onQueue {
       final class Box { var names: [String] = [] }
@@ -145,8 +162,24 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
         }, Unmanaged.passUnretained(box).toOpaque())
       }
       switch status {
-      case Int32(MV_LINK_OK.rawValue): return box.names
-      case Int32(MV_LINK_TOO_OLD.rawValue): throw BackupState.serviceTooOld
+      case Int32(MV_LINK_OK.rawValue): return box.names.compactMap { folder.child(named: $0) }
+      case Int32(MV_LINK_NOT_FOUND.rawValue): return []  // chosen but not made yet: the first backup makes it
+      case Int32(MV_LINK_DENIED.rawValue): throw BackupState.folderNotAllowed
+      default: throw BackupState.unreachable
+      }
+    }
+  }
+
+  public func makeFolder(named name: String, in folder: BackupFolder) async throws -> BackupFolder {
+    guard let child = folder.child(named: name) else { throw BackupFolderRefused() }
+    guard let h = await openHandle() else { throw BackupState.unreachable }
+    return try await onQueue {
+      let status = folder.id.withCString { id in
+        child.name.withCString { n in mv_backup_make_folder(h.raw, id, n, { _, _ in }, nil) }
+      }
+      switch status {
+      case Int32(MV_LINK_OK.rawValue): return child
+      case Int32(MV_LINK_INVALID.rawValue): throw BackupFolderRefused()
       case Int32(MV_LINK_DENIED.rawValue): throw BackupState.folderNotAllowed
       default: throw BackupState.unreachable
       }
@@ -159,7 +192,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     return status == .authorized || status == .limited
   }
 
-  public func choose(folder: BackupFolder, subfolder: String, layout: BackupLayout) async {
+  public func choose(folder: BackupFolder, layout: BackupLayout) async {
     let wasRunning = lock.withLock { () -> Bool in
       if running { restartPending = true }
       return running
@@ -168,17 +201,15 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     defaults.set(folder.id, forKey: Key.folderID)
     defaults.set(folder.label, forKey: Key.folderLabel)
     defaults.set(layout.rawValue, forKey: Key.layout)
-    defaults.set(subfolder, forKey: Key.subfolder)
     defaults.set(connection.libraryID, forKey: Key.library)
     change {
       $0.folder = folder
-      $0.subfolder = subfolder
       $0.layout = layout
       $0.state = .off
       $0.backedUp = 0
       $0.total = 0
     }
-    if !wasRunning { start(overMobileData: false) }  // else the stopping run starts the next one
+    if !wasRunning { begin(overMobileData: false, personAsked: true) }  // else the stopping run starts the next one
   }
 
   public func setAutomatic(_ on: Bool) {
@@ -193,7 +224,10 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     updateIdleTimer()
   }
 
-  public func start(overMobileData: Bool) {
+  /// The person's own start (Back up now, a folder chosen): it goes on after they leave the app.
+  public func start(overMobileData: Bool) { begin(overMobileData: overMobileData, personAsked: true) }
+
+  private func begin(overMobileData: Bool, personAsked: Bool) {
     let cancel: LinkCancel? = lock.withLock {
       guard !running, snapshot.folder != nil else { return nil }
       running = true
@@ -203,9 +237,13 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       return c
     }
     guard let cancel else { return }
+    // Asked before the run starts, so the run's end always finds it live and completes it.
+    let continues = personAsked && submitContinuedTask()
+    change { $0.afterLeaving = continues ? .continues : (Self.canContinue ? .canContinue : .stops) }
     Task.detached(priority: .utility) { [weak self] in
       guard let self else { return }
       await self.run(overMobileData: overMobileData, cancel: cancel)
+      self.continued.finished(success: self.current.state == .done)
       let again = self.lock.withLock { () -> Bool in
         self.running = false
         self.cancel = nil
@@ -213,9 +251,108 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
         self.restartPending = false
         return again
       }
+      self.change { $0.afterLeaving = .stops }
       self.updateIdleTimer()
-      if again { self.start(overMobileData: false) }
+      if again {
+        self.begin(overMobileData: false, personAsked: true)  // a folder the person chose
+      } else {
+        await MainActor.run { self.endBackgroundTime() }
+      }
     }
+  }
+
+  public func keepGoingAfterLeaving() {
+    guard lock.withLock({ running }), !continued.isLive, submitContinuedTask() else { return }
+    change { $0.afterLeaving = .continues }
+  }
+
+  // MARK: Continued processing (iOS 26)
+
+  /// Must run before the app finishes launching (Apple's rule for task registration).
+  public static func registerBackgroundWork() {
+    guard #available(iOS 26.0, *) else { return }
+    _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: backupTaskIdentifier, using: nil) { task in
+      guard let task = task as? BGContinuedProcessingTask, let me = LinkBackup.shared else {
+        task.setTaskCompleted(success: false)
+        return
+      }
+      me.adopt(task)
+    }
+  }
+
+  /// The service the app runs with; the background handler reaches it through this.
+  public nonisolated(unsafe) static weak var shared: LinkBackup?
+  public func becomeShared() { LinkBackup.shared = self }
+
+  private static var canContinue: Bool {
+    if #available(iOS 26.0, *) { return true }
+    return false
+  }
+
+  /// Asks the system to keep the run going after the app is left. Only while the app is in front
+  /// (the person's action is what the system allows it for): false when refused, or not then.
+  private func submitContinuedTask() -> Bool {
+    guard #available(iOS 26.0, *), Thread.isMainThread,
+          MainActor.assumeIsolated({ UIApplication.shared.applicationState == .active }) else { return false }
+    let request = BGContinuedProcessingTaskRequest(identifier: backupTaskIdentifier, title: "Backing up photos",
+                                                   subtitle: "MediaViewer is copying your photos to your server.")
+    request.strategy = .fail
+    lock.withLock { continuedLine = "" }
+    // Refused (the Simulator, or one already running): the run still goes on while the app is open.
+    return continued.submit { try BGTaskScheduler.shared.submit(request) }
+  }
+
+  @available(iOS 26.0, *)
+  private func adopt(_ task: BGContinuedProcessingTask) {
+    task.expirationHandler = { [weak self] in
+      guard let self else { return }
+      // The system took the time back, or the person stopped it from its progress view: the run
+      // stops between two files, and its end completes the task (Apple's rule, even when expired).
+      self.continued.expire()
+      self.stop()
+    }
+    continued.adopt(BackupContinuedTask(task))
+    reportContinued(current)
+  }
+
+  /// The system's progress: Photos looked through while listing, then files backed up.
+  private func reportContinued(_ s: BackupSnapshot) {
+    guard continued.isHeld else { return }
+    let line: String
+    if let listing = s.listing {
+      continued.progress(done: Int64(listing.looked), total: Int64(max(1, listing.of)))
+      line = listing.line
+    } else if s.total > 0 {
+      continued.progress(done: Int64(s.backedUp), total: Int64(s.total))
+      line = s.line
+    } else {
+      return
+    }
+    let changed = lock.withLock { () -> Bool in
+      defer { continuedLine = line }
+      return continuedLine != line
+    }
+    if changed { continued.describe(line) }
+  }
+
+  @MainActor private func beginBackgroundTime() {
+    // The system's continued task, if it has one, keeps the run going on its own.
+    guard lock.withLock({ running }), backgroundTask == .invalid, !continued.isHeld else { return }
+    backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Backing up photos") { [weak self] in
+      // Out of time: stop between two files (or two listing batches), as leaving the app used to.
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        if !self.continued.isHeld { self.stop() }  // handed over meanwhile: that task carries it
+        self.endBackgroundTime()
+      }
+    }
+    if backgroundTask == .invalid && !continued.isHeld { stop() }  // none given
+  }
+
+  @MainActor private func endBackgroundTime() {
+    guard backgroundTask != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(backgroundTask)
+    backgroundTask = .invalid
   }
 
   public func stop() { stop(because: .other) }
@@ -266,7 +403,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   private func startIfAutomatic() {
     let (automatic, folder) = lock.withLock { (snapshot.automatic, snapshot.folder) }
     guard automatic, folder != nil else { return }
-    start(overMobileData: false)
+    begin(overMobileData: false, personAsked: false)
   }
 
   private func run(overMobileData: Bool, cancel: LinkCancel) async {
@@ -299,16 +436,20 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     if mv_backup_cancelled(cancel.raw) != 0 { finishStopped(); return }
     updateIdleTimer()
     let layout = current.layout
-    let subfolder = current.subfolder
     let b = h.raw
     let final: Int32 = await onQueue { [self] in
-      let total = listPhotos(into: b)
+      // A stop while listing leaves the deletions as they were: they are read against a whole listing.
+      guard let total = listPhotos(into: b, cancel: cancel.raw) else { return 0 }
+      noteDeletions(into: b)
       if mv_backup_cancelled(cancel.raw) != 0 { return 0 }
-      change { $0.total = total }
+      change {
+        $0.total = total
+        $0.listing = nil
+      }
       let ctx = Unmanaged.passUnretained(self).toOpaque()
       var state: Int32 = 8  // unreachable, unless the run says otherwise
-      let status = folder.id.withCString { id in subfolder.withCString { sub in
-        mv_backup_run(b, id, Int32(layout.rawValue), sub, cancel.raw, { ctx, localID, index, path, cancel, ymd in
+      let status = folder.id.withCString { id in
+        mv_backup_run(b, id, Int32(layout.rawValue), cancel.raw, { ctx, localID, index, path, cancel, ymd in
           guard let ctx, let localID, let path else { return Int32(MV_LINK_INVALID.rawValue) }
           let me = Unmanaged<LinkBackup>.fromOpaque(ctx).takeUnretainedValue()
           return me.export(localID: String(cString: localID), index: Int(index), to: String(cString: path), cancel: cancel, ymd: ymd)
@@ -316,10 +457,14 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
           guard let ctx, let status else { return }
           Unmanaged<LinkBackup>.fromOpaque(ctx).takeUnretainedValue().report(status.pointee)
         }, ctx, &state)
-      } }
+      }
       return status == Int32(MV_LINK_OK.rawValue) ? state : 8
     }
     withExtendedLifetime(h) {}
+    _ = await onQueue { [self] in
+      deletionsHandled(by: b)
+      return 0
+    }
     var failures: [BackupFailureRow] = []
     _ = await onQueue {
       final class Box { var rows: [BackupFailureRow] = [] }
@@ -351,6 +496,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     }
     change {
       $0.currentName = nil
+      $0.listing = nil
       $0.failures = failures
       if let space { $0.space = space }
     }
@@ -362,12 +508,15 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     let reason = lock.withLock { stopReason }
     change {
       $0.currentName = nil
+      $0.listing = nil
       $0.state = reason == .offWiFi ? .pausedOffWiFi : .off
     }
   }
 
-  /// The person's Photos, newest first, as the core's items. Returns how many.
-  private func listPhotos(into b: OpaquePointer) -> Int {
+  /// The person's Photos, newest first, as the core's items. Returns how many; nil when stopped.
+  /// A big library takes a while (each photo's originals are asked of Photos), so it goes in
+  /// batches: the screen counts them, and a stop or leaving the app ends it between two.
+  private func listPhotos(into b: OpaquePointer, cancel: OpaquePointer) -> Int? {
     mv_backup_clear_items(b)
     let options = PHFetchOptions()
     options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
@@ -376,35 +525,148 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     options.includeHiddenAssets = false
     options.includeAllBurstAssets = false
     let assets = PHAsset.fetchAssets(with: options)
-    var ids: [String] = []
-    ids.reserveCapacity(assets.count)
-    assets.enumerateObjects { asset, _, _ in ids.append(asset.localIdentifier) }
-    // §10b: PHCloudIdentifier where iCloud Photos gives one, since a local id is per device.
-    var cloud: [String: String] = [:]
-    for (local, result) in PHPhotoLibrary.shared().cloudIdentifierMappings(forLocalIdentifiers: ids) {
-      if case .success(let id) = result { cloud[local] = id.stringValue }
-    }
+    let count = assets.count
+    change { $0.listing = BackupListing(looked: 0, of: count) }
+    // What earlier listings learnt (listing.json), so only new and changed photos are asked about;
+    // then the last listing's keys (deletions.json), from before that file. An iCloud id never changes.
+    let cache = listingCache
+    cache.load()
+    var known = Self.loadDeletions().keys
+    known.merge(cache.keys) { old, cached in cached.hasPrefix(BackupKeys.localPrefix) ? old : cached }
     var keys: [String: String] = [:]
-    var count = 0
+    var seen = Set<String>()
+    seen.reserveCapacity(count)
+    var added = 0
     let calendar = Calendar.current
-    assets.enumerateObjects { asset, _, _ in
-      let resources = Self.originals(of: asset)
-      guard !resources.isEmpty else { return }
-      let key = cloud[asset.localIdentifier] ?? "local:" + asset.localIdentifier
-      let date = calendar.dateComponents([.year, .month, .day], from: asset.creationDate ?? Date())
-      let json = "[" + resources.map { "{\"kind\":\"\($0.kind)\",\"name\":\(Self.jsonString($0.name))}" }.joined(separator: ",") + "]"
-      let added = key.withCString { k in
-        asset.localIdentifier.withCString { l in
-          json.withCString { j in mv_backup_add_item(b, k, l, Int32(date.year ?? 1970), Int32(date.month ?? 1), Int32(date.day ?? 1), j) }
+    let batch = 500
+    var at = 0
+    while at < count {
+      if mv_backup_cancelled(cancel) != 0 {
+        cache.save()  // leaving part way keeps what was learnt
+        return nil
+      }
+      let range = at..<min(count, at + batch)
+      // PhotoKit's objects for a batch go with it, not at the end of the whole listing.
+      autoreleasepool {
+        let chunk = assets.objects(at: IndexSet(integersIn: range))
+        // §10b: PHCloudIdentifier where iCloud Photos gives one, since a local id is per device.
+        let cloud = BackupKeys.keys(for: chunk.map(\.localIdentifier), known: known) { ids in
+          var found: [String: String] = [:]
+          for (local, result) in PHPhotoLibrary.shared().cloudIdentifierMappings(forLocalIdentifiers: ids) {
+            if case .success(let id) = result { found[local] = id.stringValue }
+          }
+          return found
+        }
+        for asset in chunk {
+          let local = asset.localIdentifier
+          seen.insert(local)
+          guard let key = cloud[local] else { continue }
+          let stamp = asset.modificationDate?.timeIntervalSince1970
+          let json: String
+          if let cached = cache.entry(for: local, stamp: stamp) {
+            json = cached.resources
+          } else {
+            // Asking Photos for an asset's resources is the slow part of a listing.
+            let resources = Self.originals(of: asset)
+            guard !resources.isEmpty else { continue }
+            json = "[" + resources.map { "{\"kind\":\"\($0.kind)\",\"name\":\(Self.jsonString($0.name))}" }.joined(separator: ",") + "]"
+          }
+          if let stamp { cache.set(BackupListingEntry(stamp: stamp, key: key, resources: json), for: local) }
+          let date = calendar.dateComponents([.year, .month, .day], from: asset.creationDate ?? Date())
+          // The moment it was taken: the time its files carry on the server, so a file manager
+          // there dates them by it and not by the day of the backup. Int64.min: Photos has none.
+          let taken = asset.creationDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) } ?? Int64.min
+          let status = key.withCString { k in
+            asset.localIdentifier.withCString { l in
+              json.withCString { j in mv_backup_add_item(b, k, l, Int32(date.year ?? 1970), Int32(date.month ?? 1), Int32(date.day ?? 1), taken, j) }
+            }
+          }
+          if status == Int32(MV_LINK_OK.rawValue) {
+            keys[key] = asset.localIdentifier
+            added += 1
+          }
         }
       }
-      if added == Int32(MV_LINK_OK.rawValue) {
-        keys[key] = asset.localIdentifier
-        count += 1
-      }
+      at = range.upperBound
+      cache.saveIfDue()
+      change { $0.listing = BackupListing(looked: at, of: count) }
     }
+    cache.keepOnly(seen)
+    cache.save()
     lock.withLock { localIDs = keys }
-    return count
+    return added
+  }
+
+  // MARK: Photos deleted on this phone
+
+  /// Photos deleted on this phone, from Photos' own change history (never a photo merely missing
+  /// from the listing: hidden ones and a burst's other frames are left out of it). Their keys wait
+  /// here until a run has moved their copies into the trash of the server's backup folder.
+  struct Deletions: Codable {
+    var token: Data?
+    var pending: [String] = []
+    var keys: [String: String] = [:]  // Photos local identifier -> ledger key, as of the last listing
+  }
+  static var deletionsFile: URL { root.appendingPathComponent("deletions.json") }
+
+  static func loadDeletions() -> Deletions {
+    (try? Data(contentsOf: deletionsFile)).flatMap { try? JSONDecoder().decode(Deletions.self, from: $0) } ?? Deletions()
+  }
+
+  static func save(_ d: Deletions) {
+    guard let data = try? JSONEncoder().encode(d) else { return }
+    try? data.write(to: deletionsFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+  }
+
+  /// Reads what Photos deleted since the last run and hands the core every key still waiting.
+  private func noteDeletions(into b: OpaquePointer) {
+    var d = Self.loadDeletions()
+    let library = PHPhotoLibrary.shared()
+    if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized {
+      if let data = d.token,
+         let token = try? NSKeyedUnarchiver.unarchivedObject(ofClass: PHPersistentChangeToken.self, from: data),
+         let changes = try? library.fetchPersistentChanges(since: token) {
+        var gone = Set(d.pending)
+        // The token of the last change read, not the library's current one: a deletion made
+        // while these were being read is then in the next run's history, never skipped.
+        var read: PHPersistentChangeToken? = token
+        for change in changes {
+          read = change.changeToken
+          guard let details = try? change.changeDetails(for: .asset) else { continue }
+          for id in details.deletedLocalIdentifiers {
+            if let key = d.keys[id] { gone.insert(key) }
+          }
+        }
+        d.pending = gone.sorted()
+        d.token = read.flatMap { try? NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true) }
+      } else {
+        // No history yet, or too old to read: from now on (nothing is taken for deleted).
+        d.token = try? NSKeyedArchiver.archivedData(withRootObject: library.currentChangeToken, requiringSecureCoding: true)
+      }
+    } else {
+      // Limited access: a photo taken out of the selection would read as deleted. Start again
+      // from full access, if it is given.
+      d.token = nil
+    }
+    var keys: [String: String] = [:]
+    for (key, local) in lock.withLock({ localIDs }) { keys[local] = key }
+    d.keys = keys
+    Self.save(d)
+    for key in d.pending { _ = key.withCString { mv_backup_add_deleted(b, $0) } }
+  }
+
+  /// Drops the keys the run finished with: in the trash now, never backed up there, or in Photos again.
+  private func deletionsHandled(by b: OpaquePointer) {
+    final class Box { var keys = Set<String>() }
+    let box = Box()
+    mv_backup_deleted_done(b, { ctx, key in
+      guard let ctx, let key else { return }
+      Unmanaged<Box>.fromOpaque(ctx).takeUnretainedValue().keys.insert(String(cString: key))
+    }, Unmanaged.passUnretained(box).toOpaque())
+    guard !box.keys.isEmpty else { return }
+    var d = Self.loadDeletions()
+    d.pending.removeAll { box.keys.contains($0) }
+    Self.save(d)
   }
 
   /// The originals as shot (§10b): the photo or video, a Live Photo's video, a RAW. Not Photos' edits.
@@ -624,6 +886,8 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     _ = old
     await onQueue {
       Self.sampleNAS.path.withCString { nas in Self.ledger.path.withCString { mv_backup_remove_local(nas, $0) } }
+      try? FileManager.default.removeItem(at: Self.deletionsFile)
+      self.listingCache.removeAll()
       try? FileManager.default.removeItem(at: Self.scratch)
     }
     for key in [Key.folderID, Key.folderLabel, Key.library] { defaults.removeObject(forKey: key) }
@@ -659,6 +923,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       return (snapshot, Array(listeners.values))
     }
     list.forEach { $0.yield(value) }
+    reportContinued(value)
   }
 
   private func onQueue<T>(_ body: @escaping @Sendable () -> T) async -> T {
@@ -672,4 +937,16 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       }
     }
   }
+}
+
+@available(iOS 26.0, *)
+private final class BackupContinuedTask: ContinuedTaskHandle {
+  private let task: BGContinuedProcessingTask
+  init(_ task: BGContinuedProcessingTask) { self.task = task }
+  func complete(success: Bool) { task.setTaskCompleted(success: success) }
+  func progress(done: Int64, total: Int64) {
+    task.progress.totalUnitCount = total
+    task.progress.completedUnitCount = min(done, total)
+  }
+  func describe(_ subtitle: String) { task.updateTitle("Backing up photos", subtitle: subtitle) }
 }

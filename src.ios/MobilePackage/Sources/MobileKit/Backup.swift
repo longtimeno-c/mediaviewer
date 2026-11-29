@@ -34,26 +34,9 @@ public enum BackupLayout: Int, CaseIterable, Hashable, Sendable {
   }
 }
 
-/// A folder inside the backup folder that this phone's files go under ("" is the backup folder
-/// itself). The core (src/mobile/backup.h `valid_subfolder`) has the last word; this keeps the field honest.
-public enum BackupSubfolder {
-  /// What was typed, tidied (spaces and slashes at either end, empty parts), or nil when the service
-  /// would refuse it: "..", a hidden part, a character Windows can't name, too long.
-  public static func clean(_ typed: String) -> String? {
-    let parts = typed.split(separator: "/", omittingEmptySubsequences: true)
-      .map { $0.trimmingCharacters(in: .whitespaces) }
-      .filter { !$0.isEmpty }
-    let joined = parts.joined(separator: "/")
-    guard joined.utf8.count <= 200 else { return nil }
-    for part in parts {
-      if part.hasPrefix(".") || part.hasSuffix(".") || part.utf8.count > 120 { return nil }
-      if part.rangeOfCharacter(from: CharacterSet(charactersIn: "\\:<>\"|?*").union(.controlCharacters)) != nil { return nil }
-    }
-    return joined
-  }
-}
-
-/// A backup folder the NAS offers. `writable` false: the service does not let this phone write there.
+/// A backup folder the NAS offers, or a folder inside one (each person on a shared NAS backs up
+/// to their own: "Phone backup/Tristan"). `id` is the core's destination: the backup folder's id,
+/// then "/" and the path inside it. `writable` false: the service does not let this phone write there.
 public struct BackupFolder: Hashable, Sendable, Identifiable {
   public let id: String
   public let label: String
@@ -64,6 +47,50 @@ public struct BackupFolder: Hashable, Sendable, Identifiable {
     self.label = label
     self.writable = writable
   }
+
+  /// The backup folder this is, or is inside.
+  public var rootID: String { id.split(separator: "/", maxSplits: 1).first.map(String.init) ?? id }
+  /// The last part of the label: the folder's own name.
+  public var name: String { label.split(separator: "/").last.map(String.init) ?? label }
+
+  /// The folder `name` inside this one; nil for a name that is not one plain folder name.
+  public func child(named name: String) -> BackupFolder? {
+    guard let clean = Self.folderName(name) else { return nil }
+    return BackupFolder(id: id + "/" + clean, label: label + "/" + clean, writable: writable)
+  }
+
+  /// `typed` as a new folder's name, trimmed; nil when the server would refuse it (the core's
+  /// driftwire::safe_relative for one part): empty, hidden (a leading "."), a path, a character
+  /// Windows cannot keep, a trailing "." or space, or longer than 255 bytes.
+  public static func folderName(_ typed: String) -> String? {
+    let name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty, name.utf8.count <= 255, !name.hasPrefix("."), !name.hasSuffix("."), !name.hasSuffix(" ") else {
+      return nil
+    }
+    if name.contains(where: { "/\\:<>\"|?*".contains($0) }) { return nil }
+    if name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control || $0.properties.generalCategory == .format }) {
+      return nil
+    }
+    // A Windows device name is a device in every folder ("CON", "com1.txt").
+    var base = name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map { $0.lowercased() } ?? ""
+    while base.hasSuffix(" ") { base.removeLast() }
+    if ["con", "prn", "aux", "nul", "conin$", "conout$"].contains(base) { return nil }
+    if ["com", "lpt"].contains(String(base.prefix(3))), base.count == 4, let n = base.last, n.isASCII && n.isNumber || "¹²³".contains(n) {
+      return nil
+    }
+    return name
+  }
+}
+
+/// What happens to a run when the person leaves the app (iOS 26's continued processing, §10b).
+public enum BackupAfterLeaving: Hashable, Sendable {
+  /// It stops shortly after: older iOS, or the system refused.
+  case stops
+  /// It would stop, but the person can ask for it to keep going (an automatic run: the system's
+  /// background time is only for work the person started).
+  case canContinue
+  /// It keeps going, with the system's progress on the Lock Screen and in the Dynamic Island.
+  case continues
 }
 
 /// §11.1's states for the Backup screen.
@@ -110,6 +137,21 @@ public struct BackupSpace: Hashable, Sendable {
   }
 }
 
+/// How far a run has looked through Photos before it knows what is left to back up.
+public struct BackupListing: Hashable, Sendable {
+  public let looked: Int
+  public let of: Int
+
+  public init(looked: Int, of: Int) {
+    self.looked = looked
+    self.of = of
+  }
+
+  public var fraction: Double { of > 0 ? min(1, Double(looked) / Double(of)) : 0 }
+  /// "Looked at 1,500 of 18,320 photos".
+  public var line: String { "Looked at \(looked.formatted()) of \(of.formatted()) photos" }
+}
+
 public struct BackupSnapshot: Hashable, Sendable {
   public var state: BackupState
   public var backedUp: Int
@@ -119,8 +161,6 @@ public struct BackupSnapshot: Hashable, Sendable {
   public var currentFraction: Double
   public var folder: BackupFolder?
   public var layout: BackupLayout
-  /// Inside the folder, before the layout's folders ("" for none).
-  public var subfolder: String
   /// Starts on its own whenever the app is open on Wi-Fi (§10b). On by default.
   public var automatic: Bool
   /// The screen may sleep during a backup (off by default: it stays awake).
@@ -131,10 +171,14 @@ public struct BackupSnapshot: Hashable, Sendable {
   public var isSample: Bool
   public var failures: [BackupFailureRow]
   public var space: BackupSpace?
+  /// While a run looks through Photos (before `total` is known).
+  public var listing: BackupListing?
+  /// While a run is under way: whether leaving the app stops it.
+  public var afterLeaving: BackupAfterLeaving = .stops
 
   public init(state: BackupState = .off, backedUp: Int = 0, total: Int = 0, currentName: String? = nil,
               currentFraction: Double = 0, folder: BackupFolder? = nil, layout: BackupLayout = .yearMonth,
-              subfolder: String = "", automatic: Bool = true, allowsSleep: Bool = false, limitedAccess: Bool = false, isSample: Bool = false,
+              automatic: Bool = true, allowsSleep: Bool = false, limitedAccess: Bool = false, isSample: Bool = false,
               failures: [BackupFailureRow] = [], space: BackupSpace? = nil) {
     self.state = state
     self.backedUp = backedUp
@@ -143,7 +187,6 @@ public struct BackupSnapshot: Hashable, Sendable {
     self.currentFraction = currentFraction
     self.folder = folder
     self.layout = layout
-    self.subfolder = subfolder
     self.automatic = automatic
     self.allowsSleep = allowsSleep
     self.limitedAccess = limitedAccess
@@ -182,18 +225,22 @@ public protocol BackupService: TransferMonitor {
   func updates() -> AsyncStream<BackupSnapshot>
   /// The backup folders the NAS offers (or the sample library's). Throws `BackupState`.
   func folders() async throws -> [BackupFolder]
-  /// The folders already inside `folder`, by name, to back up into one. Throws `BackupState`.
-  func subfolders(of folder: BackupFolder) async throws -> [String]
   /// Asks for Photos access if it was never asked; true once it is given (all or some).
   func requestPhotosAccess() async -> Bool
-  /// `subfolder`: inside the folder ("" for none), as `BackupSubfolder.clean` gives it.
-  func choose(folder: BackupFolder, subfolder: String, layout: BackupLayout) async
+  func choose(folder: BackupFolder, layout: BackupLayout) async
+  /// The folders inside a backup folder (or a folder in one). Throws `BackupState`.
+  func subfolders(of folder: BackupFolder) async throws -> [BackupFolder]
+  /// Makes the folder `name` inside `folder` (there already is fine). Throws `BackupState`, or
+  /// `BackupFolderRefused` for a name the server will not take (a file has it).
+  func makeFolder(named name: String, in folder: BackupFolder) async throws -> BackupFolder
   func setAutomatic(_ on: Bool)
   func setAllowsSleep(_ on: Bool)
   /// Starts now. `overMobileData`: the person said so for this run.
   func start(overMobileData: Bool)
   /// Stops after the current file (its unfinished copy on the NAS is gone on with next time).
   func stop()
+  /// The person asks for the run under way to keep going after they leave the app (iOS 26).
+  func keepGoingAfterLeaving()
   /// The photos not backed up yet, as of the last check, newest first: their Photos identifiers.
   func notBackedUp() async -> [String]
   /// A small picture of one of them, from Photos.
@@ -201,6 +248,8 @@ public protocol BackupService: TransferMonitor {
 }
 
 public extension BackupService {
+  func keepGoingAfterLeaving() {}
+
   func activity() -> AsyncStream<TransferActivity?> {
     let source = updates()
     return AsyncStream { continuation in
@@ -220,6 +269,11 @@ public extension BackupService {
 
 extension BackupState: Error {}
 
+/// New Folder's name was refused: not a plain folder name, or a file already has it.
+public struct BackupFolderRefused: Error, Hashable, Sendable {
+  public init() {}
+}
+
 /// No backup: a build without one, or before the library is open.
 public struct NoBackup: BackupService {
   public init() {}
@@ -228,9 +282,12 @@ public struct NoBackup: BackupService {
     AsyncStream { $0.yield(BackupSnapshot()); $0.finish() }
   }
   public func folders() async throws -> [BackupFolder] { [] }
-  public func subfolders(of folder: BackupFolder) async throws -> [String] { [] }
   public func requestPhotosAccess() async -> Bool { false }
-  public func choose(folder: BackupFolder, subfolder: String, layout: BackupLayout) async {}
+  public func choose(folder: BackupFolder, layout: BackupLayout) async {}
+  public func subfolders(of folder: BackupFolder) async throws -> [BackupFolder] { [] }
+  public func makeFolder(named name: String, in folder: BackupFolder) async throws -> BackupFolder {
+    throw BackupState.unreachable
+  }
   public func setAutomatic(_ on: Bool) {}
   public func setAllowsSleep(_ on: Bool) {}
   public func start(overMobileData: Bool) {}

@@ -9,6 +9,10 @@ import SwiftUI
 
 struct BackupScreen: View {
   @Environment(AppModel.self) private var model
+  @State private var folders: [BackupFolder]?
+  @State private var foldersFailure: BackupState?
+  /// Which question is the newest: only its answer counts (an older one may come back later).
+  @State private var asking = 0
   @State private var choosing = false
 
   private var backup: BackupSnapshot { model.backup }
@@ -36,6 +40,14 @@ struct BackupScreen: View {
           .padding(.horizontal, Theme.inset)
           .accessibilityIdentifier("backup.notBackedUp")
         }
+        if backup.folder != nil {
+          Text(FailureCopy.backupDeletes)
+            .font(.footnote)
+            .foregroundStyle(Theme.body)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, Theme.inset)
+            .accessibilityIdentifier("backup.deletes")
+        }
         if !backup.isSample && backup.folder != nil {
           Text(FailureCopy.backupNotIndexed)
             .font(.footnote)
@@ -51,13 +63,49 @@ struct BackupScreen: View {
     .background(Theme.ground)
     .navigationTitle("Backup")
     .navigationBarTitleDisplayMode(.inline)
+    .task { await loadFolders(asking) }
     .sheet(isPresented: $choosing) {
-      FolderChoice(sample: backup.isSample, current: backup.folder,
-                   subfolder: backup.subfolder, layout: backup.layout) { folder, subfolder, layout in
-        Task { await service.choose(folder: folder, subfolder: subfolder, layout: layout) }
+      FolderChoice(folders: folders, failure: foldersFailure, sample: backup.isSample, current: backup.folder, layout: backup.layout,
+                   askAgain: askAgain) { folder, layout in
+        Task { await service.choose(folder: folder, layout: layout) }
       }
       .environment(model)
       .presentationDetents([.medium, .large])
+    }
+  }
+
+  /// Asks the server again, shown as asking until the answer is in: the owner may have added the
+  /// folder or let this phone back up since the last answer.
+  private func askAgain() {
+    asking += 1
+    folders = nil
+    foldersFailure = nil
+    let question = asking
+    Task { await loadFolders(question) }
+  }
+
+  private func chooseFolder() {
+    askAgain()
+    choosing = true
+  }
+
+  private func loadFolders(_ question: Int) async {
+    let answer: Result<[BackupFolder], BackupState>
+    do {
+      answer = .success(try await service.folders())
+    } catch let state as BackupState {
+      answer = .failure(state)
+    } catch {
+      answer = .failure(.unreachable)
+    }
+    guard question == asking else { return }
+    switch answer {
+    case .success(let list):
+      folders = list
+      foldersFailure = nil
+    case .failure(let state):
+      folders = nil
+      foldersFailure = state
     }
   }
 
@@ -73,7 +121,11 @@ struct BackupScreen: View {
             .fixedSize(horizontal: false, vertical: true)
         } else if backup.state == .checking && backup.total == 0 {
           Text("Checking what's already backed up…").font(.subheadline).foregroundStyle(Theme.title)
-          ProgressTrack(fraction: nil)
+          ProgressTrack(fraction: backup.listing.map(\.fraction))
+          if let listing = backup.listing, listing.of > 0 {
+            Text(listing.line).font(.footnote.monospacedDigit()).foregroundStyle(Theme.body)
+              .accessibilityIdentifier("backup.listing")
+          }
         } else {
           Text(backup.line)
             .font(.subheadline.monospacedDigit())
@@ -86,6 +138,12 @@ struct BackupScreen: View {
           } else if backup.state == .done && backup.failures.isEmpty && backup.toGo == 0 {
             Text("Everything is backed up.").font(.footnote).foregroundStyle(Theme.body)
           }
+        }
+        if backup.state == .running || backup.state == .checking {
+          Text(backup.afterLeaving == .continues ? FailureCopy.backupContinues : FailureCopy.backupStopsOnLeaving)
+            .font(.footnote).foregroundStyle(Theme.body)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("backup.afterLeaving")
         }
         if backup.limitedAccess {
           Text(FailureCopy.backupLimited).font(.footnote).foregroundStyle(Theme.body)
@@ -103,6 +161,12 @@ struct BackupScreen: View {
   private var actionButton: some View {
     switch backup.state {
     case .running, .checking:
+      if backup.afterLeaving == .canContinue {
+        // An automatic run: the system's background time is only for one the person asks for.
+        Button("Keep going when I leave") { service.keepGoingAfterLeaving() }
+          .buttonStyle(PrimaryButtonStyle())
+          .accessibilityIdentifier("backup.keepGoing")
+      }
       Button("Stop") { service.stop() }
         .buttonStyle(SecondaryButtonStyle())
         .accessibilityIdentifier("backup.stop")
@@ -116,7 +180,7 @@ struct BackupScreen: View {
       }
       .buttonStyle(SecondaryButtonStyle())
     case .folderNotAllowed, .folderGone:
-      Button("Choose another folder") { choosing = true }
+      Button("Choose another folder") { chooseFolder() }
         .buttonStyle(SecondaryButtonStyle())
     default:
       if backup.toGo > 0 || backup.total == 0 {
@@ -130,9 +194,9 @@ struct BackupScreen: View {
   private var settingsCard: some View {
     InfoCard {
       Button {
-        choosing = true
+        chooseFolder()
       } label: {
-        row("Folder", value: backup.folder.map { backup.subfolder.isEmpty ? $0.label : "\($0.label)/\(backup.subfolder)" } ?? "Choose")
+        row("Folder", value: backup.folder?.label ?? "Choose")
       }
       .buttonStyle(TileButtonStyle())
       .accessibilityIdentifier("backup.folder")
@@ -191,56 +255,82 @@ struct BackupScreen: View {
 }
 
 /// The folder, from the service's backup folders, and how files are filed in it.
-private struct FolderChoice: View {
-  @Environment(AppModel.self) private var model
+struct FolderChoice: View {
+  /// nil while the service is still being asked.
+  let folders: [BackupFolder]?
+  let failure: BackupState?
   let sample: Bool
   let current: BackupFolder?
-  let subfolder: String
   let layout: BackupLayout
-  let chosen: (BackupFolder, String, BackupLayout) -> Void
+  /// nil: nothing to ask again (setup's offer already has the server's answer).
+  let askAgain: (() -> Void)?
+  let chosen: (BackupFolder, BackupLayout) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var folder: BackupFolder?
-  @State private var pickedSubfolder = ""
-  // Loaded here, not handed in: a sheet built from the screen's state kept the list it opened with.
-  @State private var folders: [BackupFolder] = []
-  @State private var failure: BackupState?
   @State private var pickedLayout: BackupLayout = .yearMonth
 
   var body: some View {
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: 12) {
-          if let failure, let words = FailureCopy.backupLine(for: failure, sample: sample) {
+          if let words = FailureCopy.backupChoiceLine(folders: folders, failure: failure, sample: sample) {
             Text(words).font(.subheadline).foregroundStyle(Theme.title).fixedSize(horizontal: false, vertical: true)
-          } else if folders.isEmpty {
-            Text(FailureCopy.backupNoFolders).font(.subheadline).foregroundStyle(Theme.title).fixedSize(horizontal: false, vertical: true)
-          }
-          ForEach(folders) { f in
-            Button {
-              folder = f
-            } label: {
-              HStack {
-                Image(systemName: folder?.id == f.id ? "checkmark.circle.fill" : "circle")
-                  .foregroundStyle(folder?.id == f.id ? Theme.accent : Theme.body)
-                VStack(alignment: .leading, spacing: 2) {
-                  Text(f.label).font(.subheadline).foregroundStyle(Theme.title)
-                  if !f.writable {
-                    Text("Not allowed for this phone").font(.footnote).foregroundStyle(Theme.body)
-                  }
-                }
-                Spacer()
-              }
-              .frame(minHeight: 44)
-              .contentShape(Rectangle())
+              .accessibilityIdentifier("backup.choose.line")
+          } else if folders == nil {
+            HStack(spacing: 8) {
+              ProgressView()
+              Text(FailureCopy.backupAskingForFolders).font(.subheadline).foregroundStyle(Theme.body)
             }
-            .buttonStyle(TileButtonStyle())
-            .disabled(!f.writable)
-            .accessibilityIdentifier("backup.folder.\(f.label)")
+            .frame(minHeight: 44)
+            .accessibilityIdentifier("backup.choose.asking")
           }
-          if let folder, folder.writable {
-            SubfolderChoice(folder: folder, subfolder: $pickedSubfolder).padding(.top, 8)
+          if let askAgain, folders != nil || failure != nil {
+            Button("Ask again", action: askAgain)
+              .font(.subheadline)
+              .foregroundStyle(Theme.accent)
+              .frame(minHeight: 44)
+              .accessibilityIdentifier("backup.choose.again")
           }
-          if !folders.isEmpty {
+          ForEach(list) { f in
+            HStack(spacing: 0) {
+              Button {
+                folder = f
+              } label: {
+                HStack {
+                  Image(systemName: folder?.rootID == f.id ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(folder?.rootID == f.id ? Theme.accent : Theme.body)
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text(f.label).font(.subheadline).foregroundStyle(Theme.title)
+                    if !f.writable {
+                      Text("Not allowed for this phone").font(.footnote).foregroundStyle(Theme.body)
+                    } else if let folder, folder.rootID == f.id, folder.id != f.id {
+                      Text("In \(folder.label)").font(.footnote).foregroundStyle(Theme.body)
+                    }
+                  }
+                  Spacer()
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(TileButtonStyle())
+              .disabled(!f.writable)
+              .accessibilityIdentifier("backup.folder.\(f.label)")
+              if f.writable {
+                NavigationLink(value: f) {
+                  Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.body)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Folders in \(f.label)")
+                .accessibilityIdentifier("backup.open.\(f.label)")
+              }
+            }
+          }
+          if list.contains(where: \.writable) {
+            Text(FailureCopy.backupOwnFolder).font(.footnote).foregroundStyle(Theme.body)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          if !list.isEmpty {
             Text("Folders").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.title).padding(.top, 8)
             ForEach(BackupLayout.allCases, id: \.self) { l in
               Button {
@@ -272,38 +362,182 @@ private struct FolderChoice: View {
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Done") {
-            if let folder { chosen(folder, pickedSubfolder, pickedLayout) }
-            dismiss()
-          }
-          .disabled(folder == nil)
-          .accessibilityIdentifier("backup.choose.done")
+          Button("Done", action: finish)
+            .disabled(folder == nil || folders == nil || failure != nil)
+            .accessibilityIdentifier("backup.choose.done")
         }
       }
-      .task { await loadFolders() }
+      .navigationDestination(for: BackupFolder.self) { inside in
+        InsideBackupFolder(folder: inside, selection: $folder, finish: finish)
+      }
       .onChange(of: folders) { _, _ in
-        if folder == nil { folder = current.flatMap { c in folders.first { $0.id == c.id } } ?? (folders.count == 1 && folders[0].writable ? folders[0] : nil) }
+        folder = BackupFolderPick.kept(folder, in: folders, current: current)
       }
       .onAppear {
-        folder = current.flatMap { c in folders.first { $0.id == c.id } } ?? (folders.count == 1 && folders[0].writable ? folders[0] : nil)
+        folder = BackupFolderPick.kept(nil, in: folders, current: current)
         pickedLayout = layout
-        pickedSubfolder = subfolder
-      }
-      .onChange(of: folder?.id) { old, new in
-        if old != nil, old != new { pickedSubfolder = "" }  // another folder's folders are not this one's
       }
     }
   }
 
-  private func loadFolders() async {
+  private var list: [BackupFolder] { folders ?? [] }
+
+  private func finish() {
+    if let folder { chosen(folder, pickedLayout) }
+    dismiss()
+  }
+}
+
+/// The folders inside a backup folder: back up here, into one of them, or into a New Folder (one
+/// for each person sharing the server). Deeper folders open the same way.
+private struct InsideBackupFolder: View {
+  @Environment(AppModel.self) private var model
+  let folder: BackupFolder
+  @Binding var selection: BackupFolder?
+  let finish: () -> Void
+  /// nil while asking.
+  @State private var inside: [BackupFolder]?
+  @State private var failure: String?
+  @State private var naming = false
+  @State private var typed = ""
+  @State private var making = false
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 12) {
+        pickRow(folder, title: "Back up to \(folder.name)")
+        if let inside {
+          if !inside.isEmpty {
+            Text("Folders in \(folder.name)").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.title).padding(.top, 8)
+          }
+          ForEach(inside) { f in
+            HStack(spacing: 0) {
+              pickRow(f, title: f.name)
+              NavigationLink(value: f) {
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.body)
+                  .frame(width: 44, height: 44)
+                  .contentShape(Rectangle())
+              }
+              .accessibilityLabel("Folders in \(f.name)")
+              .accessibilityIdentifier("backup.open.\(f.name)")
+            }
+          }
+        } else if failure == nil {
+          HStack(spacing: 8) {
+            ProgressView()
+            Text("Asking your server…").font(.subheadline).foregroundStyle(Theme.body)
+          }
+          .frame(minHeight: 44)
+        }
+        if let failure {
+          Text(failure).font(.footnote).foregroundStyle(Theme.title).fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("backup.inside.failure")
+        }
+        Button {
+          typed = ""
+          naming = true
+        } label: {
+          Label("New Folder", systemImage: "folder.badge.plus").font(.subheadline)
+        }
+        .foregroundStyle(Theme.accent)
+        .frame(minHeight: 44)
+        .disabled(making)
+        .keyboardShortcut("n", modifiers: [.command, .shift])
+        .accessibilityIdentifier("backup.newFolder")
+        Text(FailureCopy.backupOwnFolder).font(.footnote).foregroundStyle(Theme.body)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .padding(Theme.inset)
+    }
+    .background(Theme.ground)
+    .navigationTitle(folder.name)
+    .navigationBarTitleDisplayMode(.inline)
+    .toolbar {
+      ToolbarItem(placement: .confirmationAction) {
+        Button("Done", action: finish)
+          .disabled(selection == nil)
+          .accessibilityIdentifier("backup.inside.done")
+      }
+    }
+    .task { await load() }
+    .alert("New Folder", isPresented: $naming) {
+      TextField("Name", text: $typed)
+        .textInputAutocapitalization(.words)
+        .accessibilityIdentifier("backup.newFolder.name")
+      Button("Cancel", role: .cancel) {}
+      Button("Make") { Task { await make() } }
+        .disabled(BackupFolder.folderName(typed) == nil)
+    } message: {
+      Text("Inside \(folder.label). Backups go into the folder you choose.")
+    }
+  }
+
+  private func pickRow(_ f: BackupFolder, title: String) -> some View {
+    Button {
+      selection = f
+    } label: {
+      HStack {
+        Image(systemName: selection?.id == f.id ? "checkmark.circle.fill" : "circle")
+          .foregroundStyle(selection?.id == f.id ? Theme.accent : Theme.body)
+        Text(title).font(.subheadline).foregroundStyle(Theme.title).lineLimit(2)
+        Spacer()
+      }
+      .frame(minHeight: 44)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(TileButtonStyle())
+    .accessibilityIdentifier("backup.pick.\(f.label)")
+  }
+
+  private func load() async {
     do {
-      folders = try await model.services.backup.folders()
+      inside = try await model.services.backup.subfolders(of: folder)
       failure = nil
     } catch let state as BackupState {
-      failure = state
+      failure = FailureCopy.backupLine(for: state, sample: false) ?? FailureCopy.backupFolderNotMade
     } catch {
-      failure = .unreachable
+      failure = FailureCopy.backupFolderNotMade
     }
+  }
+
+  private func make() async {
+    making = true
+    defer { making = false }
+    do {
+      let made = try await model.services.backup.makeFolder(named: typed, in: folder)
+      selection = made
+      failure = nil
+      var list = inside ?? []
+      if !list.contains(where: { $0.id == made.id }) { list.append(made) }
+      inside = list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    } catch is BackupFolderRefused {
+      failure = FailureCopy.backupFolderRefused
+    } catch let state as BackupState {
+      failure = FailureCopy.backupLine(for: state, sample: false) ?? FailureCopy.backupFolderNotMade
+    } catch {
+      failure = FailureCopy.backupFolderNotMade
+    }
+  }
+}
+
+/// The chooser's selection after each answer: kept only while the server still offers it to this
+/// phone; otherwise the folder in use, or the only one this phone may write. While asking (no list)
+/// a pick is held as it is, to be checked against the answer; Done stays off until then.
+/// A folder inside a backup folder is kept while that backup folder is.
+enum BackupFolderPick {
+  static func kept(_ selected: BackupFolder?, in folders: [BackupFolder]?, current: BackupFolder?) -> BackupFolder? {
+    guard let folders else { return selected }
+    let usable = folders.filter(\.writable)
+    if let selected, let still = within(selected, usable) { return still }
+    if let current, let still = within(current, usable) { return still }
+    return usable.count == 1 && folders.count == 1 ? usable[0] : nil
+  }
+
+  /// `pick` as the server's answer has it: the backup folder itself (its label as named now), or
+  /// the folder inside it.
+  private static func within(_ pick: BackupFolder, _ usable: [BackupFolder]) -> BackupFolder? {
+    guard let root = usable.first(where: { $0.id == pick.rootID }) else { return nil }
+    return pick.id == root.id ? root : pick
   }
 }
 
@@ -341,86 +575,5 @@ private struct PhotoTile: View {
       }
       .clipped()
       .task(id: id) { image = await model.services.backup.thumbnail(ofPhoto: id, side: 176) }
-  }
-}
-
-/// Where inside a backup folder this phone's files go: the folder itself, a folder already in it, or
-/// a new one (made as the first file is written). Used by setup's offer and by the folder choice.
-struct SubfolderChoice: View {
-  @Environment(AppModel.self) private var model
-  let folder: BackupFolder
-  @Binding var subfolder: String
-  @State private var existing: [String] = []
-  @State private var naming = false
-  @State private var typed = ""
-  @State private var refused = false
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("Inside it").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.title)
-      option("", title: "Straight into \(folder.label)")
-      ForEach(choices, id: \.self) { name in option(name, title: name) }
-      Button {
-        typed = ""
-        naming = true
-      } label: {
-        HStack {
-          Image(systemName: "folder.badge.plus").foregroundStyle(Theme.accent)
-          Text("New folder…").font(.subheadline).foregroundStyle(Theme.title)
-          Spacer()
-        }
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(TileButtonStyle())
-      .accessibilityIdentifier("backup.subfolder.new")
-      if refused {
-        Text(FailureCopy.backupSubfolderRefused).font(.footnote).foregroundStyle(Theme.body)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-    }
-    .task(id: folder.id) {
-      existing = (try? await model.services.backup.subfolders(of: folder)) ?? []
-    }
-    .alert("New folder", isPresented: $naming) {
-      TextField("Name", text: $typed)
-        .autocorrectionDisabled()
-        .accessibilityIdentifier("backup.subfolder.name")
-      Button("Use") { use(typed) }
-      Button("Cancel", role: .cancel) {}
-    } message: {
-      Text("Inside \(folder.label). It's made when the first photo is copied.")
-    }
-  }
-
-  /// The folders in it, and a new one chosen but not made yet.
-  private var choices: [String] {
-    subfolder.isEmpty || existing.contains(subfolder) ? existing : existing + [subfolder]
-  }
-
-  private func use(_ name: String) {
-    guard let clean = BackupSubfolder.clean(name), !clean.isEmpty else {
-      refused = !name.trimmingCharacters(in: .whitespaces).isEmpty
-      return
-    }
-    refused = false
-    subfolder = clean
-  }
-
-  private func option(_ value: String, title: String) -> some View {
-    Button {
-      subfolder = value
-    } label: {
-      HStack {
-        Image(systemName: subfolder == value ? "checkmark.circle.fill" : "circle")
-          .foregroundStyle(subfolder == value ? Theme.accent : Theme.body)
-        Text(title).font(.subheadline).foregroundStyle(Theme.title).lineLimit(1)
-        Spacer()
-      }
-      .frame(minHeight: 44)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(TileButtonStyle())
-    .accessibilityIdentifier(value.isEmpty ? "backup.subfolder.none" : "backup.subfolder.\(value)")
   }
 }

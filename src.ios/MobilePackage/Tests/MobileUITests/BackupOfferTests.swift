@@ -46,33 +46,18 @@ final class BackupOfferTests: XCTestCase {
     let service = StubBackup(folders: .list([photos]))
     await AppModel.turnOnBackup(service, to: travel)
     XCTAssertEqual(service.chosen, travel)
-    XCTAssertEqual(service.chosenSubfolder, "")
     XCTAssertEqual(service.chosenLayout, .yearMonth)
     XCTAssertEqual(service.started, 1)
   }
 
-  func testTurningItOnIntoASubfolder() async {
+  /// A folder inside the backup folder (one person's, say) is a folder like any other: chosen as it is.
+  func testTurningItOnIntoAFolderInside() async {
     let service = StubBackup(folders: .list([photos]))
-    await AppModel.turnOnBackup(service, to: photos, subfolder: "Anna's iPhone")
-    XCTAssertEqual(service.chosen, photos)
-    XCTAssertEqual(service.chosenSubfolder, "Anna's iPhone")
+    let anna = BackupFolder(id: "a/Anna", label: "Phone backup/Anna", writable: true)
+    await AppModel.turnOnBackup(service, to: anna, layout: .year)
+    XCTAssertEqual(service.chosen, anna)
+    XCTAssertEqual(service.chosenLayout, .year)
     XCTAssertEqual(service.started, 1)
-  }
-
-  /// What can be typed for a new folder: tidied, or refused where the service would refuse it.
-  func testASubfolderNameIsTidiedOrRefused() {
-    XCTAssertEqual(BackupSubfolder.clean("Anna's iPhone"), "Anna's iPhone")
-    XCTAssertEqual(BackupSubfolder.clean("  /Family//Anna/ "), "Family/Anna")
-    XCTAssertEqual(BackupSubfolder.clean(" Anna "), "Anna")
-    XCTAssertEqual(BackupSubfolder.clean(""), "")
-    XCTAssertNil(BackupSubfolder.clean(".."))
-    XCTAssertNil(BackupSubfolder.clean("Family/../Ben"))
-    XCTAssertNil(BackupSubfolder.clean(".mediaviewer-phone-backup"))
-    XCTAssertNil(BackupSubfolder.clean("Anna."))
-    XCTAssertNil(BackupSubfolder.clean("C:Anna"))
-    XCTAssertNil(BackupSubfolder.clean("Anna\\Ben"))
-    XCTAssertNil(BackupSubfolder.clean("What?"))
-    XCTAssertNil(BackupSubfolder.clean(String(repeating: "a", count: 121)))
   }
 
   /// Refused Photos access keeps the folder (the Backup screen says how to allow it) but starts nothing.
@@ -107,7 +92,6 @@ private final class StubBackup: BackupService, @unchecked Sendable {
   private let photosAllowed: Bool
   private var _chosen: BackupFolder?
   private var _layout: BackupLayout?
-  private var _subfolder: String?
   private var _started = 0
   private var _asked = 0
 
@@ -119,7 +103,6 @@ private final class StubBackup: BackupService, @unchecked Sendable {
 
   var chosen: BackupFolder? { lock.withLock { _chosen } }
   var chosenLayout: BackupLayout? { lock.withLock { _layout } }
-  var chosenSubfolder: String? { lock.withLock { _subfolder } }
   var started: Int { lock.withLock { _started } }
   var foldersAsked: Int { lock.withLock { _asked } }
 
@@ -136,10 +119,11 @@ private final class StubBackup: BackupService, @unchecked Sendable {
       return []
     }
   }
-  func subfolders(of folder: BackupFolder) async throws -> [String] { [] }
+  func subfolders(of folder: BackupFolder) async throws -> [BackupFolder] { [] }
+  func makeFolder(named name: String, in folder: BackupFolder) async throws -> BackupFolder { folder }
   func requestPhotosAccess() async -> Bool { photosAllowed }
-  func choose(folder: BackupFolder, subfolder: String, layout: BackupLayout) async {
-    lock.withLock { _chosen = folder; _subfolder = subfolder; _layout = layout }
+  func choose(folder: BackupFolder, layout: BackupLayout) async {
+    lock.withLock { _chosen = folder; _layout = layout }
   }
   func setAutomatic(_ on: Bool) {}
   func setAllowsSleep(_ on: Bool) {}

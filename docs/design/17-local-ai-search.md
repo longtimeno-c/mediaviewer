@@ -419,7 +419,14 @@ and retract it before unload (unload waits for walks). Stale or removed → `MV_
   spell, never saved; viewer yields cannot be overridden.
 - **Starting on demand:** launch only verifies the pack (Windows `AiOnDemand`, Mac
   `mv_addon2_ai_on_demand`); the first search loads it and indexing runs for the session (held roots
-  excepted). Settings offers **Start now**; installing Core loads at once. Readers in later windows
+  excepted). Settings → Local search attaches the pack without opening the towers
+  (`mv_ai_hold_models` / Mac `mv_addon2_ai_manage`, status `MV_AI_STATUS_MODELS_HELD`): the pack's
+  own panel (folders, compute, People, the tier picker…) works while models stay unloaded. The
+  attach happens when that page is on screen, not when Settings opens, and a failed one is retried
+  only by **Try again**. The first search (typing counts), **Start indexing** (`set_setting`
+  `"start"`), Resume, Rescan, an index export or import and the Edit tools' face reads open the
+  towers (`engine::request_models`); adding a folder or changing a setting does not. Installing
+  Core loads at once (issue #292, amended 2026-11-14). Readers in later windows
   and the Final Cut Pro agent are on demand too ([18](18-import.md) "One host process",
   [23](23-nle-search.md)).
 - **Loading** models waits for a quiet viewer (LOADING, `yield_reason` VIEWER); pictures first, then
@@ -448,7 +455,8 @@ agent. The host table (`mediaviewer_addon.h`, append-only, every layout served) 
 (`video_frame`, `video_frame_rgb`), JPEG-512 moments, `audio_open` / `audio_read` / `audio_close`
 (mono float PCM), `thumbnail_jpeg` / `thumbnail_store_jpeg` / `thumbnail_make`, `tag_facts`,
 `route_of`, `read_cues`, `document_text`, `watch_tree`, `place_matches`, `locations_of_index`,
-`place_labels`, and verified family pieces.
+`place_labels`, `jpeg_shrink` / `jpeg_face_crop` (the phone's tiles and People covers), `face_hints`
+("Faces the camera marked"), and verified family pieces.
 
 ## Audio
 
@@ -585,13 +593,45 @@ Corrections: rename, merge, "not this person" (`face_reject`, `faces_reject_json
   re-run. Status `MV_AI_STATUS_PEOPLE_RERUN` / `_SETTLING`, `people_scan_total` / `_done`,
   `people_model_utf8`.
 
+### Faces the camera marked
+
+An iPhone writes the faces it found into each photo's XMP: MWG regions (`mwg-rs:RegionList`) of
+Type `Face`, with Apple's yaw, roll, confidence and a per-photo `FaceID` in `apple-fi:` extensions.
+A region has no landmarks and names no one, so People uses it only as a **hint** that a face is
+there. The hints catch small and background faces the 640 px pass over the 1024 px picture misses.
+On a sample of 26 iPhone photos (2026-11-29), Apple marked 35 faces. People found 21 of them, and
+cropping recovered 5 more, at 83–181 px at the photo's own size.
+
+- **Read:** host table `face_hints` → `meta::read_face_regions`. Exiv2's rows by key: `tagLabel()`
+  throws for the unregistered `apple-fi` namespace, and no label is needed. `Focus` and other types,
+  and areas not in normalised units, are skipped. MWG writes a box's centre in the stored grid, so
+  the box is moved to its corner and turned by the EXIF orientation. Checked on real JPEGs: 21 boxes
+  match only after turning, 1 without. HEIC is turned the same way but has not been checked on a
+  real file yet.
+- **Merge** (`face_hints.h`, `engine::faces_from_hints`, stills only, not Photos library keys): a hint
+  that a face of the full-frame pass overlaps at IoU ≥ 0.3 is already found. For each other hint,
+  the photo is decoded once more at up to 4096 px (unless People's picture already is the photo).
+  A square 3× the hint's longer side is cut around it and run through `analyze`, YuNet then AdaFace,
+  so its landmarks, alignment and quality are People's own, measured at the larger size. The crop's
+  face that overlaps the hint at IoU ≥ 0.2 is kept unless it overlaps a full-frame face at ≥ 0.4
+  (two YuNet boxes of one face). A photo still holds at most 12 faces.
+- **Not used:** Apple's FaceID, which is not known to be a stable person, and its confidence, whose
+  scale is not documented. Yaw is carried in `mv_addon_face_hint` and unused so far.
+- **Spec:** `faces.spec` is unchanged. A recovered face is made by the same models, in the same
+  vector space, so it compares with every other face. A library scanned before this keeps its faces
+  until **Re-run** (`people_reanalyse`); new and changed photos get the hints at once. Re-run keeps
+  every face whose box matches (IoU ≥ 0.5), and recovered faces arrive as new ones.
+- **Privacy:** the hints are read from the file at scan time and never stored. What the crop finds
+  is stored like any other face, in `faces.db` only.
+
 ### Online clustering
 
 `faces.cpp`; scores are pairwise cosine everywhere, never cosine to a centroid.
 
 1. Score every person by mean pairwise cosine; shortlist the best 3 ≥ `same_person − 2 × margin`.
 2. Rescore **confirmed** people (with a pinned face) by **exemplars**: mean of the top 3 cosines to
-   pinned faces and good core (≤ 12, `build_person_proto`). Unconfirmed keep the mean.
+   pinned faces and good core (`build_person_proto`; ≤ 12, or ≤ 48 covering their looks, see
+   "Confirmed people"). Unconfirmed keep the mean.
 3. Join the best at `same_person`, unless the runner-up is within `ambiguous`: then unassigned.
 
 - Unusable faces join nobody; weak ones may join (by mean) but never start a person.
@@ -610,11 +650,11 @@ Corrections: rename, merge, "not this person" (`face_reject`, `faces_reject_json
 `face_refine.h/.cpp` (pure), `faces_db::refine_begin / refine_commit`, `engine::person_refine`.
 *refs* = pinned + good members (≤ 256); *anchors* = pins plus the refs' medoid (with pins, only if
 within `same_person` of one); *core* = refs within `same_person` of an anchor; *exemplars* = pinned
-then core, ≤ 12; **support** = mean top-3 cosine to exemplars.
+then core, ≤ 12 (more for a confirmed person, below); **support** = mean top-3 cosine to exemplars.
 
 | Verdict | Rule |
 |---|---|
-| **move** to b | support(b) ≥ join (`same_person`) and beats own, runner-up and neg(b) by `margin`; never weak; never into a person it was rejected from or that holds another face of its frame |
+| **move** to b | support(b) ≥ join (`same_person`) and beats own, runner-up and neg(b) by `margin`; never weak (but see "Confirmed people"); never into a person it was rejected from or that holds another face of its frame |
 | **evict** | support(own) < `keep` (`keep_weak` if weak); or unusable; or person is `weak_only`; or rejected from it; or neg(own) ≥ join and > support(own); or a better face of its frame is there |
 | **admit** (unassigned) | as move |
 | **regroup** | unassigned good faces within join of a leader and at join mean (average linkage), ≥ 2, one per frame → new person |
@@ -632,6 +672,25 @@ then core, ≤ 12; **support** = mean top-3 cosine to exemplars.
 - **Refinement runs only when the user asks** ("Refine faces"): `person_refine` on a worker judges
   only that person's faces (`refine_input::focus`), admits nothing; the commit skips faces changed
   since the snapshot. Tests `[refine]`.
+
+### Confirmed people
+
+A person is **confirmed** by a name or a pinned face. What the user said counts for more than what
+the clustering guessed (2026-11-23, tests `[refine]`, `[dedupe]`):
+
+- **Known by every look.** Refs are drawn one per photo or clip first (≤ 1,024,
+  `max_refs_confirmed`), and after the usual 12 exemplars come more (≤ 48,
+  `max_exemplars_confirmed`): the core face that most photos and clips not yet covered resemble at
+  join + 2 margins, repeated until each is covered by `top_k` exemplars. Pins first; anything else
+  only if another photo or clip agrees with it. The first 12 are unchanged, so support only rises.
+- **Their claim outranks an unnamed person's hold.** A face its own person supports at join + 2
+  margins still moves to a confirmed person that beats it by `margin`, when its own is unconfirmed
+  (an unnamed person that took in every baby vouches for each of them).
+- **Weak faces.** An unassigned weak face is admitted to a confirmed person at join + 2 margins
+  (and `margin` over the rest). Nothing else files it: it is not in Unknown faces.
+- **The sheet's rivals.** An unconfirmed person whose mean is no stranger to this person's core
+  (≥ join − margin / 2) is their fragment, not a rival; and a face supported at join + 2 margins is
+  asked about only when a rival scores at least as high.
 
 ### Corrections that hold
 
@@ -712,6 +771,11 @@ Undo.
 2. `find_duplicates` (`face_refine.h`, no lock): two people link when each's exemplars support the
    other at `join` (smaller kept); groups by **complete linkage**, strongest first. Never: different
    names, `no_merge`, a cross rejection. Cores < 0.24 mean pairwise are skipped.
+   **Fragments:** a confirmed person and an unconfirmed one link **one way**: the confirmed
+   person's exemplars support ≥ 75 % (`fragment_share`) of the other's clear faces at `join`, and
+   their mean; no other confirmed person within `margin`; and it is ≤ 1/8 (`fragment_part`) of the
+   confirmed person's photos and clips (a larger one must vouch back, or its faces go one by one in
+   step 1). Fragments of one confirmed person need not link each other, only not be apart.
 3. Survivor: named, then more faces, then older (`faces_db::merge_auto`); nothing pinned.
 
 Undo is Split. Tests `"[dedupe]"`.

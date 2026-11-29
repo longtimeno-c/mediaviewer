@@ -230,6 +230,7 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
       next.libraryName = next.hasLibrary ? (record?.libraryName ?? snapshot.libraryName) : ""
       next.soundSearch = next.hasLibrary ? soundState : .notNeeded
       next.accessUntil = next.hasLibrary ? record?.accessUntil.map { Date(timeIntervalSince1970: $0) } : nil
+      next.lockRequired = next.hasLibrary && record?.lockRequired == true
       // A catalogue ends file mode, and so does having no library.
       if !next.hasLibrary || next.catalogue != nil { fileModeNow = false }
       next.fileMode = fileModeNow
@@ -300,11 +301,15 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     try await onLinkQueue {
       var info = mv_pair_info()
       let status = code.withCString { mv_pair_parse($0, Int64(Date().timeIntervalSince1970), &info) }
-      if status == 2 { throw PairingFailure.codeExpired }
-      guard status == 0 else { throw PairingFailure.codeNotReadable }
+      switch PairingCode.reading(status: status, hasDeviceKey: DeviceKey.exists) {
+      case .expired: throw PairingFailure.codeExpired
+      case .unreadable: throw PairingFailure.codeNotReadable
+      case .usable: break
+      }
       return LibraryIdentity(name: linkString(info.library_name), fingerprint: linkString(info.fingerprint),
                              isSample: info.sample != 0,
-                             guestFor: info.grant_for_s > 0 ? TimeInterval(info.grant_for_s) : nil)
+                             guestFor: info.grant_for_s > 0 ? TimeInterval(info.grant_for_s) : nil,
+                             lockRequired: info.lock_required != 0)
     }
   }
 
@@ -327,8 +332,11 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     let parsed: mv_pair_info = try await onLinkQueue {
       var info = mv_pair_info()
       let status = code.withCString { mv_pair_parse($0, Int64(Date().timeIntervalSince1970), &info) }
-      if status == 2 { throw PairingFailure.codeExpired }
-      guard status == 0 else { throw PairingFailure.codeNotReadable }
+      switch PairingCode.reading(status: status, hasDeviceKey: DeviceKey.exists) {
+      case .expired: throw PairingFailure.codeExpired
+      case .unreadable: throw PairingFailure.codeNotReadable
+      case .usable: break
+      }
       return info
     }
     // What the person compared with the desktop must be what this code says (§7.4).
@@ -375,11 +383,15 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
       await removeLibrary(keepingDeviceKey: true)
     }
 
-    let record = PairingRecord(libraryID: linkString(parsed.library_id), libraryName: linkString(parsed.library_name),
-                               fingerprint: linkString(parsed.fingerprint), publisherKey: linkBytes(parsed.publisher_key).hexString,
-                               local: linkString(parsed.local), publicName: linkString(parsed.public_name),
-                               identity: linkBytes(parsed.identity).hexString, accessKey: linkBytes(parsed.access_key).hexString,
-                               deviceName: deviceName, relay: linkString(parsed.relay))
+    var made = PairingRecord(libraryID: linkString(parsed.library_id), libraryName: linkString(parsed.library_name),
+                             fingerprint: linkString(parsed.fingerprint), publisherKey: linkBytes(parsed.publisher_key).hexString,
+                             local: linkString(parsed.local), publicName: linkString(parsed.public_name),
+                             identity: linkBytes(parsed.identity).hexString, accessKey: linkBytes(parsed.access_key).hexString,
+                             deviceName: deviceName, relay: linkString(parsed.relay))
+    // The owner's lock, as the code said (the person passed the check before pairing); the caps
+    // say it again at each connect.
+    if parsed.lock_required != 0 { made.lockRequired = true }
+    let record = made
     let handle: LinkHandle = try await onLinkQueue {
       guard record.save() else { throw PairingFailure.codeNotReadable }
       LinkFolders.prepare()  // again: a Forget removed them, with their backup exclusion
@@ -508,12 +520,16 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     if let sampleEnd, answered == 0 { scheduleSampleEnd(at: sampleEnd) }
     var status = answered
     if status == 0, sampleEnd == nil, grant.map({ !$0.isNaN }) ?? true { noteAccess(until: grant) }
+    if status == 0, sampleEnd == nil { await noteAddresses(from: link) }
     // The server's drives: -1 (the link closed meanwhile) keeps what was known. The sample library
     // has no drives; in sample mode the phone stands in for a server's mirror (showSampleLostDrive).
     let storage = status == 0 ? await onLinkQueue { mv_link_storage(link.raw) } : Int32(-1)
     lock.withLock {
       if record?.isSample == true { storageNow = sampleLostDrive ? 2 : 0 } else if storage >= 0 { storageNow = storage }
     }
+    // The owner's lock (docs/plans/mobile.md §12): -1 (the link closed meanwhile) keeps what was said.
+    let lockRequired = status == 0 ? await onLinkQueue { mv_link_lock_required(link.raw) } : Int32(-1)
+    if lockRequired >= 0 { noteLock(required: lockRequired == 1, from: link) }
     // §8.2: the NAS's "expired" shows the end and deletes the copy; the phone's own clock past
     // the end the NAS gave only says so, and only when no route answered at all.
     var unreachable = false
@@ -581,6 +597,17 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     }
   }
 
+  /// Whether the library's owner requires the app locked, kept with the pairing so a phone kept
+  /// offline still locks. Never for a library replaced meanwhile.
+  private func noteLock(required: Bool, from link: LinkHandle) {
+    lock.withLock {
+      guard handle === link, !forgotten, var r = record, (r.lockRequired == true) != required else { return }
+      r.lockRequired = required
+      record = r
+      _ = r.save()
+    }
+  }
+
   /// The service's word on this phone's time limit, kept with the pairing.
   private func noteAccess(until end: Double?) {
     let changed = lock.withLock { () -> Bool in
@@ -592,6 +619,28 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     }
     if changed { publish { _ in } }
     lock.withLock { localCopyDropped = false }
+  }
+
+  /// Where the service now says it is (a DuckDNS name or relay added after pairing, a new LAN
+  /// address), kept with the pairing so the next launch dials it too. Never for a library replaced
+  /// meanwhile; an address it left out never wipes one kept.
+  private func noteAddresses(from link: LinkHandle) async {
+    let said = await onLinkQueue { () -> ServiceAddresses? in
+      var a = mv_link_addresses()
+      guard mv_link_addresses_now(link.raw, &a) == 0 else { return nil }
+      return ServiceAddresses(local: linkString(a.local), publicName: linkString(a.public_name), relay: linkString(a.relay))
+    }
+    guard let said else { return }
+    lock.withLock {
+      guard var r = record, handle === link, !forgotten, !r.isSample else { return }
+      let kept = ServiceAddresses(local: r.local, publicName: r.publicName, relay: r.relay ?? "")
+      guard let next = kept.updated(by: said) else { return }
+      r.local = next.local
+      r.publicName = next.publicName
+      r.relay = next.relay
+      record = r
+      _ = r.save()
+    }
   }
 
   /// A time-limited phone whose access ended keeps nothing of the library but its pairing

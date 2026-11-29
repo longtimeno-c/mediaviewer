@@ -10,6 +10,11 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <cstring>
 #include <algorithm>
 #include <filesystem>
 #include <map>
@@ -27,6 +32,7 @@
 #include "wire/serve.h"
 #include "wire/splice.h"
 #include "addons/driftwire/transfer.h"
+#include "io/content_hash.h"
 #include "mobile/files.h"
 #include "mobile/link.h"
 #include "mobile/link_generation.h"
@@ -38,6 +44,7 @@
 #include "mobile/sound_tower.h"
 #include "mobile/sync.h"
 #include "mobile/testing.h"
+#include "tcp_path.h"
 
 namespace fs = std::filesystem;
 namespace mob = mv::mobile;
@@ -90,6 +97,7 @@ struct publisher {
   fs::path nas;  // the destination; .mediaviewer is under it
   fs::path work;
   std::vector<std::pair<std::string, std::string>> gen_files;  // more files in each generation (thumbs.idx)
+  int assets = 1;  // catalog.db's rows: ids 1..assets
 
   publisher(fs::path nas_dir, fs::path work_dir) : nas(std::move(nas_dir)), work(std::move(work_dir)) {
     auto [p, s] = catalog::make_keypair();
@@ -145,6 +153,11 @@ struct publisher {
                          "INSERT INTO assets VALUES(1, '/root-uuid/2024/pic.bin', NULL, 70000, 0, 0);"
                          "INSERT INTO speech VALUES(4200, 5000, 1, 'hello world');",
                          nullptr, nullptr, nullptr) == SQLITE_OK);
+    for (int id = 2; id <= assets; ++id) {
+      const std::string row = "INSERT INTO assets VALUES(" + std::to_string(id) + ", '/root-uuid/2024/pic" +
+                              std::to_string(id) + ".bin', NULL, 70000, 0, 0);";
+      REQUIRE(sqlite3_exec(db, row.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    }
     sqlite3_close(db);
   }
 
@@ -188,10 +201,14 @@ class counting_link final : public dw::link {
   std::shared_ptr<std::atomic<std::uint64_t>> sent_;
 };
 
+// What becomes of each connection the service accepts (the benches: a long, lossy path).
+using link_wrap = std::function<std::unique_ptr<dw::link>(std::unique_ptr<dw::link>)>;
+
 class counting_listener final : public dw::net::listener {
  public:
-  counting_listener(std::unique_ptr<dw::net::listener> inner, std::shared_ptr<std::atomic<std::uint64_t>> sent)
-      : inner_(std::move(inner)), sent_(std::move(sent)) {}
+  counting_listener(std::unique_ptr<dw::net::listener> inner, std::shared_ptr<std::atomic<std::uint64_t>> sent,
+                    std::shared_ptr<link_wrap> path = nullptr)
+      : inner_(std::move(inner)), sent_(std::move(sent)), path_(std::move(path)) {}
   std::uint16_t port() const noexcept override { return inner_->port(); }
   mv::result<std::unique_ptr<dw::link>> accept(int timeout_ms) override { return wrap(inner_->accept(timeout_ms)); }
   mv::result<std::unique_ptr<dw::link>> accept_from(int timeout_ms, dw::net::address& from) override {
@@ -205,10 +222,13 @@ class counting_listener final : public dw::net::listener {
  private:
   mv::result<std::unique_ptr<dw::link>> wrap(mv::result<std::unique_ptr<dw::link>> l) {
     if (!l) return l;
-    return std::unique_ptr<dw::link>(std::make_unique<counting_link>(std::move(*l), sent_));
+    std::unique_ptr<dw::link> counted = std::make_unique<counting_link>(std::move(*l), sent_);
+    if (path_ && *path_) return (*path_)(std::move(counted));
+    return counted;
   }
   std::unique_ptr<dw::net::listener> inner_;
   std::shared_ptr<std::atomic<std::uint64_t>> sent_;
+  std::shared_ptr<link_wrap> path_;
 };
 
 struct rig {
@@ -222,9 +242,13 @@ struct rig {
   std::string payload;
   std::atomic<std::int64_t> fake_now{0};  // the service's unix seconds (0: the clock)
   std::shared_ptr<std::atomic<std::uint64_t>> served = std::make_shared<std::atomic<std::uint64_t>>(0);  // bytes the service sent
+  std::shared_ptr<link_wrap> path = std::make_shared<link_wrap>();  // set: connections accepted after it go through it
 
   std::string photos_label = "Photos";
   std::string relay_address;  // the person's own relay, for start(): the service waits there
+  bool phone_lock = false;     // for start(): the owner requires phones to lock the app
+  // options::udp: off here, so `served` and `path` see every byte; the UDP tests turn it on.
+  bool udp = false;
 
   // `publish_first` false: the share as the desktop leaves it when the folder is chosen and no
   // catalogue has been published yet (library.json only: file mode).
@@ -261,10 +285,12 @@ struct rig {
     o.cfg.roots.push_back({"a1a1a1a1a1a1a1a1", photos_label, photos.string()});
     o.cfg.roots.push_back({"c2c2c2c2c2c2c2c2", "Catalogue", (catalogue_home / ".mediaviewer").string()});
     o.cfg.relay = relay_address;
-    o.make_listener = [sent = served]() -> std::unique_ptr<dw::net::listener> {
+    o.cfg.phone_lock = phone_lock;
+    o.udp = udp;
+    o.make_listener = [sent = served, path = path]() -> std::unique_ptr<dw::net::listener> {
       auto l = dw::net::listen_internet(0, true, 32);
       REQUIRE(l);
-      return std::make_unique<counting_listener>(std::move(*l), sent);
+      return std::make_unique<counting_listener>(std::move(*l), sent, path);
     };
     o.now_unix = [this] {
       const auto t = fake_now.load();
@@ -473,6 +499,25 @@ TEST_CASE("pairing: a guest code gives a time, the link reports it, and its end 
                      [](const mob::route_failure& f) { return f.problem == mob::route_problem::not_paired; }));
 }
 
+TEST_CASE("link: the owner's word that phones must lock the app reaches the phone", "[mobile-link]") {
+  // docs/plans/mobile.md §12: the caps say it; with no live link the phone keeps what it last heard.
+  rig open;
+  open.pair_now();
+  mob::link_session s(open.config());
+  CHECK(s.lock_required() == -1);  // not connected: nothing known
+  mob::route_report connected;
+  REQUIRE(s.connect(connected));
+  CHECK(s.lock_required() == 0);
+  rig locked;
+  locked.phone_lock = true;
+  locked.srv.reset();
+  locked.start();
+  locked.pair_now();
+  mob::link_session l(locked.config());
+  REQUIRE(l.connect(connected));
+  CHECK(l.lock_required() == 1);
+}
+
 TEST_CASE("link payload: a guest code's grant is read for the confirm screen", "[mobile-link]") {
   rig r;
   const std::string json =
@@ -557,6 +602,9 @@ TEST_CASE("sync: copy, hash check, install, resume, signatures and generations",
   }
 
   SECTION("the service going away mid-copy (airplane mode) leaves nothing half-installed, and the next run resumes") {
+    // One link: the stop below runs inside the progress call, and lanes would bring the rest
+    // meanwhile. Every lane going away: "sync: when every lane goes ...".
+    cfg.lanes = 1;
     std::atomic<bool> stopped{false};
     auto out = mob::copy_catalogue(s, cfg, plan, [&](std::uint64_t done, std::uint64_t) {
       if (done > 64 * 1024 && !stopped.exchange(true)) r.srv->stop();
@@ -841,20 +889,22 @@ TEST_CASE("link: Forget cuts reads on a swapped-out client and wakes readers wai
   mob::route_report rep;
   REQUIRE(s.connect(rep));
   const std::string file = "gen/000001/extra.bin";
-  std::atomic<int> finished{0}, started{0};
+  std::atomic<int> finished{0}, started{0}, whole{0};
   std::vector<std::thread> readers;
   // 40 slow reads: 31 hold every stream the client allows, the rest wait for one.
   for (int i = 0; i < 40; ++i) {
     readers.emplace_back([&] {
       bool counted = false;
-      (void)s.read_range("c2c2c2c2c2c2c2c2", file, 0, UINT64_MAX, [&](std::uint64_t, std::span<const std::uint8_t>) {
+      const auto read = s.read_range("c2c2c2c2c2c2c2c2", file, 0, UINT64_MAX, [&](std::uint64_t, std::span<const std::uint8_t>) {
         if (!counted) {
           counted = true;
           ++started;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));  // a whole file takes many seconds
+        // 24 chunks of 256 KB: a whole file takes 3.6 s, far past the Forget below.
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
         return true;
       }, nullptr, false);
+      if (read) ++whole;
       ++finished;
     });
   }
@@ -862,11 +912,12 @@ TEST_CASE("link: Forget cuts reads on a swapped-out client and wakes readers wai
   CHECK(started.load() == 31);  // never more than 31 at once
   mob::route_report again;
   REQUIRE(s.reconnect(again));  // the 31 now run on a client that is no longer the live one
-  const auto t0 = std::chrono::steady_clock::now();
   s.shut_down();
   for (auto& t : readers) t.join();
   CHECK(finished.load() == 40);
-  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+  // Cut, not run to the end: no reader got its whole file. (This was a 3 s wall-clock
+  // bound, which a loaded macOS runner missed at 3.26 s.)
+  CHECK(whole.load() == 0);
   CHECK_FALSE(s.connect(again));  // and nothing connects again
 }
 
@@ -988,8 +1039,368 @@ TEST_CASE("sync: bytes stop when they may not move, resume when they may, and a 
 }
 
 namespace {
+
+// The NAS's catalogue folder read straight from disk in 256 KB chunks, as the service hands it
+// over, and as many more lanes as `lanes` (open_lane): what a copy spreads over, and what it was
+// handed on each.
+struct lane_record {
+  std::mutex m;
+  std::condition_variable cv;
+  int lanes = 0;                   // still to hand out
+  int opened = 0;
+  int active = 0;                  // reads of `gate_rel` running now
+  std::string gate_rel;            // a read of this waits (10 s at most) until another runs beside it
+  bool overlapped = false;
+  int drop_lane = -1;              // this lane's first read of `gate_rel` ends with io after drop_after bytes
+  std::uint64_t drop_after = 0;
+  bool dropped = false;
+  bool drop_all = false;           // every read of `gate_rel` ends so
+  // Reads of `gate_rel` from this offset on wait (10 s at most) until `released`.
+  std::uint64_t hold_from = UINT64_MAX;
+  bool released = false;
+  // A service from before: the first `wave` lane opens arrive together, and past
+  // `host_pending` of them the rest are closed unanswered (0: no such limit).
+  int wave = 0, host_pending = 0, arrived = 0, left_wave = 0, refused = 0;
+  bool wave_over = false;
+  std::map<std::string, std::vector<std::pair<std::uint64_t, std::uint64_t>>> handed;  // rel: [from, to)
+  std::uint64_t handed_bytes(const std::string& rel) {
+    std::uint64_t n = 0;
+    for (const auto& [a, b] : handed[rel]) n += b - a;
+    return n;
+  }
+  std::uint64_t first_offset(const std::string& rel) {
+    std::uint64_t first = UINT64_MAX;
+    for (const auto& [a, b] : handed[rel]) first = std::min(first, a);
+    return first;
+  }
+};
+
+class disk_remote final : public mob::remote_file {
+ public:
+  disk_remote(fs::path root, std::shared_ptr<lane_record> rec, int id = 0)
+      : root_(std::move(root)), rec_(std::move(rec)), id_(id) {}
+  mv::result<std::vector<serve::root_info>> roots() override { return std::vector<serve::root_info>{}; }
+  mv::result<std::vector<serve::list_entry>> list(const std::string&, const std::string&) override {
+    return std::vector<serve::list_entry>{};
+  }
+  mv::result<serve::stat_info> stat(const std::string&, const std::string&) override { return serve::stat_info{}; }
+  mv::expected read_range(const std::string&, const std::string& rel, std::uint64_t at, std::uint64_t length,
+                          const mob::byte_sink& sink, const mob::cancel_flag* cancel, bool) override {
+    std::ifstream f(root_ / rel, std::ios::binary);
+    if (!f) return mv::err(mv::status::not_found);
+    f.seekg(0, std::ios::end);
+    const auto size = static_cast<std::uint64_t>(f.tellg());
+    const std::uint64_t end = length > size - std::min(at, size) ? size : at + length;
+    const bool gated = rel == rec_->gate_rel;
+    bool drop = false;
+    if (gated) {
+      std::unique_lock l(rec_->m);
+      ++rec_->active;
+      rec_->cv.notify_all();
+      if (!rec_->overlapped) rec_->cv.wait_for(l, std::chrono::seconds(10), [&] { return rec_->active >= 2; });
+      if (rec_->active >= 2) rec_->overlapped = true;
+      drop = rec_->drop_all || (id_ == rec_->drop_lane && !rec_->dropped);
+      if (at >= rec_->hold_from) rec_->cv.wait_for(l, std::chrono::seconds(10), [&] { return rec_->released; });
+    }
+    const auto leave = [&] {
+      if (!gated) return;
+      std::lock_guard l(rec_->m);
+      --rec_->active;
+    };
+    std::vector<char> buf(256 * 1024);
+    std::uint64_t sent = 0;
+    for (std::uint64_t pos = at; pos < end;) {
+      if (cancel && cancel->stopped()) {
+        leave();
+        return mv::err(mv::status::cancelled);
+      }
+      if (drop && sent >= rec_->drop_after) {
+        std::lock_guard l(rec_->m);
+        rec_->dropped = true;
+        --rec_->active;
+        return mv::err(mv::status::io);
+      }
+      const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), end - pos));
+      f.seekg(static_cast<std::streamoff>(pos));
+      f.read(buf.data(), static_cast<std::streamsize>(n));
+      {
+        std::lock_guard l(rec_->m);
+        rec_->handed[rel].push_back({pos, pos + n});
+      }
+      if (!sink(pos, std::span(reinterpret_cast<const std::uint8_t*>(buf.data()), n))) {
+        leave();
+        return mv::err(mv::status::cancelled);
+      }
+      pos += n;
+      sent += n;
+    }
+    leave();
+    return {};
+  }
+  std::unique_ptr<mob::remote_file> open_lane(const mob::cancel_flag*) override {
+    std::unique_lock l(rec_->m);
+    if (rec_->wave > 0 && !rec_->wave_over) {
+      const int me = ++rec_->arrived;
+      rec_->cv.notify_all();
+      rec_->cv.wait_for(l, std::chrono::seconds(5), [&] { return rec_->arrived >= rec_->wave; });
+      if (++rec_->left_wave == rec_->wave) rec_->wave_over = true;
+      if (me > rec_->host_pending) {
+        ++rec_->refused;
+        return nullptr;
+      }
+    }
+    if (rec_->lanes <= 0) return nullptr;
+    --rec_->lanes;
+    return std::make_unique<disk_remote>(root_, rec_, ++rec_->opened);
+  }
+
+ private:
+  fs::path root_;
+  std::shared_ptr<lane_record> rec_;
+  int id_;
+};
+
+constexpr const char* kExtraRel = "gen/000001/extra.bin";
+
+}  // namespace
+
+TEST_CASE("sync: a big file comes over several lanes at once, and arrives whole", "[mobile-link]") {
+  rig r(20 * 1024 * 1024);
+  auto rec = std::make_shared<lane_record>();
+  rec->lanes = 8;  // more than the copy asks for
+  rec->gate_rel = kExtraRel;
+  disk_remote remote(r.catalogue_home / ".mediaviewer", rec);
+  auto cfg = r.sync_config();
+  cfg.catalogue_root = "c2c2c2c2c2c2c2c2";
+  auto plan = mob::check_catalogue(remote, cfg);
+  REQUIRE(plan.outcome == mob::sync_outcome::copy_available);
+  std::uint64_t last = 0;
+  bool forward = true;
+  REQUIRE(mob::copy_catalogue(remote, cfg, plan, [&](std::uint64_t done, std::uint64_t total) {
+    forward = forward && done >= last && done <= total;
+    last = done;
+  }, nullptr) == mob::sync_outcome::installed);  // installed: every file matched its hash
+  CHECK(rec->opened == cfg.lanes - 1);
+  CHECK(rec->overlapped);
+  CHECK(forward);
+  CHECK(last == plan.total_bytes);
+  const auto size = fs::file_size(r.catalogue_home / ".mediaviewer" / kExtraRel);
+  CHECK(rec->handed_bytes(kExtraRel) == size);  // nothing handed over twice
+
+  SECTION("one lane alone: no lanes are asked for, and one read brings the file") {
+    auto one = std::make_shared<lane_record>();
+    one->lanes = 8;
+    disk_remote alone(r.catalogue_home / ".mediaviewer", one);
+    auto single = r.sync_config();
+    single.catalogue_root = "c2c2c2c2c2c2c2c2";
+    single.library_dir = (r.dir.root / "phone-single").string();
+    single.lanes = 1;
+    auto p1 = mob::check_catalogue(alone, single);
+    REQUIRE(mob::copy_catalogue(alone, single, p1, nullptr, nullptr) == mob::sync_outcome::installed);
+    CHECK(one->opened == 0);
+    CHECK(one->handed[kExtraRel].front().first == 0);
+    CHECK(one->handed_bytes(kExtraRel) == size);
+  }
+}
+
+TEST_CASE("sync: a lane a service from before turns away is tried again, so the copy has them all", "[mobile-link]") {
+  // A service before 2026-11-28 takes 2 handshakes at once from one address; the copy opens 3
+  // lanes together, and the third was lost for the whole copy.
+  rig r(20 * 1024 * 1024);
+  auto rec = std::make_shared<lane_record>();
+  rec->lanes = 8;
+  auto cfg = r.sync_config();
+  cfg.catalogue_root = "c2c2c2c2c2c2c2c2";
+  REQUIRE(cfg.lanes - 1 == 3);
+  rec->wave = cfg.lanes - 1;
+  rec->host_pending = 2;
+  disk_remote remote(r.catalogue_home / ".mediaviewer", rec);
+  auto plan = mob::check_catalogue(remote, cfg);
+  REQUIRE(mob::copy_catalogue(remote, cfg, plan, nullptr, nullptr) == mob::sync_outcome::installed);
+  CHECK(rec->refused == 1);
+  CHECK(rec->opened == cfg.lanes - 1);
+}
+
+TEST_CASE("sync: a lane that drops mid-segment hands the rest of it to another", "[mobile-link]") {
+  rig r(20 * 1024 * 1024);
+  auto rec = std::make_shared<lane_record>();
+  rec->lanes = 3;
+  rec->gate_rel = kExtraRel;
+  rec->drop_lane = 2;
+  rec->drop_after = 512 * 1024;
+  disk_remote remote(r.catalogue_home / ".mediaviewer", rec);
+  auto cfg = r.sync_config();
+  cfg.catalogue_root = "c2c2c2c2c2c2c2c2";
+  auto plan = mob::check_catalogue(remote, cfg);
+  REQUIRE(mob::copy_catalogue(remote, cfg, plan, nullptr, nullptr) == mob::sync_outcome::installed);
+  CHECK(rec->dropped);
+  // What the dropped lane had stayed: the segment's rest came from another, nothing twice.
+  CHECK(rec->handed_bytes(kExtraRel) == fs::file_size(r.catalogue_home / ".mediaviewer" / kExtraRel));
+}
+
+TEST_CASE("sync: when every lane goes, the copy is unreachable, keeps its prefix, and the next run resumes", "[mobile-link]") {
+  rig r(20 * 1024 * 1024);
+  auto rec = std::make_shared<lane_record>();
+  rec->lanes = 3;
+  rec->gate_rel = kExtraRel;
+  rec->drop_all = true;
+  rec->drop_after = 768 * 1024;
+  disk_remote remote(r.catalogue_home / ".mediaviewer", rec);
+  auto cfg = r.sync_config();
+  cfg.catalogue_root = "c2c2c2c2c2c2c2c2";
+  auto plan = mob::check_catalogue(remote, cfg);
+  CHECK(mob::copy_catalogue(remote, cfg, plan, nullptr, nullptr) == mob::sync_outcome::unreachable);
+  CHECK(rec->opened == 3);
+  CHECK_FALSE(fs::exists(fs::path(cfg.library_dir) / "installed.json"));
+  const fs::path part = fs::path(cfg.library_dir) / "staging" / "1-1" / "extra.bin.part";
+  const std::string held = read_all(part);
+  const std::string whole = read_all(r.catalogue_home / ".mediaviewer" / kExtraRel);
+  REQUIRE(held.size() > 0);
+  CHECK(whole.compare(0, held.size(), held) == 0);
+
+  rec->drop_all = false;
+  rec->handed.clear();
+  rec->lanes = 3;
+  auto again = mob::check_catalogue(remote, cfg);
+  REQUIRE(mob::copy_catalogue(remote, cfg, again, nullptr, nullptr) == mob::sync_outcome::installed);
+  CHECK(rec->first_offset(kExtraRel) == held.size());
+}
+
+TEST_CASE("sync: a copy over lanes stopped part-way leaves a prefix, and resumes after it", "[mobile-link]") {
+  rig r(20 * 1024 * 1024);
+  auto rec = std::make_shared<lane_record>();
+  rec->lanes = 3;
+  rec->gate_rel = kExtraRel;
+  disk_remote remote(r.catalogue_home / ".mediaviewer", rec);
+  auto cfg = r.sync_config();
+  cfg.catalogue_root = "c2c2c2c2c2c2c2c2";
+  auto plan = mob::check_catalogue(remote, cfg);
+  mob::cancel_flag stop;
+  const fs::path source = r.catalogue_home / ".mediaviewer" / kExtraRel;
+  const fs::path part = fs::path(cfg.library_dir) / "staging" / "1-1" / "extra.bin.part";
+  // The file's first segment comes; every later one waits until the stop. Stopped by bytes
+  // arrived instead, lanes bringing segments out of order and far ahead left a prefix of
+  // nothing, or the whole file, now and then.
+  rec->hold_from = 2 * 1024 * 1024;  // sync.cpp kSegmentBytes
+  CHECK(mob::copy_catalogue(remote, cfg, plan, [&](std::uint64_t, std::uint64_t) {
+    std::error_code ec;
+    if (fs::file_size(part, ec) > 0 && !ec && !stop.stopped()) {
+      stop.stop.store(true);
+      std::lock_guard l(rec->m);
+      rec->released = true;
+      rec->cv.notify_all();
+    }
+  }, &stop) == mob::sync_outcome::cancelled);
+  CHECK(rec->overlapped);
+  REQUIRE(fs::exists(part));
+  const std::string held = read_all(part);
+  const std::string whole = read_all(source);
+  REQUIRE(held.size() > 0);
+  REQUIRE(held.size() < whole.size());
+  CHECK(whole.compare(0, held.size(), held) == 0);  // the start of the file, and only that
+
+  auto again = mob::check_catalogue(remote, cfg);
+  REQUIRE(again.outcome == mob::sync_outcome::copy_available);
+  CHECK(again.done_bytes >= held.size());
+  rec->handed.clear();
+  rec->lanes = 3;
+  rec->hold_from = UINT64_MAX;
+  REQUIRE(mob::copy_catalogue(remote, cfg, again, nullptr, nullptr) == mob::sync_outcome::installed);
+  CHECK(rec->first_offset(kExtraRel) == held.size());  // nothing on the phone asked for again
+  CHECK(rec->handed_bytes(kExtraRel) == whole.size() - held.size());
+}
+
+TEST_CASE("sync: a generation published mid-copy keeps what is the same, fetches the rest, and installs the new set",
+          "[mobile-link]") {
+  rig r;
+  auto rec = std::make_shared<lane_record>();
+  disk_remote remote(r.catalogue_home / ".mediaviewer", rec);
+  auto cfg = r.sync_config();
+  cfg.catalogue_root = "c2c2c2c2c2c2c2c2";
+  const fs::path library = cfg.library_dir;
+  const std::uint64_t mb = 1024 * 1024;
+  // Two files no generation changes, and the rows: three photos, then one deleted on the server.
+  r.pub.gen_files = {{"same_a.bin", std::string(3 * mb, 'a')}, {"same_b.bin", std::string(3 * mb, 'b')}};
+  r.pub.assets = 3;
+  r.pub.publish(2);
+
+  // A slow link: the copy of generation 2 is cut short inside same_b.bin.
+  auto plan = mob::check_catalogue(remote, cfg);
+  REQUIRE(plan.outcome == mob::sync_outcome::copy_available);
+  REQUIRE(plan.generation == 2);
+  mob::cancel_flag stop;
+  const std::uint64_t cut = plan.total_bytes - 2 * mb;
+  CHECK(mob::copy_catalogue(remote, cfg, plan, [&](std::uint64_t done, std::uint64_t) {
+    if (done > cut) stop.stop.store(true);
+  }, &stop) == mob::sync_outcome::cancelled);
+  const fs::path part = library / "staging" / "1-2" / "same_b.bin.part";
+  REQUIRE(fs::exists(library / "staging" / "1-2" / "same_a.bin"));
+  REQUIRE(fs::exists(part));
+  const std::uint64_t held = fs::file_size(part);
+  REQUIRE(held > 0);
+  REQUIRE(held < 3 * mb);
+
+  // Meanwhile the server deletes a photo and publishes generation 3.
+  r.pub.assets = 2;
+  r.pub.publish(3);
+  auto next = mob::check_catalogue(remote, cfg);
+  REQUIRE(next.outcome == mob::sync_outcome::copy_available);
+  REQUIRE(next.generation == 3);
+  CHECK(next.done_bytes >= 3 * mb + held);  // what the cut copy holds of it counts
+  CHECK(fs::exists(part));  // a check, which runs beside a copy, moves nothing
+  rec->handed.clear();
+  REQUIRE(mob::copy_catalogue(remote, cfg, next, nullptr, nullptr) == mob::sync_outcome::installed);
+  CHECK(rec->handed_bytes("gen/000003/same_a.bin") == 0);  // kept whole
+  CHECK(rec->first_offset("gen/000003/same_b.bin") == held);  // resumed where it stopped
+  CHECK(rec->handed_bytes("gen/000003/same_b.bin") == 3 * mb - held);
+  CHECK(rec->handed_bytes("gen/000003/catalog.db") == fs::file_size(r.catalogue_home / ".mediaviewer" / "gen/000003/catalog.db"));
+  const auto installed = mob::read_installed(cfg.library_dir);
+  REQUIRE(installed);
+  CHECK(installed->generation == 3);
+  CHECK_FALSE(fs::exists(library / "staging" / "1-2"));
+  CHECK_FALSE(fs::exists(library / "gen" / installed->dir / "plan.json"));
+
+  // The phone shows the new set: the deleted photo is not in it.
+  const auto ids = [&] {
+    std::vector<std::int64_t> out;
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open_v2((library / "gen" / installed->dir / "catalog.db").c_str(), &db, SQLITE_OPEN_READONLY, nullptr) ==
+            SQLITE_OK);
+    sqlite3_stmt* q = nullptr;
+    REQUIRE(sqlite3_prepare_v2(db, "SELECT id FROM assets ORDER BY id", -1, &q, nullptr) == SQLITE_OK);
+    while (sqlite3_step(q) == SQLITE_ROW) out.push_back(sqlite3_column_int64(q, 0));
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    return out;
+  }();
+  CHECK(ids == std::vector<std::int64_t>{1, 2});
+
+  SECTION("the next generation takes what it shares from the installed one") {
+    r.pub.publish(4);
+    auto fourth = mob::check_catalogue(remote, cfg);
+    REQUIRE(fourth.generation == 4);
+    rec->handed.clear();
+    REQUIRE(mob::copy_catalogue(remote, cfg, fourth, nullptr, nullptr) == mob::sync_outcome::installed);
+    CHECK(rec->handed_bytes("gen/000004/same_a.bin") == 0);
+    CHECK(rec->handed_bytes("gen/000004/same_b.bin") == 0);
+    CHECK(rec->handed_bytes("gen/000004/extra.bin") > 0);  // changed: brought
+    CHECK(mob::read_installed(cfg.library_dir)->generation == 4);
+  }
+  SECTION("a file the manifest names with another hash is fetched, never taken from the phone") {
+    r.pub.gen_files[0].second = std::string(3 * mb, 'c');  // same name and size, other bytes
+    r.pub.publish(4);
+    auto fourth = mob::check_catalogue(remote, cfg);
+    rec->handed.clear();
+    REQUIRE(mob::copy_catalogue(remote, cfg, fourth, nullptr, nullptr) == mob::sync_outcome::installed);
+    CHECK(rec->handed_bytes("gen/000004/same_a.bin") == 3 * mb);
+    CHECK(read_all(library / "gen" / mob::read_installed(cfg.library_dir)->dir / "same_a.bin") == std::string(3 * mb, 'c'));
+  }
+}
+
+namespace {
 struct fake_packs final : mob::remote_file {
   std::atomic<int> reads{0};
+  int at_gate = 0, most_at_gate = 0;  // under m
   std::string pack = std::string(1 << 20, 'a');
   std::mutex m;
   std::condition_variable cv;
@@ -1001,7 +1412,10 @@ struct fake_packs final : mob::remote_file {
                           const mob::byte_sink& sink, const mob::cancel_flag*, bool) override {
     {
       std::unique_lock lock(m);
+      most_at_gate = std::max(most_at_gate, ++at_gate);
+      cv.notify_all();
       cv.wait(lock, [this] { return gate_open; });
+      --at_gate;
     }
     reads.fetch_add(1);
     (void)sink(at, std::span(reinterpret_cast<const std::uint8_t*>(pack.data()) + at, length));
@@ -1060,10 +1474,17 @@ TEST_CASE("thumb cache: neighbours merge into one read; a disk hit needs no netw
   }
   std::atomic<int> told{0};
   std::atomic<bool> cancelled{false};
-  // Two in flight hold the workers at the gate; the third waits in the queue and is cancelled.
-  (void)cache.request(want(900000, 1000), 0, [](auto) {});
-  (void)cache.request(want(950000, 1000), 0, [](auto) {});
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  // kWorkers in flight (far apart: none merge) hold every worker at the gate; one more waits in
+  // the queue and is cancelled. Tiles apart are read at once, not two at a time as before.
+  for (int i = 0; i < mob::thumb_cache::kWorkers; ++i) {
+    (void)cache.request(want(800000 + static_cast<std::uint64_t>(i) * 40000, 1000), 0, [](auto) {});
+  }
+  {
+    std::unique_lock lock(remote.m);
+    REQUIRE(remote.cv.wait_for(lock, std::chrono::seconds(5),
+                               [&] { return remote.at_gate == mob::thumb_cache::kWorkers; }));
+  }
+  CHECK(mob::thumb_cache::kWorkers > 2);
   auto waiting = cache.request(want(700000, 1000), 1, [&](mv::result<std::vector<std::uint8_t>> r) {
     ++told;
     cancelled = !r && r.error() == mv::status::cancelled;
@@ -2175,6 +2596,47 @@ TEST_CASE("link race: with no direct route, the phone gets in through its own re
   CHECK_FALSE(st.connect(none, nullptr, 4000));
 }
 
+TEST_CASE("link race: once in through the relay, a reconnect does not wait out the relay's delay again",
+          "[mobile-link]") {
+  // Where the phone is, direct SYNs vanish (no refusal): each connect waited the relay's whole
+  // 1.5 s before trying it. Before this, every reconnect did again.
+  rig r;
+  r.pair_now();
+  auto rendezvous = relay_for(r);
+  const std::string relay = "127.0.0.1:" + std::to_string(rendezvous->port());
+  auto silent = dw::net::listen(true);  // takes the connection and never says a word
+  REQUIRE(silent);
+  mob::service_config c = r.config();
+  c.local = "127.0.0.1:" + std::to_string((*silent)->port());
+  c.public_name = c.local;
+  c.relay = relay;
+  // Far apart, so a loaded machine cannot blur them: the relay's usual turn, and once relayed.
+  c.relay_delay_ms = 4000;
+  c.relay_again_ms = 0;
+  // The service's waiter at the relay (registered a moment after it starts, again after each use).
+  const auto waiter_there = [&] {
+    for (int i = 0; i < 500; ++i) {
+      if (rendezvous->snapshot().waiting >= 1) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+  };
+  REQUIRE(waiter_there());
+  mob::link_session s(c);
+  mob::route_report report;
+  auto t0 = std::chrono::steady_clock::now();
+  REQUIRE(s.connect(report, nullptr, 6000));
+  CHECK(report.relayed);
+  CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(4000));  // the relay waited its turn
+  // The service registers its waiter again; the link is lost and made again.
+  REQUIRE(waiter_there());
+  t0 = std::chrono::steady_clock::now();
+  REQUIRE(s.reconnect(report, nullptr, 6000));
+  CHECK(report.relayed);
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2000));  // not its 4 s again
+  REQUIRE(s.roots());
+}
+
 TEST_CASE("pairing: a new code is never redeemed through the relay", "[mobile-link]") {
   rig r;
   auto rendezvous = relay_for(r);
@@ -2211,6 +2673,124 @@ bool connect_relayed(mob::link_session& s, mob::route_report& report) {
 }
 
 }  // namespace
+
+TEST_CASE("link: a copy's lane is a session of its own on a direct route, none through the relay", "[mobile-link]") {
+  rig r;
+  r.pair_now();
+  {
+    mob::link_session s(r.config());
+    mob::route_report rep;
+    CHECK(s.open_lane(nullptr) == nullptr);  // no live link: nothing to follow
+    REQUIRE(s.connect(rep));
+    auto lane = s.open_lane(nullptr);
+    REQUIRE(lane);
+    std::string got;
+    REQUIRE(lane->read_range("a1a1a1a1a1a1a1a1", "2024/pic.bin", 0, UINT64_MAX, [&](std::uint64_t, std::span<const std::uint8_t> b) {
+      got.append(reinterpret_cast<const char*>(b.data()), b.size());
+      return true;
+    }, nullptr, true));
+    CHECK(got == std::string(70000, 'p'));
+    // Forget on the link ends its lanes too.
+    s.shut_down();
+    CHECK_FALSE(lane->read_range("a1a1a1a1a1a1a1a1", "2024/pic.bin", 0, UINT64_MAX,
+                                 [](std::uint64_t, std::span<const std::uint8_t>) { return true; }, nullptr, true));
+  }
+  auto rendezvous = relay_for(r);
+  mob::link_session relayed(relayed_only(r, *rendezvous));
+  relayed.set_upgrade_policy(true, false);  // held on the relay
+  mob::route_report report;
+  REQUIRE(connect_relayed(relayed, report));
+  REQUIRE(report.relayed);
+  CHECK(relayed.open_lane(nullptr) == nullptr);
+}
+
+// A rig whose service also takes sessions over UDP (options::udp).
+void with_udp(rig& r) {
+  r.srv.reset();
+  r.udp = true;
+  r.start();
+}
+
+std::string read_pic(mob::link_session& s) {
+  std::string got;
+  const bool ok = static_cast<bool>(s.read_range("a1a1a1a1a1a1a1a1", "2024/pic.bin", 0, UINT64_MAX,
+                                                 [&](std::uint64_t, std::span<const std::uint8_t> b) {
+                                                   got.append(reinterpret_cast<const char*>(b.data()), b.size());
+                                                   return true;
+                                                 },
+                                                 nullptr, true));
+  return ok ? got : std::string();
+}
+
+TEST_CASE("link udp: a direct session moves onto UDP, reads there, and opens no lanes", "[mobile-link]") {
+  rig r;
+  with_udp(r);
+  r.pair_now();
+  mob::link_session s(r.config());
+  mob::route_report rep;
+  REQUIRE(s.connect(rep));
+  CHECK_FALSE(rep.udp);  // TCP first, always: the move happens behind it
+  REQUIRE(s.udp_settled_for_test());
+  REQUIRE(s.connect(rep));
+  CHECK(rep.udp);
+  CHECK(read_pic(s) == std::string(70000, 'p'));
+  CHECK(r.srv->stats().udp == 1);
+  CHECK(s.open_lane(nullptr) == nullptr);  // one stream that keeps its speed: no lanes beside it
+}
+
+TEST_CASE("link udp: a service that offers none, or a phone with it off, stays on TCP", "[mobile-link]") {
+  {
+    rig r;  // udp off
+    r.pair_now();
+    mob::link_session s(r.config());
+    mob::route_report rep;
+    REQUIRE(s.connect(rep));
+    CHECK_FALSE(s.udp_settled_for_test());
+    CHECK(read_pic(s) == std::string(70000, 'p'));
+  }
+  rig r;
+  with_udp(r);
+  r.pair_now();
+  auto c = r.config();
+  c.udp = false;
+  mob::link_session s(c);
+  mob::route_report rep;
+  REQUIRE(s.connect(rep));
+  CHECK_FALSE(s.udp_settled_for_test());
+  CHECK(read_pic(s) == std::string(70000, 'p'));
+  CHECK(r.srv->stats().udp == 0);
+}
+
+TEST_CASE("link udp: a UDP session lost soon after the move leaves the next one on TCP", "[mobile-link]") {
+  rig r;
+  with_udp(r);
+  r.pair_now();
+  mob::link_session s(r.config());
+  mob::route_report rep;
+  REQUIRE(s.connect(rep));
+  REQUIRE(s.udp_settled_for_test());
+  s.drop_for_test();  // as an io error on the UDP client
+  REQUIRE(s.connect(rep));
+  CHECK_FALSE(rep.udp);
+  CHECK_FALSE(s.udp_settled_for_test());  // held: no second try
+  CHECK(read_pic(s) == std::string(70000, 'p'));
+  CHECK(r.srv->stats().udp == 1);
+}
+
+TEST_CASE("link udp: a UDP session that died idle also leaves the next one on TCP", "[mobile-link]") {
+  rig r;
+  with_udp(r);
+  r.pair_now();
+  mob::link_session s(r.config());
+  mob::route_report rep;
+  REQUIRE(s.connect(rep));
+  REQUIRE(s.udp_settled_for_test());
+  s.close_live_for_test();  // nothing was reading: connect finds it closed
+  REQUIRE(s.connect(rep));
+  CHECK_FALSE(rep.udp);
+  CHECK_FALSE(s.udp_settled_for_test());  // held, as after a drop
+  CHECK(r.srv->stats().udp == 1);
+}
 
 TEST_CASE("upgrade: the relay says what it sees of a connection", "[phone-upgrade]") {
   dw::relay::server::options ro;
@@ -2331,6 +2911,53 @@ TEST_CASE("upgrade: relayed and direct throughput, alternated", "[.phone-upgrade
     REQUIRE(report.upgraded);
     const double direct = read_all(moved);
     std::printf("{\"case\":\"phone_upgrade\",\"run\":%d,\"relay_MBps\":%.0f,\"direct_MBps\":%.0f}\n", run, via_relay, direct);
+  }
+}
+
+// The library copy's rate over a long, lossy TCP path (tcp_path.h: a CUBIC sender's model, the
+// tests having no root for dummynet), one JSON line per run:
+//   mv_mobile_link_tests "[.phone-copy-bench]"
+//     MV_COPY_BENCH_MB      the generation's size (default 24)
+//     MV_COPY_BENCH_RTT_MS  round trip (default 150)
+//     MV_COPY_BENCH_LOSS    per segment (default 0.001)
+//     MV_COPY_BENCH_MBIT    a bottleneck shared by every connection (default 0: none)
+//     MV_COPY_BENCH_RUNS    (default 2)
+TEST_CASE("sync: library copy throughput over an emulated long path", "[.phone-copy-bench]") {
+  const auto num = [](const char* name, double fallback) {
+    const char* v = std::getenv(name);
+    return v && *v ? std::atof(v) : fallback;
+  };
+  const auto mb = static_cast<std::size_t>(num("MV_COPY_BENCH_MB", 24));
+  dw::test::tcp_profile p;
+  p.rtt_ms = num("MV_COPY_BENCH_RTT_MS", 150);
+  p.loss = num("MV_COPY_BENCH_LOSS", 0.001);
+  p.mbit = num("MV_COPY_BENCH_MBIT", 0);
+  const int runs = static_cast<int>(num("MV_COPY_BENCH_RUNS", 2));
+  rig r(mb * 1024 * 1024);
+  r.pair_now();
+  auto bn = std::make_shared<dw::test::tcp_bottleneck>(p);
+  std::atomic<std::uint32_t> seed{1};
+  *r.path = [&](std::unique_ptr<dw::link> l) -> std::unique_ptr<dw::link> {
+    return std::make_unique<dw::test::tcp_path_link>(std::move(l), p, seed.fetch_add(1), bn);
+  };
+  for (int run = 0; run < runs; ++run) {
+    for (const int lanes : {1, 4}) {
+      auto cfg = r.sync_config();
+      cfg.library_dir = (r.dir.root / ("phone-" + std::to_string(run) + "-" + std::to_string(lanes))).string();
+      cfg.lanes = lanes;
+      mob::link_session s(r.config());
+      mob::route_report rep;
+      REQUIRE(s.connect(rep));
+      auto plan = mob::check_catalogue(s, cfg);
+      REQUIRE(plan.outcome == mob::sync_outcome::copy_available);
+      const auto t0 = std::chrono::steady_clock::now();
+      REQUIRE(mob::copy_catalogue(s, cfg, plan, nullptr, nullptr) == mob::sync_outcome::installed);
+      const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::printf("{\"case\":\"phone_copy\",\"run\":%d,\"lanes\":%d,\"rtt_ms\":%.0f,\"loss\":%.4f,\"mbit\":%.0f,\"MB\":%.1f,"
+                  "\"s\":%.1f,\"MBps\":%.2f}\n",
+                  run, lanes, p.rtt_ms, p.loss, p.mbit, plan.total_bytes / 1e6, secs, plan.total_bytes / 1e6 / secs);
+      std::fflush(stdout);
+    }
   }
 }
 
@@ -2721,4 +3348,54 @@ TEST_CASE("link: where a catalogue folder may be when no service folder has its 
   for (std::size_t i = 0; i < top.size(); ++i) {
     for (std::size_t j = i + 1; j < top.size(); ++j) CHECK_FALSE(top[i] == top[j]);
   }
+}
+
+TEST_CASE("link: change ops pass through to the service, never replacing", "[mobile-link]") {
+  rig r(1024);
+  r.pair_now();
+  mob::link_session s(r.config());
+  mob::route_report rep;
+  REQUIRE(s.connect(rep));
+  auto changes = s.changes_files();
+  REQUIRE(changes);
+  CHECK(*changes);  // asked for kChangeOps, and this service has them
+
+  const std::string root = "a1a1a1a1a1a1a1a1";
+  serve::client::change_refused why;
+  auto made = s.make_folder(root, "Trips/2026", &why);
+  REQUIRE(made);
+  CHECK(fs::is_directory(r.photos / "Trips" / "2026"));
+
+  const std::string bytes(5000, 'x');
+  const std::string hash =
+      mv::io::hash_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()))
+          .hex();
+  const serve::client::read_fn read = [&bytes](std::uint64_t at, std::span<std::uint8_t> into) -> mv::result<std::size_t> {
+    if (at >= bytes.size()) return std::size_t{0};
+    const std::size_t n = std::min<std::size_t>(into.size(), bytes.size() - static_cast<std::size_t>(at));
+    std::memcpy(into.data(), bytes.data() + at, n);
+    return n;
+  };
+  auto added = s.add(root, "Trips/2026/a.jpg", bytes.size(), hash, 0, read, {}, nullptr, &why);
+  REQUIRE(added);
+  CHECK(added->rel == "Trips/2026/a.jpg");
+  CHECK(fs::file_size(r.photos / "Trips" / "2026" / "a.jpg") == bytes.size());
+
+  // A taken destination is refused, typed, and nothing is replaced.
+  REQUIRE(s.make_folder(root, "Other", &why));
+  auto other = s.add(root, "Other/a.jpg", bytes.size(), hash, 0, read, {}, nullptr, &why);
+  REQUIRE(other);
+  auto clash = s.move(root, "Trips/2026/a.jpg", root, "Other/a.jpg", &why);
+  CHECK_FALSE(clash);
+  CHECK(why.why == serve::client::change_why::exists);
+
+  auto moved = s.move(root, "Trips/2026/a.jpg", root, "Other/b.jpg", &why);
+  REQUIRE(moved);
+  CHECK(moved->rel == "Other/b.jpg");
+  CHECK(fs::exists(r.photos / "Other" / "b.jpg"));
+  CHECK_FALSE(fs::exists(r.photos / "Trips" / "2026" / "a.jpg"));
+
+  auto gone = s.remove(root, "Other/b.jpg", &why);
+  REQUIRE(gone);
+  CHECK_FALSE(fs::exists(r.photos / "Other" / "b.jpg"));  // in the server's trash, not listed
 }

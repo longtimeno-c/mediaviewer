@@ -1,8 +1,9 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
 // §11.1 Back up this iPhone?: the setup step after the first copy, shown only when the server lets
-// this phone back up and no folder is chosen yet. One choice, then the library. Everything else
-// (the layout, the switches, what is left) stays on the Backup screen in Settings.
+// this phone back up and no folder is chosen yet. One choice, then the library. Change… opens the
+// Backup screen's own chooser (a folder inside the backup folder, a New Folder, the layout); the
+// switches and what is left stay on the Backup screen in Settings.
 import MobileKit
 import SwiftUI
 
@@ -10,7 +11,8 @@ struct BackupOfferScreen: View {
   @Environment(AppModel.self) private var model
   let folders: [BackupFolder]
   @State private var folder: BackupFolder?
-  @State private var subfolder = ""
+  @State private var layout: BackupLayout = .yearMonth
+  @State private var choosing = false
   @State private var working = false
 
   var body: some View {
@@ -26,35 +28,25 @@ struct BackupOfferScreen: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(.top, 12)
       VStack(alignment: .leading, spacing: 8) {
-        Text(folders.count > 1 ? "Back up to" : "Backs up to")
-          .font(.footnote.weight(.semibold)).foregroundStyle(Theme.title)
-        ForEach(folders) { f in
-          Button {
-            folder = f
-          } label: {
-            HStack {
-              if folders.count > 1 {
-                Image(systemName: folder?.id == f.id ? "checkmark.circle.fill" : "circle")
-                  .foregroundStyle(folder?.id == f.id ? Theme.accent : Theme.body)
-              } else {
-                Image(systemName: "folder").foregroundStyle(Theme.body)
-              }
-              Text(f.label).font(.subheadline).foregroundStyle(Theme.title)
-              Spacer()
-            }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+        Text("Backs up to").font(.footnote.weight(.semibold)).foregroundStyle(Theme.title)
+        Button {
+          choosing = true
+        } label: {
+          HStack {
+            Image(systemName: "folder").foregroundStyle(Theme.body)
+            Text(folder?.label ?? "Choose").font(.subheadline).foregroundStyle(Theme.title).lineLimit(2)
+            Spacer()
+            Text("Change").font(.subheadline).foregroundStyle(Theme.accent)
           }
-          .buttonStyle(TileButtonStyle())
-          .disabled(folders.count == 1)
-          .accessibilityIdentifier("backupOffer.folder.\(f.label)")
+          .frame(minHeight: 44)
+          .contentShape(Rectangle())
         }
-        if let folder {
-          SubfolderChoice(folder: folder, subfolder: $subfolder)
-            .padding(.top, 8)
-            .onChange(of: folder.id) { _, _ in subfolder = "" }
-        }
-        Text("Filed by year and month, as \(example).")
+        .buttonStyle(TileButtonStyle())
+        .accessibilityIdentifier("backupOffer.change")
+        Text(FailureCopy.backupOwnFolder)
+          .font(.footnote).foregroundStyle(Theme.body)
+          .fixedSize(horizontal: false, vertical: true)
+        Text("\(layout.title): \(layout.example)")
           .font(.footnote).foregroundStyle(Theme.body)
           .fixedSize(horizontal: false, vertical: true)
         Text(FailureCopy.backupSkipped)
@@ -67,7 +59,7 @@ struct BackupOfferScreen: View {
         Button("Back up this iPhone") {
           guard let folder else { return }
           working = true
-          Task { await model.turnOnBackup(to: folder, subfolder: subfolder) }
+          Task { await model.turnOnBackup(to: folder, layout: layout) }
         }
         .buttonStyle(PrimaryButtonStyle())
         .disabled(folder == nil || working)
@@ -82,9 +74,14 @@ struct BackupOfferScreen: View {
       }
     }
     .onAppear { if folder == nil { folder = folders.first } }
-  }
-
-  private var example: String {
-    subfolder.isEmpty ? BackupLayout.yearMonth.example : "\(subfolder)/\(BackupLayout.yearMonth.example)"
+    .sheet(isPresented: $choosing) {
+      FolderChoice(folders: folders, failure: nil, sample: sample, current: folder, layout: layout,
+                   askAgain: nil) { picked, pickedLayout in
+        folder = picked
+        layout = pickedLayout
+      }
+      .environment(model)
+      .presentationDetents([.medium, .large])
+    }
   }
 }

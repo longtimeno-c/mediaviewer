@@ -6,11 +6,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
+#include <thread>
 
 #include "wire/serve_backup.h"
 #include "wire/serve_wire.h"
@@ -74,8 +78,6 @@ serve::client::read_fn file_read_fn(io::file_reader& r) {
 
 bool valid_layout(int value) noexcept { return value == 1 || value == 2 || value == 4 || value == 5; }
 
-bool valid_subfolder(std::string_view sub) noexcept { return sub.empty() || driftwire::safe_relative(sub); }
-
 std::string subdir(int year, int month, int day, layout l) {
   const std::string y = std::to_string(year);
   switch (l) {
@@ -94,6 +96,7 @@ namespace {
 class over_link final : public target {
  public:
   explicit over_link(link_session& l) : l_(l) {}
+  // (limited_: as of the last folders() answer.)
 
   result<std::vector<folder>> folders() override {
     auto can = l_.can_write();
@@ -105,7 +108,35 @@ class over_link final : public target {
     for (const auto& r : *roots) {
       if (r.backup) out.push_back({r.id, r.label, r.writable});
     }
+    // Read with the list: a link gone since answers nothing about the scope (unreachable).
+    std::int64_t expires = 0;
+    bool scoped = false;
+    const int g = l_.grant(expires, scoped);
+    if (g < 0) return err(status::io);
+    limited_ = g == 1 && scoped;
     return out;
+  }
+  bool limited_to_some_folders() const override { return limited_.load(std::memory_order_acquire); }
+  bool writes_at_once() override {
+    auto yes = l_.writes_at_once();
+    return yes && *yes;
+  }
+  result<bool> trash(const std::string& root, const std::string& rel) override {
+    serve::client::change_refused why;
+    auto r = l_.remove(root, rel, &why);
+    if (r) return true;
+    // Gone already is done; an offline folder is not.
+    if (r.error() == status::not_found && why.why == serve::client::change_why::not_found) return false;
+    return err(r.error());
+  }
+  expected make_folder(const std::string& root, const std::string& rel) override {
+    serve::client::change_refused why;
+    auto r = l_.make_folder(root, rel, &why);
+    if (r) return {};
+    using w = serve::client::change_why;
+    if (why.why == w::unsupported) return err(status::unsupported_format);
+    if (why.why == w::exists || why.why == w::path) return err(status::invalid_arg);
+    return err(r.error());
   }
   result<serve::stat_info> space(const std::string& root) override { return l_.stat(root, ""); }
   result<std::vector<serve::list_entry>> list(const std::string& root, const std::string& rel) override {
@@ -114,8 +145,8 @@ class over_link final : public target {
   result<serve::client::write_done> write(const std::string& root, const std::string& rel, std::uint64_t size,
                                           const std::string& hash_hex, std::uint64_t at, const serve::client::read_fn& read,
                                           const std::function<void(std::uint64_t)>& progress, const cancel_flag* cancel,
-                                          serve::client::write_refused* why, bool meta) override {
-    return l_.write(root, rel, size, hash_hex, at, read, progress, cancel, why, meta);
+                                          serve::client::write_refused* why, bool meta, std::int64_t taken) override {
+    return l_.write(root, rel, size, hash_hex, at, read, progress, cancel, why, meta, taken);
   }
   result<std::vector<std::string>> ledger_ids(const std::string& root) override {
     auto listing = l_.list_meta(root, "");
@@ -143,6 +174,8 @@ class over_link final : public target {
 
  private:
   link_session& l_;
+  // The run's thread and the chooser's both ask folders(): each reads what the last answer said.
+  std::atomic<bool> limited_{false};
 };
 
 // ---- the sample library's folder on this phone ---------------------------------------------
@@ -191,11 +224,49 @@ class on_phone final : public target {
     return out;
   }
 
+  // The service's mkdir (serve.cpp make_folder), on this phone.
+  expected make_folder(const std::string& root, const std::string& rel) override {
+    if (root != root_.id || !driftwire::safe_relative(rel)) return err(status::permission_denied);
+    if (auto st = io::stat_beneath(root_.path, rel)) {
+      return st->is_directory ? expected{} : expected(err(status::invalid_arg));
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(fs_path(root_.path), ec);
+    auto made = io::make_directories_beneath(root_.path, rel);
+    if (!made) return err(made.error());
+    return {};
+  }
+
+  // The service's delete (serve.cpp trash_entry), on this phone: into the folder's hidden trash,
+  // `<kTrashFolder>/<YYYY-MM-DD>/<rel>`, by a rename; a taken name gets a number.
+  result<bool> trash(const std::string& root, const std::string& rel) override {
+    if (root != root_.id || !driftwire::safe_relative(rel)) return err(status::permission_denied);
+    const std::string from = io::join_path(root_.path, io::native_relative(rel));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(fs_path(from), ec)) return false;
+    using namespace std::chrono;
+    const year_month_day d{floor<days>(system_clock::now())};
+    char day[16];
+    std::snprintf(day, sizeof day, "%04d-%02u-%02u", static_cast<int>(d.year()), static_cast<unsigned>(d.month()),
+                  static_cast<unsigned>(d.day()));
+    const auto slash = rel.rfind('/');
+    const std::string name = slash == std::string::npos ? rel : rel.substr(slash + 1);
+    const std::string in_trash = std::string(serve::kTrashFolder) + "/" + day + (slash == std::string::npos ? "" : "/" + rel.substr(0, slash));
+    auto dir = io::make_directories_beneath(root_.path, in_trash);
+    if (!dir) return err(dir.error());
+    for (int n = 1; n <= serve::backup::kMaxNumbered; ++n) {
+      auto renamed = io::rename_no_replace(from, io::join_path(*dir, serve::backup::numbered(name, n)));
+      if (!renamed) return err(renamed.error());
+      if (*renamed == io::rename_outcome::renamed) return true;
+    }
+    return err(status::busy);
+  }
+
   // The service's write, step for step (serve.cpp open_write and commit), on this phone.
   result<serve::client::write_done> write(const std::string& root, const std::string& rel_in, std::uint64_t size,
                                           const std::string& hash_hex, std::uint64_t at, const serve::client::read_fn& read,
                                           const std::function<void(std::uint64_t)>& progress, const cancel_flag* cancel,
-                                          serve::client::write_refused* why, bool meta) override {
+                                          serve::client::write_refused* why, bool meta, std::int64_t taken) override {
     const auto refuse = [&](const char* w, std::uint64_t have = 0) -> result<serve::client::write_done> {
       if (why) *why = {w, have};
       return err(status::permission_denied);
@@ -230,6 +301,7 @@ class on_phone final : public target {
           ec.clear();
           book_.drop(stale);
         }
+        if (taken != serve::kNoTime) (void)io::set_file_times(io::join_path(dir.value(), *found), taken);
         return serve::client::write_done{shown(*found), true};
       }
     }
@@ -306,6 +378,9 @@ class on_phone final : public target {
     }
     if (done.freed != 0) book_.removed(root_.id, done.freed);
     using kind = serve::backup::commit_result::kind;
+    if (!meta && taken != serve::kNoTime && (done.k == kind::placed || done.k == kind::existing)) {
+      (void)io::set_file_times(io::join_path(dir.value(), done.name), taken);
+    }
     switch (done.k) {
       case kind::placed: return serve::client::write_done{shown(done.name), false};
       case kind::existing: return serve::client::write_done{shown(done.name), true};
@@ -345,6 +420,38 @@ class on_phone final : public target {
 };
 
 }  // namespace
+
+std::optional<destination> parse_destination(std::string_view dest) {
+  const auto slash = dest.find('/');
+  destination d{std::string(dest.substr(0, slash)), slash == std::string_view::npos ? std::string() : std::string(dest.substr(slash + 1))};
+  if (d.root.empty() || d.root.size() > 128) return std::nullopt;
+  if (slash != std::string_view::npos && !driftwire::safe_relative(d.sub)) return std::nullopt;
+  return d;
+}
+
+result<std::vector<std::string>> subfolders(target& t, std::string_view dest) {
+  const auto d = parse_destination(dest);
+  if (!d) return err(status::invalid_arg);
+  auto listing = t.list(d->root, d->sub);
+  if (!listing) return err(listing.error());
+  std::vector<std::string> out;
+  for (const auto& e : *listing) {
+    if (e.dir && valid_name(e.name)) out.push_back(e.name);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+result<std::string> make_subfolder(target& t, std::string_view dest, std::string_view name) {
+  const auto d = parse_destination(dest);
+  if (!d) return err(status::invalid_arg);
+  if (!valid_name(name)) return err(status::invalid_arg);
+  const std::string rel = d->sub.empty() ? std::string(name) : d->sub + "/" + std::string(name);
+  if (auto made = t.make_folder(d->root, rel); !made && made.error() != status::unsupported_format) {
+    return err(made.error());
+  }
+  return d->root + "/" + rel;
+}
 
 std::unique_ptr<target> link_target(link_session& link) { return std::make_unique<over_link>(link); }
 
@@ -551,9 +658,78 @@ struct engine::present_set {
   std::map<std::string, std::uint64_t> files;  // rel -> size, of the folders the ledger points into
 };
 
-engine::engine(options o, target& t, source& s, ledger& l) : o_(std::move(o)), t_(t), s_(s), l_(l) {}
+engine::engine(options o, target& t, source& s, ledger& l)
+    : o_(std::move(o)), d_(parse_destination(o_.root).value_or(destination{})), t_(t), s_(s), l_(l) {}
+
+std::string engine::in_dest(const std::string& rel) const {
+  if (d_.sub.empty()) return rel;
+  return rel.empty() ? d_.sub : d_.sub + "/" + rel;
+}
 
 void engine::set_items(std::vector<item> items) { items_ = std::move(items); }
+
+void engine::set_deleted(std::vector<std::string> keys) { deleted_ = std::move(keys); }
+
+std::vector<std::string> engine::deleted_done() const {
+  std::lock_guard lock(m_);
+  return deleted_done_;
+}
+
+void engine::trash_deleted(const cancel_flag* cancel) {
+  if (deleted_.empty()) return;
+  std::set<std::string> in_photos;
+  for (const auto& it : items_) in_photos.insert(it.key);
+  std::map<std::string, std::vector<row>> rows;
+  const std::set<std::string> wanted(deleted_.begin(), deleted_.end());
+  for (auto& r : l_.all(o_.root)) {
+    if (wanted.count(r.key)) rows[r.key].push_back(std::move(r));
+  }
+  // Which of them are really to go: backed up here, and not in Photos again (restored from
+  // Recently Deleted: its copy stays).
+  std::set<std::string> going;
+  for (const auto& key : deleted_) {
+    if (!in_photos.count(key) && !rows[key].empty()) going.insert(key);
+  }
+  // Many at once is not someone deleting photos: iCloud Photos turned off with "Remove from
+  // iPhone", signing out of iCloud, a library reset. Their backups are exactly what a backup is
+  // for, so they stay where they are and the keys are done with (never mirrored later either).
+  const bool bulk = going.size() > kMaxDeletedAtOnce;
+  // A file another photo still in the ledger relies on (the same picture twice in Photos is sent
+  // once and recorded for both): it stays for that one; only this photo's row goes.
+  std::set<std::string> relied_on;
+  for (const auto& r : l_.all(o_.root)) {
+    if (!going.count(r.key)) relied_on.insert(r.rel);
+  }
+  bool changed = false;
+  bool out_of_reach = false;
+  for (const auto& key : deleted_) {
+    if (cancel && cancel->stopped()) break;
+    bool finished = true;
+    if (going.count(key) && !bulk) {
+      for (const auto& r : rows[key]) {
+        if (!relied_on.count(r.rel)) {
+          auto moved = t_.trash(d_.root, r.rel);
+          if (!moved) {
+            finished = false;
+            // Refused for this one file (not allowed, a name the service will not move): it
+            // waits, and the others are not held up behind it. Anything else is the folder,
+            // the service or the link: all of it next time.
+            if (moved.error() != status::permission_denied) out_of_reach = true;
+            break;
+          }
+          if (*moved) ++st_.trashed;
+        }
+        (void)l_.remove(r.root, r.key, r.kind, r.name);
+        changed = true;
+      }
+    }
+    if (out_of_reach) break;
+    if (!finished) continue;
+    std::lock_guard lock(m_);
+    deleted_done_.push_back(key);
+  }
+  if (changed) copy_ledger();
+}
 
 std::vector<std::string> engine::remaining() const {
   std::lock_guard lock(m_);
@@ -570,10 +746,10 @@ bool engine::item_done(const item& it) const {
 
 bool engine::restore_if_empty() {
   if (l_.size(o_.root) != 0) return true;
-  auto ids = t_.ledger_ids(o_.root);
+  auto ids = t_.ledger_ids(d_.root);
   if (!ids) return false;
   for (const auto& id : *ids) {
-    auto text = t_.read_ledger(o_.root, id);
+    auto text = t_.read_ledger(d_.root, id);
     if (!text) continue;
     const auto rows = ledger::parse_json(*text, o_.library_id);
     if (!rows) continue;
@@ -595,10 +771,10 @@ result<engine::present_set> engine::check_folder() {
   std::set<std::string> dirs;
   for (const auto& r : rows) dirs.insert(dir_of(r.rel));
   // The folder itself first: refused there is the folder not being this phone's to write.
-  if (auto top = t_.list(o_.root, ""); !top && top.error() != status::not_found) return err(top.error());
+  if (auto top = t_.list(d_.root, ""); !top && top.error() != status::not_found) return err(top.error());
   // One listing per folder (§10b).
   for (const auto& d : dirs) {
-    auto listing = t_.list(o_.root, d);
+    auto listing = t_.list(d_.root, d);
     if (!listing) {
       // Gone, or a subfolder refused (a row that named a path it may not): its rows are copied again.
       if (listing.error() == status::not_found || listing.error() == status::permission_denied) continue;
@@ -629,7 +805,7 @@ void engine::copy_ledger() {
   std::uint64_t at = 0;
   for (int attempt = 0; attempt < 3; ++attempt) {
     serve::client::write_refused why;
-    auto r = t_.write(o_.root, t_.device_id() + "/" + serve::kLedgerFile, text.size(), hash, at, read, {}, nullptr, &why, true);
+    auto r = t_.write(d_.root, t_.device_id() + "/" + serve::kLedgerFile, text.size(), hash, at, read, {}, nullptr, &why, true);
     if (r) return;
     // An older copy's unfinished part: going on from it fails the hash, which removes it; then from 0.
     if (why.why == serve::kWhyOffset) {
@@ -657,18 +833,22 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
   st_.now = state::checking;
   say();
 
+  if (d_.root.empty()) return stop_with(state::no_folder);  // not a destination
   auto folders = t_.folders();
   if (!folders) {
     if (folders.error() == status::unsupported_format) return stop_with(state::too_old);
     return stop_with(state::unreachable);
   }
-  const auto chosen = std::find_if(folders->begin(), folders->end(), [&](const folder& f) { return f.id == o_.root; });
+  const auto chosen = std::find_if(folders->begin(), folders->end(), [&](const folder& f) { return f.id == d_.root; });
+  // Gone, or (to a phone limited to some folders) no longer named to it: the two look the same
+  // from here, so "choose another", whose list then says which.
   if (chosen == folders->end()) return stop_with(state::no_folder);
   if (!chosen->writable) return stop_with(state::not_allowed);
   if (!restore_if_empty()) return stop_with(state::unreachable);
   if (auto checked = check_folder(); !checked) {
     return stop_with(checked.error() == status::permission_denied ? state::not_allowed : state::unreachable);
   }
+  trash_deleted(cancel);
 
   {
     std::lock_guard lock(m_);
@@ -687,27 +867,169 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
 
   std::error_code ec;
   std::filesystem::create_directories(fs_path(o_.scratch_dir), ec);
-  const std::string scratch = io::join_path(o_.scratch_dir, "backup-current");
-  struct scrub {
-    const std::string& p;
-    ~scrub() {
-      std::error_code e;
-      std::filesystem::remove(fs_path(p), e);
-    }
-  } scrubbed{scratch};
+  // Up to uploads_at_once files on their way at once, each from its own scratch file: a file
+  // waits a round trip for the service's first credit and another for its confirmation, so one
+  // at a time left the link idle between small photos. The next file is exported and hashed
+  // while the others send. Everything but the sending (the ledger, the report, the state) stays
+  // on this thread.
+  const std::size_t lanes = t_.writes_at_once() ? static_cast<std::size_t>(std::max(1, o_.uploads_at_once)) : 1;
+  struct upload {
+    std::size_t item = 0;
+    std::string key, kind, name, rel, hash, scratch;
+    std::uint64_t size = 0, at = 0;
+    std::int64_t taken = serve::kNoTime;
+    std::size_t lane = 0;
+    io::file_reader in;
+    std::atomic<std::uint64_t> sent{0};
+    std::atomic<bool> finished{false};
+    result<serve::client::write_done> written = err(status::io);
+    serve::client::write_refused why;
+    std::thread t;
+  };
+  std::vector<std::string> scratch_of(lanes);
+  for (std::size_t i = 0; i < lanes; ++i) {
+    scratch_of[i] = io::join_path(o_.scratch_dir, i == 0 ? std::string("backup-current") : "backup-current-" + std::to_string(i));
+  }
+  std::vector<bool> lane_busy(lanes, false);
+  std::vector<std::unique_ptr<upload>> sending;
+  std::mutex um;
+  std::condition_variable ucv;
+  std::uint64_t events = 0;  // under um: a file finished, or sent more
+  struct item_track {
+    int pending = 0;
+    bool whole = true;
+    bool queued_all = false;
+  };
+  std::map<std::size_t, item_track> tracks;
   int since_copy = 0;
   bool dirty = false;
+  std::optional<state> halt;  // the first state that stops the run
+  bool halt_copies_ledger = false;
+  upload* shown = nullptr;    // the file st_.current names
 
-  for (const auto& it : items_) {
+  struct scrub {
+    const std::vector<std::string>& p;
+    ~scrub() {
+      std::error_code e;
+      for (const auto& x : p) std::filesystem::remove(fs_path(x), e);
+    }
+  } scrubbed{scratch_of};
+
+  const auto item_finished = [&](std::size_t idx) {
+    const auto t = tracks.find(idx);
+    if (t == tracks.end() || !t->second.queued_all || t->second.pending > 0) return;
+    if (t->second.whole && item_done(items_[idx])) {
+      ++st_.backed_up;
+      std::lock_guard lock(m_);
+      std::erase(remaining_, items_[idx].key);
+    }
+    tracks.erase(t);
+    say();
+  };
+  // A sent file's answer, on this thread.
+  const auto settle = [&](upload& u) {
+    auto& track = tracks[u.item];
+    --track.pending;
+    const auto& written = u.written;
+    const auto& why = u.why;
+    if (!written) {
+      track.whole = false;
+      std::optional<state> stop;
+      // After a cancel, whatever the others ended with is the cancel's doing (one stream
+      // stopped can end another's read): stopped, not unreachable.
+      if (written.error() == status::cancelled || (cancel && cancel->stopped())) {
+        stop = state::idle;
+      } else if (why.why == serve::kWhyLimit || why.why == serve::kWhyFull || why.why == serve::kWhyNotAllowed) {
+        stop = why.why == serve::kWhyLimit ? state::limit : why.why == serve::kWhyFull ? state::full : state::not_allowed;
+        halt_copies_ledger = halt_copies_ledger || !halt;
+      } else if (written.error() == status::io || written.error() == status::timeout) {
+        stop = state::unreachable;
+      } else if (written.error() == status::unsupported_format) {
+        stop = state::too_old;
+      } else {
+        st_.failures.push_back({u.key, u.name, why.why == serve::kWhyHash ? "hash" : "error"});
+      }
+      if (stop && !halt) halt = stop;
+    } else if (auto added = l_.add({u.key, u.kind, u.name, u.size, u.hash, o_.root, written->name, now_unix()}); !added) {
+      // Only the service's confirmation makes a row (it hashed what reached its disk).
+      st_.failures.push_back({u.key, u.name, "error"});
+      track.whole = false;
+    } else {
+      dirty = true;
+      ++st_.copied;
+      ++st_.files_done;
+      st_.bytes += written->existing ? 0 : u.size - u.at;
+      if (++since_copy >= o_.ledger_copy_every) {
+        since_copy = 0;
+        copy_ledger();
+      }
+    }
+    item_finished(u.item);
+  };
+  const auto scratch_in_use = [&] {
+    std::uint64_t n = 0;
+    for (const auto& u : sending) n += u->size;
+    return n;
+  };
+  // Settles what has finished; then, while `full()` holds, waits for more to (showing progress).
+  const auto reap_while = [&](const std::function<bool()>& full) {
+    for (;;) {
+      std::uint64_t seen = 0;
+      {
+        std::lock_guard lock(um);
+        seen = events;  // before looking: what happens after wakes the wait below
+      }
+      for (auto it = sending.begin(); it != sending.end();) {
+        if (!(*it)->finished.load()) {
+          ++it;
+          continue;
+        }
+        auto u = std::move(*it);
+        it = sending.erase(it);
+        u->t.join();
+        lane_busy[u->lane] = false;
+        std::filesystem::remove(fs_path(u->scratch), ec);
+        if (shown == u.get()) shown = nullptr;
+        settle(*u);
+      }
+      if (sending.empty() || !full()) return;
+      std::unique_lock lock(um);
+      ucv.wait(lock, [&] { return events != seen; });
+      lock.unlock();
+      if (shown && shown->size) {
+        st_.current_fraction = static_cast<double>(shown->sent.load()) / static_cast<double>(shown->size);
+        say();
+      }
+    }
+  };
+  const auto notify = [&] {
+    {
+      std::lock_guard lock(um);
+      ++events;
+    }
+    ucv.notify_all();
+  };
+
+  for (std::size_t idx = 0; idx < items_.size() && !halt; ++idx) {
+    const auto& it = items_[idx];
     if (cancel && cancel->stopped()) {
-      return stop_with(state::idle);  // leaving the app: no ledger upload now; the next run sends it
+      halt = state::idle;  // leaving the app: no ledger upload now; the next run sends it
+      break;
     }
     if (item_done(it)) continue;
-    bool whole = true;
+    tracks[idx];
     int ymd[3] = {it.year, it.month, it.day};
-    for (std::size_t i = 0; i < it.resources.size(); ++i) {
+    for (std::size_t i = 0; i < it.resources.size() && !halt; ++i) {
       const auto& res = it.resources[i];
       if (l_.find(o_.root, it.key, res.kind, res.name)) continue;
+      // A lane free, and (past the first) the scratch files of those still sending under the
+      // budget: a phone's free space is spent on one file and parallel_bytes more at most.
+      reap_while([&] {
+        return sending.size() >= lanes || scratch_in_use() >= static_cast<std::uint64_t>(o_.parallel_bytes);
+      });
+      if (halt || !tracks[idx].whole) break;
+      const std::size_t lane = static_cast<std::size_t>(std::find(lane_busy.begin(), lane_busy.end(), false) - lane_busy.begin());
+      const std::string& scratch = scratch_of[lane];
       std::filesystem::remove(fs_path(scratch), ec);
       st_.current = res.name;
       st_.current_fraction = 0;
@@ -720,98 +1042,99 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
       }
       if (!exported) {
         if (exported.error() == status::cancelled) {
-          return stop_with(state::idle);
+          halt = state::idle;
+          break;
         }
         st_.failures.push_back({it.key, res.name, exported.error() == status::not_found ? "gone" : "export"});
-        whole = false;
+        tracks[idx].whole = false;
         break;
       }
-      io::file_reader in;
-      if (auto o = in.open(scratch, io::read_mode::sequential); !o) {
+      auto u = std::make_unique<upload>();
+      if (auto o = u->in.open(scratch, io::read_mode::sequential); !o) {
         st_.failures.push_back({it.key, res.name, "export"});
-        whole = false;
+        tracks[idx].whole = false;
         break;
       }
-      const std::uint64_t size = in.size();
+      u->size = u->in.size();
       auto hashed = serve::backup::hash_file(scratch);
       if (!hashed) {
         st_.failures.push_back({it.key, res.name, "export"});
-        whole = false;
+        tracks[idx].whole = false;
         break;
       }
-      const std::string hash = hashed.value();
+      u->hash = hashed.value();
       // The same file under another key (a local id that changed): already there.
-      if (const auto same = l_.find_same(o_.root, res.name, size, hash)) {
-        if (l_.add({it.key, res.kind, res.name, size, hash, o_.root, same->rel, now_unix()})) {
+      if (const auto same = l_.find_same(o_.root, res.name, u->size, u->hash)) {
+        if (l_.add({it.key, res.kind, res.name, u->size, u->hash, o_.root, same->rel, now_unix()})) {
           ++st_.files_done;
           dirty = true;
         }
         continue;
       }
-      std::string dir = subdir(ymd[0], ymd[1], ymd[2], o_.folders);
-      if (!o_.subfolder.empty()) dir = dir.empty() ? o_.subfolder : o_.subfolder + "/" + dir;
-      const std::string rel = dir.empty() ? res.name : dir + "/" + res.name;
-      const auto read = file_read_fn(in);
-      std::uint64_t at = 0;
-      result<serve::client::write_done> written = err(status::io);
-      serve::client::write_refused why;
-      for (int attempt = 0; attempt < 4; ++attempt) {
-        written = t_.write(o_.root, rel, size, hash, at, read,
-                           [&](std::uint64_t sent) {
-                             st_.current_fraction = size ? static_cast<double>(sent) / static_cast<double>(size) : 1.0;
-                             say();
-                           },
-                           cancel, &why, false);
-        if (written) break;
-        if (why.why == serve::kWhyOffset) {
-          at = why.have;  // this phone's unfinished copy from an earlier run
+      const std::string dir = subdir(ymd[0], ymd[1], ymd[2], o_.folders);
+      u->rel = in_dest(dir.empty() ? res.name : dir + "/" + res.name);
+      // One of this name in this folder already on its way (a duplicated photo, two IMG_0001.JPG
+      // in a month): the service holds that name until it is done, so this one waits for it,
+      // then is either the same file (in the ledger now) or the service's " (2)", as one at a
+      // time.
+      const auto same_place = [&] {
+        return std::any_of(sending.begin(), sending.end(), [&](const auto& x) { return x->rel == u->rel; });
+      };
+      if (same_place()) {
+        reap_while(same_place);
+        if (halt) break;
+        if (const auto same = l_.find_same(o_.root, res.name, u->size, u->hash)) {
+          if (l_.add({it.key, res.kind, res.name, u->size, u->hash, o_.root, same->rel, now_unix()})) {
+            ++st_.files_done;
+            dirty = true;
+          }
           continue;
         }
-        if (why.why == serve::kWhyHash) {
-          at = 0;  // the service removed its copy: once more from the start
-          continue;
-        }
-        break;
       }
-      if (!written) {
-        if (written.error() == status::cancelled) {
-          return stop_with(state::idle);
+      u->item = idx;
+      u->key = it.key;
+      u->kind = res.kind;
+      u->name = res.name;
+      u->taken = it.taken;
+      u->scratch = scratch;
+      u->lane = lane;
+      lane_busy[lane] = true;
+      ++tracks[idx].pending;
+      upload* raw = u.get();
+      shown = raw;
+      u->t = std::thread([this, raw, cancel, &notify] {
+        const auto read = file_read_fn(raw->in);
+        for (int attempt = 0; attempt < 4; ++attempt) {
+          raw->written = t_.write(d_.root, raw->rel, raw->size, raw->hash, raw->at, read,
+                                  [&](std::uint64_t sent) {
+                                    raw->sent.store(sent);
+                                    notify();
+                                  },
+                                  cancel, &raw->why, false, raw->taken);
+          if (raw->written) break;
+          if (raw->why.why == serve::kWhyOffset) {
+            raw->at = raw->why.have;  // this phone's unfinished copy from an earlier run
+            continue;
+          }
+          if (raw->why.why == serve::kWhyHash) {
+            raw->at = 0;  // the service removed its copy: once more from the start
+            continue;
+          }
+          break;
         }
-        if (why.why == serve::kWhyLimit || why.why == serve::kWhyFull || why.why == serve::kWhyNotAllowed) {
-          if (dirty) copy_ledger();
-          return stop_with(why.why == serve::kWhyLimit ? state::limit
-                           : why.why == serve::kWhyFull ? state::full
-                                                        : state::not_allowed);
-        }
-        if (written.error() == status::io || written.error() == status::timeout) {
-          return stop_with(state::unreachable);
-        }
-        if (written.error() == status::unsupported_format) return stop_with(state::too_old);
-        st_.failures.push_back({it.key, res.name, why.why == serve::kWhyHash ? "hash" : "error"});
-        whole = false;
-        break;
-      }
-      // Only the service's confirmation makes a row (it hashed what reached its disk).
-      if (auto added = l_.add({it.key, res.kind, res.name, size, hash, o_.root, written->name, now_unix()}); !added) {
-        st_.failures.push_back({it.key, res.name, "error"});
-        whole = false;
-        break;
-      }
-      dirty = true;
-      ++st_.copied;
-      ++st_.files_done;
-      st_.bytes += written->existing ? 0 : size - at;
-      if (++since_copy >= o_.ledger_copy_every) {
-        since_copy = 0;
-        copy_ledger();
-      }
+        raw->finished.store(true);
+        notify();
+      });
+      sending.push_back(std::move(u));
     }
-    if (whole && item_done(it)) {
-      ++st_.backed_up;
-      std::lock_guard lock(m_);
-      std::erase(remaining_, it.key);
-    }
-    say();
+    tracks[idx].queued_all = true;
+    item_finished(idx);
+  }
+  // What is on its way finishes (or fails with the link) before the run says how it ended.
+  reap_while([] { return true; });
+  if (halt) {
+    if (*halt != state::idle && halt_copies_ledger && dirty) copy_ledger();
+    return stop_with(*halt);
   }
   if (dirty || restored_) copy_ledger();
   return stop_with(st_.failures.empty() ? state::done : state::done_failures);

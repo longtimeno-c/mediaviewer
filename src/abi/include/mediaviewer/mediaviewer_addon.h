@@ -215,6 +215,12 @@ typedef struct mv_addon_tag_facts {
 #define MV_ADDON_TAG_FACTS_V2_SIZE ((uint32_t)offsetof(mv_addon_tag_facts, duration_ms))
 #define MV_ADDON_TAG_FACTS_V3_SIZE ((uint32_t)sizeof(mv_addon_tag_facts))
 
+/* A face the camera marked in a still's metadata (host face_hints). */
+typedef struct mv_addon_face_hint {
+  float x, y, w, h;   /* 0..1 of the picture as shown; x, y the top-left corner */
+  float yaw_deg;      /* the head's turn as the camera wrote it (Apple's AngleInfoYaw), degrees; NaN when absent */
+} mv_addon_face_hint;
+
 /* #297 (Enhance, slice 4): a file's sound at full quality, and a new file
  * beside it with sound the add-on made (sound_open ... sound_write_close). */
 typedef struct mv_addon_sound_info {
@@ -1142,6 +1148,35 @@ typedef struct mv_host_api {
   mv_status(MV_CALL* catalogue_publish)(void* host, const char* destination_utf8);
   mv_status(MV_CALL* catalogue_cancel)(void* host);
   mv_status(MV_CALL* catalogue_json)(void* host, char* out_utf8, uint32_t capacity, uint32_t* out_size);
+  /* [any-thread] 1: this load of Local search should attach for Settings
+   * (folders and settings) without opening the towers, starting indexing
+   * threads, or downloading weights. 0 or NULL: load models as today. The
+   * first search or set_setting "start" then opens them, as does anything
+   * else that asks for work (Resume, Rescan, an export or import). Appended
+   * after catalogue_json: the pack reads it only when `struct_size` covers it. */
+  uint32_t(MV_CALL* ai_models_held)(void* host);
+  /* [any-thread, CPU only] A person's round cover cut from a JPEG, as the
+   * desktop's People covers are: `box` (x, y, w, h in 0..1 of the picture as
+   * shown) squared at 1.6 times its longer side, kept inside the picture,
+   * averaged down to at most `max_edge` (8..512) and encoded at `quality`
+   * 1..100. `*out_size` is always the bytes needed; MV_ERR_INVALID_ARG with it
+   * larger than `capacity`: call again. MV_ERR_CORRUPT: not a JPEG.
+   * Appended after ai_models_held: read only when `struct_size` covers it and
+   * the pointer is non-NULL. */
+  mv_status(MV_CALL* jpeg_face_crop)(void* host, const uint8_t* jpeg, uint64_t jpeg_size, const float box[4],
+                                     uint32_t max_edge, uint32_t quality, uint8_t* out, uint64_t capacity,
+                                     uint64_t* out_size);
+  /* [worker-thread] The faces the camera marked in a still's XMP (MWG regions
+   * of Type "Face", as an iPhone writes them; "Focus" and other types are not
+   * faces), at most `capacity`, in the file's order. Each box is in 0..1 of
+   * the picture as shown (EXIF orientation applied), x / y its top-left
+   * corner. `*out_count` is the number written. MV_OK with 0 for a file
+   * without any. Only a hint: Local search still finds and measures each face
+   * itself (docs/design/17 "Faces the camera marked"). Appended after
+   * jpeg_face_crop: read only when `struct_size` covers it and the pointer is
+   * non-NULL. */
+  mv_status(MV_CALL* face_hints)(void* host, const char* path_utf8, mv_addon_face_hint* out, uint32_t capacity,
+                                 uint32_t* out_count);
 } mv_host_api;
 
 #define MV_ADDON_TREE_SUBTREE 1u
@@ -1243,6 +1278,12 @@ MV_API mv_status MV_CALL mv_addon_remove(const char* id, uint32_t keep_data);
  * Windows, the chrome assembly). Events post to `session`'s queue. A second
  * load of a loaded add-on returns the same interface. MV_ERR_UNSUPPORTED_FORMAT:
  * the add-on needs an update. MV_ERR_CORRUPT: it failed verification. */
+/* 0.46: one-shot for the next mv_addon_load of "ai" through the host door:
+ * the pack attaches without opening the towers (Settings → Local search).
+ * 0 (the default) loads models as today. Search, install, Resume and Faces
+ * leave this at 0. Consumed by that load. [any-thread, no-block] */
+MV_API void MV_CALL mv_ai_hold_models(uint32_t hold);
+
 MV_API mv_status MV_CALL mv_addon_load(mv_session_t session, const char* id,
                                        const char* interface_id, const void** out_interface,
                                        char* out_chrome_utf8, uint32_t chrome_cap);

@@ -58,7 +58,11 @@ inline constexpr std::size_t kMaxLabelBytes = 64;
 // A listing, at most (a folder bigger than this says "truncated").
 inline constexpr std::size_t kMaxListBytes = 16u * 1024 * 1024;
 
-enum class op : std::uint8_t { roots = 0, list = 1, stat = 2, read_range = 3, admin = 4, upgrade = 5, write = 6, convert = 7 };
+enum class op : std::uint8_t {
+  roots = 0, list = 1, stat = 2, read_range = 3, admin = 4, upgrade = 5, write = 6, convert = 7,
+  mkdir = 8, move = 9, remove = 10,  // remove's wire name is "delete"
+  writes_at_once = 11,
+};
 // What a phone can use to read. `admin` is apart: granted only to the owner's session.
 inline constexpr std::uint32_t kAllOps = (1u << 4) - 1;
 inline constexpr std::uint32_t kAdminOp = 1u << 4;
@@ -77,6 +81,22 @@ inline constexpr std::uint32_t kWriteOp = 1u << 6;
 // when it has a converter (a hardware encoder that opens) and its owner left it on. A
 // phone asks for a clip it cannot play itself only when serve_caps has it.
 inline constexpr std::uint32_t kConvertOp = 1u << 7;
+// Changing the shared folders (docs/design/28 "Changing files"): `mkdir`, `move` and `delete`,
+// for a device whose role is "change" (caps_msg::role). A service that lists any of them also
+// takes `write` in every folder whose root_info.writable is true, not only in backup folders.
+// An older service does not know the names and leaves them out of serve_caps: a client hides
+// its Move, Rename, Delete and New folder commands when (caps.ops & kChangeOps) != kChangeOps.
+// Like `write`, they are in the caps of any paired device that asked; each request checks the
+// device's role again, so a "view" device is refused {"why":"not-allowed"}.
+inline constexpr std::uint32_t kMkdirOp = 1u << 8;
+inline constexpr std::uint32_t kMoveOp = 1u << 9;
+inline constexpr std::uint32_t kDeleteOp = 1u << 10;
+inline constexpr std::uint32_t kChangeOps = kMkdirOp | kMoveOp | kDeleteOp;
+// `writes_at_once`: not an operation but a promise, listed with `write`: this service takes
+// several writes from one device at once, an unfinished copy left empty by one cancelled as it
+// opened included. One from before (2026-11-28) refused such a copy's file on every later run,
+// so a phone sends one file at a time unless the service lists it.
+inline constexpr std::uint32_t kWritesAtOnceOp = 1u << 11;
 inline constexpr std::size_t kMaxCandidates = 8;
 inline constexpr int kPunchMs = 10000;
 struct candidate {
@@ -132,6 +152,29 @@ inline constexpr const char* kWhyBusy = "busy";                // this device is
 inline constexpr const char* kWhyName = "name";                // a name too long to keep beside its unfinished copy
 inline constexpr const char* kWhyOffline = "offline";          // the folder is not there now (a drive unplugged)
 inline constexpr std::size_t kMaxWriteName = 200;              // bytes of the last part of `rel`
+
+// ---- changing the shared folders (kChangeOps) ----------------------------------------------
+// Each answers once, with stream_end (no credit, no data):
+//   {"op":"mkdir","root","rel"}: makes the folder and any missing above it.
+//       ok {"name":rel}, or ok {"name":rel,"existing":true} for a folder already there.
+//   {"op":"move","root","rel","to_root","to_rel"}: a file or a folder, within one folder or
+//       into another this device may change. Never replaces: a taken `to_rel` is refused
+//       {"why":"exists"} (pick another name). The folders above `to_rel` are made. On one
+//       volume a rename; across volumes a copy into a hidden name beside the destination,
+//       every file's hash checked, renamed into place, and only then the source removed.
+//       ok {"name":to_rel}.
+//   {"op":"delete","root","rel"}: nothing is destroyed. The file or folder is moved into the
+//       folder's hidden trash on the same volume, as `<kTrashFolder>/<YYYY-MM-DD>/<rel>`
+//       (numbered " (2)" when that is taken), so its old place is kept in its name. Nothing
+//       empties the trash; its owner does, on the host. ok {"trash":"<YYYY-MM-DD>/<rel>"}.
+// Refusals: refused with {"why"} (kWhyNotAllowed: not "change", or a folder never changed
+// (the Catalogue); kWhyPath: the folder itself, a hidden or unsafe name, a folder moved into
+// itself; kWhyExists; kWhyBusy: another request is on that name now; kWhyName; kWhyLimit and
+// kWhyFull, for what a move would add); not_found (with {"why":"offline"} when the folder's
+// drive is gone); error for a failure of the disk.
+inline constexpr const char* kTrashFolder = ".mediaviewer-trash";
+inline constexpr const char* kWhyPath = "path";      // the folder itself, a hidden or unsafe name, a folder into itself
+inline constexpr const char* kWhyExists = "exists";  // the destination is taken (never replaced)
 // The 16 hex digits a device's files are known by in a backup folder: its unfinished
 // copies and its ledger. The first 8 bytes of BLAKE2b-256 over its public key.
 [[nodiscard]] std::string device_folder_id(const std::array<std::uint8_t, 32>& device_public);
@@ -167,8 +210,36 @@ struct caps_msg {
   // "degraded", "rebuilding", "offline" or "failing"; "" from a service with none, or from one
   // older than that.
   std::string storage;
+  // Where the service is now (kCapsAddresses), each "host:port": its address on its own network,
+  // its public name (a DuckDNS name and the router's port) and the person's relay. "" for one it
+  // has none of, and all "" from a service older than this. A paired device keeps what it has for
+  // an empty one; the Noise handshake pins the service's key, so an address can only ever lead
+  // back to this service.
+  std::string local, public_name, relay;
+  // The UDP port that also takes sessions (kCapsUdp, over udp_hub's stream): 0 from a service that
+  // takes none, or one older than that. The same address as the TCP route the session came by.
+  std::uint16_t udp = 0;
+  // A computer at home (self-host-users-smb.md §12): its own login to the server's LAN SMB share,
+  // once the server's elevated step made its account. "" otherwise, and from an older service.
+  // Wiped with the message; the client mounts with it and keeps it nowhere.
+  std::string share_user, share_password;
+  // The library's owner asks every phone to lock the app with Face ID or its passcode
+  // (kCapsLock; docs/plans/mobile.md §12). false from a service older than that.
+  bool lock = false;
+  ~caps_msg();
+  caps_msg() = default;
+  caps_msg(const caps_msg&) = default;
+  caps_msg(caps_msg&&) = default;
+  caps_msg& operator=(const caps_msg&) = default;
+  caps_msg& operator=(caps_msg&&) = default;
 };
 inline constexpr const char* kCapsRole = "role";
+inline constexpr const char* kCapsUdp = "udp";
+inline constexpr const char* kCapsLock = "lock";
+inline constexpr const char* kCapsShare = "share";  // {"user","password"}
+inline constexpr const char* kCapsAddresses = "addresses";  // {"local","public","relay"}, each optional
+// The longest address a caps or serve.json carries.
+inline constexpr std::size_t kMaxAddressBytes = 255;  // as the pairing code's
 // One of the words above.
 [[nodiscard]] bool is_storage_word(std::string_view word) noexcept;
 // What the phone says for it ("Your server's mirror lost a drive. …"); "" for none.
@@ -184,6 +255,12 @@ inline constexpr const char* kCapsRole = "role";
 inline constexpr std::size_t kMaxPairCodeBytes = 128;
 
 // ---- stream_open ---------------------------------------------------------------------------
+// No time given: a write's `taken`.
+inline constexpr std::int64_t kNoTime = INT64_MIN;
+// What a `taken` may be: the year 1601 (the first a Windows file can carry) to the end of 9999.
+inline constexpr std::int64_t kMinTaken = -11644473600LL;
+inline constexpr std::int64_t kMaxTaken = 253402300799LL;
+
 struct open_request {
   std::uint32_t id = 0;
   op kind = op::roots;
@@ -197,8 +274,14 @@ struct open_request {
   std::uint64_t size = 0;    // the whole file
   std::string hash;          // its BLAKE3, 64 lowercase hex digits
   bool meta = false;         // rel is under kBackupMetaFolder
+  // When the photo was taken, in seconds since 1970 (kNoTime: not said). The file is stamped
+  // with it once it is whole. A service from before this reads past it.
+  std::int64_t taken = kNoTime;
   // convert: -1 for the plan, else the segment (0 .. plan.segments - 1)
   std::int64_t segment = -1;
+  // move: where to
+  std::string to_root;
+  std::string to_rel;
 };
 [[nodiscard]] std::vector<std::uint8_t> encode_open(const open_request& r);
 // nullopt: not a well-formed request at all. A name this build does not know
@@ -238,7 +321,10 @@ struct root_info {
   std::string id;
   std::string label;
   bool backup = false;    // a backup folder (1.1)
-  bool writable = false;  // and this device may write there
+  // This device may change files here now (write, and with kChangeOps mkdir, move, delete).
+  // A service before kChangeOps sends it only on a backup folder (where it meant "may back
+  // up here"); `backup` still says which folders are those.
+  bool writable = false;
   // Its folder is not there right now (an external drive unplugged, a share
   // not mounted): listed so the phone keeps it, every request on it answers
   // not_found with {"why":"offline"} until it is back. Sent only when true.
@@ -322,7 +408,8 @@ struct root_config {
   std::string label;  // shown by the client; never the path
   std::string path;   // absolute, on the NAS; never sent
   // A backup folder (1.1): phones may create files here, never past `limit`
-  // bytes in it, and never leaving the volume less than `reserve` free.
+  // bytes in it (kNoLimit: no limit of its own), and never leaving the volume
+  // less than `reserve` free.
   bool backup = false;
   std::uint64_t limit = 0;
   std::uint64_t reserve = 0;
@@ -342,6 +429,17 @@ struct config {
   // waits there for its paired phones (docs/plans/nas-relay.md). Its key is in
   // the secret store (kRelayKeyName), never here.
   std::string relay;
+  // Where paired devices find the service ("host:port", "" for none), as the owner's desktop last
+  // set them (serve_admin set_addresses): sent in every session's caps, so a device paired before
+  // a DuckDNS name or a new LAN address learns it without pairing again.
+  std::string local, public_name;
+  // The VPN (docs/design/28 "The NAS as a VPN host"): the port this service's
+  // own relay listens on to forward its owner's laptop traffic out (0: off).
+  // Its key is in the secret store (kVpnKeyName), never here.
+  std::uint16_t vpn_port = 0;
+  // Phones must lock the app (Face ID or the phone's passcode) to open this library, as the
+  // owner set it (serve_admin set_phone_lock): sent in every paired device's caps (kCapsLock).
+  bool phone_lock = false;
 };
 
 // What a paired device's waiter at the relay is called: BLAKE2b-128 keyed by
@@ -352,7 +450,23 @@ struct config {
 // The relay's "host:port" (a name, an IPv4 address or "[IPv6]:port"), split;
 // false for anything else (no port, port 0, spaces or control characters).
 [[nodiscard]] bool parse_relay_address(std::string_view address, std::string& host, std::uint16_t& port);
-// {"port":N,"name":"...","roots":[{"id","label","path"}],"relay":"host:port"?}. `any_port`: port 0
+
+// Connecting a computer to a VPN host in one step (docs/design/28 "Connect to
+// a VPN host"): the host's relay line "host:port#KEY" (what `driftwire host vpn
+// on` prints, and the NAS's VPN answers) as a code to copy,
+// "mediaviewer://relay#host:port#KEY". It holds the relay's key.
+inline constexpr std::string_view kRelayCodePrefix = "mediaviewer://relay#";
+// The same with the relay's web-site look (docs/plans/vpn-stealth.md): the port
+// is the look's (443 outside), and the laptop reaches it with TLS and the knock
+// ("mediaviewer://relay-tls#host:443#KEY").
+inline constexpr std::string_view kRelayTlsCodePrefix = "mediaviewer://relay-tls#";
+[[nodiscard]] std::string relay_connect_code(std::string_view relay_line, bool tls = false);
+// The relay line in a pasted code, or in a bare line ("host:port#KEY"), spaces
+// and a trailing newline around it allowed; nullopt for anything else (no port,
+// a key shorter than the relay takes, a second '#', spaces inside). `tls`
+// (optional): whether it was the web-site look's code (a bare line never is).
+[[nodiscard]] std::optional<std::string> parse_relay_connect_code(std::string_view text, bool* tls = nullptr);
+// {"port":N,"name":"...","roots":[{"id","label","path"}],"relay"?,"local"?,"public"?} (each "host:port"). `any_port`: port 0
 // is accepted (the OS picks; the test build only): a service needs a fixed one. `no_roots`: a
 // config with no folders yet is accepted (`driftwire host`, which serves nothing until one is
 // shared); the service itself needs one.
@@ -361,5 +475,12 @@ struct config {
 [[nodiscard]] std::string config_json(const config& c);
 // The free space a backup folder keeps when the owner sets none.
 inline constexpr std::uint64_t kDefaultReserve = 1ull << 30;
+// A backup folder's `limit` when it has none of its own: only the reserve
+// stops phones. INT64_MAX, not 0: 0 already means "nothing may be written"
+// to every server and card, and a server from before reads this as a limit
+// no folder reaches, so old and new agree. `driftwire host share --backup`
+// has written it since slice 6.
+inline constexpr std::uint64_t kNoLimit = 0x7fff'ffff'ffff'ffffull;
+[[nodiscard]] constexpr bool no_limit(std::uint64_t limit) noexcept { return limit >= kNoLimit; }
 
 }  // namespace mv::driftwire::serve

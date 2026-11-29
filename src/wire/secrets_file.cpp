@@ -4,10 +4,13 @@
 // has no keyring to use (it says so; it is not a keychain). Names are
 // hex-encoded into file names. On POSIX each value is this user's alone (see
 // secrets.h); on Windows the per-user profile's ACL is what guards the folder.
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <thread>
 
 #include "wire/secrets.h"
 
@@ -92,7 +95,21 @@ class folder_store final : public store {
     return v;
   }
 #endif
+#if defined(_WIN32)
+  // Windows will not delete a file another thread has open, and get() opens one for the
+  // moment it reads it (a few hundred bytes): an erase that met a read failed, and with it
+  // the save of an emptied list. The read is over at once, so the erase waits it out.
+  bool erase(const std::string& name) override {
+    const std::string p = path(name);
+    for (int tries = 0;; ++tries) {
+      if (std::remove(p.c_str()) == 0) return true;
+      if (errno == ENOENT || tries >= 100) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+#else
   bool erase(const std::string& name) override { return std::remove(path(name).c_str()) == 0; }
+#endif
   bool exists(const std::string& name) override {
     std::error_code ec;
     return std::filesystem::symlink_status(

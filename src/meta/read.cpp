@@ -223,6 +223,19 @@ result<search_facts> read_search_facts(std::string_view utf8_path) {
   return search_facts_of(out);
 }
 
+std::vector<face_region> read_face_regions(std::string_view utf8_path) noexcept {
+  try {
+    // The XMP is in the head, as for the folder pass (JPEG APP1, the HEIF meta box).
+    auto prefix = io::read_prefix(utf8_path, kSearchPrefixBytes);
+    if (!prefix) return {};
+    const std::span<const std::uint8_t> head(prefix->data(), std::min<std::size_t>(prefix->size(), 1024));
+    if (codec::probe(head) == codec::format_family::unknown) return {};
+    return detail::still_face_regions(*prefix);
+  } catch (...) {
+    return {};
+  }
+}
+
 std::optional<std::int64_t> read_date_taken(std::string_view utf8_path) {
   auto prefix = io::read_prefix(utf8_path, kDatePrefixBytes);
   if (!prefix) return std::nullopt;

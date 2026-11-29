@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "addons/ai/host.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 
@@ -154,6 +155,43 @@ result<std::vector<std::uint8_t>> host::jpeg_shrink(std::span<const std::uint8_t
     uint64_t n = 0;
     const mv_status s = api_->jpeg_shrink(api_->host, jpeg.data(), static_cast<uint64_t>(jpeg.size()), max_edge, quality,
                                           out.data(), static_cast<uint64_t>(out.size()), &n);
+    if (s == MV_OK) {
+      out.resize(static_cast<std::size_t>(n));
+      return out;
+    }
+    if (s != MV_ERR_INVALID_ARG || n <= out.size() || n > (4u << 20)) return err(to_status(s));
+    out.resize(static_cast<std::size_t>(n));
+  }
+  return err(status::internal);
+}
+
+bool host::has_face_hints() const noexcept {
+  return api_ && api_->struct_size >= offsetof(mv_host_api, face_hints) + sizeof(api_->face_hints) && api_->face_hints;
+}
+
+result<std::vector<mv_addon_face_hint>> host::face_hints(const std::string& path) const {
+  if (!has_face_hints()) return err(status::unsupported_format);
+  std::vector<mv_addon_face_hint> out(32);
+  uint32_t n = 0;
+  const mv_status s = api_->face_hints(api_->host, path.c_str(), out.data(), static_cast<uint32_t>(out.size()), &n);
+  if (s != MV_OK) return err(to_status(s));
+  out.resize(std::min<std::size_t>(n, out.size()));
+  return out;
+}
+
+bool host::has_jpeg_face_crop() const noexcept {
+  return api_ && api_->struct_size >= offsetof(mv_host_api, jpeg_face_crop) + sizeof(api_->jpeg_face_crop) &&
+         api_->jpeg_face_crop;
+}
+
+result<std::vector<std::uint8_t>> host::jpeg_face_crop(std::span<const std::uint8_t> jpeg, const std::array<float, 4>& box,
+                                                       std::uint32_t max_edge, std::uint32_t quality) const {
+  if (!has_jpeg_face_crop()) return err(status::unsupported_format);
+  std::vector<std::uint8_t> out(32u * 1024u);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    uint64_t n = 0;
+    const mv_status s = api_->jpeg_face_crop(api_->host, jpeg.data(), static_cast<uint64_t>(jpeg.size()), box.data(),
+                                             max_edge, quality, out.data(), static_cast<uint64_t>(out.size()), &n);
     if (s == MV_OK) {
       out.resize(static_cast<std::size_t>(n));
       return out;
