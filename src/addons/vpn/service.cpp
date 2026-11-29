@@ -721,9 +721,13 @@ bool service::sync_vpn(bool on, const std::string& relay, bool tls, std::uint16_
     failed = dev.error() == status::permission_denied || dev.error() == status::busy;
     gave_up = !failed && dev.error() != status::cancelled;  // quitting: nothing to say
     if (dev.error() == status::permission_denied) {
-      note = "All traffic (VPN) wasn't allowed. Allow MediaViewer's network extension and its VPN configuration "
-             "(on a Mac: System Settings \xE2\x86\x92 General \xE2\x86\x92 Login Items & Extensions), then turn "
-             "All traffic on again. Meanwhile the proxy carries the apps that follow it.";
+      if (std::string why = vpn_port_->why_failed(); !why.empty()) {
+        note = why + " Meanwhile the proxy carries the apps that follow it.";
+      } else {
+        note = "All traffic (VPN) wasn't allowed. Allow MediaViewer's network extension and its VPN configuration "
+               "(on a Mac: System Settings \xE2\x86\x92 General \xE2\x86\x92 Login Items & Extensions), then turn "
+               "All traffic on again. Meanwhile the proxy carries the apps that follow it.";
+      }
     } else if (dev.error() == status::busy) {
       note = "Restart this computer to finish installing MediaViewer's network extension, then turn All traffic on "
              "again. Meanwhile the proxy carries the apps that follow it.";

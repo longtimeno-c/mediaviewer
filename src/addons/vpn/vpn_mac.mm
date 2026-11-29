@@ -19,6 +19,7 @@
 //
 // Every call here runs on the engine's control thread (never the UI's) and
 // waits for the system's answers with a timeout.
+#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <NetworkExtension/NetworkExtension.h>
 #import <Security/Security.h>
@@ -42,6 +43,7 @@
 @property(atomic) BOOL ok;
 @property(atomic) BOOL needsApproval;
 @property(atomic) BOOL needsReboot;
+@property(atomic) NSInteger failure;  // OSSystemExtensionErrorDomain's code when it failed; 0 otherwise
 @end
 
 @implementation MVTunnelActivation
@@ -51,7 +53,17 @@
   return OSSystemExtensionReplacementActionReplace;
 }
 - (void)requestNeedsUserApproval:(OSSystemExtensionRequest*)request {
-  self.needsApproval = YES;  // System Settings asks; the result comes later
+  // System Settings asks; the result comes later. The person just turned All
+  // traffic on, so the page where they allow it opens for them: macOS only
+  // posts a notification, easy to miss, and the switch is pages deep.
+  if (!self.needsApproval) {
+    self.needsApproval = YES;
+    NSString* where = @"x-apple.systempreferences:com.apple.preference.security?Security";
+    if (@available(macOS 15, *)) where = @"x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:where]];
+    });
+  }
 }
 - (void)request:(OSSystemExtensionRequest*)request didFinishWithResult:(OSSystemExtensionRequestResult)result {
   // Replacing a running extension may only finish at the next restart.
@@ -61,6 +73,7 @@
   dispatch_semaphore_signal(self.done);
 }
 - (void)request:(OSSystemExtensionRequest*)request didFailWithError:(NSError*)error {
+  self.failure = [error.domain isEqualToString:OSSystemExtensionErrorDomain] ? error.code : OSSystemExtensionErrorUnknown;
   self.ok = NO;
   self.finished = YES;
   dispatch_semaphore_signal(self.done);
@@ -125,6 +138,42 @@ std::string hex(const std::uint8_t* b, std::size_t n) {
   return out;
 }
 
+// Where the person allows the extension, in System Settings' words.
+std::string approval_place() {
+  if (@available(macOS 15, *)) {
+    return "System Settings \xE2\x86\x92 General \xE2\x86\x92 Login Items & Extensions \xE2\x86\x92 Network "
+           "Extensions";
+  }
+  return "System Settings \xE2\x86\x92 Privacy & Security, under Security";
+}
+
+// Why the system refused to install the extension (OSSystemExtensionError),
+// and what the person does about it. Only the code is said, never a path.
+std::string refused(NSInteger code) {
+  const std::string n = " (macOS error " + std::to_string(static_cast<long>(code)) + ")";
+  switch (code) {
+    case OSSystemExtensionErrorUnsupportedParentBundleLocation:
+      return "All traffic (VPN) needs MediaViewer in your Applications folder: macOS installs its network extension "
+             "only from there. Move MediaViewer to Applications, open it from there, and turn All traffic on again.";
+    case OSSystemExtensionErrorMissingEntitlement:
+    case OSSystemExtensionErrorExtensionNotFound:
+    case OSSystemExtensionErrorExtensionMissingIdentifier:
+    case OSSystemExtensionErrorUnknownExtensionCategory:
+    case OSSystemExtensionErrorCodeSignatureInvalid:
+    case OSSystemExtensionErrorValidationFailed:
+      return "macOS refused MediaViewer's network extension: this copy isn't signed the way macOS requires for it" + n +
+             ". Install MediaViewer again from a release download, then turn All traffic on again.";
+    case OSSystemExtensionErrorForbiddenBySystemPolicy:
+      return "This Mac's management settings don't allow MediaViewer's network extension" + n +
+             ". Ask whoever manages this Mac to allow it.";
+    case OSSystemExtensionErrorAuthorizationRequired:
+      return "macOS needs an administrator to allow MediaViewer's network extension. Turn All traffic on again from "
+             "an administrator's account, or ask one to allow it in " + approval_place() + ".";
+    default:
+      return "macOS couldn't install MediaViewer's network extension" + n + ". Turn All traffic on again to retry.";
+  }
+}
+
 class mac_port final : public os_port {
  public:
   std::string unavailable() override {
@@ -153,8 +202,14 @@ class mac_port final : public os_port {
 
   void cancel() override { cancelled_.store(true); }
 
+  std::string why_failed() override {
+    std::lock_guard lock(m_);
+    return why_;
+  }
+
   result<std::unique_ptr<device>> start(const settings& s) override {
     std::lock_guard lock(m_);
+    why_.clear();
     if (cancelled_.load()) return err(status::cancelled);
     if (!activated_) {
       if (const status a = activate(); a != status::ok) return err(a);
@@ -228,7 +283,12 @@ class mac_port final : public os_port {
       stop_locked();
       return err(cancelled_.load() ? status::cancelled : status::timeout);
     }
-    if (failed) return err(failed.code == NEVPNErrorConfigurationReadWriteFailed ? status::permission_denied : status::io);
+    if (failed) {
+      if (failed.code != NEVPNErrorConfigurationReadWriteFailed) return err(status::io);
+      why_ = "You didn't allow MediaViewer's VPN configuration. Turn All traffic on again and click Allow when "
+             "macOS asks.";
+      return err(status::permission_denied);
+    }
     // Saved and enabled: from here every way out takes it down and disables it,
     // so a dead configuration is never left for System Settings to connect.
     manager_ = manager;
@@ -289,11 +349,18 @@ class mac_port final : public os_port {
     }
     if (!d.finished && !wait(d.done, kActivateMs, cancelled_)) {
       if (cancelled_.load()) return status::cancelled;
-      return d.needsApproval ? status::permission_denied : status::timeout;
+      if (!d.needsApproval) return status::timeout;
+      why_ = "MediaViewer's network extension is waiting for you: allow MediaViewer in " + approval_place() +
+             ", then turn All traffic on again.";
+      return status::permission_denied;
     }
     pending_ = nil;  // answered: a later start asks afresh if it has to
     if (d.needsReboot) return status::busy;  // finishes at the next restart
-    return d.ok ? status::ok : status::permission_denied;
+    if (d.ok) return status::ok;
+    // Refused before the person was ever asked (an extension waiting for
+    // approval does not fail): the reason, which System Settings never shows.
+    why_ = refused(d.failure);
+    return status::permission_denied;
   }
 
   // Takes the tunnel down, waits (briefly) until it is, and disables the saved
@@ -324,6 +391,7 @@ class mac_port final : public os_port {
   std::mutex m_;
   std::atomic<bool> cancelled_{false};
   bool activated_ = false;                   // under m_
+  std::string why_;                          // under m_: the last start's refusal, in the window's words
   MVTunnelActivation* pending_ = nil;        // under m_: an activation still waiting for its answer
   NETunnelProviderManager* manager_ = nil;   // under m_
 };
