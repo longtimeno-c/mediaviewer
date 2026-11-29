@@ -10,9 +10,10 @@
 #                  tests share (catalogue/sha256.*).
 #   mv_catalogue   keys, current.json, delivery, retention, the pack readers
 #                  (catalog.*), moving the key (catalog_chain.*), and the
-#                  publisher key and the library's start (publisher.*).
+#                  publisher key and the library's start (publisher.*), and the
+#                  generation files' compressed copies (packed.*).
 #
-# Portable (D9), libsodium only. Included by cmake/ai.cmake, so every build
+# Portable (D9), libsodium and zlib only (the OS's zlib where vcpkg has none). Included by cmake/ai.cmake, so every build
 # with Local search has it; the app includes it for src/phone too.
 #
 # Expects: mv_project_options, MV_SODIUM_TARGET, MV_SOURCE_ROOT or the root.
@@ -33,9 +34,13 @@ add_library(mv_catalogue STATIC
   ${_C}/catalog.cpp ${_C}/catalog.h
   ${_C}/catalog_chain.cpp ${_C}/catalog_chain.h
   ${_C}/publisher.cpp ${_C}/publisher.h
+  ${_C}/packed.cpp ${_C}/packed.h
 )
 target_include_directories(mv_catalogue PUBLIC "${MV_SOURCE_ROOT}/src")
-target_link_libraries(mv_catalogue PUBLIC mv_project_options mv_sha256 PRIVATE ${MV_SODIUM_TARGET})
+if(NOT TARGET ZLIB::ZLIB)
+  find_package(ZLIB REQUIRED)
+endif()
+target_link_libraries(mv_catalogue PUBLIC mv_project_options mv_sha256 ZLIB::ZLIB PRIVATE ${MV_SODIUM_TARGET})
 
 set_target_properties(mv_sha256 mv_catalogue PROPERTIES POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)

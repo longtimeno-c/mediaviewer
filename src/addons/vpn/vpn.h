@@ -113,6 +113,10 @@ class os_port {
   // switch is then not offered: a kill switch that does not hold is worse
   // than none).
   [[nodiscard]] virtual std::string block_unavailable() { return {}; }
+  // After a start() that failed with status::permission_denied: what stopped
+  // it and what the person does about it, in the window's words ("" for the
+  // usual "not allowed"). The same thread's call, right after the start.
+  [[nodiscard]] virtual std::string why_failed() { return {}; }
 };
 // This OS's (vpn_<os>); none on Linux. The add-on hands it to the engine.
 [[nodiscard]] std::unique_ptr<os_port> make_os_port();

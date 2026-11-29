@@ -128,7 +128,10 @@ public final class AppModel {
     case notMatched
     #endif
   }
-  public enum Stage: Equatable { case welcome, connect(code: String, start: ConnectStart = .checkMatch), firstCopy, main }
+  /// `backupOffer`: after the first copy, the folders this phone may back up to (§11.1).
+  public enum Stage: Equatable {
+    case welcome, connect(code: String, start: ConnectStart = .checkMatch), firstCopy, backupOffer([BackupFolder]), main
+  }
   public enum Tab: Hashable { case library, search, people, connection }
 
   public let services: Services
@@ -287,8 +290,8 @@ public final class AppModel {
       connection = snapshot
       lock.setRequired(snapshot.lockRequired)
       connectionChangedForVPN()
-      // The access ended during a copy: the library, with the card that says so.
-      if stage == .firstCopy, snapshot.hasLibrary, snapshot.synology == .accessEnded {
+      // The access ended during a copy, or before backup was offered: the library, with the card that says so.
+      if stage == .firstCopy || stage.isBackupOffer, snapshot.hasLibrary, snapshot.synology == .accessEnded {
         stage = .main
         Task { await loadLibrary() }  // the grid, empty, under the ended card: never a skeleton left waiting
         continue
@@ -356,7 +359,7 @@ public final class AppModel {
     // link; one still reading or pairing does not.
     case .connect: return connectEnded ? .open : .ignore
     case .firstCopy: return .ignore
-    case .main: return hasLibrary ? .confirm : .open
+    case .backupOffer, .main: return hasLibrary ? .confirm : .open
     }
   }
 
@@ -430,12 +433,42 @@ public final class AppModel {
     }
   }
 
+  /// After the first copy, backup is offered when this phone may back up and has no folder yet;
+  /// otherwise the library opens. The library loads behind the offer either way.
   func copied() {
-    stage = .main
     Task {
+      let offer = await Self.backupOffer(from: services.backup)
+      if stage == .firstCopy { stage = offer.isEmpty ? .main : .backupOffer(offer) }
       await loadLibrary()
       await search.prepare()
     }
+  }
+
+  /// The folders to offer: the writable ones, when no folder is chosen yet. A server that does not
+  /// answer within `limit` (the folder list is a blocking call) offers nothing, so setup never waits on it.
+  static func backupOffer(from service: BackupService, within limit: Duration = .seconds(4)) async -> [BackupFolder] {
+    guard service.current.folder == nil else { return [] }
+    let folders = await firstAnswer(within: limit) { try? await service.folders() }
+    return (folders ?? []).filter(\.writable)
+  }
+
+  /// Backup into `folder` (a backup folder, or a folder inside one), filed by `layout`, starting now
+  /// when Photos may be read. Refused Photos access still keeps the folder: the Backup screen then
+  /// says how to allow it.
+  static func turnOnBackup(_ service: BackupService, to folder: BackupFolder, layout: BackupLayout = .yearMonth) async {
+    let allowed = await service.requestPhotosAccess()
+    await service.choose(folder: folder, layout: layout)
+    if allowed { service.start(overMobileData: false) }
+  }
+
+  func turnOnBackup(to folder: BackupFolder, layout: BackupLayout) async {
+    await Self.turnOnBackup(services.backup, to: folder, layout: layout)
+    leaveBackupOffer()
+  }
+
+  func leaveBackupOffer() {
+    guard stage.isBackupOffer else { return }
+    returnToLibrary()
   }
 
   func forgetLibrary() {
@@ -1174,4 +1207,30 @@ public final class SearchModel {
 
 extension EnvironmentValues {
   @Entry var viewerNamespace: Namespace.ID? = nil
+}
+
+extension AppModel.Stage {
+  var isBackupOffer: Bool { if case .backupOffer = self { true } else { false } }
+}
+
+/// What `work` answers, or nil once `limit` passes first. Never waits for work that ignores cancellation.
+func firstAnswer<T: Sendable>(within limit: Duration, _ work: @escaping @Sendable () async -> T?) async -> T? {
+  await withCheckedContinuation { (c: CheckedContinuation<T?, Never>) in
+    let once = ResumeOnce(c)
+    let timer = Task { try? await Task.sleep(for: limit); once.resume(nil) }
+    Task { let value = await work(); timer.cancel(); once.resume(value) }
+  }
+}
+
+private final class ResumeOnce<T: Sendable>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var continuation: CheckedContinuation<T?, Never>?
+  init(_ c: CheckedContinuation<T?, Never>) { continuation = c }
+  func resume(_ value: T?) {
+    let c = lock.withLock { () -> CheckedContinuation<T?, Never>? in
+      defer { continuation = nil }
+      return continuation
+    }
+    c?.resume(returning: value)
+  }
 }

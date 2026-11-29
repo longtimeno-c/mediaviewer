@@ -126,6 +126,85 @@ final class FileTagsTests: XCTestCase {
     XCTAssertTrue(values.tags.contains(FileTag("Xmp.dc.title", "Lisbon at dusk")))
   }
 
+  /// A JPEG an iPhone might have made: taken 2020-06-15 12:00:00, in Lisbon, sideways.
+  private func iPhoneJPEG() throws -> Data {
+    let context = CGContext(data: nil, width: 300, height: 200, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.setFillColor(red: 0.2, green: 0.5, blue: 0.3, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: 300, height: 200))
+    let data = NSMutableData()
+    let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil))
+    let properties: [CFString: Any] = [
+      kCGImagePropertyOrientation: 6,
+      kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFMake: "Apple", kCGImagePropertyTIFFModel: "iPhone 11",
+                                       kCGImagePropertyTIFFSoftware: "13.5.1"],
+      kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2020:06:15 12:00:00",
+                                       kCGImagePropertyExifExposureTime: 1.0 / 250, kCGImagePropertyExifFNumber: 1.8,
+                                       kCGImagePropertyExifFocalLength: 4.3, kCGImagePropertyExifISOSpeedRatings: [32],
+                                       kCGImagePropertyExifLensModel: "iPhone 11 back camera 4.25mm f/1.8"],
+      kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 38.7223, kCGImagePropertyGPSLatitudeRef: "N",
+                                      kCGImagePropertyGPSLongitude: 9.1393, kCGImagePropertyGPSLongitudeRef: "W",
+                                      kCGImagePropertyGPSAltitude: 12.5, kCGImagePropertyGPSAltitudeRef: 0],
+    ]
+    CGImageDestinationAddImage(destination, context.makeImage()!, properties as CFDictionary)
+    XCTAssertTrue(CGImageDestinationFinalize(destination))
+    return data as Data
+  }
+
+  func testAPhotosOwnFactsAreReadFromItsHead() throws {
+    let utc = TimeZone(identifier: "UTC")!
+    let photo = try XCTUnwrap(FileTags.photo(head: iPhoneJPEG(), timeZone: utc))
+    // The wall clock it says, not the file's time.
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = utc
+    let taken = try XCTUnwrap(photo.takenAt)
+    XCTAssertEqual(calendar.dateComponents([.year, .month, .day, .hour, .minute], from: taken),
+                   DateComponents(year: 2020, month: 6, day: 15, hour: 12, minute: 0))
+    XCTAssertEqual(try XCTUnwrap(photo.latitude), 38.7223, accuracy: 0.0001)
+    XCTAssertEqual(try XCTUnwrap(photo.longitude), -9.1393, accuracy: 0.0001)  // west is negative
+    XCTAssertEqual(try XCTUnwrap(photo.altitude), 12.5, accuracy: 0.01)
+    XCTAssertEqual(photo.width, 200)  // orientation 6: shown upright, taller than wide
+    XCTAssertEqual(photo.height, 300)
+    XCTAssertEqual(photo.camera, "Apple iPhone 11")
+    XCTAssertEqual(photo.lens, "iPhone 11 back camera 4.25mm f/1.8")
+    XCTAssertEqual(photo.exposureLine, "1/250 s · ƒ/1.8 · 4.3 mm · ISO 32")
+    XCTAssertEqual(photo.madeWith, "13.5.1")
+  }
+
+  func testTheWallClockFormatsTheSameInAnyZone() throws {
+    let zone = TimeZone(identifier: "America/New_York")!
+    let date = try XCTUnwrap(FileTags.exifDate("2020:12:25 08:30:00", timeZone: zone))
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = zone
+    XCTAssertEqual(calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date),
+                   DateComponents(year: 2020, month: 12, day: 25, hour: 8, minute: 30))
+  }
+
+  func testABlankOrZeroDateIsNoDate() {
+    XCTAssertNil(FileTags.exifDate("0000:00:00 00:00:00"))
+    XCTAssertNil(FileTags.exifDate("    :  :     :  :  "))
+    XCTAssertNil(FileTags.exifDate(""))
+  }
+
+  func testNoPositionAndTheNullIslandAreNoPlace() {
+    let none = FileTags.photo(properties: [:], metadata: nil)
+    XCTAssertNil(none.latitude)
+    XCTAssertNil(none.takenAt)
+    XCTAssertNil(none.exposureLine)
+    let zero = FileTags.photo(properties: [kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 0.0,
+                                                                          kCGImagePropertyGPSLongitude: 0.0]], metadata: nil)
+    XCTAssertNil(zero.latitude)
+  }
+
+  func testLongExposuresReadAsSeconds() {
+    var head = PhotoHead()
+    head.shutter = 2
+    XCTAssertEqual(head.exposureLine, "2 s")
+    head.shutter = 0.5
+    head.focalLength = 26
+    XCTAssertEqual(head.exposureLine, "1/2 s · 26 mm")
+  }
+
   func testNotAPictureIsNothing() {
     XCTAssertNil(FileTags.read(head: Data("not a picture at all".utf8)))
   }

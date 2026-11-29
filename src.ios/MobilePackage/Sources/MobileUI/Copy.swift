@@ -153,6 +153,10 @@ public enum FailureCopy {
   /// The sample library's Add, Move, Rename and Delete: a demo kept on the phone.
   public static let sampleChangesDemo =
     "Try changing files here. In the sample library changes stay on this iPhone. They go when the sample is opened again."
+  /// The setup step after the first copy (§11.1).
+  public static let backupOfferAbout =
+    "MediaViewer can copy this phone's photos and videos to your server on Wi-Fi, newest first. Nothing is deleted from this phone."
+  public static let backupOfferLater = "You can turn it on later in Settings, under Backup."
 
   public static func backupLine(for state: BackupState, sample: Bool = false) -> String? {
     switch state {

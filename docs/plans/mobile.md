@@ -213,8 +213,9 @@ Written only by the publisher. Read-only to every phone.
   current.json                 library_id, epoch, generation, hash of its manifest, Ed25519 signature
   publisher.lease              machine name + heartbeat; one publisher at a time
   gen/000123/
-    manifest.json              every file: size, SHA-256 (the AI pack has no BLAKE3); schema, active_spec, counts, created
+    manifest.json              every file: size, SHA-256 (the AI pack has no BLAKE3), its compressed copy's; schema, active_spec, counts, created
     catalog.db                 SQLite, journal_mode=OFF, opened immutable=1
+    catalog.db.z …             a big file's compressed copy (zlib), when it saves a tenth (M4 "Compressed copies")
     tiny.pack                  64 px thumbnail for every asset, inside the phone's copy
     thumbs.idx                 asset → pack, offset, length
   models/<spec>/               content-addressed text tower; shared across generations
@@ -514,8 +515,13 @@ or a model waits for Wi-Fi unless the person taps to copy it now, and the app sh
 
 **The first copy** can be hundreds of megabytes, including the text model, and starts from an action
 the person just took. On iOS 26 and later it runs as a `BGContinuedProcessingTask`, so leaving the
-app does not stop it [Apple]. Older versions need the app kept open. That API is only for work the
-person started, so automatic sync does not use it. Phone backup uses it the same way (§10b).
+app does not stop it [Apple]. The screen says "You can leave the app" only once the system has
+accepted the request (it can refuse: Low Power Mode, Background App Refresh off, the app no longer
+in front); otherwise it says to keep the app open, and a copy that is left gets the short
+`beginBackgroundTask` grace. Older versions need the app kept open. A copy that stops while the app
+is away (the system took the time back, or the grace ran out) picks up where it left off when the
+person comes back. That API is only for work the person started, so automatic sync does not use
+it. Phone backup uses it the same way (§10b).
 
 ## 9. Query on the phone
 
@@ -659,7 +665,7 @@ they leave the app as a `BGContinuedProcessingTask`, with the system's progress 
 and in the Dynamic Island; it is still the app's own process, so the app still knows what was copied. Apple's background upload extension needs an HTTP upload server, which
 the service is not [Apple].
 
-**What the person chooses** (Backup screen): the folder on the NAS, and how files are filed.
+**What the person chooses** (Backup screen, and setup's offer): the folder on the NAS, and how files are filed.
 
 | Folders | A file lands in |
 |---|---|
@@ -760,6 +766,7 @@ over: native PhotoKit, and streaming rather than staging originals.
 | Clip | Player and moment ticks | Too big to stream |
 | Details | Date, place, camera, file | |
 | People | Named people | Only when the Mac has them |
+| Back up this iPhone? | The setup step after First copy, only when the server offers a folder this phone may write to and none is chosen yet (a guest, an old service or one that doesn't answer in 4 s: straight to the library). The first folder offered, filed by year and month; Change opens the Backup screen's chooser (a folder inside it, a New Folder, the layout). Then the library; Not now leaves it to Settings | Photos access refused: the folder is kept and the Backup screen says how to allow it |
 | Backup (1.1) | Folder, folder layout, how much is done, what is left | Running; paused off Wi-Fi; folder not allowed by the service; storage limit reached; NAS full |
 | Connection | Synology status, where the catalogue came from and when, cache size, forget | Each failure names its cause |
 
@@ -775,9 +782,12 @@ picked up once by itself). The page updates in place. A refusal (a taken name, f
 connected, not allowed) is said on the page and nothing is replaced; in a batch, the rest still go
 and the page says how many did. Files going into a folder being moved or deleted are held first,
 and dropped only if it went. None of it shows for a "view" device, on a folder the device may not
-change, or with a service older than these changes. On a server, only file mode has it: a
-catalogue's folders are what the computer last published, so a change would not show there until
-the next publish. **The sample library** (a static copy on GitHub, no server) has it as a demo, said
+change, or with a service older than these changes. **In a catalogue** (owner, 2026-11-29: the
+phone lives on the catalogue and should still move and delete) a folder and its items are found on
+the server first (`mv_files_folder_place`, `mv_asset_place`, the lookup an original's read makes),
+then changed as in file mode. The catalogue is what the computer last published, so what the phone
+moved away or deleted is left out of its listings (`CatalogueGone`, in `LiveServices`' ModeLibrary)
+until the next catalogue opens; a rename or an addition shows with that next publish. **The sample library** (a static copy on GitHub, no server) has it as a demo, said
 on its pages: the changes are kept on this iPhone in the library's own folder
 (`MobileKit/LocalChanges.swift`, `MobileLink/SampleChanges.swift`), laid over the sample, and go
 when the sample is opened again or forgotten; nothing is sent, and the published sample is
@@ -1008,6 +1018,18 @@ every file the new manifest names with the same name, size and SHA-256: whole fi
 from an older staging folder or the installed generation, and an older `.part` by a move, resumed.
 A staging folder keeps its manifest as `plan.json` for this, removed before the swap. Every file is
 still hashed before it is installed. Test: `"sync: a generation published mid-copy*"`.
+
+**Compressed copies (2026-11-29):** nothing on the link was compressed, and `catalog.db` (392 MB in
+one real library, changed by every new photo) is mostly text and padding: deflate keeps about 41 %
+of it (`tiny.pack` about 54 %, `faces.db` 23 %). The publisher writes `<name>.z` beside each file of
+64 KB or more that shrinks by a tenth (`catalogue/packed.*`, zlib level 6, ~40 MB/s), and the file's
+manifest row names it as `"packed":{name,size,sha256}`, under the signature. A phone that knows the
+key brings `<name>.z.part` (resumed, over lanes like any file), checks its hash, inflates it into
+`<name>.part` refusing anything but one stream of the row's size, and hashes that as before; one that
+does not ignores the key and brings the file. A `.part` of the file itself (a copy cut short by an
+older version) is finished as it is. `plan.total_bytes` is bytes over the link. Carrying files over
+between generations is unchanged (by the file's own name, size and hash). The share keeps both
+copies. Tests: `"sync: a file with a compressed copy*"`, `[catalogue][packed]`.
 
 Copy, verify, swap, resume, background task, first copy as a continued task on iOS 26, model copy,
 Wi-Fi by default.

@@ -6154,7 +6154,11 @@ void engine::phone_tick(bool walked) {
   bool idle = false;
   {
     std::lock_guard wl(work_m_);
-    idle = queue_exhausted_ && busy_workers_ == 0;
+    // The tag pass too: it is what dates a photo (taken_at). A generation built
+    // before it ends dates the rest by mtime, which for files copied in today
+    // is today, and the next one is an hour away (2026-11-29, a 2020 HEIC
+    // shown on the phone as taken that day).
+    idle = queue_exhausted_ && busy_workers_ == 0 && !tags_pending_.load();
   }
   // Noted even while a publish runs: its stamp was taken before this scan.
   if (walked) phone_check_ = true;

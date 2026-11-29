@@ -25,6 +25,7 @@
 #include <sqlite3.h>
 
 #include "addons/ai/catalog.h"
+#include "catalogue/packed.h"
 #include "wire/known.h"
 #include "wire/pair_check.h"
 #include "wire/secrets.h"
@@ -98,6 +99,7 @@ struct publisher {
   fs::path work;
   std::vector<std::pair<std::string, std::string>> gen_files;  // more files in each generation (thumbs.idx)
   int assets = 1;  // catalog.db's rows: ids 1..assets
+  bool packed = false;  // each big file's compressed copy beside it, named in its row (catalogue/packed.h)
 
   publisher(fs::path nas_dir, fs::path work_dir) : nas(std::move(nas_dir)), work(std::move(work_dir)) {
     auto [p, s] = catalog::make_keypair();
@@ -170,7 +172,20 @@ struct publisher {
       const auto text = read_all(gen / name);
       if (!first) files += ",";
       first = false;
-      files += "{\"name\":\"" + std::string(name) + "\",\"size\":" + std::to_string(text.size()) + ",\"sha256\":\"" + sha256_hex(text) + "\"}";
+      files += "{\"name\":\"" + std::string(name) + "\",\"size\":" + std::to_string(text.size()) + ",\"sha256\":\"" + sha256_hex(text) + "\"";
+      const fs::path z = gen / (name + catalog::kPackedSuffix);
+      std::error_code ec;
+      fs::remove(z, ec);
+      if (packed && text.size() >= catalog::kPackedMinBytes) {
+        auto made = catalog::pack_file((gen / name).string(), z.string());
+        REQUIRE(made);
+        if (*made) {
+          const auto ztext = read_all(z);
+          files += ",\"packed\":{\"name\":\"" + name + catalog::kPackedSuffix + "\",\"size\":" + std::to_string(ztext.size()) +
+                   ",\"sha256\":\"" + sha256_hex(ztext) + "\"}";
+        }
+      }
+      files += "}";
     }
     files += "]";
     const std::string manifest =
@@ -788,6 +803,18 @@ TEST_CASE("the C ABI reads an original, and says when no service folder matches 
     CHECK(mv_files_folder_place(l, "/root-uuid/2024", root, 4, rel, sizeof rel) == MV_LINK_INVALID);
     mv_link_close(l);
   }
+  SECTION("a catalogue item's place on the service, for changing it from the catalogue") {
+    rig r(300000, "Pictures");
+    auto* l = open_synced(r);
+    char root[64], rel[256];
+    REQUIRE(mv_asset_place(l, 1, root, sizeof root, rel, sizeof rel) == MV_LINK_OK);
+    CHECK(std::string(root) == "a1a1a1a1a1a1a1a1");
+    CHECK(std::string(rel) == "2024/pic.bin");
+    CHECK(mv_asset_place(l, 999, root, sizeof root, rel, sizeof rel) == MV_LINK_NOT_FOUND);
+    CHECK(mv_asset_place(l, 1, root, 4, rel, sizeof rel) == MV_LINK_INVALID);
+    CHECK(mv_asset_place(l, 1, root, sizeof root, rel, 4) == MV_LINK_INVALID);
+    mv_link_close(l);
+  }
   SECTION("a folder labelled something else that holds the file is found by its path") {
     rig r(300000, "Pictures");
     auto* l = open_synced(r);
@@ -1200,6 +1227,95 @@ TEST_CASE("sync: a big file comes over several lanes at once, and arrives whole"
     CHECK(one->opened == 0);
     CHECK(one->handed[kExtraRel].front().first == 0);
     CHECK(one->handed_bytes(kExtraRel) == size);
+  }
+}
+
+// Blocks of 4 KB, random then zeros: deflate keeps about half of it.
+static std::string half_compressible(std::size_t n) {
+  std::string s(n, '\0');
+  std::uint32_t x = 12345;
+  for (std::size_t i = 0; i < n; ++i) {
+    if ((i / 4096) % 2 == 0) {
+      x = x * 1664525u + 1013904223u;
+      s[i] = static_cast<char>(x >> 24);
+    }
+  }
+  return s;
+}
+
+TEST_CASE("sync: a file with a compressed copy comes compressed, is inflated, and installs whole", "[mobile-link]") {
+  rig r;
+  r.pub.packed = true;
+  r.pub.publish(2, half_compressible(20 * 1024 * 1024));  // compressed, still enough for lanes
+  const fs::path nas = r.catalogue_home / ".mediaviewer";
+  const std::string rel = "gen/000002/extra.bin";
+  const std::string zrel = rel + catalog::kPackedSuffix;
+  REQUIRE(fs::exists(nas / zrel));
+  const auto size = fs::file_size(nas / rel);
+  const auto zsize = fs::file_size(nas / zrel);
+  CHECK(zsize < size * 6 / 10);
+  auto rec = std::make_shared<lane_record>();
+  rec->lanes = 8;
+  disk_remote remote(nas, rec);
+  auto cfg = r.sync_config();
+  cfg.catalogue_root = "c2c2c2c2c2c2c2c2";
+  auto plan = mob::check_catalogue(remote, cfg);
+  REQUIRE(plan.outcome == mob::sync_outcome::copy_available);
+  CHECK(plan.total_bytes < size);  // what crosses the link
+  const fs::path library = cfg.library_dir;
+
+  SECTION("the copy brings the compressed copy alone, over lanes, and the file installed is the file") {
+    std::uint64_t last = 0;
+    REQUIRE(mob::copy_catalogue(remote, cfg, plan, [&](std::uint64_t done, std::uint64_t) { last = done; }, nullptr) ==
+            mob::sync_outcome::installed);
+    CHECK(rec->handed_bytes(zrel) == zsize);
+    CHECK(rec->handed_bytes(rel) == 0);
+    CHECK(rec->opened > 0);  // the compressed copy, too, goes over several connections
+    CHECK(last == plan.total_bytes);
+    const auto installed = mob::read_installed(cfg.library_dir);
+    REQUIRE(installed);
+    const fs::path gen = library / "gen" / installed->dir;
+    CHECK(read_all(gen / "extra.bin") == read_all(nas / rel));
+    CHECK_FALSE(fs::exists(gen / "extra.bin.z.part"));
+    CHECK_FALSE(fs::exists(gen / "extra.bin.part"));
+  }
+
+  SECTION("stopped part-way, the next run resumes the compressed copy where it stopped") {
+    cfg.lanes = 1;
+    mob::cancel_flag stop;
+    CHECK(mob::copy_catalogue(remote, cfg, plan, [&](std::uint64_t done, std::uint64_t) {
+      if (done > 1024 * 1024) stop.stop.store(true);
+    }, &stop) == mob::sync_outcome::cancelled);
+    auto again = mob::check_catalogue(remote, cfg);
+    REQUIRE(again.outcome == mob::sync_outcome::copy_available);
+    CHECK(again.total_bytes == plan.total_bytes);
+    CHECK(again.done_bytes > 1024 * 1024 - 256 * 1024);
+    rec->handed.clear();
+    REQUIRE(mob::copy_catalogue(remote, cfg, again, nullptr, nullptr) == mob::sync_outcome::installed);
+    CHECK(rec->first_offset(zrel) > 0);
+    CHECK(rec->handed_bytes(zrel) < zsize);
+    CHECK(read_all(library / "gen" / mob::read_installed(cfg.library_dir)->dir / "extra.bin") == read_all(nas / rel));
+  }
+
+  SECTION("a part copy of the file itself, from a phone before this, is resumed as it is") {
+    const fs::path staging = library / "staging" / "1-2";
+    fs::create_directories(staging);
+    const std::string whole = read_all(nas / rel);
+    write_file(staging / "extra.bin.part", whole.substr(0, 1024 * 1024));
+    auto resumed = mob::check_catalogue(remote, cfg);
+    REQUIRE(resumed.outcome == mob::sync_outcome::copy_available);
+    CHECK(resumed.total_bytes > size);  // this file counts whole: it comes as itself
+    REQUIRE(mob::copy_catalogue(remote, cfg, resumed, nullptr, nullptr) == mob::sync_outcome::installed);
+    CHECK(rec->handed_bytes(zrel) == 0);
+    CHECK(rec->handed_bytes(rel) == size - 1024 * 1024);
+  }
+
+  SECTION("a compressed copy that is not what the manifest signed is refused, and nothing installs") {
+    std::string bad = read_all(nas / zrel);
+    bad[bad.size() / 2] = static_cast<char>(bad[bad.size() / 2] ^ 0x55);
+    write_file(nas / zrel, bad);
+    CHECK(mob::copy_catalogue(remote, cfg, plan, nullptr, nullptr) == mob::sync_outcome::rejected);
+    CHECK_FALSE(fs::exists(library / "installed.json"));
   }
 }
 

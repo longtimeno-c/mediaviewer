@@ -212,16 +212,33 @@ public final class LinkFiles: @unchecked Sendable {
   /// place on the server is asked for (mv_files_folder_place) and listed. [] when it can't be had
   /// (no link, the share not served): the folder's photos still show.
   public func otherFiles(inCatalogueFolder key: String) async -> [OtherFile] {
-    guard let link = await connection.awaitLink() else { return [] }
-    let place = await onLinkQueue { () -> FilePath? in
+    guard let place = await place(ofCatalogueFolder: key), !Task.isCancelled else { return [] }
+    return (try? await list(place, priority: .userInitiated))?.others ?? []
+  }
+
+  /// Where a catalogue item (its decimal asset id) is on the server (mv_asset_place); nil with no
+  /// link, or when the server does not serve its folder.
+  public func place(ofCatalogueItem asset: String) async -> FilePath? {
+    guard let id = Int64(asset), let link = await connection.awaitLink() else { return nil }
+    return await onLinkQueue { () -> FilePath? in
+      var root = [CChar](repeating: 0, count: 256)
+      var rel = [CChar](repeating: 0, count: 4096)
+      guard mv_asset_place(link.raw, id, &root, root.count, &rel, rel.count) == 0 else { return nil }
+      return FilePath(root: String(cString: root), rel: String(cString: rel))
+    }
+  }
+
+  /// Where a catalogue folder ("/<root uuid>/<path>") is on the server (mv_files_folder_place);
+  /// nil with no link, or when the server does not serve it.
+  public func place(ofCatalogueFolder key: String) async -> FilePath? {
+    guard let link = await connection.awaitLink() else { return nil }
+    return await onLinkQueue { () -> FilePath? in
       var root = [CChar](repeating: 0, count: 256)
       var rel = [CChar](repeating: 0, count: 4096)
       let status = key.withCString { mv_files_folder_place(link.raw, $0, &root, root.count, &rel, rel.count) }
       guard status == 0 else { return nil }
       return FilePath(root: String(cString: root), rel: String(cString: rel))
     }
-    guard let place, !Task.isCancelled else { return [] }
-    return (try? await list(place, priority: .userInitiated))?.others ?? []
   }
 
   /// Keeps a listing's files for opening, and forgets the folders listed longest ago.
@@ -426,6 +443,12 @@ public final class LinkFiles: @unchecked Sendable {
     if make.isEmpty || model.lowercased().hasPrefix(make.lowercased()) { return model }
     if model.isEmpty { return make }
     return make + " " + model
+  }
+
+  /// The file's head (FileTags.headBytes), shared with the tag pass and the tiles' reads.
+  func head(for item: MediaItem) async -> Data? {
+    guard let entry = entry(for: item.id), let link = await connection.awaitLink() else { return nil }
+    return await heads.head(of: entry, link: link)
   }
 
   func facts(for item: MediaItem) -> FileFacts? {

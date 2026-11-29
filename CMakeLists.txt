@@ -59,7 +59,7 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Lin
 endif()
 
 project(mediaviewer
-  VERSION 0.1.48
+  VERSION 0.1.49
   DESCRIPTION "Media viewer for a real camera dump"
   LANGUAGES CXX)
 
@@ -1587,6 +1587,7 @@ if(MV_BUILD_TESTS)
   add_executable(mv_ai_tests
     tests/test_ai_engine.cpp
     tests/test_phone_chain.cpp
+    tests/test_catalogue_packed.cpp
     tests/test_ai_face_refine.cpp
     tests/test_ai_infer.cpp
     tests/test_ai_audio.cpp

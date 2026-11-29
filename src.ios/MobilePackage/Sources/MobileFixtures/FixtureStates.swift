@@ -32,6 +32,7 @@ public enum FixtureState: String, CaseIterable, Identifiable {
   case firstCopyNoSpace = "firstCopy.noSpace"
   case firstCopyAfterKill = "firstCopy.afterKill"
   case firstCopyResuming = "firstCopy.resuming"
+  case firstCopyBackupOffer = "firstCopy.backupOffer"
   case library
   case libraryUnreachable = "library.unreachable"
   case libraryChipPhone = "library.chipPhone"
@@ -234,7 +235,7 @@ final class FixtureRun {
     case .libraryBackupPeopleArrive:
       world.transferTicks = 3600
       world.hasPeople = false
-    case .backupChoose: world.backupNoFolder = true
+    case .backupChoose, .firstCopyBackupOffer: world.backupNoFolder = true
     case .backupRunning: world.backupState = .running
     case .backupDone: world.backupState = .done
     case .backupPausedWiFi: world.backupState = .pausedOffWiFi
@@ -297,7 +298,8 @@ final class FixtureRun {
       return
     }
     switch state {
-    case .firstCopy, .firstCopyWiFi, .firstCopyFails, .firstCopyKeepOpen, .firstCopyNoSpace, .firstCopyResuming:
+    case .firstCopy, .firstCopyWiFi, .firstCopyFails, .firstCopyKeepOpen, .firstCopyNoSpace, .firstCopyResuming,
+         .firstCopyBackupOffer:
       model.setStageForChecking(.firstCopy)
     case .peopleFails, .personFails:
       model.tab = .people

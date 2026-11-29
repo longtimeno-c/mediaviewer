@@ -290,6 +290,38 @@ public struct MediaDetails: Hashable, Sendable {
   }
 }
 
+/// A photo's own facts, read from the file's head when its details are shown (the desktop's
+/// Summary rows): right even when the catalogue dated it by the file's time.
+public struct PhotoFacts: Hashable, Sendable {
+  public var capturedAt: Date?
+  public var location: GeoPoint?
+  public var width = 0
+  public var height = 0
+  public var camera: String?
+  public var lens: String?
+  public var exposure: String?
+  public var colourSpace: String?
+  public var madeWith: String?
+  /// -1 (rejected) to 5; nil when unrated.
+  public var rating: Int?
+  public var comment: String?
+
+  public init() {}
+}
+
+public struct GeoPoint: Hashable, Sendable {
+  public let latitude: Double
+  public let longitude: Double
+  /// Metres above sea level; negative below.
+  public let altitude: Double?
+
+  public init(latitude: Double, longitude: Double, altitude: Double? = nil) {
+    self.latitude = latitude
+    self.longitude = longitude
+    self.altitude = altitude
+  }
+}
+
 /// Why a picture or a clip could not come from the NAS. The screens own the words.
 public enum MediaFailure: Error, Hashable, Sendable {
   case synologyUnreachable
@@ -327,6 +359,9 @@ public enum LinkPreferences {
   public static func directOnMobileDataEnabled(_ defaults: UserDefaults = .standard) -> Bool {
     defaults.object(forKey: directOnMobileData) as? Bool ?? true
   }
+  /// "Show server folders": the Library lists the server's folders live (file mode) even when a
+  /// catalogue is here, as a library with none does (owner, 2026-11-29). Off unless switched on.
+  public static let serverFolders = "libraryServerFolders"
 }
 
 public enum SynologyState: Hashable, Sendable {

@@ -31,6 +31,55 @@ public struct FileTagValues: Hashable, Sendable {
   public var isEmpty: Bool { make.isEmpty && model.isEmpty && lens.isEmpty && comment.isEmpty && tags.isEmpty }
 }
 
+/// What the details sheet shows of a photo, read from its own head as the desktop's Summary reads
+/// it (meta/format.cpp summary_rows), so it is right even when a catalogue is not.
+public struct PhotoHead: Hashable, Sendable {
+  /// EXIF DateTimeOriginal (else DateTimeDigitized): a wall clock with no zone, made a `Date` in
+  /// `timeZone` so it formats to that same wall clock, as the catalogue's dates do.
+  public var takenAt: Date?
+  public var latitude: Double?
+  public var longitude: Double?
+  /// Metres above sea level; negative below.
+  public var altitude: Double?
+  /// As shown: a portrait photo stored sideways (orientation 5 to 8) is taller than wide.
+  public var width = 0
+  public var height = 0
+  public var camera = ""
+  public var lens = ""
+  /// Seconds.
+  public var shutter: Double?
+  public var aperture: Double?
+  /// Millimetres.
+  public var focalLength: Double?
+  public var iso: Int?
+  public var colourSpace = ""
+  /// The software that wrote it (TIFF Software, else xmp:CreatorTool).
+  public var madeWith = ""
+  /// xmp:Rating, -1 (rejected) to 5.
+  public var rating: Int?
+  public var comment = ""
+
+  public init() {}
+
+  /// "1/250 s · ƒ/2.8 · 35 mm · ISO 400", the catalogue's own line; nil when the file says none.
+  public var exposureLine: String? {
+    var parts: [String] = []
+    if let shutter, shutter > 0 {
+      if shutter < 1 {
+        parts.append("1/\(Int((1 / shutter).rounded())) s")
+      } else {
+        parts.append(String(format: shutter == shutter.rounded() ? "%.0f s" : "%.1f s", shutter))
+      }
+    }
+    if let aperture, aperture > 0 { parts.append(String(format: "ƒ/%.1f", aperture)) }
+    if let focalLength, focalLength > 0 {
+      parts.append(focalLength == focalLength.rounded() ? "\(Int(focalLength)) mm" : String(format: "%.1f mm", focalLength))
+    }
+    if let iso, iso > 0 { parts.append("ISO \(iso)") }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
+}
+
 public enum FileTags {
   /// How much of a file the phone reads for its tags and grid picture: where JPEG APPn segments,
   /// the HEIF meta box and a TIFF's first IFD live.
@@ -43,6 +92,89 @@ public enum FileTags {
     let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
     let metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil)
     return values(properties: properties, metadata: metadata)
+  }
+
+  /// The photo's facts in `head`, the first bytes of a file (or all of it). nil when ImageIO
+  /// cannot read it.
+  public static func photo(head: Data, timeZone: TimeZone = .current) -> PhotoHead? {
+    guard let source = CGImageSourceCreateWithData(head as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+          CGImageSourceGetCount(source) > 0 else { return nil }
+    let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+    return photo(properties: properties, metadata: CGImageSourceCopyMetadataAtIndex(source, 0, nil), timeZone: timeZone)
+  }
+
+  public static func photo(properties: [CFString: Any], metadata: CGImageMetadata?, timeZone: TimeZone = .current) -> PhotoHead {
+    var out = PhotoHead()
+    let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+    let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+    let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
+    let tags = values(properties: properties, metadata: metadata)
+
+    for key in [kCGImagePropertyExifDateTimeOriginal, kCGImagePropertyExifDateTimeDigitized] {
+      if let date = exifDate(text(exif[key]), timeZone: timeZone) {
+        out.takenAt = date
+        break
+      }
+    }
+
+    if let lat = number(gps[kCGImagePropertyGPSLatitude]), let lon = number(gps[kCGImagePropertyGPSLongitude]),
+       abs(lat) <= 90, abs(lon) <= 180, !(lat == 0 && lon == 0) {
+      out.latitude = text(gps[kCGImagePropertyGPSLatitudeRef]).uppercased() == "S" ? -abs(lat) : abs(lat)
+      out.longitude = text(gps[kCGImagePropertyGPSLongitudeRef]).uppercased() == "W" ? -abs(lon) : abs(lon)
+      if let alt = number(gps[kCGImagePropertyGPSAltitude]) {
+        out.altitude = number(gps[kCGImagePropertyGPSAltitudeRef]) == 1 ? -abs(alt) : alt
+      }
+    }
+
+    let w = Int(number(properties[kCGImagePropertyPixelWidth]) ?? 0)
+    let h = Int(number(properties[kCGImagePropertyPixelHeight]) ?? 0)
+    let orientation = Int(number(properties[kCGImagePropertyOrientation]) ?? 1)
+    (out.width, out.height) = (5...8).contains(orientation) ? (h, w) : (w, h)
+
+    out.camera = cameraLine(make: tags.make, model: tags.model)
+    out.lens = tags.lens
+    out.shutter = number(exif[kCGImagePropertyExifExposureTime])
+    out.aperture = number(exif[kCGImagePropertyExifFNumber])
+    out.focalLength = number(exif[kCGImagePropertyExifFocalLength])
+    if let iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [Any])?.first.flatMap(number), iso > 0 { out.iso = Int(iso) }
+    out.colourSpace = text(properties[kCGImagePropertyProfileName])
+    out.madeWith = text(tiff[kCGImagePropertyTIFFSoftware])
+    if out.madeWith.isEmpty, let metadata { out.madeWith = xmp(metadata, "xmp:CreatorTool") ?? "" }
+    if let metadata, let rating = xmp(metadata, "xmp:Rating").flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }),
+       (-1...5).contains(rating), rating != 0 {
+      out.rating = rating
+    }
+    out.comment = tags.comment
+    if out.comment.isEmpty { out.comment = text(tiff[kCGImagePropertyTIFFImageDescription]) }
+    return out
+  }
+
+  /// EXIF's "2020:06:15 12:00:00" as that wall clock in `timeZone`. nil for a blank or zero date.
+  public static func exifDate(_ value: String, timeZone: TimeZone = .current) -> Date? {
+    let digits = value.trimmingCharacters(in: .whitespaces)
+    guard digits.count >= 19 else { return nil }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = timeZone
+    formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+    guard let date = formatter.date(from: String(digits.prefix(19))),
+          Calendar(identifier: .gregorian).component(.year, from: date) > 1800 else { return nil }
+    return date
+  }
+
+  /// The desktop's camera line (meta/still.cpp camera_line): the model when it already starts with the make.
+  public static func cameraLine(make: String, model: String) -> String {
+    if make.isEmpty || model.lowercased().hasPrefix(make.lowercased()) { return model }
+    if model.isEmpty { return make }
+    return make + " " + model
+  }
+
+  static func number(_ value: Any?) -> Double? {
+    switch value {
+    case let n as NSNumber: return n.doubleValue
+    case let s as String: return Double(s.trimmingCharacters(in: .whitespaces))
+    default: return nil
+    }
   }
 
   /// The values the desktop reads, from ImageIO's properties and XMP. Exiv2's order: EXIF, IPTC, XMP.
