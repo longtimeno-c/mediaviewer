@@ -111,9 +111,12 @@ public final class AppLock {
     self.owner = owner
     self.defaults = defaults
     if !hasLibrary { defaults.removeObject(forKey: Self.key) }
-    isChosen = hasLibrary && defaults.bool(forKey: Self.key)
-    isRequired = hasLibrary && required
-    isLocked = isChosen || isRequired
+    // Locals: an @Observable init can't read its own properties before all of them are set.
+    let chosen = hasLibrary && defaults.bool(forKey: Self.key)
+    let byOwner = hasLibrary && required
+    isChosen = chosen
+    isRequired = byOwner
+    isLocked = chosen || byOwner
   }
 
   /// What the check is on this phone, nil when it has no passcode.
