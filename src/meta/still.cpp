@@ -508,6 +508,26 @@ void read_still(std::span<const std::uint8_t> bytes, bool decoder_orients, metad
   }
 }
 
+std::vector<face_region> still_face_regions(std::span<const std::uint8_t> bytes) noexcept {
+  try {
+    auto image = open(bytes);
+    if (!image) return {};
+    // The rows by key alone: tagLabel() throws for a namespace Exiv2 has not
+    // registered (Apple's face info), and no label is needed here.
+    std::vector<std::pair<std::string, std::string>> rows;
+    for (const auto& d : image->xmpData()) {
+      std::string key = d.key();
+      if (key.find("RegionList[") == std::string::npos) continue;
+      rows.emplace_back(std::move(key), d.toString());
+    }
+    if (rows.empty()) return {};
+    const std::int64_t o = int_of(image->exifData(), "Exif.Image.Orientation", 1);
+    return face_regions_of(rows, (o >= 1 && o <= 8) ? static_cast<std::uint8_t>(o) : 1);
+  } catch (...) {
+    return {};
+  }
+}
+
 std::optional<std::int64_t> still_date_key(std::span<const std::uint8_t> bytes) noexcept {
   try {
     auto image = open(bytes);

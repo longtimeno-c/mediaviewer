@@ -919,12 +919,21 @@ struct rig {
       std::string out = path + ".thumb.jpg";
       return out;
     };
-    svc.still_rgb = [this](const std::string& path, std::uint32_t) -> mv::result<mv::addon::rgb_image> {
+    svc.still_rgb = [this](const std::string& path, std::uint32_t edge) -> mv::result<mv::addon::rgb_image> {
       ++stills_decoded;
       const std::string name = utf8(fs::path(path).filename());
       {
         std::lock_guard lock(decoded_m);
         decoded.push_back(name);
+      }
+      // "apple_*": a 12 MP-like photo whose face the camera marked (face_hints)
+      // and People's 1024 px picture is too small to show; asked for larger,
+      // every pixel says Anna, so a crop of it holds her face.
+      if (name.rfind("apple_", 0) == 0) {
+        if (edge <= 1024) return solid(colour_named(name), 1024, 768);
+        auto big = solid(colour_named(name), 2048, 1536);
+        for (std::size_t i = 2; i < big.rgb.size(); i += 3) big.rgb[i] = 11;
+        return big;
       }
       if (name.find("broken") != std::string::npos) return mv::err(mv::status::corrupt);
       // #355: an audio file's picture is its cover art; "*cover*" has one.
@@ -1140,6 +1149,15 @@ struct rig {
       if (j.size() < 2 || j[0] != 0xFF || j[1] != 0xD8) return mv::err(mv::status::corrupt);
       face_crops.push_back(box);
       return std::vector<std::uint8_t>{0xFF, 0xD8, 'F'};
+    };
+    // The faces a camera marked: one on every "apple_*" photo (where People's
+    // picture misses it) and on "anna_hinted*" (where it does not).
+    svc.face_hints = [](const std::string& path) {
+      const std::string name = utf8(fs::path(path).filename());
+      std::vector<mv_addon_face_hint> out;
+      if (name.rfind("apple_", 0) == 0) out.push_back({0.45f, 0.45f, 0.1f, 0.1333f, 10.0f});
+      if (name.rfind("anna_hinted", 0) == 0) out.push_back({0.25f, 0.2f, 0.3f, 0.4f, 0.0f});
+      return out;
     };
     svc.place_labels = [this](std::span<const std::pair<double, double>> at)
         -> mv::result<std::vector<std::string>> {
@@ -3247,6 +3265,46 @@ TEST_CASE("people: one face is enough in a small folder, not across a large libr
   auto solo = mv::json::parse(r.eng->people_json(utf8(r.photos() / "solo"), MV_AI_SCOPE_TREE));
   REQUIRE(solo);
   CHECK(solo->a.size() == 1);  // but his own small folder shows him
+}
+
+// docs/design/17 "Faces the camera marked": a face the camera marked that the
+// full-frame pass missed is found in a crop of the larger photo and joins its
+// person; one the pass found is neither read again nor counted twice.
+TEST_CASE("people: a face the camera marked and the pass missed is found in a larger crop", "[ai][engine][faces]") {
+  rig r;
+  r.file("apple_1.jpg");
+  r.file("apple_2.jpg");
+  r.file("anna_hinted.jpg");
+  r.start();
+  REQUIRE(r.eng->index_folder(utf8(r.photos()), true));
+  REQUIRE(r.eng->faces_enable(true));
+  REQUIRE(wait_for([&] { return (r.status().flags & MV_AI_STATUS_FACES_READY) != 0; }, kSettleMs));
+  REQUIRE(r.idle());
+  auto people = mv::json::parse(r.eng->people_json());
+  REQUIRE(people);
+  REQUIRE(people->a.size() == 1);                   // Anna
+  CHECK(*people->a[0].integer("faces") == 3);       // one per photo: the one the pass found is not counted twice
+  auto faces = mv::json::parse(r.eng->person_faces_json(*people->a[0].integer("id")));
+  REQUIRE(faces);
+  REQUIRE(faces->a.size() == 3);
+  for (const auto& f : faces->a) {
+    const auto* path = f.find("path");
+    REQUIRE(path);
+    const auto* box = f.find("box");
+    REQUIRE(box);
+    REQUIRE(box->a.size() == 4);
+    if (path->s.find("apple_") == std::string::npos) continue;
+    // Where the camera said, in the whole photo's 0..1, not the crop's.
+    const double cx = box->a[0].d + box->a[2].d / 2, cy = box->a[1].d + box->a[3].d / 2;
+    CHECK(std::abs(cx - 0.47) < 0.03);
+    CHECK(std::abs(cy - 0.48) < 0.03);
+    CHECK(box->a[2].d < 0.15);
+  }
+  std::lock_guard lock(r.decoded_m);
+  // Both go through the same passes; only the photo whose face the pass
+  // missed is read again, larger, for the crop.
+  const auto reads = [&](const char* name) { return std::count(r.decoded.begin(), r.decoded.end(), std::string(name)); };
+  CHECK(reads("apple_1.jpg") > reads("anna_hinted.jpg"));
 }
 
 TEST_CASE("eyes: the same person's faces in the frames offered, with landmarks; nothing while People is off",

@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/result.h"
@@ -253,6 +254,28 @@ struct carried_metadata {
 };
 
 [[nodiscard]] carried_metadata read_carried(std::span<const std::uint8_t> bytes) noexcept;
+
+// The faces a camera marked in a still's XMP: MWG regions (mwg-rs:RegionList)
+// of Type "Face", as an iPhone writes them. Other types ("Focus", "Pet") are
+// not faces and are left out, as are areas not in normalised units. Boxes are
+// in 0..1 of the picture as shown, top-left corner first: MWG writes a box's
+// centre, in the stored grid (before the EXIF orientation). Only a hint for
+// People (docs/design/17 "Faces the camera marked"); nothing here is a person.
+struct face_region {
+  float x = 0, y = 0, w = 0, h = 0;
+  float yaw_deg = 0;     // Apple's AngleInfoYaw
+  bool has_yaw = false;
+};
+
+// Pure: the regions in XMP rows as Exiv2 keys them
+// ("Xmp.mwg-rs.Regions/mwg-rs:RegionList[1]/mwg-rs:Area/stArea:x", value),
+// for an EXIF orientation 1..8. Prefixes are not compared, only local names,
+// so a packet that spells a namespace's prefix its own way still reads.
+[[nodiscard]] std::vector<face_region> face_regions_of(
+    std::span<const std::pair<std::string, std::string>> xmp_rows, std::uint8_t orientation);
+// A file's, read from its head (what tag_facts reads). Empty when it has none
+// or cannot be read. Worker thread only. Never throws.
+[[nodiscard]] std::vector<face_region> read_face_regions(std::string_view utf8_path) noexcept;
 
 // ---- Presentation, shared by both hosts (pure; no I/O) ----------------------
 

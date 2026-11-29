@@ -215,6 +215,12 @@ typedef struct mv_addon_tag_facts {
 #define MV_ADDON_TAG_FACTS_V2_SIZE ((uint32_t)offsetof(mv_addon_tag_facts, duration_ms))
 #define MV_ADDON_TAG_FACTS_V3_SIZE ((uint32_t)sizeof(mv_addon_tag_facts))
 
+/* A face the camera marked in a still's metadata (host face_hints). */
+typedef struct mv_addon_face_hint {
+  float x, y, w, h;   /* 0..1 of the picture as shown; x, y the top-left corner */
+  float yaw_deg;      /* the head's turn as the camera wrote it (Apple's AngleInfoYaw), degrees; NaN when absent */
+} mv_addon_face_hint;
+
 /* #297 (Enhance, slice 4): a file's sound at full quality, and a new file
  * beside it with sound the add-on made (sound_open ... sound_write_close). */
 typedef struct mv_addon_sound_info {
@@ -1160,6 +1166,17 @@ typedef struct mv_host_api {
   mv_status(MV_CALL* jpeg_face_crop)(void* host, const uint8_t* jpeg, uint64_t jpeg_size, const float box[4],
                                      uint32_t max_edge, uint32_t quality, uint8_t* out, uint64_t capacity,
                                      uint64_t* out_size);
+  /* [worker-thread] The faces the camera marked in a still's XMP (MWG regions
+   * of Type "Face", as an iPhone writes them; "Focus" and other types are not
+   * faces), at most `capacity`, in the file's order. Each box is in 0..1 of
+   * the picture as shown (EXIF orientation applied), x / y its top-left
+   * corner. `*out_count` is the number written. MV_OK with 0 for a file
+   * without any. Only a hint: Local search still finds and measures each face
+   * itself (docs/design/17 "Faces the camera marked"). Appended after
+   * jpeg_face_crop: read only when `struct_size` covers it and the pointer is
+   * non-NULL. */
+  mv_status(MV_CALL* face_hints)(void* host, const char* path_utf8, mv_addon_face_hint* out, uint32_t capacity,
+                                 uint32_t* out_count);
 } mv_host_api;
 
 #define MV_ADDON_TREE_SUBTREE 1u
