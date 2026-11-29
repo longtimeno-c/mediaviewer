@@ -45,6 +45,9 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   private var runAllowsNetwork = false       // iCloud downloads only on Wi-Fi, or when asked
   private var localIDs: [String: String] = [:]  // ledger key -> Photos local identifier, from the last listing
   private var onWiFi = false
+  /// Time to go on after the app is left, while a run is under way (main thread only).
+  private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+  private let listingCache = BackupListingCache(file: LinkBackup.root.appendingPathComponent("listing.json"))
   private let monitor = NWPathMonitor()
   // Concurrent: a run blocks one thread for as long as it lasts, while the screen still asks for folders.
   private let queue = DispatchQueue(label: "mediaviewer.backup", qos: .utility, attributes: .concurrent)
@@ -80,12 +83,15 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     monitor.pathUpdateHandler = { [weak self] path in self?.pathChanged(path) }
     monitor.start(queue: DispatchQueue(label: "mediaviewer.backup.path"))
     let center = NotificationCenter.default
-    center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
-      self?.startIfAutomatic()
+    center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.endBackgroundTime() }
+      self?.startIfAutomatic()  // a run that went on while the app was away is still running: nothing to start
     }
-    // Leaving the app stops the copy; the service keeps the unfinished file to go on from (§10b).
-    center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
-      self?.stop()
+    // Leaving the app for a moment (a message, the camera) does not stop the run: it goes on for
+    // the time iOS gives an app that was just left, and stops only when that runs out. The backup
+    // still runs only while the app is in use (§10b); the service keeps an unfinished file to go on from.
+    center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.beginBackgroundTime() }
     }
     Task.detached { [weak self] in
       guard let self else { return }
@@ -229,8 +235,30 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
         return again
       }
       self.updateIdleTimer()
-      if again { self.start(overMobileData: false) }
+      if again {
+        self.start(overMobileData: false)
+      } else {
+        await MainActor.run { self.endBackgroundTime() }
+      }
     }
+  }
+
+  @MainActor private func beginBackgroundTime() {
+    guard lock.withLock({ running }), backgroundTask == .invalid else { return }
+    backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Backing up photos") { [weak self] in
+      // Out of time: stop between two files (or two listing batches), as leaving the app used to.
+      MainActor.assumeIsolated {
+        self?.stop()
+        self?.endBackgroundTime()
+      }
+    }
+    if backgroundTask == .invalid { stop() }  // none given
+  }
+
+  @MainActor private func endBackgroundTime() {
+    guard backgroundTask != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(backgroundTask)
+    backgroundTask = .invalid
   }
 
   public func stop() { stop(because: .other) }
@@ -405,15 +433,24 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     let assets = PHAsset.fetchAssets(with: options)
     let count = assets.count
     change { $0.listing = BackupListing(looked: 0, of: count) }
-    // The last listing's keys (deletions.json): an asset's iCloud id never changes.
-    let known = Self.loadDeletions().keys
+    // What earlier listings learnt (listing.json), so only new and changed photos are asked about;
+    // then the last listing's keys (deletions.json), from before that file. An iCloud id never changes.
+    let cache = listingCache
+    cache.load()
+    var known = Self.loadDeletions().keys
+    known.merge(cache.keys) { old, cached in cached.hasPrefix(BackupKeys.localPrefix) ? old : cached }
     var keys: [String: String] = [:]
+    var seen = Set<String>()
+    seen.reserveCapacity(count)
     var added = 0
     let calendar = Calendar.current
     let batch = 500
     var at = 0
     while at < count {
-      if mv_backup_cancelled(cancel) != 0 { return nil }
+      if mv_backup_cancelled(cancel) != 0 {
+        cache.save()  // leaving part way keeps what was learnt
+        return nil
+      }
       let range = at..<min(count, at + batch)
       // PhotoKit's objects for a batch go with it, not at the end of the whole listing.
       autoreleasepool {
@@ -427,13 +464,24 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
           return found
         }
         for asset in chunk {
-          let resources = Self.originals(of: asset)
-          guard !resources.isEmpty, let key = cloud[asset.localIdentifier] else { continue }
+          let local = asset.localIdentifier
+          seen.insert(local)
+          guard let key = cloud[local] else { continue }
+          let stamp = asset.modificationDate?.timeIntervalSince1970
+          let json: String
+          if let cached = cache.entry(for: local, stamp: stamp) {
+            json = cached.resources
+          } else {
+            // Asking Photos for an asset's resources is the slow part of a listing.
+            let resources = Self.originals(of: asset)
+            guard !resources.isEmpty else { continue }
+            json = "[" + resources.map { "{\"kind\":\"\($0.kind)\",\"name\":\(Self.jsonString($0.name))}" }.joined(separator: ",") + "]"
+          }
+          if let stamp { cache.set(BackupListingEntry(stamp: stamp, key: key, resources: json), for: local) }
           let date = calendar.dateComponents([.year, .month, .day], from: asset.creationDate ?? Date())
           // The moment it was taken: the time its files carry on the server, so a file manager
           // there dates them by it and not by the day of the backup. Int64.min: Photos has none.
           let taken = asset.creationDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) } ?? Int64.min
-          let json = "[" + resources.map { "{\"kind\":\"\($0.kind)\",\"name\":\(Self.jsonString($0.name))}" }.joined(separator: ",") + "]"
           let status = key.withCString { k in
             asset.localIdentifier.withCString { l in
               json.withCString { j in mv_backup_add_item(b, k, l, Int32(date.year ?? 1970), Int32(date.month ?? 1), Int32(date.day ?? 1), taken, j) }
@@ -446,8 +494,11 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
         }
       }
       at = range.upperBound
+      cache.saveIfDue()
       change { $0.listing = BackupListing(looked: at, of: count) }
     }
+    cache.keepOnly(seen)
+    cache.save()
     lock.withLock { localIDs = keys }
     return added
   }
@@ -742,6 +793,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     await onQueue {
       Self.sampleNAS.path.withCString { nas in Self.ledger.path.withCString { mv_backup_remove_local(nas, $0) } }
       try? FileManager.default.removeItem(at: Self.deletionsFile)
+      self.listingCache.removeAll()
       try? FileManager.default.removeItem(at: Self.scratch)
     }
     for key in [Key.folderID, Key.folderLabel, Key.library] { defaults.removeObject(forKey: key) }
