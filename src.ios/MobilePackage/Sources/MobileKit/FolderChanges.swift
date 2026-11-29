@@ -1,10 +1,9 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Changing the files in a server's shared folders (docs/plans/mobile.md §11.1 "Changing files"):
-// Add, New folder, Move, Rename and Delete, for a device the server lets change files there. Only a
-// folder listed live from the server has them; a catalogue's folders are what the computer last
-// published, so a change would not show there until the next one. A catalogue folder's Select
-// opens its live place on the server instead (liveFolder), where they are made.
+// Add, New folder, Move, Rename and Delete, for a device the server lets change files there: in a
+// folder listed live from the server (file mode), and in a catalogue's folders, each found on the
+// server first. What leaves a catalogue folder is hidden there until the computer publishes again.
 import Foundation
 
 /// One thing in a folder that a change acts on.
@@ -93,17 +92,9 @@ public protocol FolderChanges: Sendable {
   func rename(_ entry: FolderEntry, in folder: Folder, to name: String) async throws
   /// Moves `entry` to the trash on the server, where its owner can restore it.
   func delete(_ entry: FolderEntry, in folder: Folder) async throws
-  /// A catalogue folder's place on the server, listed live, when this phone may change files
-  /// there: its Select opens that, where the changes are made. nil for a folder that is already
-  /// live, one the catalogue can't place, or one this phone may only view.
-  func liveFolder(for folder: Folder) async -> Folder?
 }
 
-extension FolderChanges {
-  public func liveFolder(for folder: Folder) async -> Folder? { nil }
-}
-
-/// A library with no changes: a catalogue, the sample library, a server older than them.
+/// A library with no changes: no server, or the fixtures' read-only libraries.
 public struct NoFolderChanges: FolderChanges {
   public init() {}
   public func canChange(in folder: Folder) async -> Bool { false }

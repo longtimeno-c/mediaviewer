@@ -788,6 +788,18 @@ TEST_CASE("the C ABI reads an original, and says when no service folder matches 
     CHECK(mv_files_folder_place(l, "/root-uuid/2024", root, 4, rel, sizeof rel) == MV_LINK_INVALID);
     mv_link_close(l);
   }
+  SECTION("a catalogue item's place on the service, for changing it from the catalogue") {
+    rig r(300000, "Pictures");
+    auto* l = open_synced(r);
+    char root[64], rel[256];
+    REQUIRE(mv_asset_place(l, 1, root, sizeof root, rel, sizeof rel) == MV_LINK_OK);
+    CHECK(std::string(root) == "a1a1a1a1a1a1a1a1");
+    CHECK(std::string(rel) == "2024/pic.bin");
+    CHECK(mv_asset_place(l, 999, root, sizeof root, rel, sizeof rel) == MV_LINK_NOT_FOUND);
+    CHECK(mv_asset_place(l, 1, root, 4, rel, sizeof rel) == MV_LINK_INVALID);
+    CHECK(mv_asset_place(l, 1, root, sizeof root, rel, 4) == MV_LINK_INVALID);
+    mv_link_close(l);
+  }
   SECTION("a folder labelled something else that holds the file is found by its path") {
     rig r(300000, "Pictures");
     auto* l = open_synced(r);

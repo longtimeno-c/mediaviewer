@@ -216,6 +216,18 @@ public final class LinkFiles: @unchecked Sendable {
     return (try? await list(place, priority: .userInitiated))?.others ?? []
   }
 
+  /// Where a catalogue item (its decimal asset id) is on the server (mv_asset_place); nil with no
+  /// link, or when the server does not serve its folder.
+  public func place(ofCatalogueItem asset: String) async -> FilePath? {
+    guard let id = Int64(asset), let link = await connection.awaitLink() else { return nil }
+    return await onLinkQueue { () -> FilePath? in
+      var root = [CChar](repeating: 0, count: 256)
+      var rel = [CChar](repeating: 0, count: 4096)
+      guard mv_asset_place(link.raw, id, &root, root.count, &rel, rel.count) == 0 else { return nil }
+      return FilePath(root: String(cString: root), rel: String(cString: rel))
+    }
+  }
+
   /// Where a catalogue folder ("/<root uuid>/<path>") is on the server (mv_files_folder_place);
   /// nil with no link, or when the server does not serve it.
   public func place(ofCatalogueFolder key: String) async -> FilePath? {

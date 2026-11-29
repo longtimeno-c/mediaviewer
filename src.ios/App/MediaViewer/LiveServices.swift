@@ -17,18 +17,20 @@ enum LiveServices {
     let link = LinkServices.make()
     // The screens hear of a new catalogue only once it is open here, so the reload they start
     // lists and searches the new generation, never the one it replaces.
-    let connection = OpenedConnection(link: link.connection, catalogue: catalogue)
+    // What this phone moved away or deleted in a catalogue's folders: hidden until the next one opens.
+    let gone = CatalogueGone()
+    let connection = OpenedConnection(link: link.connection, catalogue: catalogue, gone: gone)
     let images = LayeredImages(local: catalogue.images, remote: link.images)
-    let library = ModeLibrary(catalogue: catalogue.library, files: link.files.library, linkFiles: link.files) {
+    let library = ModeLibrary(catalogue: catalogue.library, files: link.files.library, linkFiles: link.files, gone: gone) {
       connection.current
     }
     let search = ModeSearch(catalogue: catalogue.search, files: link.files.search) { connection.current }
     var services = Services(library: library, images: images, search: search,
                             connection: connection, sync: link.connection, clips: link.clips,
                             saver: PhotoLibrarySaver(originals: link.images), backup: link.backup)
-    // Changing files: only a folder listed live from the server (file mode) has a place there to
-    // change; a catalogue's folders answer that they can't.
-    services.changes = FileModeChanges(files: link.files)
+    // Changing files: a folder listed live from the server (file mode), and a catalogue's folders,
+    // each found on the server first; what left a catalogue folder is hidden there (`gone`).
+    services.changes = FileModeChanges(files: link.files, gone: gone)
     // The sample library (a static copy, no server): its folders changeable on this phone, as a demo.
     return SampleChanges.wrap(services, isSample: { connection.current.isSample },
                               stamp: { connection.current.catalogue.map { "\($0.epoch)" } ?? "" })
@@ -53,7 +55,7 @@ final class OpenedConnection: ConnectionService, @unchecked Sendable {
   /// The last snapshot passed on; nil until the first is.
   private var latest: ConnectionSnapshot?
 
-  init(link: LinkConnection, catalogue: LocalCatalogue) {
+  init(link: LinkConnection, catalogue: LocalCatalogue, gone: CatalogueGone) {
     self.link = link
     let first = link.current
     Task.detached(priority: .userInitiated) { [weak self] in
@@ -65,15 +67,19 @@ final class OpenedConnection: ConnectionService, @unchecked Sendable {
         // its generation (numbered higher than the new library's first) would stay in force.
         if library.changed(to: snapshot.libraryID) || !snapshot.hasLibrary {
           catalogue.forgetInForce()
+          gone.clear()
           last = nil
         }
         let nowHears = snapshot.soundSearch == .ready
         // At launch the model may be here from before: the generation opened with it.
-        if snapshot.catalogue != last || (nowHears && !hears && !catalogue.hearsSound) {
+        let newCatalogue = snapshot.catalogue != last
+        if newCatalogue || (nowHears && !hears && !catalogue.hearsSound) {
           last = snapshot.catalogue
           // Opened before it is passed on. A failed open is passed on all the same: the screens
           // then reload, and the catalogue opens on first use as at launch.
           if snapshot.catalogue != nil { try? await catalogue.reloadInstalled() }
+          // A new catalogue lists what is on the server now, the phone's own changes included.
+          if newCatalogue { gone.clear() }
         }
         hears = nowHears
         guard let self else { return }
@@ -126,6 +132,8 @@ struct ModeLibrary: LibraryStore {
   let files: LibraryStore
   /// A catalogue folder's other files (PDFs, saves) come from its place on the server.
   let linkFiles: LinkFiles
+  /// What this phone moved away or deleted in the catalogue's folders, left out until the next one.
+  let gone: CatalogueGone
   let mode: @Sendable () -> ConnectionSnapshot
 
   private func store(for folder: Folder?) -> LibraryStore {
@@ -134,13 +142,31 @@ struct ModeLibrary: LibraryStore {
   }
 
   func list(in scope: LibraryScope) async throws -> any MediaList {
+    let list: any MediaList
     switch scope {
-    case .folder(let folder): return try await store(for: folder).list(in: scope)
-    case .everything, .person: return try await store(for: nil).list(in: scope)
+    case .folder(let folder): list = try await store(for: folder).list(in: scope)
+    case .everything, .person: list = try await store(for: nil).list(in: scope)
     }
+    return without(gone, list)
   }
 
-  func folders(under parent: Folder?) async throws -> [Folder] { try await store(for: parent).folders(under: parent) }
+  func folders(under parent: Folder?) async throws -> [Folder] {
+    let found = try await store(for: parent).folders(under: parent)
+    return gone.isEmpty ? found : found.filter { !gone.contains($0.id) }
+  }
+
+  /// A list without what the phone moved away or deleted; the list itself when there is none.
+  private func without(_ gone: CatalogueGone, _ list: any MediaList) -> any MediaList {
+    guard !gone.isEmpty else { return list }
+    var kept: [MediaItem] = []
+    kept.reserveCapacity(list.count)
+    var dropped = false
+    for i in 0..<list.count {
+      let item = list.item(at: i)
+      if gone.contains(item.id.raw) { dropped = true } else { kept.append(item) }
+    }
+    return dropped ? ArrayMediaList(kept) : list
+  }
   func people() async throws -> [Person] { try await store(for: nil).people() }
   /// Always the server's: a library with a catalogue shows them beside its own folders too.
   func offlineFolders() async -> [Folder] { await files.offlineFolders() }

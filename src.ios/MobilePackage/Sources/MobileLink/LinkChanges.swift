@@ -1,7 +1,9 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Changing the files in the server's folders, in file mode (MobileKit/FolderChanges.swift), over
-// mv_files_add / _mkdir / _move / _delete. Every call is on the link's queue, never the main thread.
+// Changing the files in the server's folders (MobileKit/FolderChanges.swift), over mv_files_add /
+// _mkdir / _move / _delete: in file mode, and in a catalogue's folders, whose folders and items are
+// found on the server first (mv_files_folder_place, mv_asset_place). Every call is on the link's
+// queue, never the main thread.
 import CMobileLink
 import Foundation
 import MobileKit
@@ -9,26 +11,23 @@ import MobileLinkSupport
 
 public struct FileModeChanges: FolderChanges {
   let files: LinkFiles
+  /// A catalogue's items and folders moved away or deleted here, left out of its listings.
+  let gone: CatalogueGone
 
-  public init(files: LinkFiles) { self.files = files }
+  public init(files: LinkFiles, gone: CatalogueGone = CatalogueGone()) {
+    self.files = files
+    self.gone = gone
+  }
 
   private var connection: LinkConnection { files.connection }
 
   public func canChange(in folder: Folder) async -> Bool {
-    guard !folder.offline, let path = FilePath(id: folder.id), let link = await connection.awaitLink() else { return false }
+    guard !folder.offline, let path = try? await place(folder), let link = await connection.awaitLink() else { return false }
     return await onLinkQueue {
       var can: Int32 = 0
       guard mv_files_can_change(link.raw, &can) == 0, can == 1 else { return false }
       return Self.writableRoots(link).contains(path.root)
     }
-  }
-
-  /// A catalogue folder's place on the server, as a live folder, when this phone may change it.
-  public func liveFolder(for folder: Folder) async -> Folder? {
-    guard !folder.offline, FilePath(id: folder.id) == nil,
-          let place = await files.place(ofCatalogueFolder: folder.id) else { return nil }
-    let live = Folder(id: place.id, name: folder.name, itemCount: -1, hasSubfolders: true)
-    return await canChange(in: live) ? live : nil
   }
 
   public func changeableRoots() async -> [Folder] {
@@ -43,7 +42,7 @@ public struct FileModeChanges: FolderChanges {
   }
 
   public func makeFolder(named name: String, in folder: Folder) async throws -> Folder {
-    let path = try place(folder).appending(name)
+    let path = try await place(folder).appending(name)
     let done = try await run { link, out in
       path.root.withCString { r in path.rel.withCString { mv_files_mkdir(link.raw, r, $0, out) } }
     }
@@ -53,7 +52,7 @@ public struct FileModeChanges: FolderChanges {
 
   public func add(_ file: OutgoingFile, to folder: Folder,
                   progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> String {
-    let path = try place(folder).appending(file.name)
+    let path = try await place(folder).appending(file.name)
     guard let link = await connection.awaitLink() else { throw ChangeFailure.unreachable }
     final class Progress { let report: @Sendable (Int64, Int64) -> Void; init(_ r: @escaping @Sendable (Int64, Int64) -> Void) { report = r } }
     let box = Progress(progress)
@@ -82,13 +81,14 @@ public struct FileModeChanges: FolderChanges {
   }
 
   public func move(_ entry: FolderEntry, from folder: Folder, to destination: Folder) async throws {
-    let source = try place(entry)
-    let target = try place(destination).appending(source.name)
+    let source = try await place(entry)
+    let target = try await place(destination).appending(source.name)
     try await move(source, to: target)
+    if !LinkFiles.isFileID(entry.id) { gone.insert(entry.id) }  // it left this catalogue folder
   }
 
   public func rename(_ entry: FolderEntry, in folder: Folder, to name: String) async throws {
-    let source = try place(entry)
+    let source = try await place(entry)
     guard let parent = source.parent else { throw ChangeFailure.badName }
     let target = parent.appending(name)
     // Only the case changes: on a server volume that ignores case the new name is "taken" by the
@@ -108,10 +108,11 @@ public struct FileModeChanges: FolderChanges {
   }
 
   public func delete(_ entry: FolderEntry, in folder: Folder) async throws {
-    let source = try place(entry)
+    let source = try await place(entry)
     _ = try await run { link, out in
       source.root.withCString { r in source.rel.withCString { mv_files_delete(link.raw, r, $0, out) } }
     }
+    if !LinkFiles.isFileID(entry.id) { gone.insert(entry.id) }
   }
 
   private func move(_ source: FilePath, to target: FilePath) async throws {
@@ -136,14 +137,34 @@ public struct FileModeChanges: FolderChanges {
     return Self.rel(out)
   }
 
-  private func place(_ folder: Folder) throws -> FilePath {
-    guard let path = FilePath(id: folder.id) else { throw ChangeFailure.unsupported }
+  /// A folder's place on the server: a live folder's is its id; a catalogue folder's is asked for.
+  private func place(_ folder: Folder) async throws -> FilePath {
+    if let path = FilePath(id: folder.id) { return path }
+    guard !gone.contains(folder.id), let path = await files.place(ofCatalogueFolder: folder.id) else {
+      throw ChangeFailure.notFound
+    }
     return path
   }
 
-  private func place(_ entry: FolderEntry) throws -> FilePath {
-    guard let path = FilePath(id: entry.id), !path.rel.isEmpty else { throw ChangeFailure.unsupported }
-    return path
+  /// What a change acts on: a live entry's id is its place; a catalogue's folder or item is asked
+  /// for (never a top folder, which is the server's shared folder itself).
+  private func place(_ entry: FolderEntry) async throws -> FilePath {
+    let found: FilePath?
+    if let path = FilePath(id: entry.id) {
+      found = path
+    } else if gone.contains(entry.id) {
+      found = nil
+    } else {
+      switch entry {
+      case .folder(let f): found = await files.place(ofCatalogueFolder: f.id)
+      case .item(let i):
+        if i.id.catalogue != 0 { found = await files.place(ofCatalogueItem: i.id.raw) } else { found = nil }
+      case .file: found = nil
+      }
+    }
+    guard let found else { throw ChangeFailure.notFound }
+    guard !found.rel.isEmpty else { throw ChangeFailure.unsupported }
+    return found
   }
 
   private static func rel(_ out: mv_change_result) -> String {

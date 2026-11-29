@@ -109,10 +109,6 @@ struct SampleFolderChanges: FolderChanges {
     sample(folder) ? true : await other.canChange(in: folder)
   }
 
-  func liveFolder(for folder: Folder) async -> Folder? {
-    sample(folder) ? nil : await other.liveFolder(for: folder)
-  }
-
   func changeableRoots() async -> [Folder] {
     guard library.active else { return await other.changeableRoots() }
     return ((try? await library.folders(under: nil)) ?? []).filter { sample($0) }

@@ -54,13 +54,6 @@ struct FolderEditing: ViewModifier {
                 .accessibilityIdentifier("select")
             }
           }
-        } else if page.liveFolder != nil {
-          // A catalogue folder: Select opens it live from the server, where changes are made.
-          ToolbarItem(placement: .topBarTrailing) {
-            Button("Select") { model.library.selectLive(from: page) }
-              .accessibilityIdentifier("select")
-              .accessibilityHint("Opens this folder on the server to change its files")
-          }
         }
       }
       .photosPicker(isPresented: $pickingPhotos, selection: $photos, matching: .any(of: [.images, .videos]),
