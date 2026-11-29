@@ -429,7 +429,11 @@ result<std::unique_ptr<link>> connect(const endpoint& to, int timeout_ms) {
     }
     int so = 0;
     int sl = sizeof so;
-    r = ev > 0 && !(ev & (POLLERR | POLLHUP)) &&
+    // POLLHUP alone is a connection made and already closed by the other end
+    // (a server over its limit accepts and drops it at once): connected, as
+    // POSIX's SO_ERROR says; the next read says it ended. A refused connect
+    // sets POLLERR and SO_ERROR.
+    r = ev > 0 && !(ev & POLLERR) &&
                 ::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so), &sl) == 0 && so == 0
             ? 0
             : -1;
