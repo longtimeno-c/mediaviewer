@@ -433,7 +433,8 @@ result<std::unique_ptr<link>> dialer::open(const std::string& host, std::uint16_
       }
     } given{*this};
     bool closed_early = false;
-    auto r = open_turn(host, port, said, remote, kind, closed_early);
+    bool not_taken = false;
+    auto r = open_turn(host, port, said, remote, kind, closed_early, not_taken);
     if (r || waited || !closed_early) return r;
     // Closed before a word: tried again, in turn. With more opening alongside (those open
     // then, and those begun since) than an older server takes from one source, that is taken
@@ -444,6 +445,11 @@ result<std::unique_ptr<link>> dialer::open(const std::string& host, std::uint16_
     // is asked twice, or three times by an open that met the cap.
     std::unique_lock lock(m_);
     const bool many = crowd + static_cast<int>(starts_ - started) > kOldOpensAtOnce + 1;
+    // A connection the server's port did not take, with few opening: the server is not there,
+    // and asking again only makes its absence slower to tell. With many at once it is the
+    // server's queue of connections not yet taken that was full (Windows refuses the next one
+    // outright where other systems make it wait), which the next ask, in turn, gets past.
+    if (not_taken && !many && !again) return r;
     if (many) cap_ = kOldOpensAtOnce;
     if (many && !again) {
       again = true;
@@ -458,7 +464,7 @@ result<std::unique_ptr<link>> dialer::open(const std::string& host, std::uint16_
 result<std::unique_ptr<link>> dialer::open_turn(const std::string& host, std::uint16_t port,
                                                 relay::forward_answer& said,
                                                 const std::shared_ptr<remote_slot>& remote, std::uint8_t kind,
-                                                bool& closed_early) {
+                                                bool& closed_early, bool& not_taken) {
   // Closed by the server before it answered (not a timeout, not a stop).
   const auto early = [&](status s) {
     closed_early = s != status::timeout && s != status::cancelled && said == relay::forward_answer::failed;
@@ -532,8 +538,14 @@ result<std::unique_ptr<link>> dialer::open_turn(const std::string& host, std::ui
     return f;
   }
   if (!connected_any) {
-    std::lock_guard lock(m_);
-    resolved_.reset();  // its address may have changed
+    {
+      std::lock_guard lock(m_);
+      resolved_.reset();  // its address may have changed
+    }
+    // Refused at the port itself: for open() to weigh, as a connection closed before a word.
+    said = relay::forward_answer::failed;
+    early(last);
+    not_taken = closed_early;
   }
   return err(last);
 }
