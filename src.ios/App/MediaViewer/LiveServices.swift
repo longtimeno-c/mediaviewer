@@ -122,8 +122,9 @@ final class OpenedConnection: ConnectionService, @unchecked Sendable {
   func forget() async { await link.forget() }
 }
 
-/// File mode while the library has no catalogue on the phone and its NAS has none either.
-private func inFileMode(_ snapshot: ConnectionSnapshot) -> Bool { snapshot.fileMode && snapshot.catalogue == nil }
+/// File mode: the library has no catalogue on the phone and its NAS has none either, or Settings'
+/// "Show server folders" is on (LinkConnection stamps either as `fileMode`).
+private func inFileMode(_ snapshot: ConnectionSnapshot) -> Bool { snapshot.fileMode }
 
 /// The catalogue's library, or the NAS's folders in file mode. A file-mode folder is always the
 /// folders', whatever the mode is now, so a list asked for just before a catalogue arrived still answers.

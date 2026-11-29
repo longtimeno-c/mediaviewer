@@ -224,7 +224,9 @@ public protocol BackupService: TransferMonitor {
   func setAllowsSleep(_ on: Bool)
   /// Starts now. `overMobileData`: the person said so for this run.
   func start(overMobileData: Bool)
-  /// Stops after the current file (its unfinished copy on the NAS is gone on with next time).
+  /// The person's Stop: the run stops (its unfinished copy on the NAS is gone on with next time),
+  /// and none starts by itself (the app opened, Wi-Fi back) until they start one or choose a
+  /// folder, or the app is launched afresh.
   func stop()
   /// The photos not backed up yet, as of the last check, newest first: their Photos identifiers.
   func notBackedUp() async -> [String]

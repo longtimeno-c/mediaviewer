@@ -197,7 +197,9 @@ struct BackupScreen: View {
       Toggle(isOn: Binding(get: { backup.automatic }, set: { service.setAutomatic($0) })) {
         VStack(alignment: .leading, spacing: 2) {
           Text("Back up when the app is open").font(.subheadline).foregroundStyle(Theme.title)
-          Text("On Wi-Fi only, newest photos first").font(.footnote).foregroundStyle(Theme.body)
+          Text("On Wi-Fi only, newest photos first. Off stops a backup that is running.")
+            .font(.footnote).foregroundStyle(Theme.body)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
       .tint(Theme.accent)
