@@ -1005,7 +1005,12 @@ struct asking_vpn final : vpn::os_port {
   // Answer at once with `answer` (a start the test expects never to happen
   // fails its count instead of hanging the test).
   std::shared_ptr<std::atomic<bool>> at_once = std::make_shared<std::atomic<bool>>(false);
+  std::shared_ptr<std::string> why = std::make_shared<std::string>();  // why_failed()'s answer
   std::string unavailable() override { return {}; }
+  std::string why_failed() override {
+    std::lock_guard lock(*m);
+    return *why;
+  }
   mv::result<std::unique_ptr<vpn::device>> start(const vpn::settings&) override {
     ++*starts;
     std::unique_lock lock(*m);
@@ -1107,6 +1112,34 @@ TEST_CASE("vpn: All traffic says it is starting while the system asks, and why i
   REQUIRE(eventually([&] { return host.settings().find("could not start") == std::string::npos; }));
   eng.on_event("all_traffic", 2, "true");
   REQUIRE(eventually([&] { return *starts == tried + 1; }));
+  eng.on_event("tunnel", 2, "false");
+  REQUIRE(eventually([&] { return eng.snapshot().tunnel_address.empty(); }));
+}
+
+TEST_CASE("vpn: All traffic refused for a reason the OS names says that reason instead", "[vpn]") {
+  auto av = std::make_unique<asking_vpn>();
+  asking_vpn& port = *av;
+  auto asking = av->asking;
+  *av->why = "All traffic (VPN) needs MediaViewer in your Applications folder.";
+  auto holder = std::make_shared<std::unique_ptr<asking_vpn>>(std::move(av));
+  vpn_test::fake_host host;
+  vpn::service::options o;
+  o.make_vpn = [holder]() -> std::unique_ptr<vpn::os_port> { return std::move(*holder); };
+  vpn::service eng(host, o);
+  eng.settings_opened();
+  eng.on_event("server", 3, std::string("\"127.0.0.1:9#") + kKey + "\"");
+  eng.on_event("tunnel", 2, "true");
+  REQUIRE(eventually([&] { return !eng.snapshot().tunnel_address.empty(); }));
+  eng.on_event("all_traffic", 2, "true");
+  REQUIRE(eventually([&] { return asking->load(); }));
+  answer_with(port, mv::status::permission_denied);
+  // The OS's reason, not the generic "wasn't allowed" pointing at a switch
+  // System Settings never showed; the proxy still carries on.
+  REQUIRE(eventually([&] { return host.settings().find("in your Applications folder") != std::string::npos; }));
+  CHECK(host.settings().find("wasn't allowed") == std::string::npos);
+  CHECK(host.settings().find("Meanwhile the proxy carries") != std::string::npos);
+  CHECK(eng.snapshot().mode == "proxy");
+  REQUIRE(eventually([&] { return !eng.snapshot().all_traffic; }));
   eng.on_event("tunnel", 2, "false");
   REQUIRE(eventually([&] { return eng.snapshot().tunnel_address.empty(); }));
 }
