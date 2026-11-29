@@ -136,7 +136,8 @@ public extension ConnectionService {
 }
 
 public protocol CatalogueSync: Sendable {
-  /// iOS 26 and later keep a copy the person started going after they leave the app (§8.4).
+  /// Whether the copy under way keeps going after the person leaves the app (§8.4): on iOS 26 and
+  /// later, only once the system has accepted it as a continued task. False before a copy starts.
   var continuesAfterLeaving: Bool { get }
   /// Finishes when the catalogue is on the phone; throws `CopyFailure`. Cancelling the iteration
   /// stops the copy.

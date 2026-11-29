@@ -515,8 +515,13 @@ or a model waits for Wi-Fi unless the person taps to copy it now, and the app sh
 
 **The first copy** can be hundreds of megabytes, including the text model, and starts from an action
 the person just took. On iOS 26 and later it runs as a `BGContinuedProcessingTask`, so leaving the
-app does not stop it [Apple]. Older versions need the app kept open. That API is only for work the
-person started, so automatic sync does not use it. Phone backup uses it the same way (§10b).
+app does not stop it [Apple]. The screen says "You can leave the app" only once the system has
+accepted the request (it can refuse: Low Power Mode, Background App Refresh off, the app no longer
+in front); otherwise it says to keep the app open, and a copy that is left gets the short
+`beginBackgroundTask` grace. Older versions need the app kept open. A copy that stops while the app
+is away (the system took the time back, or the grace ran out) picks up where it left off when the
+person comes back. That API is only for work the person started, so automatic sync does not use
+it. Phone backup uses it the same way (§10b).
 
 ## 9. Query on the phone
 

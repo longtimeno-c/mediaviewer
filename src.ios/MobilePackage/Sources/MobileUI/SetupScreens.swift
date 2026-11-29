@@ -5,6 +5,7 @@ import AVFoundation
 import MobileKit
 import PhotosUI
 import SwiftUI
+import UIKit
 import Vision
 
 struct WelcomeScreen: View {
@@ -740,6 +741,10 @@ struct FirstCopyScreen: View {
   @SwiftUI.State private var state: State = .starting
   @SwiftUI.State private var overMobileData = false
   @SwiftUI.State private var attempt = 0
+  /// The copy stopped while the app was away (the system took its time back, or gave none): it
+  /// picks up where it left off when the person is back.
+  @SwiftUI.State private var stoppedAway = false
+  @Environment(\.scenePhase) private var scenePhase
 
   private let barKey = "first-copy"
 
@@ -763,6 +768,12 @@ struct FirstCopyScreen: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(Theme.ground)
     .task(id: attempt) { await copy() }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .active, stoppedAway {
+        stoppedAway = false
+        attempt += 1
+      }
+    }
   }
 
   /// Said only while leaving the app is a choice someone could make.
@@ -816,12 +827,25 @@ struct FirstCopyScreen: View {
       guard !Task.isCancelled else { return }
       model.copied()
     } catch is CancellationError {
+      // Not this screen's own cancel: the copy was stopped under it (out of background time).
+      guard !Task.isCancelled else { return }
+      pickUpLater()
     } catch let failure as CopyFailure {
       guard !Task.isCancelled else { return }
+      // The connection drops when iOS suspends the app: that is the app being away, not the server.
+      if failure == .synologyUnreachable, isAway { return pickUpLater() }
       state = .failed(FailureCopy.line(for: failure, sample: model.connection.isSample))
     } catch {
       guard !Task.isCancelled else { return }
+      if isAway { return pickUpLater() }
       state = .failed(FailureCopy.line(for: CopyFailure.synologyUnreachable, sample: model.connection.isSample))
     }
+  }
+
+  private var isAway: Bool { UIApplication.shared.applicationState != .active }
+
+  /// Goes on now if the app is in front, else as soon as it is.
+  private func pickUpLater() {
+    if isAway { stoppedAway = true } else { attempt += 1 }
   }
 }
