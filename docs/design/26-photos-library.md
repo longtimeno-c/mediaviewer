@@ -245,6 +245,11 @@ The destination can also be a shared folder on a self-hosted server this Mac is 
 backed up to the hosting computer from another one with no share mounted. Settings → *Photos
 Library* → *Change…* lists each paired server's shared folders under *On a server*; one this Mac
 may only view is listed disabled (the host's owner gives the device the `change` role).
+Choosing one opens a sheet (`ServerFolderSheet.swift`): back up to that folder, or open and pick a
+folder inside it, or make one with *New Folder…* (`mv_chrome_make_folder`, the service's `mkdir`).
+A family sharing one server gives each person a folder this way, as the phone's backup does
+([mobile](../plans/mobile.md) §10b "A folder each"); each folder has its own manifest, so another
+person's folder is backed up afresh.
 
 - The destination is then the folder's key (`remote:<server>/<folder>/`), kept in
   `mv.photosBackup.destination` like a path. `backup::options::server` is a

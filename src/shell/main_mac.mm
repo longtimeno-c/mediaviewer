@@ -2080,6 +2080,17 @@ static std::string MvPhotosBackupHome(const std::string& destination) {
 extern "C" int32_t mv_chrome_photos_backup_home(const char* destination_utf8, char* buf, int32_t size) {
   return MvCopyOut(destination_utf8 ? MvPhotosBackupHome(destination_utf8) : std::string{}, buf, size);
 }
+// [any-thread]: one request to the server, called from Swift's background task. The folder
+// `name` inside a server's folder, for the backup to go into; its key, or -1 (refused, taken,
+// or the server did not answer).
+extern "C" int32_t mv_chrome_make_folder(const char* parent_key, const char* name_utf8, char* buf, int32_t size) {
+  if (!parent_key || !name_utf8 || !*name_utf8 || !mv::remote::is_key(parent_key)) return -1;
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib) return -1;
+  auto made = lib->make_folder(parent_key, name_utf8);
+  if (!made) return -1;
+  return MvCopyOut(made.value(), buf, size);
+}
 // "Home › Photos › 2024" for a server's folder (its key names nothing); "" for a path. No I/O.
 extern "C" int32_t mv_chrome_photos_backup_destination_name(const char* destination_utf8, char* buf, int32_t size) {
   std::string out;

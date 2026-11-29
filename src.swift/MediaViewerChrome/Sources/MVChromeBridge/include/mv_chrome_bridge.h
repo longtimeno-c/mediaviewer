@@ -609,6 +609,11 @@ int32_t mv_chrome_photos_backup_destination_name(const char* destination_utf8, c
 // Where the destination's manifest and last-run.txt are: the folder itself, or for a
 // server's folder a folder on this Mac.
 int32_t mv_chrome_photos_backup_home(const char* destination_utf8, char* buf, int32_t size);
+// A folder inside a server's folder ("Folder on a server…": one for each person sharing it,
+// docs/plans/mobile.md §10b "A folder each"). [any-thread] One request to the server: call it
+// from a background task. Writes the new folder's key; length needed, or -1 when it was not
+// made (a name the server refuses, one already there, or no answer).
+int32_t mv_chrome_make_folder(const char* parent_key, const char* name_utf8, char* buf, int32_t size);
 // The folders new files go into (persisted beside the destination; issue #414):
 // 0 YYYY/YYYY-MM-DD (default), 1 YYYY, 2 YYYY/MM/DD, 3 YYYY-MM-DD, 4 flat.
 // Used by the next start; files already backed up are never moved.
