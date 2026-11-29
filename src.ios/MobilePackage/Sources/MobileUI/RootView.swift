@@ -61,11 +61,14 @@ struct MainTabs: View {
   @Environment(AppModel.self) private var model
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Namespace private var viewerNamespace
-  /// What the slot above the tab bar shows, and whether there is a People tab: `model.transfer`
-  /// and the people, held still while the keyboard is up (KeyboardHold). nil until the hold's
-  /// first copy, and until then read from the model, so the first frame already has the People tab
-  /// a known library has; once copied, the tabs no longer read (or redraw with) the model's values.
+  /// Whether the slot above the tab bar is there, and whether there is a People tab, held still
+  /// while the keyboard is up (KeyboardHold). nil until the hold's first copy, and until then read
+  /// from the model, so the first frame already has the People tab a known library has; once
+  /// copied, the tabs no longer read (or redraw with) the model's values.
   @State private var held: KeyboardHold.Held?
+  /// What the slot says, held the same way. Only the line reads it: a backup's count changes many
+  /// times a minute, and when the tabs redrew with it every screen lagged while the phone backed up.
+  @State private var line = HeldTransfer()
 
   var body: some View {
     @Bindable var model = model
@@ -88,8 +91,8 @@ struct MainTabs: View {
     }
     .tabViewStyle(.sidebarAdaptable)
     .modifier(TabBarShrinks(searching: model.tab == .search))
-    .modifier(TransferAccessory(activity: shown.transfer))
-    .background(KeyboardHold(held: $held))
+    .modifier(TransferAccessory(isRunning: shown.isRunning, line: line, fromModel: held == nil))
+    .background(KeyboardHold(held: $held, line: line))
     .environment(\.viewerNamespace, viewerNamespace)
     .fullScreenCover(item: $model.viewer) { request in
       ViewerScreen(request: request, namespace: viewerNamespace)
@@ -132,17 +135,24 @@ private extension View {
 /// keyboard. UIKit hides the keyboard when the app goes to the background, so the hold ends.
 private struct KeyboardHold: View {
   struct Held: Equatable {
-    var transfer: TransferActivity?
+    var isRunning: Bool
     var showsPeople: Bool
 
     @MainActor init(_ model: AppModel) {
-      transfer = model.transfer
+      isRunning = model.transfer != nil
       showsPeople = !model.people.isEmpty || model.peopleFailed
     }
   }
 
+  /// Everything held: what the tabs read, and the line's words.
+  private struct Now: Equatable {
+    var held: Held
+    var transfer: TransferActivity?
+  }
+
   @Environment(AppModel.self) private var model
   @Binding var held: Held?
+  let line: HeldTransfer
   @State private var keyboardUp = false
   /// Counts keyboardWillShow, and what the count was at the last keyboardWillHide: a show that
   /// interrupts a hide still running comes as willHide, willShow, didHide, and that late didHide
@@ -150,11 +160,17 @@ private struct KeyboardHold: View {
   @State private var shows = 0
   @State private var showsAtHide = 0
 
-  private var current: Held { Held(model) }
+  private var current: Now { Now(held: Held(model), transfer: model.transfer) }
+
+  /// Each part is set only when it changed, so the tabs do not redraw with the line's count.
+  private func catchUp(to now: Now) {
+    if held != now.held { held = now.held }
+    if line.transfer != now.transfer { line.transfer = now.transfer }
+  }
 
   var body: some View {
     Color.clear
-      .onAppear { held = current }
+      .onAppear { catchUp(to: current) }
       .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
         shows += 1
         keyboardUp = true
@@ -165,22 +181,41 @@ private struct KeyboardHold: View {
       .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
         if shows == showsAtHide { keyboardUp = false }
       }
-      .onChange(of: current) { _, new in if !keyboardUp, new != held { held = new } }
-      .onChange(of: keyboardUp) { _, up in if !up, current != held { held = current } }
+      .onChange(of: current) { _, new in if !keyboardUp { catchUp(to: new) } }
+      .onChange(of: keyboardUp) { _, up in if !up { catchUp(to: current) } }
   }
 }
 
 /// The slot above the tab bar, there only while something is running (iOS 26.1 and later).
 private struct TransferAccessory: ViewModifier {
-  let activity: TransferActivity?
+  let isRunning: Bool
+  let line: HeldTransfer
+  let fromModel: Bool
 
   func body(content: Content) -> some View {
     if #available(iOS 26.1, *) {
-      content.tabViewBottomAccessory(isEnabled: activity != nil) {
-        if let activity { TransferLine(activity: activity).padding(.horizontal, 16) }
-      }
+      content.tabViewBottomAccessory(isEnabled: isRunning) { HeldTransferLine(line: line, fromModel: fromModel) }
     } else {
       content
+    }
+  }
+}
+
+/// The slot's words as KeyboardHold last copied them.
+@MainActor @Observable final class HeldTransfer {
+  var transfer: TransferActivity?
+}
+
+/// Reads the held words itself, so a new count redraws this line and nothing around it. Until the
+/// hold's first copy (`fromModel`), the model's, as the slot's being there is.
+private struct HeldTransferLine: View {
+  @Environment(AppModel.self) private var model
+  let line: HeldTransfer
+  let fromModel: Bool
+
+  var body: some View {
+    if let activity = fromModel ? model.transfer : line.transfer {
+      TransferLine(activity: activity).padding(.horizontal, 16)
     }
   }
 }
@@ -188,19 +223,24 @@ private struct TransferAccessory: ViewModifier {
 /// Earlier systems have no such slot, so the same line sits at the bottom of each tab. It reads the
 /// count itself, so the tabs (and the slot above, KeyboardHold) are not redrawn with it.
 private struct TransferStrip: ViewModifier {
-  @Environment(AppModel.self) private var model
-
   func body(content: Content) -> some View {
     if #available(iOS 26.1, *) {
       content
     } else {
-      content.safeAreaInset(edge: .bottom, spacing: 0) {
-        if let activity = model.transfer {
-          TransferLine(activity: activity)
-            .padding(Theme.inset)
-            .background(Theme.surface)
-        }
-      }
+      content.safeAreaInset(edge: .bottom, spacing: 0) { LiveTransferStrip() }
+    }
+  }
+}
+
+/// The strip's own view, so the model's count redraws it and not the tab it sits under.
+private struct LiveTransferStrip: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    if let activity = model.transfer {
+      TransferLine(activity: activity)
+        .padding(Theme.inset)
+        .background(Theme.surface)
     }
   }
 }

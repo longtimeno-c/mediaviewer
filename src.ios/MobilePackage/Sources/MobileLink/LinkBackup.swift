@@ -122,7 +122,8 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     AsyncStream { continuation in
       let id = UUID()
       lock.withLock { listeners[id] = continuation }
-      continuation.yield(current)
+      // Behind the sends already queued, so an older one never lands after this.
+      publishQueue.async { [weak self] in self.map { continuation.yield($0.current) } }
       continuation.onTermination = { [weak self] _ in
         guard let self else { return }
         self.lock.withLock { self.listeners[id] = nil }
@@ -228,6 +229,13 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   public func start(overMobileData: Bool) { begin(overMobileData: overMobileData, personAsked: true) }
 
   private func begin(overMobileData: Bool, personAsked: Bool) {
+    // The system's continued task can only be asked for on the main thread. A folder chosen (the
+    // backup offer, Backup's folder list) starts from elsewhere, and that run used to stop shortly
+    // after the app was left.
+    guard !personAsked || Thread.isMainThread else {
+      DispatchQueue.main.async { self.begin(overMobileData: overMobileData, personAsked: personAsked) }
+      return
+    }
     let cancel: LinkCancel? = lock.withLock {
       guard !running, snapshot.folder != nil else { return nil }
       running = true
@@ -253,10 +261,12 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       }
       self.change { $0.afterLeaving = .stops }
       self.updateIdleTimer()
-      if again {
-        self.begin(overMobileData: false, personAsked: true)  // a folder the person chose
-      } else {
-        await MainActor.run { self.endBackgroundTime() }
+      await MainActor.run {
+        if again {
+          self.begin(overMobileData: false, personAsked: true)  // a folder the person chose
+        } else {
+          self.endBackgroundTime()
+        }
       }
     }
   }
@@ -289,8 +299,9 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     return false
   }
 
-  /// Asks the system to keep the run going after the app is left. Only while the app is in front
-  /// (the person's action is what the system allows it for): false when refused, or not then.
+  /// Asks the system to keep the run going after the app is left. Only on the main thread while the
+  /// app is in front (the person's action is what the system allows it for): false when refused,
+  /// or not then. So every person-started `begin` is called on the main thread.
   private func submitContinuedTask() -> Bool {
     guard #available(iOS 26.0, *), Thread.isMainThread,
           MainActor.assumeIsolated({ UIApplication.shared.applicationState == .active }) else { return false }
@@ -312,28 +323,38 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       self.stop()
     }
     continued.adopt(BackupContinuedTask(task))
-    reportContinued(current)
+    publishQueue.async { [weak self] in self.map { $0.reportContinued($0.current) } }  // in order with the sends
   }
 
-  /// The system's progress: Photos looked through while listing, then files backed up.
+  /// The system's progress: Photos looked through while listing, then files backed up, as one
+  /// bar that only goes forward. It moves within a file too (a long video is still progress to the
+  /// system, which may end a task that seems stuck), and it is full only when the run ends.
   private func reportContinued(_ s: BackupSnapshot) {
     guard continued.isHeld else { return }
     let line: String
+    let done: Double
     if let listing = s.listing {
-      continued.progress(done: Int64(listing.looked), total: Int64(max(1, listing.of)))
+      done = Self.listingShare * listing.fraction
       line = listing.line
     } else if s.total > 0 {
-      continued.progress(done: Int64(s.backedUp), total: Int64(s.total))
+      let copied = min(1, (Double(s.backedUp) + s.currentFraction) / Double(s.total))
+      done = Self.listingShare + (1 - Self.listingShare) * copied
       line = s.line
     } else {
       return
     }
+    let units = Self.progressUnits
+    continued.progress(done: min(units - 1, Int64(done * Double(units))), total: units)
     let changed = lock.withLock { () -> Bool in
       defer { continuedLine = line }
       return continuedLine != line
     }
     if changed { continued.describe(line) }
   }
+
+  /// The system's bar: the first tenth for the listing, the rest for the copying.
+  private static let listingShare = 0.1
+  private static let progressUnits: Int64 = 10_000
 
   @MainActor private func beginBackgroundTime() {
     // The system's continued task, if it has one, keeps the run going on its own.
@@ -873,6 +894,8 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   /// Forget (and a new pairing over this library): stop, wait, remove the ledger and the sample folder.
   private func removeForForget() async {
     stop()
+    // No folder first: a run a folder choice queued on the main thread (begin) then never starts.
+    change { $0.folder = nil }
     lock.withLock { restartPending = false }
     while lock.withLock({ running }) { try? await Task.sleep(for: .milliseconds(50)) }
     _ = await lock.withLock({ opening })?.value
@@ -917,13 +940,49 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     Task { @MainActor in UIApplication.shared.isIdleTimerDisabled = awake }
   }
 
+  /// Changes the state and tells the listeners. A run reports on every piece of a file it sends
+  /// (many a second on a fast network); each one the screens took redrew them and every app screen
+  /// lagged while the phone backed up. So a change that only moves the counts goes out at most
+  /// `progressInterval` apart, the latest one in a trailing send; anything else goes at once.
+  /// Every send goes out on `publishQueue` in the order it was taken under `lock`, so a trailing
+  /// send never lands after a newer state (the run's end) sent from another thread.
   private func change(_ body: (inout BackupSnapshot) -> Void) {
-    let (value, list) = lock.withLock { () -> (BackupSnapshot, [AsyncStream<BackupSnapshot>.Continuation]) in
+    lock.withLock {
       body(&snapshot)
-      return (snapshot, Array(listeners.values))
+      takePublish(force: false)
     }
-    list.forEach { $0.yield(value) }
-    reportContinued(value)
+  }
+
+  static let progressInterval: DispatchTimeInterval = .milliseconds(250)
+  private var published: BackupSnapshot?   // the last one sent (under `lock`)
+  private var publishedAt = DispatchTime(uptimeNanoseconds: 0)
+  private var trailingSend = false         // a held-back change waits to be sent
+  private let publishQueue = DispatchQueue(label: "mediaviewer.backup.publish", qos: .utility)
+
+  /// Under `lock`: queues the send, unless nothing is new or it is held back for the trailing send.
+  private func takePublish(force: Bool) {
+    guard snapshot != published else { return }
+    let now = DispatchTime.now()
+    if !force, let last = published, last.sameButProgress(snapshot), now < publishedAt + Self.progressInterval {
+      if !trailingSend {
+        trailingSend = true
+        publishQueue.asyncAfter(deadline: publishedAt + Self.progressInterval) { [weak self] in
+          guard let self else { return }
+          self.lock.withLock {
+            self.trailingSend = false
+            self.takePublish(force: true)
+          }
+        }
+      }
+      return
+    }
+    published = snapshot
+    publishedAt = now
+    let (value, list) = (snapshot, Array(listeners.values))
+    publishQueue.async { [weak self] in
+      list.forEach { $0.yield(value) }
+      self?.reportContinued(value)
+    }
   }
 
   private func onQueue<T>(_ body: @escaping @Sendable () -> T) async -> T {
@@ -936,6 +995,22 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
         do { c.resume(returning: try body()) } catch { c.resume(throwing: error) }
       }
     }
+  }
+}
+
+private extension BackupSnapshot {
+  /// The same but for how far the run has got: the counts, the file under way, the listing's count.
+  /// Whether there is a total, a file or a listing at all still counts (the strip comes and goes with them).
+  func sameButProgress(_ other: BackupSnapshot) -> Bool { withoutProgress == other.withoutProgress }
+
+  private var withoutProgress: BackupSnapshot {
+    var s = self
+    s.backedUp = 0
+    s.total = total > 0 ? 1 : 0
+    s.currentName = currentName == nil ? nil : ""
+    s.currentFraction = 0
+    s.listing = listing.map { BackupListing(looked: 0, of: $0.of) }
+    return s
   }
 }
 
