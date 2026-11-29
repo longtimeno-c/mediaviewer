@@ -42,6 +42,12 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
   /// no catalogue. Stamped on every snapshot with no catalogue, as the library's id is.
   private var fileModeNow = false
   private var copyCancel: LinkCancel?
+  /// The system took the copy under way as a continued task: leaving the app does not stop it.
+  private var copyContinues = false
+  /// The copy's latest progress, for a continued task handed over after it started.
+  private var copyProgress: (done: Int64, total: Int64)?
+  /// The short time iOS gives an app that was just left, for a copy the system did not take.
+  private var copyGrace: UIBackgroundTaskIdentifier = .invalid
   // Sound search's download (§9): its state as published, one run at a time, the person's say-so
   // for mobile data (until the download ends), and its cancel for Forget.
   private var soundState: SoundSearchState = .notNeeded
@@ -78,10 +84,12 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
   /// stored value, cheap enough for launch.
   public static var storedLibraryID: String { UserDefaults.standard.string(forKey: libraryKey) ?? "" }
 
-  public let continuesAfterLeaving: Bool
+  /// True only once the system has accepted the copy under way as a continued task (iOS 26):
+  /// a refused request (Background App Refresh off, Low Power Mode, one already running, the app
+  /// no longer in front) leaves the copy running only while the app is open.
+  public var continuesAfterLeaving: Bool { lock.withLock { copyContinues } }
 
   public init() {
-    if #available(iOS 26.0, *) { continuesAfterLeaving = true } else { continuesAfterLeaving = false }
     // What launch paints first comes from a stored value: no Keychain, no files on the main thread.
     let paired = defaults.bool(forKey: Self.pairedKey)
     var first = paired
@@ -108,6 +116,14 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in
       guard let self else { return }
       Task { await self.retry() }  // keeps a live link; races only when there is none
+    }
+    // A copy the system did not take still gets the short time iOS gives an app that was just
+    // left (a message, the camera), rather than stopping at once.
+    NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.beginCopyGrace() }
+    }
+    NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.endCopyGrace() }
     }
   }
 
@@ -896,7 +912,11 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     default: throw CopyFailure.synologyUnreachable
     }
 
-    if continuesAfterLeaving { submitContinuedTask() }
+    // Asked from the app in front, for a copy the person started (Apple's rule for the API). Only
+    // an accepted request lets the screen say the copy carries on when the app is left. Asked
+    // before the Wi-Fi wait too: it starts each copy afresh (no expiry left from an earlier one).
+    let accepted = await submitContinuedTask()
+    lock.withLock { copyContinues = accepted }
     // However this ends (done, failed, cancelled while waiting for Wi-Fi), the system's
     // continued task hears it, or it would never complete.
     var succeeded = false
@@ -904,7 +924,12 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     defer {
       finishContinued(success: succeeded)
       // Only this copy's own cancel: a later copy's is never dropped.
-      lock.withLock { if copyCancel != nil && copyCancel === mine { copyCancel = nil } }
+      lock.withLock {
+        if copyCancel != nil && copyCancel === mine { copyCancel = nil }
+        copyContinues = false
+        copyProgress = nil
+      }
+      Task { @MainActor [weak self] in self?.endCopyGrace() }
     }
     var started = false
     while true {
@@ -1102,13 +1127,45 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
 
   // MARK: Continued processing (iOS 26)
 
-  private func submitContinuedTask() {
-    guard #available(iOS 26.0, *) else { return }
-    let request = BGContinuedProcessingTaskRequest(identifier: copyTaskIdentifier, title: "Copying your library",
-                                                   subtitle: "MediaViewer is bringing your catalogue to this phone.")
-    request.strategy = .fail
-    // Refused (the Simulator, or one already running): the copy still runs while the app is open.
-    continued.submit { try BGTaskScheduler.shared.submit(request) }
+  /// Whether the system took the copy. Asked on the main thread while the app is in front only:
+  /// a request from the background is refused. Refused (the Simulator, one already running), the
+  /// copy still runs while the app is open, and for the short grace after it is left.
+  @discardableResult
+  private func submitContinuedTask() async -> Bool {
+    guard #available(iOS 26.0, *) else { return false }
+    return await MainActor.run { () -> Bool in
+      let inFront = UIApplication.shared.applicationState == .active
+      let request = BGContinuedProcessingTaskRequest(identifier: copyTaskIdentifier, title: "Copying your library",
+                                                     subtitle: "MediaViewer is bringing your catalogue to this phone.")
+      request.strategy = .fail
+      // Through `submit` either way: it makes this copy the live one, with no earlier expiry.
+      return continued.submit {
+        guard inFront else { throw CancellationError() }
+        try BGTaskScheduler.shared.submit(request)
+      }
+    }
+  }
+
+  @MainActor private func beginCopyGrace() {
+    // The system's continued task, when it has one, keeps the copy going on its own.
+    guard lock.withLock({ copyCancel != nil && copyGrace == .invalid }), !continued.isHeld else { return }
+    let id = UIApplication.shared.beginBackgroundTask(withName: "Copying your library") { [weak self] in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        // Out of time: the copy stops, and picks up where it left off when the app is back.
+        if !self.continued.isHeld { self.lock.withLock { self.copyCancel }?.fire() }
+        self.endCopyGrace()
+      }
+    }
+    lock.withLock { copyGrace = id }
+  }
+
+  @MainActor private func endCopyGrace() {
+    let id = lock.withLock { () -> UIBackgroundTaskIdentifier in
+      defer { copyGrace = .invalid }
+      return copyGrace
+    }
+    if id != .invalid { UIApplication.shared.endBackgroundTask(id) }
   }
 
   @available(iOS 26.0, *)
@@ -1121,9 +1178,12 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
       self.lock.withLock { self.copyCancel }?.fire()
     }
     continued.adopt(SystemContinuedTask(task))
+    // The system's progress view starts from where the copy already is, not from nothing.
+    if let now = lock.withLock({ copyProgress }) { continued.progress(done: now.done, total: now.total) }
   }
 
   private func reportContinued(done: UInt64, total: UInt64) {
+    lock.withLock { copyProgress = (Int64(done), Int64(total)) }
     continued.progress(done: Int64(done), total: Int64(total))
   }
 
