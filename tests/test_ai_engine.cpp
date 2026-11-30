@@ -23,6 +23,7 @@
 
 #include "addons/ai/catalog.h"
 #include "catalogue/catalog_chain.h"
+#include "catalogue/packed.h"
 #include "addons/phone/link.h"
 #include "addons/ai/nfc.h"
 #include "codec/decode.h"
@@ -6888,6 +6889,24 @@ TEST_CASE("the manifest vouches for every shared file, and the text tower is on 
     CHECK(there.filename().string().rfind(f.str("sha256")->substr(0, 16), 0) == 0);
   }
   CHECK(names == std::set<std::string>{"text.onnx", "vocab.json"});
+  // catalog.db's compressed copy is on the share beside it, under the signature, and inflates to it.
+  const mv::json::value* db = nullptr;
+  for (const auto& f : m.find("files")->a) {
+    if (*f.str("name") == "catalog.db") db = &f;
+  }
+  REQUIRE(db);
+  const mv::json::value* packed = db->find("packed");
+  REQUIRE(packed);
+  CHECK(*packed->str("name") == "catalog.db.z");
+  const fs::path z = p.gen() / "catalog.db.z";
+  REQUIRE(fs::exists(z));
+  CHECK(static_cast<std::uint64_t>(*packed->integer("size")) == fs::file_size(z));
+  CHECK(*mv::ai::sha256_file_hex(utf8(z)) == *packed->str("sha256"));
+  const fs::path inflated = fs::temp_directory_path() / ("mv_inflated_" + std::to_string(randombytes_random()) + ".db");
+  REQUIRE(mv::ai::catalog::unpack_file(utf8(z), utf8(inflated), static_cast<std::uint64_t>(*db->integer("size"))));
+  CHECK(*mv::ai::sha256_file_hex(utf8(inflated)) == *db->str("sha256"));
+  std::error_code rm;
+  fs::remove(inflated, rm);
   REQUIRE(m.find("preview_packs"));
   CHECK(m.find("preview_packs")->a.empty());  // the setting is off by default
   // The manifest is what the signature covers.

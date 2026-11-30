@@ -126,6 +126,20 @@ bool every_selected_opens(const std::vector<uint32_t>& kinds) {
   return !waiting;
 }
 
+// drain_kinds for `span`, then on while a FOLDER_SELECTED is still unanswered
+// (up to 20 s): the open that answers it is a decode, and a Debug runner can
+// take longer than `span` to finish one. A selection never answered still
+// fails every_selected_opens.
+std::vector<uint32_t> drain_settled(mv_session_t s, std::chrono::milliseconds span) {
+  auto kinds = drain_kinds(s, span);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!every_selected_opens(kinds) && std::chrono::steady_clock::now() < deadline) {
+    const auto more = drain_kinds(s, std::chrono::milliseconds(250));
+    kinds.insert(kinds.end(), more.begin(), more.end());
+  }
+  return kinds;
+}
+
 }  // namespace
 
 TEST_CASE("a folder of only subfolders does not say it is loading", "[abi][folder]") {
@@ -158,7 +172,7 @@ TEST_CASE("a refresh that keeps the photo on screen leaves nothing loading", "[a
   session_guard session;
   uint64_t job = 0;
   REQUIRE(mv_folder_open(session.handle, utf8(dir).c_str(), utf8(dir + L"\\b.bmp").c_str(), &job) == MV_OK);
-  auto kinds = drain_kinds(session.handle, 1500ms);
+  auto kinds = drain_settled(session.handle, 1500ms);
   REQUIRE(std::find(kinds.begin(), kinds.end(), uint32_t{MV_COMPLETION_FOLDER_READY}) != kinds.end());
   CHECK(every_selected_opens(kinds));
 
@@ -166,7 +180,7 @@ TEST_CASE("a refresh that keeps the photo on screen leaves nothing loading", "[a
     return std::find(k.begin(), k.end(), uint32_t{MV_COMPLETION_FOLDER_CHANGED}) != k.end();
   };
   write_bmp(dir, L"a.bmp");
-  kinds = drain_kinds(session.handle, 3000ms);
+  kinds = drain_settled(session.handle, 3000ms);
   REQUIRE(changed(kinds));
   CHECK(every_selected_opens(kinds));
   uint32_t selected = 99;
@@ -174,7 +188,7 @@ TEST_CASE("a refresh that keeps the photo on screen leaves nothing loading", "[a
   CHECK(selected == 1);  // still b.bmp, one later
 
   REQUIRE(mv_folder_set_sort(session.handle, 8) == MV_OK);  // name, descending
-  kinds = drain_kinds(session.handle, 1500ms);
+  kinds = drain_settled(session.handle, 1500ms);
   REQUIRE(changed(kinds));
   CHECK(every_selected_opens(kinds));
   REQUIRE(mv_folder_close(session.handle) == MV_OK);

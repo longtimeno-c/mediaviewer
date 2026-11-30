@@ -237,7 +237,9 @@ public protocol BackupService: TransferMonitor {
   func setAllowsSleep(_ on: Bool)
   /// Starts now. `overMobileData`: the person said so for this run.
   func start(overMobileData: Bool)
-  /// Stops after the current file (its unfinished copy on the NAS is gone on with next time).
+  /// The person's Stop: the run stops (its unfinished copy on the NAS is gone on with next time),
+  /// and none starts by itself (the app opened, Wi-Fi back) until they start one or choose a
+  /// folder, or the app is launched afresh.
   func stop()
   /// The person asks for the run under way to keep going after they leave the app (iOS 26).
   func keepGoingAfterLeaving()

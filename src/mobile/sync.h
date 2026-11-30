@@ -68,12 +68,18 @@ struct sync_file {
   std::uint64_t size = 0;
   std::string sha256;
   bool model = false;      // content-addressed, shared across generations
+  // Its compressed copy (catalogue/packed.h), when the manifest names one: brought instead of the
+  // file and inflated here. Empty remote: none, the file itself comes.
+  std::string packed_remote_rel;
+  std::uint64_t packed_size = 0;
+  std::string packed_sha256;
 };
 
 struct sync_plan {
   sync_outcome outcome = sync_outcome::unreachable;
   std::uint64_t epoch = 0;
   std::uint64_t generation = 0;
+  // Bytes over the link: a file that comes as its compressed copy counts that copy's size.
   std::uint64_t total_bytes = 0;
   std::uint64_t done_bytes = 0;     // what a resume already holds
   std::uint64_t needed_bytes = 0;   // when outcome is no_space

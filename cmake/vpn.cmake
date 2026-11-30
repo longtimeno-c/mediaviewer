@@ -87,8 +87,9 @@ if(WIN32)
   # fwpuclnt: the VPN's kill switch (WFP filters, vpn_win.cpp).
   target_link_libraries(mv_vpn PRIVATE ole32 iphlpapi fwpuclnt)
 elseif(APPLE)
-  # NetworkExtension, SystemExtensions: the VPN (vpn_mac.mm).
-  target_link_libraries(mv_vpn PRIVATE "-framework Foundation" "-framework NetworkExtension"
+  # NetworkExtension, SystemExtensions: the VPN (vpn_mac.mm); AppKit opens
+  # System Settings where the extension is approved.
+  target_link_libraries(mv_vpn PRIVATE "-framework Foundation" "-framework AppKit" "-framework NetworkExtension"
     "-framework SystemExtensions" "-framework Security")
   set_source_files_properties(${_V}/vpn_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 endif()

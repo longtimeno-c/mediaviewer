@@ -50,6 +50,10 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   private enum StopReason { case none, offWiFi, other }
   private var stopReason = StopReason.none
   private var restartPending = false         // a folder chosen while a run was stopping
+  // Stopped by the person (Stop): nothing starts by itself again (opening the app, Wi-Fi coming
+  // back) until they start it, choose a folder, or the app is launched afresh (owner, 2026-11-29:
+  // "no way of turning off backup properly").
+  private var heldByPerson = false
   private var runAllowsNetwork = false       // iCloud downloads only on Wi-Fi, or when asked
   private var localIDs: [String: String] = [:]  // ledger key -> Photos local identifier, from the last listing
   private var onWiFi = false
@@ -107,7 +111,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       guard let self else { return }
       for await snap in connection.updates() {
         self.change { $0.isSample = snap.isSample }
-        if !snap.hasLibrary { self.stop() }
+        if !snap.hasLibrary { self.stop(because: .other) }
       }
     }
   }
@@ -195,10 +199,11 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
 
   public func choose(folder: BackupFolder, layout: BackupLayout) async {
     let wasRunning = lock.withLock { () -> Bool in
+      heldByPerson = false  // choosing a folder is starting it
       if running { restartPending = true }
       return running
     }
-    if wasRunning { stop() }
+    if wasRunning { stop(because: .other) }
     defaults.set(folder.id, forKey: Key.folderID)
     defaults.set(folder.label, forKey: Key.folderLabel)
     defaults.set(layout.rawValue, forKey: Key.layout)
@@ -216,7 +221,12 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   public func setAutomatic(_ on: Bool) {
     defaults.set(on, forKey: Key.automatic)
     change { $0.automatic = on }
-    if on { startIfAutomatic() }
+    if on {
+      lock.withLock { heldByPerson = false }
+      startIfAutomatic()
+    } else {
+      stop(because: .other)  // off means off: the run going now stops too
+    }
   }
 
   public func setAllowsSleep(_ on: Bool) {
@@ -226,7 +236,10 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   }
 
   /// The person's own start (Back up now, a folder chosen): it goes on after they leave the app.
-  public func start(overMobileData: Bool) { begin(overMobileData: overMobileData, personAsked: true) }
+  public func start(overMobileData: Bool) {
+    lock.withLock { heldByPerson = false }
+    begin(overMobileData: overMobileData, personAsked: true)
+  }
 
   private func begin(overMobileData: Bool, personAsked: Bool) {
     // The system's continued task can only be asked for on the main thread. A folder chosen (the
@@ -320,7 +333,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       // The system took the time back, or the person stopped it from its progress view: the run
       // stops between two files, and its end completes the task (Apple's rule, even when expired).
       self.continued.expire()
-      self.stop()
+      self.stop(because: .other)
     }
     continued.adopt(BackupContinuedTask(task))
     publishQueue.async { [weak self] in self.map { $0.reportContinued($0.current) } }  // in order with the sends
@@ -363,11 +376,11 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       // Out of time: stop between two files (or two listing batches), as leaving the app used to.
       MainActor.assumeIsolated {
         guard let self else { return }
-        if !self.continued.isHeld { self.stop() }  // handed over meanwhile: that task carries it
+        if !self.continued.isHeld { self.stop(because: .other) }  // handed over meanwhile: that task carries it
         self.endBackgroundTime()
       }
     }
-    if backgroundTask == .invalid && !continued.isHeld { stop() }  // none given
+    if backgroundTask == .invalid && !continued.isHeld { stop(because: .other) }  // none given
   }
 
   @MainActor private func endBackgroundTime() {
@@ -376,7 +389,12 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     backgroundTask = .invalid
   }
 
-  public func stop() { stop(because: .other) }
+  /// The person's Stop: this run stops, and none starts by itself until they start one. The
+  /// system taking its time back is no Stop (stop(because:)): the next opening starts it again.
+  public func stop() {
+    lock.withLock { heldByPerson = true }
+    stop(because: .other)
+  }
 
   private func stop(because reason: StopReason) {
     let c: LinkCancel? = lock.withLock {
@@ -422,8 +440,8 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   // MARK: The run
 
   private func startIfAutomatic() {
-    let (automatic, folder) = lock.withLock { (snapshot.automatic, snapshot.folder) }
-    guard automatic, folder != nil else { return }
+    let (automatic, folder, held) = lock.withLock { (snapshot.automatic, snapshot.folder, heldByPerson) }
+    guard automatic, folder != nil, !held else { return }
     begin(overMobileData: false, personAsked: false)
   }
 
@@ -893,7 +911,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
 
   /// Forget (and a new pairing over this library): stop, wait, remove the ledger and the sample folder.
   private func removeForForget() async {
-    stop()
+    stop(because: .other)
     // No folder first: a run a folder choice queued on the main thread (begin) then never starts.
     change { $0.folder = nil }
     lock.withLock { restartPending = false }

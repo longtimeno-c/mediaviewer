@@ -384,13 +384,59 @@ final class TileMenu {
   }
 
   /// A tile's menu, also the canvas's (MVChromeHost.canvasContextMenu): the
-  /// add-ons' entries for that file, then Share. Nil with no file there.
+  /// add-ons' entries for that file, then Rename, Move To and Copy To, Share,
+  /// and Move to Trash. Nil with no file there. The file commands act as the
+  /// File menu's, on what Share's right-click takes (the selection when the
+  /// tile is part of it, else that tile alone); one the host refuses here is
+  /// greyed with its reason as the tip ("Home lets this computer view only…").
   static func make(tile: Int, event: NSEvent?) -> NSMenu? {
     guard FolderStore.shared.names.indices.contains(tile) else { return nil }
     let menu = SlotCanvasMenu.make(tile: tile) ?? NSMenu(title: "")
     if !menu.items.isEmpty { menu.addItem(.separator()) }
+    menu.addItem(FileCommand.item("Rename…", kMenuRename, tile: tile))
+    menu.addItem(FileCommand.item("Move To…", kMenuMoveTo, tile: tile))
+    menu.addItem(FileCommand.item("Copy To…", kMenuCopyTo, tile: tile))
+    menu.addItem(.separator())
     menu.addItem(ShareMenu.shared.menuItem(clicked: tile, event: event))
+    menu.addItem(.separator())
+    menu.addItem(FileCommand.item("Move to Trash", kMenuTrash, tile: tile))
     return menu
+  }
+}
+
+/// One of a tile menu's file commands (mv_chrome_tile_command).
+@MainActor
+private final class FileCommand: NSObject {
+  let cmd: MvMenuCmd
+  let tile: Int
+
+  private init(cmd: MvMenuCmd, tile: Int) {
+    self.cmd = cmd
+    self.tile = tile
+  }
+
+  static func item(_ title: String, _ cmd: MvMenuCmd, tile: Int) -> NSMenuItem {
+    let target = FileCommand(cmd: cmd, tile: tile)
+    let row = NSMenuItem(title: title, action: #selector(run(_:)), keyEquivalent: "")
+    row.target = target
+    row.representedObject = target  // the target is weak: the row keeps it alive
+    var tip = [CChar](repeating: 0, count: 512)
+    let allowed = tip.withUnsafeMutableBufferPointer { b in
+      mv_chrome_tile_command_allowed(cmd, Int32(clamping: tile), b.baseAddress, Int32(b.count))
+    }
+    // A greyed row's target is dropped so AppKit's auto-enable leaves it off.
+    if !allowed {
+      row.action = nil
+      let why = String(decoding: tip.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+      if !why.isEmpty { row.toolTip = why }
+    }
+    return row
+  }
+
+  @objc func run(_ sender: Any?) {
+    let cmd = self.cmd, tile = Int32(clamping: self.tile)
+    // After the menu has closed: Rename's sheet and the pickers are modal.
+    DispatchQueue.main.async { mv_chrome_tile_command(cmd, tile) }
   }
 }
 

@@ -643,6 +643,9 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 // NSFileManager call and the "F7"/"F8" verb in the resulting NSBeep-on-
 // failure path, not in destination resolution or collision handling.
 - (void)transferMarkedPickDestination:(BOOL)pick move:(BOOL)move;
+// A tile's right-click file commands (mv_chrome_tile_command[_allowed]).
+- (BOOL)tileCommandAllowed:(MvMenuCmd)cmd clicked:(NSInteger)clicked tip:(std::string*)tip;
+- (void)runTileCommand:(MvMenuCmd)cmd clicked:(NSInteger)clicked;
 
 // docs/design/26: the Photos library as a listing of virtual items ("photos:<id>",
 // shell/photos_items_mac.h). -openPhotosLibrary lists it (the folder row, the
@@ -1719,6 +1722,18 @@ extern "C" void mv_chrome_share(int32_t target, int32_t from, int32_t clicked) {
   r.from = from >= 0 && from <= 3 ? static_cast<mv::shell::share_from>(from) : mv::shell::share_from::key;
   r.clicked = clicked;
   (void)[g_chrome_app shareRequest:r];
+}
+// A tile's right-click Rename… / Move To… / Copy To… / Move to Trash (TileMenu.swift).
+extern "C" bool mv_chrome_tile_command_allowed(MvMenuCmd cmd, int32_t clicked, char* tip, int32_t size) {
+  std::string why;
+  const bool ok = g_chrome_app && [g_chrome_app tileCommandAllowed:cmd clicked:clicked tip:&why];
+  (void)MvCopyOut(why, tip, size);
+  return ok;
+}
+extern "C" void mv_chrome_tile_command(MvMenuCmd cmd, int32_t clicked) {
+  if (!g_chrome_app) return;
+  (void)mv::shell::crash::note_native_call();
+  [g_chrome_app runTileCommand:cmd clicked:clicked];
 }
 
 extern "C" uint64_t mv_chrome_meta_generation(void) {
@@ -3977,6 +3992,10 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // its generation (mv_chrome_gallery_range_generation). Empty: none.
   std::vector<std::string> _galleryRange;
   std::uint64_t _galleryRangeGeneration;
+  // A right-clicked tile's Rename / Move / Copy / Move to Trash (TileMenu.swift): set only while
+  // that command runs or is checked, so markedOrCurrentEntries acts as Share's right-click does
+  // (shell::share_stops: the selection when the tile is in it, else that tile alone).
+  std::optional<std::size_t> _contextClicked;
   // Bumped when the app rewrites a listed file in place (lossless rotate, a
   // metadata write) and refreshes its size / mtime without a relist: Swift
   // re-reads the thumbnail keys when it moves (mv_chrome_thumb_generation).
@@ -6386,6 +6405,17 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
 }
 
 - (std::vector<mv::io::dir_entry>)markedOrCurrentEntries {
+  std::vector<mv::io::dir_entry> selection = [self selectionEntries];
+  if (!_contextClicked || *_contextClicked >= _items.size()) return selection;
+  // A right-clicked tile: the selection when it is part of it, else that tile alone.
+  const mv::io::dir_entry& clicked = _items[*_contextClicked];
+  for (const auto& e : selection) {
+    if (e.path_utf8 == clicked.path_utf8) return selection;
+  }
+  return {clicked};
+}
+
+- (std::vector<mv::io::dir_entry>)selectionEntries {
   std::vector<mv::io::dir_entry> out;
   // Issue #413: a gallery range is the selection while it holds files: copy,
   // F7/F8, Delete, copy path and Share act on it, in listing order.
@@ -6423,6 +6453,62 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
     if ([self refuseWriteTo:e.path_utf8]) return YES;
   }
   return NO;
+}
+
+// A right-clicked tile's file commands (TileMenu.swift): Rename…, Move To…, Copy To… and
+// Move to Trash, on the files Share's right-click would take. `tip`: why one is greyed, as the
+// File menu's own tip says it. Checks only: nothing is read from disk.
+- (BOOL)tileCommandAllowed:(MvMenuCmd)cmd clicked:(NSInteger)clicked tip:(std::string*)tip {
+  if (clicked < 0 || static_cast<std::size_t>(clicked) >= _items.size()) return NO;
+  if ([self menuCmdBlocked:cmd] || _slideshowActive || _editorOpen || _edits.crop_active()) return NO;
+  auto refused = [&](const std::string& path) {
+    if (tip) *tip = mv::remote::is_key(path) ? [self remoteProblem:path] : std::string(mv::shell::write_protected_notice(path));
+    return NO;
+  };
+  if (cmd == kMenuRename) {
+    const std::string& path = _items[static_cast<std::size_t>(clicked)].path_utf8;
+    if (mv::remote::is_key(path)) {
+      return mv::shell::change_allowed(path, mv::shell::file_change::rename) ? YES : refused(path);
+    }
+    if (_listOpen) {
+      if (tip) *tip = "Rename it from its own folder";
+      return NO;
+    }
+    return mv::shell::write_protected(path) ? refused(path) : YES;
+  }
+  if (cmd != kMenuTrash && cmd != kMenuMoveTo && cmd != kMenuCopyTo) return NO;
+  _contextClicked = static_cast<std::size_t>(clicked);
+  const std::vector<mv::io::dir_entry> entries = [self markedOrCurrentEntries];
+  _contextClicked.reset();
+  if (entries.empty()) return NO;
+  if (cmd == kMenuCopyTo) return YES;  // copying out is always fine
+  const auto op = cmd == kMenuTrash ? mv::shell::file_change::remove : mv::shell::file_change::move;
+  for (const auto& e : entries) {
+    if (mv::shell::write_protected(e.path_utf8) && !mv::shell::change_allowed(e.path_utf8, op)) return refused(e.path_utf8);
+  }
+  return YES;
+}
+
+- (void)runTileCommand:(MvMenuCmd)cmd clicked:(NSInteger)clicked {
+  if (![self tileCommandAllowed:cmd clicked:clicked tip:nullptr]) {
+    NSBeep();
+    return;
+  }
+  if (cmd == kMenuRename) {
+    // Rename is the current file's: the right-clicked one becomes it first, as a click would.
+    if (static_cast<std::size_t>(clicked) != _index.current()) [self selectIndex:static_cast<std::size_t>(clicked)];
+    (void)[self renameCurrentItem];
+    return;
+  }
+  // Each reads its files first thing, before its alert or panel; the override ends when it returns.
+  _contextClicked = static_cast<std::size_t>(clicked);
+  switch (cmd) {
+    case kMenuTrash: [self deleteMarkedToTrash]; break;
+    case kMenuMoveTo: [self moveMarkedPickDestination:YES]; break;
+    case kMenuCopyTo: [self copyMarkedPickDestination:YES]; break;
+    default: break;
+  }
+  _contextClicked.reset();
 }
 
 // Issue #210: F2 (and File > Rename…). The name without its extension, in an

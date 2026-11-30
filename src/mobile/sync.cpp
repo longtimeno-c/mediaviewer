@@ -22,6 +22,7 @@
 #include <thread>
 
 #include "addons/ai/catalog.h"
+#include "catalogue/packed.h"
 #include "wire/wire.h"
 #include "core/json.h"
 
@@ -272,6 +273,20 @@ std::map<std::string, std::pair<std::uint64_t, std::string>> manifest_files(cons
   return out;
 }
 
+// Whether `f` comes as its compressed copy (catalogue/packed.h) into `final_path`'s folder: when the
+// manifest names one, unless the file itself is already part way here (a copy cut short by a
+// version before this one, or carried from an older staging folder). The copy lands as
+// `<name>.z.part`, is checked against its hash, and is inflated into `<name>.part`: a part file
+// beside a `.z.part` is an inflate cut short, not a download.
+bool comes_packed(const sync_file& f, const fs::path& final_path) {
+  if (f.packed_remote_rel.empty()) return false;
+  std::error_code ec;
+  if (fs::exists(fs::path(final_path.string() + ".z.part"), ec)) return true;
+  ec.clear();
+  const auto have = fs::file_size(fs::path(final_path.string() + ".part"), ec);
+  return ec || have == 0;
+}
+
 // A newer generation shares most of its files with the one before, or with a copy of it cut
 // short: a slow link must not start again from nothing each time the library changes, or it
 // never catches up and the phone keeps showing what the server no longer has. Every file of
@@ -443,6 +458,17 @@ sync_plan check_catalogue(remote_file& remote, const sync_config& c) {
     } else {
       f.remote_rel = gen_rel + "/" + *name;
       f.local_rel = *name;
+      if (const json::value* p = v.find("packed"); p && p->k == json::kind::object) {
+        const std::string* pname = p->str("name");
+        const std::string* psha = p->str("sha256");
+        const auto psize = p->integer("size");
+        if (!pname || *pname != *name + catalog::kPackedSuffix || !psha || psha->size() != 64 || !psize || *psize <= 0) {
+          return false;
+        }
+        f.packed_remote_rel = gen_rel + "/" + *pname;
+        f.packed_size = static_cast<std::uint64_t>(*psize);
+        f.packed_sha256 = *psha;
+      }
     }
     plan.files.push_back(std::move(f));
     return true;
@@ -472,21 +498,27 @@ sync_plan check_catalogue(remote_file& remote, const sync_config& c) {
   const fs::path staging = fs::path(c.library_dir) / "staging" / gen_dir_name(plan.epoch, plan.generation);
   // What an older copy, or the installed generation, already holds of this one: the copy takes it.
   const auto carried = carry_over(c, plan, staging, false);
+  // Bytes over the link: a file that comes compressed counts its compressed size.
   for (const sync_file& f : plan.files) {
-    plan.total_bytes += f.size;
     const fs::path done = f.model ? fs::path(c.library_dir) / f.local_rel : staging / f.local_rel;
-    if (fs::file_size(done, ec) == f.size && !ec) {
-      plan.done_bytes += f.size;
+    std::uint64_t carried_have = 0;
+    if (!f.model) {
+      if (const auto it = carried.find(f.local_rel); it != carried.end()) carried_have = it->second;
+    }
+    // A part copy carried over from an older staging folder is resumed as it is (the copy moves it here).
+    const bool packed = comes_packed(f, done) && (carried_have == 0 || carried_have == f.size);
+    const std::uint64_t over = packed ? f.packed_size : f.size;
+    plan.total_bytes += over;
+    if ((fs::file_size(done, ec) == f.size && !ec) || carried_have == f.size) {
+      plan.done_bytes += over;
       continue;
     }
     ec.clear();
     std::uint64_t have = 0;
-    const auto part = fs::file_size(fs::path(done.string() + ".part"), ec);
-    if (!ec && part <= f.size) have = part;
+    const auto part = fs::file_size(fs::path(done.string() + (packed ? ".z.part" : ".part")), ec);
+    if (!ec && part <= over) have = part;
     ec.clear();
-    if (!f.model) {
-      if (const auto it = carried.find(f.local_rel); it != carried.end()) have = std::max(have, it->second);
-    }
+    if (!packed) have = std::max(have, carried_have);
     plan.done_bytes += have;
   }
   plan.outcome = sync_outcome::copy_available;
@@ -781,9 +813,16 @@ sync_outcome copy_catalogue(remote_file& remote, const sync_config& c, sync_plan
   }
   ec.clear();
   const std::uint64_t needed = plan.total_bytes - std::min(plan.done_bytes, plan.total_bytes);
-  if (const auto room = free_bytes(library); room != 0 && needed + kSpaceMargin > room) {
+  // On disk a compressed copy needs room for itself and for the file it inflates to.
+  std::uint64_t inflated = 0;
+  for (const sync_file& f : plan.files) {
+    const fs::path final_path = staging / f.local_rel;
+    if (!f.model && comes_packed(f, final_path) && !(fs::file_size(final_path, ec) == f.size && !ec)) inflated += f.size;
+    ec.clear();
+  }
+  if (const auto room = free_bytes(library); room != 0 && needed + inflated + kSpaceMargin > room) {
     plan.outcome = sync_outcome::no_space;
-    plan.needed_bytes = needed;
+    plan.needed_bytes = needed + inflated;
     return plan.outcome;
   }
 
@@ -793,41 +832,35 @@ sync_outcome copy_catalogue(remote_file& remote, const sync_config& c, sync_plan
   if (c.lanes > 1 && needed >= kLaneMinBytes && may_move()) extra = open_lanes(remote, c.lanes - 1, cancel);
   std::vector<remote_file*> lanes{&remote};
   for (auto& l : extra) lanes.push_back(l.get());
-  for (const sync_file& f : plan.files) {
-    const fs::path final_path = f.model ? library / f.local_rel : staging / f.local_rel;
-    if (fs::file_size(final_path, ec) == f.size && !ec) continue;
-    if (!may_move()) return sync_outcome::waiting;
-    ec.clear();
-    fs::create_directories(final_path.parent_path(), ec);
-    if (ec) return sync_outcome::no_space;
-    const fs::path part = final_path.string() + ".part";
+  // [have, size) of `remote_rel` appended to `part`, resumed from what it holds. nullopt: all of it is there.
+  const auto bring = [&](const std::string& remote_rel, std::uint64_t size, const fs::path& part) -> std::optional<sync_outcome> {
     std::uint64_t have = fs::file_size(part, ec);
-    if (ec || have > f.size) {
+    if (ec || have > size) {
       if (!ec) fs::remove(part, ec);
       have = 0;
       ec.clear();
     }
-    if (have < f.size) {
+    if (have < size) {
       const int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
       if (fd < 0) return sync_outcome::no_space;
-      if (lanes.size() > 1 && f.size - have > kSegmentBytes) {
+      if (lanes.size() > 1 && size - have > kSegmentBytes) {
         const std::uint64_t before = done_total;
         const auto failed = fetch_parallel(
-            lanes, plan.catalogue_root, f.remote_rel, have, f.size, fd,
+            lanes, plan.catalogue_root, remote_rel, have, size, fd,
             [&](std::uint64_t received) {
               if (progress) progress(before + received, plan.total_bytes);
             },
             cancel, may_move);
         flush_close(fd);
         if (failed) return *failed;
-        done_total = before + (f.size - have);
+        done_total = before + (size - have);
         if (progress) progress(done_total, plan.total_bytes);
       } else {
         bool write_failed = false;
         bool paused = false;
         std::uint64_t at = have;
         auto got = remote.read_range(
-            plan.catalogue_root, f.remote_rel, at, f.size - at,
+            plan.catalogue_root, remote_rel, at, size - at,
             [&](std::uint64_t offset, std::span<const std::uint8_t> bytes) {
               if (offset != at) return false;
               if (!may_move()) {
@@ -848,10 +881,46 @@ sync_outcome copy_catalogue(remote_file& remote, const sync_config& c, sync_plan
         if (write_failed) return sync_outcome::no_space;
         if (paused) return sync_outcome::waiting;
         if (!got) return outcome_of_read(got.error());
-        if (at != f.size) return sync_outcome::unreachable;  // cut short: the next run resumes
+        if (at != size) return sync_outcome::unreachable;  // cut short: the next run resumes
       }
     }
     if (cancel && cancel->stopped()) return sync_outcome::cancelled;
+    return std::nullopt;
+  };
+  for (const sync_file& f : plan.files) {
+    const fs::path final_path = f.model ? library / f.local_rel : staging / f.local_rel;
+    if (fs::file_size(final_path, ec) == f.size && !ec) continue;
+    if (!may_move()) return sync_outcome::waiting;
+    ec.clear();
+    fs::create_directories(final_path.parent_path(), ec);
+    if (ec) return sync_outcome::no_space;
+    const fs::path part = final_path.string() + ".part";
+    if (!f.model && comes_packed(f, final_path)) {
+      const fs::path zpart = final_path.string() + ".z.part";
+      if (const auto failed = bring(f.packed_remote_rel, f.packed_size, zpart)) return *failed;
+      const auto zhash = sha256_file_hex(zpart);
+      if (!zhash || *zhash != f.packed_sha256) {
+        fs::remove(zpart, ec);  // nothing of a bad file is resumed
+        return sync_outcome::rejected;
+      }
+      fs::remove(part, ec);  // an inflate cut short starts again
+      ec.clear();
+      const auto inflated_ok = catalog::unpack_file(zpart.string(), part.string(), f.size, cancel ? &cancel->stop : nullptr);
+      if (!inflated_ok) {
+        fs::remove(part, ec);
+        ec.clear();
+        if (inflated_ok.error() == status::cancelled) return sync_outcome::cancelled;  // the copy stays, to inflate next time
+        if (inflated_ok.error() == status::corrupt) {
+          fs::remove(zpart, ec);
+          return sync_outcome::rejected;
+        }
+        return sync_outcome::no_space;
+      }
+      fs::remove(zpart, ec);
+      ec.clear();
+    } else if (const auto failed = bring(f.remote_rel, f.size, part)) {
+      return *failed;
+    }
     const auto hash = sha256_file_hex(part);
     if (!hash || *hash != f.sha256) {
       std::error_code e2;

@@ -11,6 +11,9 @@ enum SettingsCopy {
   static let directOnMobileData = "Faster direct connection on mobile data"
   static let directOnMobileDataDetail =
     "When MediaViewer reaches your server through your own relay, it tries to connect to it directly, which is faster. On Wi-Fi it always tries."
+  static let serverFolders = "Show server folders"
+  static let serverFoldersDetail =
+    "The Library lists your server's folders as they are now, instead of the catalogue. Search then finds files by name and tag."
   /// What kind of server the sample library stands in for.
   static let sampleServerKind = "A computer"
   /// The sample's stand-in for a server's mirror (docs/plans/self-host-drives.md §4).
@@ -28,6 +31,7 @@ struct SettingsScreen: View {
   @AppStorage(Preferences.filmstrip) private var showsFilmstrip = true
   @AppStorage(Preferences.appearance) private var appearance = "dark"
   @AppStorage(Preferences.directOnMobileData) private var directOnMobileData = true
+  @AppStorage(LinkPreferences.serverFolders) private var serverFolders = false
   @Environment(\.scenePhase) private var scenePhase
   /// What locks this phone; read again on coming back, as a passcode may have been set meanwhile.
   @State private var lockKind: OwnerCheckKind?
@@ -69,8 +73,27 @@ struct SettingsScreen: View {
             if let end = model.connection.accessUntil {
               InfoRow(label: "Access", value: FailureCopy.accessUntil(end))
             }
-            if model.connection.fileMode {
+            if model.connection.fileMode && model.connection.catalogue == nil && !serverFolders {
               InfoRow(label: "Catalogue", value: FailureCopy.fileModeSettings)
+            }
+            if !model.connection.isSample {
+              Toggle(isOn: $serverFolders) {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(SettingsCopy.serverFolders).font(.subheadline).foregroundStyle(Theme.title)
+                  Text(SettingsCopy.serverFoldersDetail)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+              }
+              .tint(Theme.accent)
+              .accessibilityElement(children: .ignore)
+              .accessibilityLabel(SettingsCopy.serverFolders)
+              .accessibilityValue(serverFolders ? "On" : "Off")
+              .accessibilityHint(SettingsCopy.serverFoldersDetail)
+              .accessibilityAddTraits(.isToggle)
+              .accessibilityAction { serverFolders.toggle() }
+              .accessibilityIdentifier("serverFolders")
             }
             if let catalogue = model.connection.catalogue {
               InfoRow(label: "Catalogue from",

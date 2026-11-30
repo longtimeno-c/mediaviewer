@@ -285,6 +285,14 @@ int32_t mv_file_read(mv_mobile_link* link, int64_t asset, uint64_t at, uint64_t 
 /* BLOCKS. Whether the service names the folder this asset is in: OK or MV_LINK_NO_FOLDER. */
 int32_t mv_asset_folder_check(mv_mobile_link* link, int64_t asset);
 
+/* BLOCKS. Where a catalogue item is on the server, as mv_files_list's paths (root id, and the
+ * path under it): what a change to it (mv_files_move / _delete) names, as mv_files_folder_place
+ * is for its folder. The same lookup mv_file_read makes. MV_LINK_NOT_FOUND (not in the catalogue
+ * open on the link), MV_LINK_NO_FOLDER, MV_LINK_UNREACHABLE; MV_LINK_INVALID also when either
+ * buffer is too small. */
+int32_t mv_asset_place(mv_mobile_link* link, int64_t asset, char* root_out, size_t root_size, char* rel_out,
+                       size_t rel_size);
+
 int32_t mv_moments_get(mv_mobile_link* link, int64_t asset, mv_moment_fn fn, void* ctx);
 
 /* Until the search session's library store lands: every photo and clip, newest first. */
