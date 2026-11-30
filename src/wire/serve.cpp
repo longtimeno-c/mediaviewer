@@ -170,6 +170,9 @@ struct conn {
   std::chrono::steady_clock::time_point unlocked_until{};  // steady: a clock set back never stretches it
   owner::key32 unlocked_pk{};
   std::int64_t unlocked_set = 0;
+  // Another device's admin unlock (remote-admin.md), for other threads to see: until when, in
+  // steady milliseconds (0: none). The owner's card lists it on the device.
+  std::atomic<std::int64_t> remote_admin_until_ms{0};
   std::atomic<bool> done{false};
   std::thread t;
 };
@@ -338,6 +341,10 @@ struct server::state {
   // Whether `c` may make a change that adds access now (§3.4). Not: the
   // refusal to send.
   [[nodiscard]] std::optional<std::pair<end_code, std::string>> needs_unlock(conn& c);
+  // remote-admin.md: whether this paired device may ask for the admin verbs (behind the unlock).
+  [[nodiscard]] bool may_admin_remotely(const conn& c);
+  void note_remote_unlock(conn& c);
+  [[nodiscard]] bool remote_admin_now(const std::array<std::uint8_t, 32>& key);
   [[nodiscard]] std::string owner_fields();
 
   secrets::store* store = nullptr;
@@ -383,7 +390,7 @@ struct server::state {
 
   std::atomic<std::uint64_t> n_evicted{0};
   std::atomic<std::uint64_t> n_accepted{0}, n_over{0}, n_hello{0}, n_key{0}, n_replay{0}, n_unpaired{0}, n_sessions{0};
-  std::atomic<std::uint64_t> n_paired{0}, n_bad_codes{0}, n_wrong_pass{0}, n_unlocks{0}, n_expired{0};
+  std::atomic<std::uint64_t> n_paired{0}, n_bad_codes{0}, n_wrong_pass{0}, n_unlocks{0}, n_expired{0}, n_remote_unlocks{0};
   std::atomic<std::uint64_t> n_relayed{0};
 
   // The person's own relay (docs/plans/nas-relay.md): one waiter per paired
@@ -1924,7 +1931,12 @@ void server::state::session(conn& c, std::optional<message> first_message) {
       // (A punched one is direct already: not offered again.) Writes (phone
       // backup) to any device but the owner's session; each folder asks its grant.
       const bool punched = c.source.starts_with("punch:");
-      ops = hello->ops & (kAllOps | (c.is_owner ? kAdminOp : kWriteOp | kWritesAtOnceOp | kChangeOps) | (c.relayed && !punched && !lan_only ? kUpgradeOp : 0) |
+      // Admin from another paired device (remote-admin.md): offered to one paired for good
+      // (no end, every folder, not a guest), and behind the owner's passphrase: until its
+      // session unlocks, admin() answers it nothing but the unlock steps.
+      const bool may_admin = c.is_owner || may_admin_remotely(c);
+      ops = hello->ops & (kAllOps | (c.is_owner ? 0 : kWriteOp | kWritesAtOnceOp | kChangeOps) | (may_admin ? kAdminOp : 0) |
+                          (c.relayed && !punched && !lan_only ? kUpgradeOp : 0) |
                           (converter() ? kConvertOp : 0));
     }
   }
@@ -2009,7 +2021,7 @@ void server::state::session(conn& c, std::optional<message> first_message) {
     return;
   }
   session_state::admin_fn admin_handler;
-  if (c.is_owner) admin_handler = [this, &c](std::string_view request) { return admin(c, request); };
+  if ((ops & kAdminOp) != 0) admin_handler = [this, &c](std::string_view request) { return admin(c, request); };
   session_state::upgrade_fn upgrade_handler;
   if ((ops & kUpgradeOp) != 0) {
     upgrade_handler = [this, &c](std::uint32_t id, std::string_view request) { return upgrade(c, id, request); };
@@ -2538,6 +2550,35 @@ std::optional<std::pair<end_code, std::string>> server::state::needs_unlock(conn
   return refusal_json("needs-unlock");
 }
 
+bool server::state::may_admin_remotely(const conn& c) {
+  // A computer (paired as a desktop: device_shares lists it), paired for good: no end, every
+  // folder, not by a guest code. Never a phone: a phone is never told the salt, so a lost one
+  // gives nothing to guess against. The owner's session is not this.
+  if (c.is_owner) return false;
+  if (c.grant && (c.grant->guest || c.grant->expires != 0 || c.grant->roots.has_value())) return false;
+  std::vector<device_shares::desk> desks;
+  if (!device_shares::load(*store, desks)) return false;
+  const auto* d = device_shares::find(desks, c.device);
+  return d && !d->gone;
+}
+
+void server::state::note_remote_unlock(conn& c) {
+  n_remote_unlocks.fetch_add(1);
+  c.remote_admin_until_ms.store(
+      std::chrono::duration_cast<std::chrono::milliseconds>(c.unlocked_until.time_since_epoch()).count());
+}
+
+bool server::state::remote_admin_now(const std::array<std::uint8_t, 32>& key) {
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(steady().time_since_epoch()).count();
+  std::lock_guard all(conns_m);
+  for (const auto& o : conns) {
+    if (o->is_owner || o->done.load() || o->remote_admin_until_ms.load() <= now_ms) continue;
+    std::lock_guard lock(o->m);
+    if (o->has_device && o->device == key) return true;
+  }
+  return false;
+}
+
 device_shares::want server::state::want_of(const device_access& acc) const {
   return device_shares::want_of(acc.a == access::full ? nullptr : (acc.g ? &*acc.g : nullptr), cfg()->roots);
 }
@@ -2963,6 +3004,18 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
   };
   const auto device_key = [&]() -> std::optional<std::array<std::uint8_t, 32>> { return parse_key_hex(text("key")); };
 
+  // ---- another device's admin (remote-admin.md) ----
+  // Never without the passphrase: a paired device alone is not the owner. Even with none
+  // set (where the owner's own session needs no unlock), it is refused.
+  const bool unlock_step = *what == "owner_status" || *what == "challenge" || *what == "unlock" || *what == "lock";
+  if (!c.is_owner && !unlock_step) {
+    owner::verifier v;
+    const auto s = owner::load(*store, v);
+    if (s == owner::stored::unreadable) return {end_code::error, {}};
+    if (s == owner::stored::none) return refusal_json("no-passphrase");
+    if (auto refused = needs_unlock(c)) return *refused;
+  }
+
   // ---- the passphrase (docs/plans/nas-owner-and-guests.md §3) ----
   if (*what == "owner_status") {
     owner::verifier v;
@@ -3016,12 +3069,14 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
     c.unlocked_until = steady() + std::chrono::seconds(owner::kUnlockSeconds);
     c.unlocked_pk = v.pk;
     c.unlocked_set = v.set;
+    if (!c.is_owner) note_remote_unlock(c);
     json::writer w;
     w.begin_object().key("unlocked_s").integer(owner::kUnlockSeconds).end_object();
     return {end_code::ok, w.take()};
   }
   if (*what == "lock") {
     c.unlocked_until = {};
+    c.remote_admin_until_ms.store(0);
     c.has_nonce = false;
     return {end_code::ok, "{}"};
   }
@@ -3112,6 +3167,7 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
     for (const auto& d : known::load(*store)) {
       w.begin_object().key("name").string(d.name).key("key").string(key_hex(d.key));
       if (const auto* p = people::owner_of(folk, d.key)) w.key("person").string(p->name);
+      if (remote_admin_now(d.key)) w.key("admin_now").boolean(true);  // signed in as admin from it, now
       device_access acc;
       acc.a = access::full;
       if (const std::string share = desk_word(d.key, acc); !share.empty()) {
@@ -3274,6 +3330,7 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
         w.end_array();
       }
       if (const auto* p = people::owner_of(folk, g.key)) w.key("person").string(p->name);
+      if (remote_admin_now(g.key)) w.key("admin_now").boolean(true);  // signed in as admin from it, now
       device_access acc;
       acc.a = access::live;
       acc.g = g;
@@ -3880,6 +3937,7 @@ counters server::stats() const noexcept {
   c.evicted = st_->n_evicted.load();
   c.wrong_passphrase = st_->n_wrong_pass.load();
   c.unlocks = st_->n_unlocks.load();
+  c.remote_unlocks = st_->n_remote_unlocks.load();
   c.expired = st_->n_expired.load();
   c.relayed = st_->n_relayed.load();
   c.punched = st_->n_punched.load();

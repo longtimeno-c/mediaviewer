@@ -134,6 +134,26 @@ std::unique_ptr<child_process> child_process::start(const std::string& program, 
   return std::make_unique<win_child>(pi.hProcess, pi.dwProcessId, write_end);
 }
 
+bool start_on_its_own(const std::string& program, const std::vector<std::string>& args) {
+  std::vector<std::string> argv{program};
+  argv.insert(argv.end(), args.begin(), args.end());
+  const std::wstring exe = wide(program);
+  STARTUPINFOW si{};
+  si.cb = sizeof si;
+  const DWORD flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS;
+  for (const DWORD extra : {static_cast<DWORD>(CREATE_BREAKAWAY_FROM_JOB), DWORD{0}}) {
+    // Out of Task Scheduler's job first; a job that refuses breakaway still lets it outlive us.
+    std::wstring line = wide(windows_command_line(argv));
+    PROCESS_INFORMATION pi{};
+    if (::CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, FALSE, flags | extra, nullptr, nullptr, &si, &pi)) {
+      ::CloseHandle(pi.hThread);
+      ::CloseHandle(pi.hProcess);
+      return true;
+    }
+  }
+  return false;
+}
+
 void wait_for_stdin_end() {
   HANDLE in = ::GetStdHandle(STD_INPUT_HANDLE);
   if (!in || in == INVALID_HANDLE_VALUE) return;

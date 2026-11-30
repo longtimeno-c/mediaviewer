@@ -80,6 +80,9 @@ struct service_config {
   std::string device_kind;
   // Ask for a direct path once on the relay (docs/plans/nas-relay.md §9).
   bool upgrade = false;
+  // Ask for the owner's verbs (docs/plans/remote-admin.md): a desktop that administers the
+  // server behind the owner's passphrase. A service before it, or a guest, leaves it out.
+  bool admin = false;
   // Move a direct TCP session onto UDP when the service offers it (caps' "udp"): one stream that
   // keeps its speed through loss on a long path. A try that fails leaves TCP as it was.
   bool udp = true;
@@ -244,7 +247,22 @@ class link_session final : public remote_file {
                                    const cancel_flag* cancel);
   [[nodiscard]] const std::string& device_folder_id() const noexcept { return device_folder_id_; }
 
+  // Administering the server from this device (docs/plans/remote-admin.md; service_config::admin).
+  // admin_offered(): the live session was given the owner's verbs. unlock(): Argon2id over the
+  // passphrase here (a second or so; a worker), proved to the service; the key is kept in memory
+  // only, for the unlock's ten minutes, so a new session after a drop unlocks again without
+  // asking. admin(): one request; refused for want of an unlock while the key is kept, it unlocks
+  // and asks once more. `refusal` gets the service's {"why",...}. lock() forgets the key.
+  [[nodiscard]] result<bool> admin_offered();
+  [[nodiscard]] result<std::string> unlock(const std::string& passphrase, std::string* refusal = nullptr);
+  [[nodiscard]] result<std::string> admin(const std::string& request_json, std::string* refusal = nullptr);
+  void lock();
+
  private:
+  struct kept_key;
+  [[nodiscard]] driftwire::serve::client::derive_fn kept_derive();
+  std::mutex key_m_;
+  std::shared_ptr<kept_key> key_;  // under key_m_
   // The live client, connecting first if there is none.
   [[nodiscard]] result<std::shared_ptr<driftwire::serve::client>> client(const cancel_flag* cancel);
   void dropped(const std::shared_ptr<driftwire::serve::client>& c) noexcept;

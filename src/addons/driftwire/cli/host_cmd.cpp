@@ -1647,7 +1647,13 @@ int run_supervisor(const args& a, const host_layout& l, const std::string& data,
         if (first.known && now.known && !(now == first)) {
           stop_child(*child);
           print("driftwire host: driftwire was updated; the new version takes over\n");
-          return nas_update::kRestartForUpdate;  // the start-at-login entry starts it
+          // Windows: the new supervisor is started here, at once. Task Scheduler would only
+          // start it at its next repetition (up to 5 min), and not at all if the repetition
+          // was lost, which left phones unable to connect until a reboot. The lock goes
+          // first so the new one takes it (it waits 2 s for it).
+          lock.reset();
+          if (!(test_hooks && a.test_loopback) && start_on_its_own(program, {"host", "--data", data})) return 0;
+          return nas_update::kRestartForUpdate;  // launchd / systemd start it (KeepAlive, Restart=on-failure)
         }
       }
     }
