@@ -13,10 +13,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <unordered_set>
 #include <string>
+#include <vector>
 
 #include "meta/af.h"
 #include "meta/generators.h"
@@ -468,8 +470,65 @@ void ensure_exiv2() {
   });
 }
 
+namespace {
+
+std::uint64_t be(std::span<const std::uint8_t> b, std::size_t at, int n) {
+  std::uint64_t v = 0;
+  for (int i = 0; i < n; ++i) v = v << 8 | b[at + i];
+  return v;
+}
+
+void put_be(std::vector<std::uint8_t>& b, std::size_t at, int n, std::uint64_t v) {
+  for (int i = n - 1; i >= 0; --i, v >>= 8) b[at + i] = static_cast<std::uint8_t>(v);
+}
+
+// A prefix of a HEIF / AVIF / CR3 (ISO-BMFF) ends inside a top-level box,
+// usually mdat. Exiv2 calls a box that runs past the end corrupt and reads
+// nothing, though the meta box and the Exif item it points at are well inside
+// the prefix (an iPhone HEIC: both in the first 30 KB of a 2 MB file). The
+// copy says that box ends where the bytes do. Empty when there is nothing to
+// fit: not BMFF, or every box already ends inside.
+std::vector<std::uint8_t> fit_bmff(std::span<const std::uint8_t> b) {
+  if (b.size() < 16 || std::memcmp(b.data() + 4, "ftyp", 4) != 0) return {};
+  std::size_t at = 0;
+  while (b.size() - at >= 8) {
+    std::uint64_t size = be(b, at, 4);
+    int field = 4;  // the size's own width, at `at` (or at + 8 for a 64-bit size)
+    if (size == 1) {
+      if (b.size() - at < 16) break;
+      size = be(b, at + 8, 8);
+      field = 8;
+    } else if (size == 0) {
+      return {};  // "to the end": already fits
+    }
+    const std::uint64_t header = field == 8 ? 16 : 8;
+    if (size < header) return {};  // damaged: leave it to Exiv2
+    if (size > b.size() - at) {
+      std::vector<std::uint8_t> out(b.begin(), b.end());
+      put_be(out, field == 8 ? at + 8 : at, field, b.size() - at);
+      return out;
+    }
+    at += static_cast<std::size_t>(size);
+  }
+  if (at == b.size()) return {};
+  // The cut fell inside a box's header: drop that partial header.
+  return std::vector<std::uint8_t>(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(at));
+}
+
+}  // namespace
+
 std::unique_ptr<Exiv2::Image> open_image(std::span<const std::uint8_t> bytes) {
   ensure_exiv2();
+  std::vector<std::uint8_t> fitted = fit_bmff(bytes);
+  if (!fitted.empty()) {
+    // Exiv2 keeps the bytes it reads from: the image owns this copy.
+    auto io = std::make_unique<Exiv2::MemIo>();
+    io->write(fitted.data(), fitted.size());
+    auto image = Exiv2::ImageFactory::open(std::move(io));
+    if (!image) return nullptr;
+    image->readMetadata();
+    return image;
+  }
   auto image = Exiv2::ImageFactory::open(bytes.data(), bytes.size());
   if (!image) return nullptr;
   image->readMetadata();

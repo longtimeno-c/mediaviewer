@@ -2940,6 +2940,61 @@ TEST_CASE("a clip's telemetry route is kept and streamed after its position", "[
   }
 }
 
+// The tag read took a HEIC longer than its prefix for corrupt and stored it
+// with nothing (meta/still.cpp fit_bmff): an index opened once asks those rows
+// again, and only those, and only once.
+TEST_CASE("index_db: HEIC rows read with nothing are read again, once", "[ai][tags][phone]") {
+  scratch_dir dir{"ai-bmff-reread"};
+  const std::string path = utf8(dir / "index.db");
+  std::int64_t empty_heic = 0, dated_heic = 0, empty_jpeg = 0, empty_avif = 0;
+  {
+    auto d = mv::ai::index_db::open(path);
+    REQUIRE(d);
+    auto root = (*d)->add_root("/library", true);
+    REQUIRE(root);
+    const std::vector<mv::ai::index_db::seen_file> files = {{"/library/IMG_1151.HEIC", 1, 100, mv::ai::asset_kind::photo},
+                                                            {"/library/IMG_1470.HEIC", 1, 100, mv::ai::asset_kind::photo},
+                                                            {"/library/scan.jpg", 1, 100, mv::ai::asset_kind::photo},
+                                                            {"/library/b.avif", 1, 100, mv::ai::asset_kind::photo}};
+    auto ups = (*d)->see_assets(*root, files, (*d)->next_generation());
+    REQUIRE(ups);
+    empty_heic = (*ups)[0].id;
+    dated_heic = (*ups)[1].id;
+    empty_jpeg = (*ups)[2].id;
+    empty_avif = (*ups)[3].id;
+    std::vector<mv::ai::asset_tags> tags(4);
+    for (int i = 0; i < 4; ++i) {
+      tags[i].id = (*ups)[i].id;
+      tags[i].mtime = 1;
+      tags[i].size = 100;
+    }
+    tags[1].taken_at = 1584447907;
+    REQUIRE((*d)->commit_tags(tags));
+    REQUIRE((*d)->set_meta("bmff_tags_reread", ""));  // as an index from before it
+  }
+  {
+    auto d = mv::ai::index_db::open(path);
+    REQUIRE(d);
+    std::set<std::int64_t> todo;
+    for (const auto& a : (*d)->assets_needing_tags(10)) todo.insert(a.id);
+    CHECK(todo == std::set<std::int64_t>{empty_heic, empty_avif});
+    // Read again, still with no date (a HEIC that has none): not asked a third time.
+    std::vector<mv::ai::asset_tags> again(2);
+    again[0].id = empty_heic;
+    again[1].id = empty_avif;
+    for (auto& t : again) {
+      t.mtime = 1;
+      t.size = 100;
+    }
+    REQUIRE((*d)->commit_tags(again));
+  }
+  auto d = mv::ai::index_db::open(path);
+  REQUIRE(d);
+  CHECK((*d)->assets_needing_tags(10).empty());
+  (void)dated_heic;
+  (void)empty_jpeg;
+}
+
 // The phone's catalogue shows a clip's length from assets.duration_ms: the tag
 // backfill (level 4, schema 12) takes it from the host's header read, so a clip
 // the content pass has not reached, or cannot open, has it too.
