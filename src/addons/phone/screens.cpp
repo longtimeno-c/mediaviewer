@@ -13,7 +13,9 @@
 #include <ctime>
 #include <functional>
 #include <optional>
+#include <string_view>
 
+#include "addons/phone/host_tray.h"
 #include "addons/phone/self_host.h"
 #include "core/json.h"
 
@@ -50,7 +52,13 @@ struct host_row {
   std::int64_t relay_port = 0, relay_outside_port = 0, tls_port = 0, tls_outside_port = 0;
   std::string name, duckdns, domain;
   std::vector<std::string> keepers;
-  std::vector<std::string> stats;  // today's usage and the phones connected, in the menu's words
+  // Today's bytes and the rate now (self_host::host_status), then each device connected.
+  std::int64_t read_today = 0, written_today = 0, read_rate = 0, write_rate = 0;
+  struct client {
+    std::string name, via;
+    std::int64_t since = 0, read = 0, written = 0, read_rate = 0, write_rate = 0;
+  };
+  std::vector<client> clients;
   // Clips the phone can't play (docs/plans/phone-clip-convert.md): the switch, and what the host found.
   bool convert_on = true, convert_available = false, convert_busy = false, convert_helper = false;
   std::string convert_encoder;
@@ -263,7 +271,19 @@ view parse(std::string_view text) {
     r.domain = s_of(*h, "domain");
     r.keepers = strings_of(*h, "keepers");
     r.paused = b_of(*h, "paused");
-    r.stats = strings_of(*h, "stats");
+    if (const json::value* t = h->find("today"); t && t->k == json::kind::object) {
+      r.read_today = i_of(*t, "read");
+      r.written_today = i_of(*t, "written");
+      r.read_rate = i_of(*t, "read_rate");
+      r.write_rate = i_of(*t, "write_rate");
+    }
+    if (const json::value* c = h->find("clients"); c && c->k == json::kind::array) {
+      for (const json::value& v : c->a) {
+        if (v.k != json::kind::object || s_of(v, "name").empty()) continue;
+        r.clients.push_back({s_of(v, "name"), s_of(v, "via"), i_of(v, "since"), i_of(v, "read"), i_of(v, "written"),
+                             i_of(v, "read_rate"), i_of(v, "write_rate")});
+      }
+    }
     r.convert_on = h->find("convert_on") ? b_of(*h, "convert_on") : true;
     r.convert_available = b_of(*h, "convert_available");
     r.convert_busy = b_of(*h, "convert_busy");
@@ -508,6 +528,97 @@ void sym_button(writer& w, const std::string& id, const std::string& label, cons
   if (!name.empty()) w.key("help").string(name);
   if (disabled) w.key("disabled").boolean(true);
   w.end_object();
+}
+
+// A line led by a glyph (contribution API 16).
+void sym_text(writer& w, const std::string& id, const std::string& s, const char* symbol, const char* style = "body") {
+  w.begin_object().key("type").string("text").key("id").string(id).key("text").string(s.empty() ? " " : s);
+  w.key("style").string(style).key("symbol").string(symbol).end_object();
+}
+
+// "1.2 GB", "340 MB", "0 B": the tray menu's words, so the card and the menu agree.
+std::string bytes(std::int64_t n) { return host_tray::bytes_words(static_cast<std::uint64_t>(std::max<std::int64_t>(n, 0))); }
+
+// "reading 1.2 MB/s, writing 4 MB/s", "" when idle. Read and written are the
+// device's: what it read from this computer, what it wrote to it.
+std::string rate_words(std::int64_t read_rate, std::int64_t write_rate) {
+  std::string out;
+  if (read_rate > 0) out = "reading " + bytes(read_rate) + "/s";
+  if (write_rate > 0) out += (out.empty() ? "writing " : ", writing ") + bytes(write_rate) + "/s";
+  return out;
+}
+
+// A name a link picture takes (64 bytes at most), cut where a character starts.
+std::string name_clip(const std::string& s) {
+  if (s.size() <= 60) return s;
+  std::size_t at = 60;
+  while (at > 0 && (static_cast<unsigned char>(s[at]) & 0xC0) == 0x80) --at;
+  return s.substr(0, at);
+}
+
+// What a keeper's line is about ("router: …", "DuckDNS: …"), as a glyph.
+const char* keeper_symbol(std::string_view line) {
+  const auto starts = [&](std::string_view k) { return line.substr(0, k.size()) == k; };
+  if (starts("DuckDNS") || starts("router")) return "globe";
+  if (starts("drives")) return "drive";
+  if (starts("certificate") || starts("vpn") || starts("VPN")) return "lock";
+  if (starts("copy")) return "sync";
+  return "info";
+}
+
+// The running server's traffic: today's totals and the rate now, then a card
+// per device connected, with a picture of the link while bytes move (the same
+// `link` node a transfer draws, so both hosts draw it alike), then what the
+// keepers said (the router, DuckDNS, drives, the certificate, copies), a line
+// each with its glyph. The words that change every few seconds (rates, bytes)
+// are text nodes with fixed ids, so the host updates them in place; a link
+// appears or goes only when a device starts or stops moving bytes.
+void host_usage_rows(writer& w, const host_row& h, const std::string& server) {
+  constexpr std::size_t kCards = 8;
+  if (!h.paused || h.read_today > 0 || h.written_today > 0) {
+    std::string today = "Today: " + bytes(h.read_today) + " read, " + bytes(h.written_today) + " written";
+    if (const std::string now = rate_words(h.read_rate, h.write_rate); !now.empty()) today += " \xC2\xB7 " + now;
+    sym_text(w, "host_today", today, "clock", "secondary");
+  }
+  if (!h.paused) {
+    sym_text(w, "host_clients", h.clients.empty() ? std::string("No devices connected")
+                                : h.clients.size() == 1 ? std::string("1 device connected")
+                                                        : std::to_string(h.clients.size()) + " devices connected",
+             "phone", "heading");
+    for (std::size_t i = 0; i < h.clients.size() && i < kCards; ++i) {
+      const host_row::client& c = h.clients[i];
+      const std::string id = "hc" + std::to_string(i);
+      const std::string name = name_clip(c.name);
+      const std::string via = c.via == "home" ? "Home network" : c.via == "relay" ? "Through your relay" : "Over the internet";
+      const std::string since = c.since > 0 ? via + " since " + clock_text(c.since) : via;
+      const std::string totals = bytes(c.read) + " read, " + bytes(c.written) + " written";
+      const std::string now = rate_words(c.read_rate, c.write_rate);
+      stack(w, id, 6, "vertical", "card");
+      text(w, id + "_t", now.empty() ? name : name + " \xC2\xB7 " + now, "body");
+      if (!now.empty()) {
+        // The server on the left, the device on the right; the dots go the way
+        // most of the bytes go.
+        w.begin_object().key("type").string("link").key("id").string(id + "_link");
+        w.key("label").string(name + " and " + server);
+        w.key("via").string(c.via == "home" ? "wifi" : c.via == "relay" ? "relay" : "internet");
+        w.key("state").string("moving");
+        w.key("direction").string(c.write_rate > c.read_rate ? "receive" : "send");
+        w.key("from").string(name_clip(server)).key("to").string(name);
+        w.key("caption").string(since).end_object();
+        text(w, id + "_d", "Today: " + totals, "secondary");
+      } else {
+        text(w, id + "_d", since + " \xC2\xB7 idle \xC2\xB7 today " + totals, "secondary");
+      }
+      end(w);
+    }
+    if (h.clients.size() > kCards) {
+      const std::size_t more = h.clients.size() - kCards;
+      text(w, "hc_more", "and " + std::to_string(more) + (more == 1 ? " more device" : " more devices"), "secondary");
+    }
+  }
+  for (std::size_t i = 0; i < h.keepers.size(); ++i) {
+    sym_text(w, "hk" + std::to_string(i), h.keepers[i], keeper_symbol(h.keepers[i]), "secondary");
+  }
 }
 
 // The VPN's status line for this computer as the server (`host vpn on|off`) and
@@ -1268,13 +1379,12 @@ std::string screen::build(std::string_view state_json, std::int64_t now) {
         line += h.offline == 1 ? std::string(" \xC2\xB7 1 drive not connected")
                                : " \xC2\xB7 " + std::to_string(h.offline) + " drives not connected";
       }
-      for (const std::string& k : h.stats) line += "\n" + k;
-      for (const std::string& k : h.keepers) line += "\n" + k;
     }
     row(w, "host", h.name.empty() ? Me + " is your server" : Me + " is your server \xC2\xB7 " + h.name, line);
     if (!h.running) button(w, "host_start", "Start", busy, "plain", "Start the server on " + me);
     else button(w, "host_stop", "Stop", busy, "plain", "Stop the server on " + me + " and don't start it at login");
     end_row(w);
+    if (h.running) host_usage_rows(w, h, h.name.empty() ? Me : h.name);
     // Clips the phone can't play, converted on this computer's graphics hardware as it plays them.
     {
       std::string detail;

@@ -79,40 +79,6 @@ void set_clip_helper(std::string program);
 // write it). False with no entry.
 [[nodiscard]] bool login_entry_runs(const where& w, const std::string& program);
 
-// What `host status` would say, read from the host's files: never a path or
-// an address. A running host holds host.lock; its state.json has its ports.
-struct host_status {
-  bool installed = false;
-  bool set_up = false;    // serve.json has a shared folder
-  bool running = false;
-  bool at_login = false;  // the start-at-login entry is there
-  std::uint16_t service_port = 0, relay_port = 0;  // 0: not listening (or not running)
-  std::uint16_t configured_port = 0;               // serve.json's port
-  std::uint16_t outside_port = 0;                  // the router's outside port for the service, once mapped
-  std::size_t folders = 0, offline = 0;
-  std::string name;     // the service's name (serve.json)
-  std::string duckdns;  // the DuckDNS subdomain (host.json's "ddns"), "" for none
-  std::string domain;   // the VPN's own domain (host.json's "domain"), "" for none
-  // The keepers' lines (the router, DuckDNS), as the running host wrote them.
-  std::vector<std::string> keepers;
-  // "Tray": hosting off (`host pause`), and today's usage and the phones
-  // connected, in the menu's words (host_tray::usage_lines).
-  bool paused = false;
-  std::vector<std::string> stats;
-  // Clips the phone can't play (docs/plans/phone-clip-convert.md): host.json's switch and the
-  // helper it was given, and what the running host found ("VideoToolbox"; "" for none).
-  bool convert_on = true, convert_available = false, convert_busy = false;
-  std::string convert_helper, convert_encoder;
-  // The VPN (`host vpn on|off`, docs/design/28 "Self-hosting"): `vpn` is what
-  // host.json asks for, `vpn_on` what the running host's relay does now (it
-  // takes host.json within 2 s); the web-site look's port (0: none) and whether
-  // it could listen; the relay's port as the router maps it from outside.
-  bool vpn = false, vpn_on = false, tls_failed = false;
-  std::uint16_t tls_port = 0, relay_outside_port = 0, tls_outside_port = 0;
-  std::uint16_t relay_tls_port = 0;  // the running relay's look port (tls_port is what host.json asks)
-};
-[[nodiscard]] host_status read_status(const where& w);
-
 // state.json's fields (cli/host_cmd.cpp state_json). nullopt: not that shape.
 struct running_state {
   std::int64_t pid = 0;
@@ -159,6 +125,43 @@ struct running_state {
 [[nodiscard]] std::string tidy_keeper_line(std::string_view line);
 // host.json's DuckDNS subdomain ("ddns"), "" when none or not that shape.
 [[nodiscard]] std::string parse_duckdns(std::string_view host_json);
+
+// What `host status` would say, read from the host's files: never a path or
+// an address. A running host holds host.lock; its state.json has its ports.
+struct host_status {
+  bool installed = false;
+  bool set_up = false;    // serve.json has a shared folder
+  bool running = false;
+  bool at_login = false;  // the start-at-login entry is there
+  std::uint16_t service_port = 0, relay_port = 0;  // 0: not listening (or not running)
+  std::uint16_t configured_port = 0;               // serve.json's port
+  std::uint16_t outside_port = 0;                  // the router's outside port for the service, once mapped
+  std::size_t folders = 0, offline = 0;
+  std::string name;     // the service's name (serve.json)
+  std::string duckdns;  // the DuckDNS subdomain (host.json's "ddns"), "" for none
+  std::string domain;   // the VPN's own domain (host.json's "domain"), "" for none
+  // The keepers' lines (the router, DuckDNS), as the running host wrote them.
+  std::vector<std::string> keepers;
+  // "Tray": hosting off (`host pause`). Today's bytes and the rate now, in all
+  // and for each device connected (state.json's "usage" and "clients"); the
+  // card draws a device each (screens.cpp), the menu words them (host_tray).
+  bool paused = false;
+  std::uint64_t read_today = 0, written_today = 0, read_rate = 0, write_rate = 0;
+  std::vector<running_state::client> clients;
+  // Clips the phone can't play (docs/plans/phone-clip-convert.md): host.json's switch and the
+  // helper it was given, and what the running host found ("VideoToolbox"; "" for none).
+  bool convert_on = true, convert_available = false, convert_busy = false;
+  std::string convert_helper, convert_encoder;
+  // The VPN (`host vpn on|off`, docs/design/28 "Self-hosting"): `vpn` is what
+  // host.json asks for, `vpn_on` what the running host's relay does now (it
+  // takes host.json within 2 s); the web-site look's port (0: none) and whether
+  // it could listen; the relay's port as the router maps it from outside.
+  bool vpn = false, vpn_on = false, tls_failed = false;
+  std::uint16_t tls_port = 0, relay_outside_port = 0, tls_outside_port = 0;
+  std::uint16_t relay_tls_port = 0;  // the running relay's look port (tls_port is what host.json asks)
+};
+[[nodiscard]] host_status read_status(const where& w);
+
 // host.json's VPN ("vpn") and the web-site look's port: on with the VPN unless
 // "look" is false, on "tls_port" (0 there: the relay's port + 1), as
 // cli::look_port reads it; 0 here: none.

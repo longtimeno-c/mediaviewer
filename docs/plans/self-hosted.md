@@ -639,8 +639,10 @@ tooltip ("Hosting as home.duckdns.org").
   "devices": [{"name","read","written"}]}` (today, every device that moved bytes). It is rewritten only
   when it changed, as before: idle, nothing is written.
 - **Read by three:** the menu (above); the This computer card's status row in Settings → Add-ons → Phone access
-  (Mac and Windows: "Running, hosting off" when off, then the same usage and phone lines from the
-  core, `host_tray::usage_lines` through `self_host::host_status::stats`); and the command line:
+  (Mac and Windows: "Running, hosting off" when off; under it today's totals and rate, then a card per
+  device connected, with a `link` picture while it moves bytes and its rate in words the host updates
+  in place, then the keepers' lines each with a glyph: `host_usage_rows` in `screens.cpp`, from
+  `self_host::host_status`'s `clients` and today's counts); and the command line:
   `driftwire host status` (`hosting on|off`, `today`, a line per device today, `connected` and a line
   per phone) and **`driftwire host status --watch`**, which prints it again whenever it changed,
   looked at every 2 s (the host's own cadence), redrawn in place in a terminal, until Ctrl-C.
