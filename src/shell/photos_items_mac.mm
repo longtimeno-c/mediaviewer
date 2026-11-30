@@ -534,6 +534,9 @@ result<std::vector<library_file>> enumerate_files(const std::atomic<bool>* cance
   @autoreleasepool {
     PHFetchOptions* o = library_options();
     o.includeHiddenAssets = YES;  // a backup keeps what the user hid, too
+    // Newest first, as the phone's backup (src/mobile/backup.h): recent photos are safe soonest,
+    // and a run stopped part-way has covered the same end of the library on both.
+    o.sortDescriptors = @[ [NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO] ];
     PHFetchResult<PHAsset*>* all = [PHAsset fetchAssetsWithOptions:o];
     out.reserve(static_cast<std::size_t>(all.count));
     std::vector<library_file>* sink = &out;

@@ -455,14 +455,18 @@ public final class AppModel {
   /// Backup into `folder` (a backup folder, or a folder inside one), filed by `layout`, starting now
   /// when Photos may be read. Refused Photos access still keeps the folder: the Backup screen then
   /// says how to allow it.
-  static func turnOnBackup(_ service: BackupService, to folder: BackupFolder, layout: BackupLayout = .yearMonth) async {
+  /// `automatic` is the offer's own "Back up when the app is open" switch, set before the folder is
+  /// chosen so a phone that had it off earlier does not stay off.
+  static func turnOnBackup(_ service: BackupService, to folder: BackupFolder, layout: BackupLayout = .yearMonth,
+                           automatic: Bool = true) async {
+    service.setAutomatic(automatic)
     let allowed = await service.requestPhotosAccess()
     await service.choose(folder: folder, layout: layout)
     if allowed { service.start(overMobileData: false) }
   }
 
-  func turnOnBackup(to folder: BackupFolder, layout: BackupLayout) async {
-    await Self.turnOnBackup(services.backup, to: folder, layout: layout)
+  func turnOnBackup(to folder: BackupFolder, layout: BackupLayout, automatic: Bool) async {
+    await Self.turnOnBackup(services.backup, to: folder, layout: layout, automatic: automatic)
     leaveBackupOffer()
   }
 

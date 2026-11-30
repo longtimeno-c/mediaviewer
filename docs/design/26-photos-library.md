@@ -171,6 +171,8 @@ the deep network path once docs/design/24's PR 49 lands, since the copy goes thr
   video, a RAW+JPEG pair's RAW — the Hidden album included (a backup keeps what the user hid).
   Not Photos' edited renditions (edits are non-destructive; the original is what a backup
   keeps), not albums or metadata Photos holds outside the file.
+- **Order:** newest first by date created, as the phone's backup (`src/mobile/backup.h`), so
+  recent photos are safe soonest and a run stopped part-way has covered the same end on both.
 - **Where:** Settings → *Photos Library* → *Folders* (`backup::layout`, remembered as
   `mv.photosBackup.layout` beside the destination; issue #414), from the asset's creation date in
   local time:

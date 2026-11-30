@@ -48,6 +48,20 @@ final class BackupOfferTests: XCTestCase {
     XCTAssertEqual(service.chosen, travel)
     XCTAssertEqual(service.chosenLayout, .yearMonth)
     XCTAssertEqual(service.started, 1)
+    XCTAssertEqual(service.automatic, true)
+  }
+
+  /// The offer's "Back up when the app is open" switch is what the service gets, either way: a phone
+  /// that had it off earlier is turned on, and one left off on the offer stays off.
+  func testTurningItOnSetsTheWhileOpenSwitch() async {
+    let wasOff = StubBackup(folders: .list([photos]))
+    wasOff.setAutomatic(false)
+    await AppModel.turnOnBackup(wasOff, to: photos)
+    XCTAssertEqual(wasOff.automatic, true)
+    let leftOff = StubBackup(folders: .list([photos]))
+    await AppModel.turnOnBackup(leftOff, to: photos, automatic: false)
+    XCTAssertEqual(leftOff.automatic, false)
+    XCTAssertEqual(leftOff.started, 1)  // the first copy still starts: the person asked for it
   }
 
   /// A folder inside the backup folder (one person's, say) is a folder like any other: chosen as it is.
@@ -94,6 +108,7 @@ private final class StubBackup: BackupService, @unchecked Sendable {
   private var _layout: BackupLayout?
   private var _started = 0
   private var _asked = 0
+  private var _automatic: Bool?
 
   init(folders: Folders, chosen: BackupFolder? = nil, photosAllowed: Bool = true) {
     answer = folders
@@ -105,6 +120,7 @@ private final class StubBackup: BackupService, @unchecked Sendable {
   var chosenLayout: BackupLayout? { lock.withLock { _layout } }
   var started: Int { lock.withLock { _started } }
   var foldersAsked: Int { lock.withLock { _asked } }
+  var automatic: Bool? { lock.withLock { _automatic } }
 
   var current: BackupSnapshot { BackupSnapshot(folder: chosen) }
   func updates() -> AsyncStream<BackupSnapshot> { AsyncStream { $0.yield(current); $0.finish() } }
@@ -125,7 +141,7 @@ private final class StubBackup: BackupService, @unchecked Sendable {
   func choose(folder: BackupFolder, layout: BackupLayout) async {
     lock.withLock { _chosen = folder; _layout = layout }
   }
-  func setAutomatic(_ on: Bool) {}
+  func setAutomatic(_ on: Bool) { lock.withLock { _automatic = on } }
   func setAllowsSleep(_ on: Bool) {}
   func start(overMobileData: Bool) { lock.withLock { _started += 1 } }
   func stop() {}
