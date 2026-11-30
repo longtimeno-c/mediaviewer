@@ -16,8 +16,10 @@ extern "C" {
 #include <libavutil/opt.h>
 }
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 
 #include <cstdio>
 #include <filesystem>
@@ -517,6 +519,64 @@ TEST_CASE("a HEIC populates", "[meta][heif]") {
   CHECK(m->s.format == "HEIC");
   CHECK(m->s.width > 0);
   CHECK(m->s.height > 0);
+}
+
+// The fixture HEIC laid out as an iPhone writes one, `size` bytes long: meta,
+// then mdat starting with the Exif item (now carrying a camera and a date),
+// then the image data. Empty when the fixture is not there.
+std::vector<std::uint8_t> long_heic(std::size_t size) {
+  const fs::path here = fs::path(__FILE__).parent_path() / "data" / "heif" / "iphone_like.heic";
+  std::ifstream in(here, std::ios::binary);
+  if (!in) return {};
+  std::vector<std::uint8_t> out((std::istreambuf_iterator<char>(in)), {});
+  constexpr std::size_t kExifAt = 1819;  // the fixture's Exif item, the last 36 bytes
+  constexpr std::size_t kMdatAt = 1049;  // its mdat box
+  REQUIRE(out.size() == kExifAt + 36);
+  Exiv2::ExifData exif;
+  exif["Exif.Image.Make"] = "Apple";
+  exif["Exif.Image.Model"] = "iPhone 11 Pro";
+  exif["Exif.Photo.DateTimeOriginal"] = "2020:03:17 12:25:07";
+  Exiv2::Blob tiff;
+  Exiv2::ExifParser::encode(tiff, Exiv2::bigEndian, exif);
+  out.resize(kExifAt);
+  const std::uint8_t lead[] = {0, 0, 0, 6, 'E', 'x', 'i', 'f', 0, 0};  // the item's offset to its TIFF header
+  out.insert(out.end(), std::begin(lead), std::end(lead));
+  out.insert(out.end(), tiff.begin(), tiff.end());
+  const std::size_t item = out.size() - kExifAt;
+  out.resize(size, 0);
+  const auto put32 = [&](std::size_t at, std::size_t v) {
+    for (int i = 3; i >= 0; --i, v >>= 8) out[at + i] = static_cast<std::uint8_t>(v);
+  };
+  // iloc (version 0, 4-byte offsets and lengths): the Exif item's one extent.
+  const std::uint8_t was[] = {0, 0, 0x07, 0x1b, 0, 0, 0, 0x24};
+  const auto at = std::search(out.begin(), out.begin() + kMdatAt, std::begin(was), std::end(was));
+  REQUIRE(at != out.begin() + kMdatAt);
+  put32(static_cast<std::size_t>(at - out.begin()) + 4, item);
+  put32(kMdatAt, out.size() - kMdatAt);
+  return out;
+}
+
+TEST_CASE("a HEIC longer than the tag read's prefix is still read", "[meta][heif][search]") {
+  // The tag pass reads a file's first 512 KB (date sort 256 KB), and an iPhone
+  // HEIC is 1-5 MB. Exiv2 called the cut mdat corrupt, so most iPhone photos
+  // had no date, camera or place, and the phone dated them by when they were
+  // copied (2026-11-30).
+  const auto bytes = long_heic(mv::meta::kSearchPrefixBytes + 300 * 1024);
+  if (bytes.empty()) SKIP("tests/data/heif/iphone_like.heic not present");
+  temp_file f("long.heic");
+  f.write(bytes);
+  const auto taken = mv::meta::parse_date_key("2020:03:17 12:25:07");
+  REQUIRE(taken);
+
+  auto facts = mv::meta::read_search_facts(f.utf8());
+  REQUIRE(facts);
+  CHECK(facts->date_taken_key == *taken);
+  CHECK(facts->camera == "Apple iPhone 11 Pro");
+  CHECK(mv::meta::read_date_taken(f.utf8()) == taken);
+  // The pane's read, which always had the whole file, says the same.
+  auto m = mv::meta::read(f.utf8());
+  REQUIRE(m);
+  CHECK(m->s.date_taken == "2020-03-17 12:25:07");
 }
 
 TEST_CASE("date taken alone reads the sort key", "[meta][sort]") {

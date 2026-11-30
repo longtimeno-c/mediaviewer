@@ -292,7 +292,8 @@ Every tag searchable, without the AI pack ([16](16-commands.md) "File search"). 
   is the field the first word matched in ("Canon EOS R5", "ChatGPT"), cut at 48 characters. One
   folded letter matches nothing (a single key would light up every camera make).
 - **The read** for search is bounded: `read_search_facts` parses the file's first 512 KB (where
-  JPEG APPn, PNG chunks, WebP chunks and the HEIF meta box live), retries a TIFF / RAW on the pane's
+  JPEG APPn, PNG chunks, WebP chunks and the HEIF meta box live; a HEIF / AVIF cut inside its
+  mdat is handed to Exiv2 with that box ending at the cut, or Exiv2 reads nothing), retries a TIFF / RAW on the pane's
   8 MB when the head held no tags, reads a clip through libavformat, and overlays the sidecar.
   No write-target probe. On a 6 MP camera JPEG: 0.19 ms, against 10.9 ms for the pane's full
   `meta::read` and 0.09 ms for `read_date_taken` (`mv_tests "[.perf-search]"`, M-series Mac,

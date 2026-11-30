@@ -33,7 +33,9 @@ namespace mv::meta {
 // older version are read again. 2 (#405): rating, colour label and exposure.
 // 3 (#355): an audio file's album, album artist, composer and genre.
 // 4 (#606): a GoPro / DJI clip's first telemetry fix as `where`, and has_route.
-inline constexpr std::int32_t kSearchFactsVersion = 4;
+// 5: a HEIC / AVIF longer than the prefix read is read at all (it was stored
+// with nothing: no date, camera or place).
+inline constexpr std::int32_t kSearchFactsVersion = 5;
 
 // Between two folded fields. Never typed, never in a fold.
 inline constexpr char kFieldSeparator = '\x1f';

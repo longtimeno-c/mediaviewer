@@ -425,6 +425,21 @@ result<std::unique_ptr<index_db>> index_db::open(const std::string& path) {
   if (v != std::to_string(kSchemaVersion)) {
     return err(status::unsupported_format);  // a newer add-on's index
   }
+  // Once per index, not a schema step (a phone reads schema 12 as it is): the
+  // tag read took a HEIC / AVIF longer than its 512 KB prefix for corrupt and
+  // stored it with nothing, so an iPhone photo had no date, camera or place
+  // (2026-11-30; meta/still.cpp fit_bmff). Those rows are read again.
+  if (d->meta("bmff_tags_reread") != "1") {
+    if (!d->exec("BEGIN")) return err(status::corrupt);
+    const bool ok = d->exec("UPDATE assets SET tags = 0 WHERE tags > 0 AND taken_at IS NULL AND"
+                            " (lower(path) LIKE '%.heic' OR lower(path) LIKE '%.heif' OR"
+                            " lower(path) LIKE '%.hif' OR lower(path) LIKE '%.avif');") &&
+                    static_cast<bool>(d->set_meta("bmff_tags_reread", "1"));
+    if (!ok || !d->exec("COMMIT")) {
+      d->exec("ROLLBACK");
+      return err(status::corrupt);
+    }
+  }
   return d;
 }
 
