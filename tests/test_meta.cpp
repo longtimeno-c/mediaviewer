@@ -547,11 +547,12 @@ std::vector<std::uint8_t> long_heic(std::size_t size) {
   const auto put32 = [&](std::size_t at, std::size_t v) {
     for (int i = 3; i >= 0; --i, v >>= 8) out[at + i] = static_cast<std::uint8_t>(v);
   };
-  // iloc (version 0, 4-byte offsets and lengths): the Exif item's one extent.
-  const std::uint8_t was[] = {0, 0, 0x07, 0x1b, 0, 0, 0, 0x24};
+  // iloc (version 0, 4-byte base offsets, offsets and lengths): the Exif
+  // item's base 0x71b, one extent at 0 of 36 bytes.
+  const std::uint8_t was[] = {0, 0, 0x07, 0x1b, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x24};
   const auto at = std::search(out.begin(), out.begin() + kMdatAt, std::begin(was), std::end(was));
   REQUIRE(at != out.begin() + kMdatAt);
-  put32(static_cast<std::size_t>(at - out.begin()) + 4, item);
+  put32(static_cast<std::size_t>(at - out.begin()) + 10, item);
   put32(kMdatAt, out.size() - kMdatAt);
   return out;
 }
