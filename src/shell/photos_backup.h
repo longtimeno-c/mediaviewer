@@ -215,6 +215,10 @@ struct progress {
   // chooses Copy again in Check library.
   std::uint64_t held = 0;
   std::uint64_t left_deleted = 0;  // someone chose Leave deleted for these bytes
+  // The end-of-run pass that tries each failed file once more: how many it
+  // holds (0 until it begins) and how many of them it has started.
+  std::uint64_t retrying = 0;
+  std::uint64_t retried = 0;
   std::uint64_t bytes = 0;    // copied this run (checking: library bytes hashed)
   std::uint64_t bytes_total = 0;  // checking: library bytes to hash
   std::int64_t started_unix = 0;

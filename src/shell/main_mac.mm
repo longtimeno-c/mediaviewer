@@ -16851,6 +16851,8 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   out->found = p.found;
   out->held = p.held;
   out->left_deleted = p.left_deleted;
+  out->retrying = p.retrying;
+  out->retried = p.retried;
   out->bytes = p.bytes;
   out->bytes_total = p.bytes_total;
   out->started_unix = p.started_unix;

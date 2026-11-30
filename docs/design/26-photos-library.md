@@ -200,6 +200,10 @@ the deep network path once docs/design/24's PR 49 lands, since the copy goes thr
   did not make it. If the destination itself disappears mid-run (the NAS drops off the
   network, the drive is unplugged), the run stops as failed rather than failing — and
   possibly downloading from iCloud — every remaining file.
+  A file that fails while the destination still answers (an iCloud download that timed out,
+  a send the server dropped) is tried once more after every other file, in the same run; the
+  card says "Trying failed files again" meanwhile. Only a file that fails twice is counted as
+  failed and listed, and it never reaches the manifest, so the next run tries it again.
 - **An edited photo's original:** the editing input's full-size image is the original only
   while a photo has no edits; for an edited one PhotoKit hands back the render. Such a photo
   (a full-size render or adjustment data among its resources) is streamed from its original
