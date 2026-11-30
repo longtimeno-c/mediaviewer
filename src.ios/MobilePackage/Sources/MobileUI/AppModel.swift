@@ -230,11 +230,11 @@ public final class AppModel {
   }
 
   private func followTransfers() async {
-    for await activity in services.backup.activity() { transfer = activity }
+    for await activity in services.backup.activity() where activity != transfer { transfer = activity }
   }
 
   private func followBackup() async {
-    for await snapshot in services.backup.updates() { backup = snapshot }
+    for await snapshot in services.backup.updates() where snapshot != backup { backup = snapshot }
   }
 
   static func vpnService(isSample: Bool, demo: DemoVPN, real: VPNService) -> VPNService {

@@ -149,7 +149,7 @@ struct SettingsScreen: View {
               HStack {
                 VStack(alignment: .leading, spacing: 2) {
                   Text("Back up this phone").font(.subheadline).foregroundStyle(Theme.title)
-                  Text(backupSummary).font(.footnote).foregroundStyle(Theme.body).lineLimit(2)
+                  BackupSummary()
                 }
                 Spacer()
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.body)
@@ -314,15 +314,6 @@ struct SettingsScreen: View {
     .padding(.top, 4)
   }
 
-  private var backupSummary: String {
-    let b = model.backup
-    guard let folder = b.folder else {
-      return model.connection.isSample ? "Try it with a folder on this iPhone" : "Off · choose a folder on your server"
-    }
-    if b.total > 0 { return "\(folder.label) · \(b.line)" }
-    return folder.label
-  }
-
   private var synologyWords: String {
     if case .reachable(_, overInternet: false, _) = model.connection.synology { return "Connected on its own network" }
     if case .reachable(_, _, relayed: true) = model.connection.synology { return "Connected through your relay" }
@@ -399,5 +390,24 @@ private struct AcknowledgementsScreen: View {
     .background(Theme.ground)
     .navigationTitle("Acknowledgements")
     .navigationBarTitleDisplayMode(.inline)
+  }
+}
+
+/// The Backup row's second line. It reads the backup itself, so a running count redraws this line
+/// and not the whole of Settings.
+private struct BackupSummary: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    Text(words).font(.footnote).foregroundStyle(Theme.body).lineLimit(2)
+  }
+
+  private var words: String {
+    let b = model.backup
+    guard let folder = b.folder else {
+      return model.connection.isSample ? "Try it with a folder on this iPhone" : "Off · choose a folder on your server"
+    }
+    if b.total > 0 { return "\(folder.label) · \(b.line)" }
+    return folder.label
   }
 }
