@@ -609,8 +609,27 @@ void engine::run() {
   // would fail too -- each one listed in the report, an iCloud original
   // possibly fetched for nothing -- so the run stops instead; run it again
   // when the folder is back. One stat, only on a failure.
+  //
+  // A file that fails while the destination still answers is tried once more,
+  // after every other file (an iCloud download that timed out, a send the
+  // server dropped): by then a passing fault has usually cleared. `order`
+  // holds the files' indexes, the first pass's, then each one that failed in
+  // it. A retried file leaves the failed count while it is tried again and
+  // goes back only if it fails again, so the progress line ends on the files
+  // that are still missing; only those are listed in the report.
+  std::vector<std::size_t> order(files.size());
+  for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+  const std::size_t first_pass = files.size();
+  std::size_t k = 0;
+  bool failed_again = false;  // the file being retried failed again (counted, listed)
   const auto fail_file = [&](const asset_file& f) {
-    failures.push_back(f.filename);
+    if (k < first_pass) {
+      const std::size_t index = order[k];  // a copy: push_back may move the vector
+      order.push_back(index);
+    } else {
+      failures.push_back(f.filename);
+      failed_again = true;
+    }
     set([&](progress& p) { ++p.failed; });
     if (!destination_answers()) {
       abort_why = far ? "The server is no longer reachable; run again when it is back."
@@ -619,11 +638,20 @@ void engine::run() {
     }
     return false;
   };
-  for (const asset_file& f : files) {
+  for (; k < order.size(); ++k) {
+    const asset_file& f = files[order[k]];
+    if (k >= first_pass) {
+      failed_again = false;
+      set([&](progress& p) {
+        p.retrying = order.size() - first_pass;
+        --p.failed;
+      });
+    }
     if (cancel_.load(std::memory_order_acquire)) {
       stopped = true;
       break;
     }
+    if (k >= first_pass) set([&](progress& p) { ++p.retried; });
     set([&](progress& p) { p.current = f.filename; });
 
     // Already there: the manifest says so and the file is where it was.
@@ -922,6 +950,21 @@ void engine::run() {
       ++p.done;
       if (!tmp.empty()) ++p.fetched;
     });
+  }
+
+  // Stopped (paused, or the destination went) with files still to retry: they
+  // are failures of this run, counted and listed. One mid-retry, not failed
+  // again, left the count when its retry began.
+  if (k < order.size()) {
+    std::size_t j = k < first_pass ? first_pass : k;
+    if (k >= first_pass) {
+      if (failed_again) {
+        ++j;
+      } else {
+        set([&](progress& p) { ++p.failed; });
+      }
+    }
+    for (; j < order.size(); ++j) failures.push_back(files[order[j]].filename);
   }
 
   if (check_only) {

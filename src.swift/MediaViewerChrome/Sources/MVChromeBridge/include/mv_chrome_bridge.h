@@ -600,6 +600,8 @@ typedef struct mv_chrome_photos_backup {
   uint64_t bytes_total;  // state 6: library bytes to hash (bytes: hashed so far)
   uint64_t held;          // backed up, then deleted from the folder: not copied until someone chooses
   uint64_t left_deleted;  // someone chose Leave deleted for these bytes
+  uint64_t retrying;      // failed files the end-of-run pass tries once more (0 until it begins)
+  uint64_t retried;       // of `retrying`, started so far
 } mv_chrome_photos_backup;
 // False when a run is going, the library is not available, or the folder is "".
 bool mv_chrome_photos_backup_start(const char* destination_utf8);

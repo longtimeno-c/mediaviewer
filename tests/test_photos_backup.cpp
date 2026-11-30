@@ -15,6 +15,8 @@
 #include <chrono>
 #include <ctime>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -455,6 +457,84 @@ TEST_CASE("a destination that disappears stops the run instead of failing every 
   CHECK(p.done == 0);
   CHECK_FALSE(p.error.empty());
   CHECK(raw->fetches == 1);  // nothing more was downloaded for a folder that is gone
+}
+
+namespace {
+
+// A library whose downloads fail a set number of times per asset, as an
+// iCloud download that times out does, then work.
+class flaky_downloads final : public bk::source {
+ public:
+  fake_library inner;
+  std::map<std::string, int> fail_times;  // asset id -> downloads that fail first
+  std::vector<std::string> fetched;       // ids, in the order asked
+
+  mv::result<std::vector<bk::asset_file>> enumerate(const std::atomic<bool>* c) override { return inner.enumerate(c); }
+  mv::result<std::string> local_file(const bk::asset_file& f) override { return inner.local_file(f); }
+  mv::expected fetch(const bk::asset_file& f, const std::string& tmp, const std::atomic<bool>* c) override {
+    fetched.push_back(f.id);
+    if (auto it = fail_times.find(f.id); it != fail_times.end() && it->second > 0) {
+      --it->second;
+      return mv::err(mv::status::io);
+    }
+    return inner.fetch(f, tmp, c);
+  }
+};
+
+std::string read_text(const fs::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+TEST_CASE("a file that fails is tried once more after the others; one that fails again is listed",
+          "[shell][photos_backup]") {
+  scratch_dir lib("pb_lib_retry");
+  scratch_dir dest("pb_dest_retry");
+  scratch_dir scratch("pb_scratch_retry");
+  auto src = std::make_unique<flaky_downloads>();
+  src->inner.files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.JPG", kDay1, 10'000, 21, false));
+  src->inner.files.push_back(make(lib, "B", bk::file_kind::original, "IMG_0002.JPG", kDay1, 10'000, 22, false));
+  src->inner.files.push_back(make(lib, "C", bk::file_kind::original, "IMG_0003.JPG", kDay2, 10'000, 23, false));
+  src->fail_times["A"] = 1;  // a passing fault: the retry gets it
+  src->fail_times["C"] = 5;  // fails both times
+  flaky_downloads* raw = src.get();
+
+  bk::engine e;
+  REQUIRE(e.start(std::move(src), {utf8(dest.root()), utf8(scratch / "tmp")}));
+  const bk::progress p = run_to_end(e);
+  CHECK(p.state == bk::run_state::done);
+  CHECK(p.total == 3);
+  CHECK(p.done == 2);
+  CHECK(p.failed == 1);
+  CHECK(p.retrying == 2);
+  CHECK(p.retried == 2);
+  // Each failed file once more, after every other file, never a third time.
+  CHECK(raw->fetched == std::vector<std::string>{"A", "B", "C", "A", "C"});
+  CHECK(fs::exists(fs::path(bk::layout_dir(utf8(dest.root()), kDay1)) / "IMG_0001.JPG"));
+  CHECK_FALSE(fs::exists(fs::path(bk::layout_dir(utf8(dest.root()), kDay2)) / "IMG_0003.JPG"));
+
+  // Only the one still missing is in the report.
+  const std::string report = read_text(fs::path(bk::housekeeping_dir(utf8(dest.root()))) / "last-run.txt");
+  CHECK(report.find("failed: 1\n") != std::string::npos);
+  CHECK(report.find("IMG_0003.JPG") != std::string::npos);
+  CHECK(report.find("IMG_0001.JPG") == std::string::npos);
+
+  // The next run tries it again (it never reached the manifest).
+  {
+    auto again = std::make_unique<flaky_downloads>();
+    again->inner.files = raw->inner.files;
+    flaky_downloads* raw2 = again.get();
+    bk::engine e2;
+    REQUIRE(e2.start(std::move(again), {utf8(dest.root()), utf8(scratch / "tmp")}));
+    const bk::progress p2 = run_to_end(e2);
+    CHECK(p2.done == 1);
+    CHECK(p2.skipped == 2);
+    CHECK(p2.failed == 0);
+    CHECK(p2.retrying == 0);
+    CHECK(raw2->fetched == std::vector<std::string>{"C"});
+  }
 }
 
 TEST_CASE("each layout writes its own folders", "[shell][photos_backup]") {

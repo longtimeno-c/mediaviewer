@@ -371,7 +371,7 @@ private func sameBackup(_ a: mv_chrome_photos_backup, _ b: mv_chrome_photos_back
   a.state == b.state && a.total == b.total && a.done == b.done && a.skipped == b.skipped
     && a.failed == b.failed && a.fetched == b.fetched && a.bytes == b.bytes
     && a.found == b.found && a.bytes_total == b.bytes_total && a.held == b.held
-    && a.left_deleted == b.left_deleted
+    && a.left_deleted == b.left_deleted && a.retrying == b.retrying && a.retried == b.retried
     && a.started_unix == b.started_unix && a.finished_unix == b.finished_unix
     && withUnsafeBytes(of: a.current) { Array($0) } == withUnsafeBytes(of: b.current) { Array($0) }
     && withUnsafeBytes(of: a.error) { Array($0) } == withUnsafeBytes(of: b.error) { Array($0) }
@@ -458,6 +458,9 @@ struct PhotosBackupSection: View {
   /// summary's to say when the run ends.
   private var progressDetail: String {
     let p = store.run
+    // The end-of-run pass over the files that failed: its own count, since
+    // the whole run's is already at its end.
+    if retryingNow { return "\(countText(p.retried)) of \(countText(p.retrying))" }
     var parts = ["\(countText(p.done + p.skipped + p.failed)) of \(countText(p.total))"]
     if p.failed > 0 { parts.append("\(countText(p.failed)) failed") }
     return parts.joined(separator: " · ")
@@ -467,14 +470,19 @@ struct PhotosBackupSection: View {
     switch store.run.state {
     case 1: return "Listing your library"
     case 6: return "Checking the folder"
-    default: return store.checking ? "Comparing" : "Backing up"
+    default:
+      if store.checking { return "Comparing" }
+      return retryingNow ? "Trying failed files again" : "Backing up"
     }
   }
+
+  private var retryingNow: Bool { store.run.state == 2 && store.run.retrying > 0 }
 
   private var runFraction: Double? {
     let p = store.run
     if p.state == 1 { return nil }
     if p.state == 6 { return p.bytes_total > 0 ? min(1, Double(p.bytes) / Double(p.bytes_total)) : nil }
+    if retryingNow { return min(1, Double(p.retried) / Double(p.retrying)) }
     return progressFraction
   }
 
@@ -601,7 +609,8 @@ struct PhotosBackupSection: View {
             ProgressLine(verb: runVerb,
                          fraction: runFraction,
                          detail: store.run.state == 1 || store.run.state == 6 ? nil : progressDetail,
-                         key: "photos-backup")
+                         // The retry pass is a bar of its own: the run's never goes back.
+                         key: retryingNow ? "photos-backup-retry" : "photos-backup")
               .transition(.opacity)
           } else if store.checking, let r = store.report {
             CheckReportView(report: r, reveal: store.reveal,
