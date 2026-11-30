@@ -832,7 +832,7 @@ namespace {
 
 const char* kDrivesState = R"J({"folder":"/x","claimed":true,"nas_passphrase":"set","unlocked_s":300,
   "host":{"installed":true,"set_up":true,"running":true,"service_port":7878,"paused":true,
-          "stats":["Today: 3.4 GB read, 120 MB written"]},
+          "today":{"read":3400000000,"written":120000000}},
   "users":[{"name":"anna","role":"view","applied":true},{"name":"ben","role":"change","folders":["Photos"],"applied":false}],
   "share_addresses":["smb://pc.local/Photos"],
   "drives":{"os":"mac","pool_ok":true,"disks":[
@@ -871,6 +871,104 @@ TEST_CASE("phone access: every typed drive name must match its drive, and the co
   CHECK_FALSE(valid_user_name("admin"));
   CHECK_FALSE(valid_user_name("anna."));
   CHECK_FALSE(valid_user_name(std::string(21, 'a')));
+}
+
+namespace {
+
+// The node with this id anywhere in a tree, or null.
+const mv::json::value* node_by_id(const mv::json::value& n, std::string_view id) {
+  if (const std::string* i = n.str("id"); i && *i == id) return &n;
+  if (const mv::json::value* kids = n.find("children"); kids && kids->k == mv::json::kind::array) {
+    for (const mv::json::value& k : kids->a) {
+      if (const mv::json::value* f = node_by_id(k, id)) return f;
+    }
+  }
+  return nullptr;
+}
+
+// A running server: one phone writing, one computer idle.
+std::string server_state(std::int64_t write_rate, bool paused = false) {
+  return std::string(R"J({"host":{"installed":true,"set_up":true,"running":true,"service_port":7878,"name":"Studio PC",)J") +
+         (paused ? R"J("paused":true,)J" : "") + R"J("today":{"read":2600000000,"written":45000000000,"read_rate":0,"write_rate":)J" +
+         std::to_string(write_rate) + R"J(},
+    "clients":[{"name":"Ann's Phone","via":"home","since":1799990000,"read":768000000,"written":2700000000,
+                "read_rate":0,"write_rate":)J" + std::to_string(write_rate) + R"J(},
+               {"name":"Ann's MacBook","via":"internet","since":1799991000,"read":153000000,"written":32000000000}],
+    "keepers":["router: service 7878 not open","drives: (stripe): healthy","certificate Let's Encrypt, until 2027-02-26"]}})J";
+}
+
+}  // namespace
+
+TEST_CASE("phone access: the server card draws each device connected and its throughput", "[phone-addon]") {
+  screen c(mv::phone::card::computer::pc);
+  const std::string tree = c.build(server_state(4'200'000), kNow);
+  require_valid(tree);
+  const auto doc = mv::json::parse(tree);
+  REQUIRE(doc);
+
+  const auto* today = node_by_id(*doc, "host_today");
+  REQUIRE(today);
+  CHECK(*today->str("text") == "Today: 2.6 GB read, 45 GB written \xC2\xB7 writing 4.2 MB/s");
+  CHECK(*node_by_id(*doc, "host_clients")->str("text") == "2 devices connected");
+
+  // The phone moving bytes: a card with a link picture from this computer to it,
+  // the dots going toward the server (it writes), on the home network.
+  const auto* phone = node_by_id(*doc, "hc0");
+  REQUIRE(phone);
+  CHECK(*phone->str("look") == "card");
+  CHECK(*node_by_id(*doc, "hc0_t")->str("text") == "Ann's Phone \xC2\xB7 writing 4.2 MB/s");
+  const auto* link = node_by_id(*doc, "hc0_link");
+  REQUIRE(link);
+  CHECK(*link->str("type") == "link");
+  CHECK(*link->str("state") == "moving");
+  CHECK(*link->str("direction") == "receive");
+  CHECK(*link->str("via") == "wifi");
+  CHECK(*link->str("from") == "Studio PC");
+  CHECK(*link->str("to") == "Ann's Phone");
+  CHECK(link->str("caption")->rfind("Home network since ", 0) == 0);
+  CHECK(*node_by_id(*doc, "hc0_d")->str("text") == "Today: 768 MB read, 2.7 GB written");
+
+  // The idle computer: its card, no picture.
+  CHECK(node_by_id(*doc, "hc1"));
+  CHECK_FALSE(node_by_id(*doc, "hc1_link"));
+  const std::string idle = *node_by_id(*doc, "hc1_d")->str("text");
+  CHECK(idle.rfind("Over the internet since ", 0) == 0);
+  CHECK(idle.find("idle \xC2\xB7 today 153 MB read, 32 GB written") != std::string::npos);
+
+  // What the keepers said, a line each with the glyph of what it keeps.
+  CHECK(*node_by_id(*doc, "hk0")->str("symbol") == "globe");
+  CHECK(*node_by_id(*doc, "hk1")->str("symbol") == "drive");
+  CHECK(*node_by_id(*doc, "hk2")->str("symbol") == "lock");
+  // None of it crammed into the status row's line any more.
+  CHECK(node_by_id(*doc, "host_d")->str("text")->find('\n') == std::string::npos);
+}
+
+TEST_CASE("phone access: a new rate changes only words, so the server card updates in place", "[phone-addon]") {
+  screen c(mv::phone::card::computer::pc);
+  const auto a = mv::json::parse(c.build(server_state(4'200'000), kNow));
+  const auto b = mv::json::parse(c.build(server_state(3'100'000), kNow));
+  REQUIRE(a);
+  REQUIRE(b);
+  // The words moved; the picture is the same node (the host rebuilds the window
+  // for any change but a text's words, ScreenTreePatch).
+  CHECK(*node_by_id(*b, "hc0_t")->str("text") == "Ann's Phone \xC2\xB7 writing 3.1 MB/s");
+  const auto* la = node_by_id(*a, "hc0_link");
+  const auto* lb = node_by_id(*b, "hc0_link");
+  REQUIRE(la);
+  REQUIRE(lb);
+  for (const char* k : {"via", "state", "direction", "from", "to", "caption", "label"}) CHECK(*la->str(k) == *lb->str(k));
+}
+
+TEST_CASE("phone access: a paused server draws no devices, still its keepers", "[phone-addon]") {
+  screen c(mv::phone::card::computer::pc);
+  const std::string tree = c.build(server_state(4'200'000, true), kNow);
+  require_valid(tree);
+  const auto doc = mv::json::parse(tree);
+  REQUIRE(doc);
+  CHECK_FALSE(node_by_id(*doc, "hc0"));
+  CHECK_FALSE(node_by_id(*doc, "host_clients"));
+  CHECK(node_by_id(*doc, "host_today"));  // what happened today still counts
+  CHECK(node_by_id(*doc, "hk0"));
 }
 
 TEST_CASE("phone access: the drives step asks what they are for; combining erases only what was named", "[phone-addon]") {

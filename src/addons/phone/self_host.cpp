@@ -7,7 +7,6 @@
 #include "addons/phone/bundled.h"
 #include "addons/phone/service.h"
 
-#include "addons/phone/host_tray.h"
 
 #include <algorithm>
 #include <chrono>
@@ -518,7 +517,11 @@ host_status read_status(const where& w) {
       s.offline = st->offline;
       s.keepers = st->keepers;
       s.paused = st->paused;
-      s.stats = host_tray::usage_lines(*st);
+      s.read_today = st->read_today;
+      s.written_today = st->written_today;
+      s.read_rate = st->read_rate;
+      s.write_rate = st->write_rate;
+      s.clients = st->clients;
       s.convert_available = st->convert_available;
       s.convert_busy = st->convert_busy;
       s.convert_encoder = st->convert_encoder;

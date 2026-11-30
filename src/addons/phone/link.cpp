@@ -2102,8 +2102,20 @@ std::string link::state_json() const {
     w.key("vpn").boolean(h.vpn).key("vpn_on").boolean(h.vpn_on).key("tls_port").integer(h.tls_port);
     w.key("tls_failed").boolean(h.tls_failed).key("relay_outside_port").integer(h.relay_outside_port);
     w.key("tls_outside_port").integer(h.tls_outside_port).key("relay_tls_port").integer(h.relay_tls_port);
-    w.key("paused").boolean(h.paused).key("stats").begin_array();
-    for (const auto& k : h.stats) w.string(k);
+    // Today's bytes, the rate now, and each device connected: names as they
+    // were paired, how they reach it (home, internet, relay), never an address.
+    w.key("paused").boolean(h.paused);
+    w.key("today").begin_object();
+    w.key("read").integer(static_cast<std::int64_t>(h.read_today)).key("written").integer(static_cast<std::int64_t>(h.written_today));
+    w.key("read_rate").integer(static_cast<std::int64_t>(h.read_rate)).key("write_rate").integer(static_cast<std::int64_t>(h.write_rate));
+    w.end_object();
+    w.key("clients").begin_array();
+    for (const auto& c : h.clients) {
+      w.begin_object().key("name").string(c.name).key("via").string(c.via).key("since").integer(c.since);
+      w.key("read").integer(static_cast<std::int64_t>(c.read)).key("written").integer(static_cast<std::int64_t>(c.written));
+      w.key("read_rate").integer(static_cast<std::int64_t>(c.read_rate)).key("write_rate").integer(static_cast<std::int64_t>(c.write_rate));
+      w.end_object();
+    }
     w.end_array();
     w.key("keepers").begin_array();
     for (const auto& k : h.keepers) w.string(k);
