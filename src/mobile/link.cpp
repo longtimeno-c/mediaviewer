@@ -1337,26 +1337,37 @@ std::string why_of(const std::string& refusal) {
 }  // namespace
 
 result<std::string> link_session::unlock(const std::string& passphrase, std::string* refusal) {
-  auto c = client(nullptr);
-  if (!c) return err(c.error());
   std::shared_ptr<kept_key> made;
-  auto r = (*c)->unlock(
-      [&](const serve::owner::salt_t& salt, std::uint64_t ops, std::uint64_t mem) {
-        auto s = serve::owner::derive(passphrase, salt, ops, mem);
-        if (s) {
-          made = std::make_shared<kept_key>();
-          made->signer = *s;
-          made->salt = salt;
-          made->ops = ops;
-          made->mem = mem;
-          made->until = std::chrono::steady_clock::now() + std::chrono::seconds(serve::owner::kUnlockSeconds);
-        }
-        return s;
-      },
-      refusal);
+  const auto derive = [&](const serve::owner::salt_t& salt, std::uint64_t ops, std::uint64_t mem)
+      -> std::optional<serve::owner::signer> {
+    if (made && made->salt == salt && made->ops == ops && made->mem == mem) return made->signer;  // the retry
+    auto s = serve::owner::derive(passphrase, salt, ops, mem);
+    if (s) {
+      made = std::make_shared<kept_key>();
+      made->signer = *s;
+      made->salt = salt;
+      made->ops = ops;
+      made->mem = mem;
+    }
+    return s;
+  };
+  std::string why;
+  result<std::string> r = err(status::internal);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto c = client(nullptr);
+    if (!c) return err(c.error());
+    why.clear();
+    r = (*c)->unlock(derive, &why);
+    if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+    // The service answers at most one passphrase a second (a typo, then the right one at
+    // once): wait that out and answer again with the key already made, rather than refuse.
+    if (r || why_of(why) != "slow-down") break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  }
+  if (refusal) *refusal = why;
   std::lock_guard lock(key_m_);
   key_ = r ? made : nullptr;
-  if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+  if (key_) key_->until = std::chrono::steady_clock::now() + std::chrono::seconds(serve::owner::kUnlockSeconds);
   return r;
 }
 
