@@ -556,9 +556,11 @@ result<std::vector<library_file>> enumerate_files(const std::atomic<bool>* cance
         const std::string key = std::string(kKeyPrefix) + utf8(a.localIdentifier);
         const std::int64_t created =
             a.creationDate ? static_cast<std::int64_t>(a.creationDate.timeIntervalSince1970) : 0;
+        // Checked by hand, as items() does: CLLocationCoordinate2DIsValid is CoreLocation's, which
+        // the app does not link (it failed the 0.1.51 release's link).
         CLLocation* loc = a.location;
-        const bool located = loc && CLLocationCoordinate2DIsValid(loc.coordinate) &&
-                             !(loc.coordinate.latitude == 0 && loc.coordinate.longitude == 0);
+        const double lat = loc ? loc.coordinate.latitude : 0, lon = loc ? loc.coordinate.longitude : 0;
+        const bool located = loc && lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0 && !(lat == 0 && lon == 0);
         for (PHAssetResource* r in [PHAssetResource assetResourcesForAsset:a]) {
           int kind = -1;
           switch (r.type) {
