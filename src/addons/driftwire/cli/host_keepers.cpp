@@ -259,7 +259,9 @@ std::string port_words(const host_ports::port_report& p) {
     case host_ports::port_state::not_offered:
       break;
   }
-  return what + " " + std::to_string(asked) + " not open";
+  // The router never answered: nothing was opened from here, but a forward set
+  // by hand may well be there (this never tests from outside).
+  return what + " " + std::to_string(asked) + " not opened automatically";
 }
 
 class router_keeper final : public worker_keeper {
