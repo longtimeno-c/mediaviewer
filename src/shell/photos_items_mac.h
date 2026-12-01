@@ -148,12 +148,24 @@ struct library_file {
   // The resource's size as Photos records it, without a download (iCloud-only
   // files too); 0 when Photos does not say. Check library's size-first hint.
   std::uint64_t size = 0;
+  // Where Photos says the asset was taken (its own, or one the user set);
+  // the backup writes it into a copy that has none (owner, 2026-12-01).
+  bool has_location = false;
+  double lat = 0, lon = 0;
+  bool has_altitude = false;
+  double altitude = 0;
 };
-// Every original file of every asset the user owns, the Hidden album
-// included (a backup keeps what the user hid, too). Oldest first.
+// Every original file of every asset the user owns, newest first; the Hidden
+// album left out, as the phone's backup does (owner, 2026-12-01).
 [[nodiscard]] result<std::vector<library_file>> enumerate_files(const std::atomic<bool>* cancel);
 // The original's file on this Mac, in place, when it is here; "" when not.
 [[nodiscard]] result<std::string> local_original(std::string_view key, int kind);
+// The backup's view of Photos' deletion history (as the phone's LinkBackup.noteDeletions): the
+// keys of assets Photos says were deleted since they were last handed over, kept until the
+// backup says it finished with them. Never "missing from a listing": a hidden photo, or one
+// outside a limited selection, is not deleted. Limited access starts the history again.
+[[nodiscard]] std::vector<std::string> pending_deletions();
+void deletions_handled(const std::vector<std::string>& keys);
 // Writes the original's bytes to `dest_utf8`, from this Mac or from iCloud
 // (network allowed: the user asked for a copy). A cancel leaves nothing.
 [[nodiscard]] expected fetch_file(std::string_view key, int kind, std::string_view dest_utf8,

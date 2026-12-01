@@ -168,11 +168,25 @@ still.
 the deep network path once docs/design/24's PR 49 lands, since the copy goes through the same call).
 
 - **What:** every asset's **originals** — the photo or video as shot, a Live Photo's paired
-  video, a RAW+JPEG pair's RAW — the Hidden album included (a backup keeps what the user hid).
+  video, a RAW+JPEG pair's RAW — the Hidden album left out, as the phone's backup does (owner,
+  2026-12-01: the two backups the same; it was included before).
   Not Photos' edited renditions (edits are non-destructive; the original is what a backup
   keeps), not albums or metadata Photos holds outside the file.
 - **Order:** newest first by date created, as the phone's backup (`src/mobile/backup.h`), so
   recent photos are safe soonest and a run stopped part-way has covered the same end on both.
+- **Its time:** a copy in a folder carries the asset's creation date as its modified time
+  (`io::set_file_times`; on the Mac that moves the created time back too), so Finder, search and
+  the phone date a file with no date of its own (a screenshot, a clip without one) by when it was
+  taken, not when it was copied. Copies made before 2026-12-01 take it on the next run that finds
+  them in place (owner, 2026-12-01: a photo taken days before showed as taken that day). A copy
+  sent to a server has the time the server gives it.
+- **What the file lacks:** a copy in a folder also gets the place and the date taken Photos knows
+  (`PHAsset.location`, `creationDate`) when the file has none of its own, written into the file by
+  the metadata writer (`shell/photos_backup_complete.cpp` over `meta/write.h`), a plain JPEG only,
+  in place, losslessly and checked; the manifest takes its new size and hash so the next run does
+  not copy it again. Never a sidecar of our own (owner, 2026-12-01: "we shouldn't be writing our
+  own .xmp"): a HEIC, PNG or clip keeps the tags it came with. A value the file has is never
+  replaced. Copies already there get it on the same once-only pass as their time.
 - **Where:** Settings → *Photos Library* → *Folders* (`backup::layout`, remembered as
   `mv.photosBackup.layout` beside the destination; issue #414), from the asset's creation date in
   local time:
@@ -231,11 +245,10 @@ the deep network path once docs/design/24's PR 49 lands, since the copy goes thr
   folder has (never downloaded to answer; settled when backed up), the manifest's files no longer
   where they were backed up (deleted, or moved and where to), and the duplicates the folder already
   holds. It creates nothing in the destination.
-  **Deleted on purpose (owner, 2026-11-14):** a file backed up and then removed from the folder (and
-  not found elsewhere in it) is **held**: Back Up Now does not copy it back, says how many it held,
-  and offers *Review…*. Check library lists them with **Copy again** (the next backup copies it) and
-  **Leave deleted** (its hash goes into the manifest's `left_deleted`; those bytes are never copied
-  to this folder again, whatever asset or name they come back as, until Copy again). The choice is
+  **Removed from the folder (owner, 2026-12-01, as the phone's backup; it was held from 2026-11-14):**
+  a file backed up and then removed from the folder (and not found elsewhere in it) is **copied
+  back** by the next run. Bytes someone chose **Leave deleted** for before then (their hash in the
+  manifest's `left_deleted`) still stay out, whatever asset or name they come back as. The choice is
   written by `backup::decide_deleted` off the main thread. A file counts as removed only when the
   destination answers with its manifest; one found in another library, only when its own folder
   answers, and only when nothing is there (a stat that is refused or fails holds nothing). Works
@@ -267,8 +280,8 @@ person's folder is backed up afresh.
   Servers/<hash of the key>/.mediaviewer-photos-backup/`, with `last-run.txt`. Nothing but the
   photos is written to the server. A second Mac backing up the same library to the same folder has
   its own manifest and sends its own copies (` (2)`).
-- A later run asks the server once per recorded file whether it is still there. Gone: held, as a
-  file deleted from a folder is. "Not there" is believed only from a folder that answers at that
+- A later run asks the server once per recorded file whether it is still there. Gone: sent
+  again, as a file deleted from a folder is copied back. "Not there" is believed only from a folder that answers at that
   moment: a refused stat is never a deletion, and a server that drops away (or whose drive is
   unplugged, which reads as not found) or access taken back stops the run as failed, at the first
   such answer; the next run goes on. Cancel stops a send in flight (`server_folder::stop`).
@@ -280,9 +293,21 @@ person's folder is backed up afresh.
 ordinary folders of placeholders. Dropping such a folder onto a server's folder
 ([16](16-commands.md#folder-navigation)) uploads it, each placeholder downloaded by the read.
 
-**Not done:** a schedule (run it from Settings); moving an existing backup into a newly chosen
-layout; a mirror (a file deleted in Photos stays in
-the backup); without Import, hashing an existing destination file against the source when the
+**Deleted from Photos (owner, 2026-12-01, as the phone's backup):** Photos' own deletion history
+(`fetchPersistentChanges` since a saved token, `photos::pending_deletions`; never "missing from the
+listing", so a hidden photo or one outside a limited selection is not a deletion; limited access
+starts the history again) names the assets deleted since the last run. After a whole run their
+copies move to `<destination>/.mediaviewer-trash/YYYY-MM-DD/<place>` (a server's folder: its own
+trash), where the server's trash also puts them; a copy another photo still uses stays, a photo
+back in Photos (Recently Deleted) keeps its copy, a found file (the person's own, elsewhere) is
+never moved, and more than `kMaxDeletedAtOnce` (100) at once is not a person deleting photos
+(iCloud Photos turned off, a library reset): those copies all stay.
+
+**Automatic (owner, 2026-12-01, as the phone's backup):** with a folder chosen and *Back up by itself
+when Photos changes* on (the default), a run starts when Photos has changed and been quiet a minute
+(`watch_photos`), and once two minutes after launch, while the Mac is on mains power.
+
+**Not done:** moving an existing backup into a newly chosen layout; without Import, hashing an existing destination file against the source when the
 manifest was lost (such a run copies beside it as ` (2)`); Photos' edited renditions as an option.
 
 ## Clips with a display matrix (both platforms)

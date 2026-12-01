@@ -17,8 +17,9 @@ enum LiveServices {
     let link = LinkServices.make()
     // The screens hear of a new catalogue only once it is open here, so the reload they start
     // lists and searches the new generation, never the one it replaces.
-    // What this phone moved away or deleted in a catalogue's folders: hidden until the next one opens.
-    let gone = CatalogueGone()
+    // What this phone moved away or deleted in a catalogue's folders: hidden, across launches, until
+    // a catalogue that knows of it opens.
+    let gone = CatalogueGone.paired()
     let connection = OpenedConnection(link: link.connection, catalogue: catalogue, gone: gone)
     let images = LayeredImages(local: catalogue.images, remote: link.images)
     let library = ModeLibrary(catalogue: catalogue.library, files: link.files.library, linkFiles: link.files, gone: gone) {
@@ -78,8 +79,9 @@ final class OpenedConnection: ConnectionService, @unchecked Sendable {
           // Opened before it is passed on. A failed open is passed on all the same: the screens
           // then reload, and the catalogue opens on first use as at launch.
           if snapshot.catalogue != nil { try? await catalogue.reloadInstalled() }
-          // A new catalogue lists what is on the server now, the phone's own changes included.
-          if newCatalogue { gone.clear() }
+          // A new catalogue lists what the computer saw when it built it: the phone's own changes
+          // from well before then included, the latest perhaps not yet.
+          if newCatalogue, let built = snapshot.catalogue?.updatedAt { gone.settle(catalogueBuiltAt: built) }
         }
         hears = nowHears
         guard let self else { return }
@@ -265,4 +267,9 @@ struct LayeredImages: ImageLadder {
     local.prefetch(items, fittingPixels: fittingPixels)
     remote.prefetch(items, fittingPixels: fittingPixels)
   }
+
+  /// Both come from the file, over the link. Left to the protocol's defaults they were nil: a
+  /// photo's own date, place and camera never showed (owner, 2026-12-01: "no apple maps").
+  func photoFacts(for item: MediaItem) async -> PhotoFacts? { await remote.photoFacts(for: item) }
+  func length(for item: MediaItem) async -> TimeInterval? { await remote.length(for: item) }
 }

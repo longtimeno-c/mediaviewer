@@ -153,6 +153,8 @@ public final class AppModel {
   private var reloadNeeded = false
   /// Long work still running, shown above the tab bar.
   public private(set) var transfer: TransferActivity?
+  @ObservationIgnored private var backupTransfer: TransferActivity?
+  @ObservationIgnored private var catalogueTransfer: TransferActivity?
   /// Phone backup's state, for the Backup screen and the Settings row.
   public private(set) var backup = BackupSnapshot()
   /// The Backup screen is open in Settings.
@@ -229,8 +231,27 @@ public final class AppModel {
     }
   }
 
+  /// The phone backup's run, else a newer catalogue on its way: the one line above the tab bar.
   private func followTransfers() async {
-    for await activity in services.backup.activity() where activity != transfer { transfer = activity }
+    await withTaskGroup(of: Void.self) { group in
+      group.addTask { @MainActor in
+        for await activity in self.services.backup.activity() {
+          self.backupTransfer = activity
+          self.showTransfer()
+        }
+      }
+      group.addTask { @MainActor in
+        for await activity in self.services.sync.catalogueActivity() {
+          self.catalogueTransfer = activity
+          self.showTransfer()
+        }
+      }
+    }
+  }
+
+  private func showTransfer() {
+    let next = backupTransfer ?? catalogueTransfer
+    if next != transfer { transfer = next }
   }
 
   private func followBackup() async {
@@ -501,6 +522,13 @@ public final class AppModel {
     }
   }
 
+  /// A photo deleted from the viewer: the pages list again without it, and a search on screen runs again.
+  func deleteFromViewer(_ item: MediaItem) async -> String? {
+    let why = await library.delete(item: item)
+    if why == nil { search.rerun() }
+    return why
+  }
+
   func closeViewer(reduceMotion: Bool) {
     var t = Transaction()
     t.disablesAnimations = reduceMotion
@@ -733,6 +761,9 @@ public final class LibraryModel {
   public private(set) var previewVersion: [String: Int] = [:]
   /// Whether this phone may change files in a folder, as last asked (FolderChanges.canChange).
   @ObservationIgnored var knownChangeable: [String: Bool] = [:]
+  /// This library has let this phone delete a photo from the viewer: Delete stays in its place
+  /// there for every photo. Forgotten with the library, or a change of mode.
+  var itemsDeletable = false
   /// Folders being listed ahead of a tap (their tiles are on screen), and how many at once.
   @ObservationIgnored private var prefetching: Set<String> = []
   static let prefetchesAtOnce = 2
@@ -881,6 +912,7 @@ public final class LibraryModel {
   /// being sent to its server go on. Another library: none of them goes to it.
   func reset(keepingUploads: Bool = false) {
     forgetPreviews()
+    itemsDeletable = false
     if !keepingUploads {
       uploading?.cancel()
       uploading = nil

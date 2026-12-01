@@ -84,6 +84,8 @@ struct camera_roll final : bk::source {
   std::atomic<std::uint64_t> peak_scratch{0};
   std::vector<bk::item> items;
   bool date_from_file = false;  // the file says it was taken on 31 December 2019
+  // An export that fails this many times first (an iCloud download that timed out), by photo key.
+  std::map<std::string, int> fail_first;
 
   camera_roll(fs::path d, fs::path s, int count, std::uint32_t seed) : dir(std::move(d)), scratch(std::move(s)) {
     std::mt19937 rng(seed);
@@ -119,6 +121,10 @@ struct camera_roll final : bk::source {
       ymd[2] = 31;
     }
     if (cancel && cancel->stopped()) return mv::err(mv::status::cancelled);
+    if (auto fail = fail_first.find(it.key); fail != fail_first.end() && fail->second > 0) {
+      --fail->second;
+      return mv::err(mv::status::io);
+    }
     const auto f = files.find(it.key + "/" + std::to_string(index));
     if (f == files.end()) return mv::err(mv::status::not_found);
     write_file(path, f->second);
@@ -274,8 +280,37 @@ TEST_CASE("backup: the layouts file by the photo's own date", "[mobile-link]") {
   CHECK(bk::subdir(2026, 9, 21, bk::layout::year) == "2026");
   CHECK(bk::subdir(2026, 9, 21, bk::layout::year_month_day) == "2026/09/21");
   CHECK(bk::subdir(2026, 9, 21, bk::layout::flat).empty());
-  CHECK(bk::valid_layout(5));
-  CHECK_FALSE(bk::valid_layout(0));  // the desktop's year_day is not a phone layout
+  // The desktop's two more (owner, 2026-12-01: both backups the same), by its numbers.
+  CHECK(bk::subdir(2026, 9, 21, bk::layout::year_day) == "2026/2026-09-21");
+  CHECK(bk::subdir(2026, 9, 21, bk::layout::day) == "2026-09-21");
+  for (int v = 0; v <= 5; ++v) CHECK(bk::valid_layout(v));
+  CHECK_FALSE(bk::valid_layout(6));
+  CHECK_FALSE(bk::valid_layout(-1));
+}
+
+TEST_CASE("backup: a photo that fails is tried once more after the others; one that fails again is listed",
+          "[mobile-link]") {
+  // Owner, 2026-12-01: as the desktop's backup does.
+  temp_root phone;
+  const fs::path scratch = phone.root / "scratch";
+  const fs::path nas = phone.root / "sample-nas";
+  fs::create_directories(scratch);
+  camera_roll roll(phone.root / "roll", scratch, 8, 7);
+  const std::string once = roll.items[2].key, always = roll.items[5].key;
+  roll.fail_first[once] = 1;
+  roll.fail_first[always] = 1000;
+  auto ledger = bk::ledger::open((phone.root / "ledger.db").string());
+  REQUIRE(ledger);
+  auto target = bk::local_target(nas.string(), "0123456789abcdef", bk::kSampleLimit,
+                                 [](const std::string&) { return std::uint64_t{1} << 40; });
+  const bk::status_report last = run_once(*target, roll, **ledger, scratch, 0, 2.0, bk::kSampleFolderId);
+  CHECK(last.now == bk::state::done_failures);
+  CHECK(last.retrying == 2);
+  CHECK(last.retried == 2);
+  REQUIRE(last.failures.size() == 1);
+  CHECK(last.failures[0].key == always);
+  CHECK(roll.fail_first[once] == 0);
+  CHECK(last.backed_up == roll.items.size() - 1);
 }
 
 TEST_CASE("backup: stopped at random points, every file arrives once and whole; deletes and reinstalls",
@@ -1027,7 +1062,7 @@ TEST_CASE("backup: the C ABI runs a backup the way the app does", "[mobile-link]
   // Each file carries the moment its photo was taken, as the app gave it, not today.
   CHECK(taken_times_under(n.backup) == taken_times_of(roll));
   // A bad layout is refused before anything runs.
-  CHECK(mv_backup_run(b, kBackupRoot.c_str(), 0, nullptr, exporter, status, &ctx, &final_state) == MV_LINK_INVALID);
+  CHECK(mv_backup_run(b, kBackupRoot.c_str(), 6, nullptr, exporter, status, &ctx, &final_state) == MV_LINK_INVALID);
   CHECK(mv_backup_add_item(b, "k", "1", 2026, 1, 1, MV_BACKUP_NO_TIME, "[]") == MV_LINK_INVALID);
 
   mv_backup_space space{};

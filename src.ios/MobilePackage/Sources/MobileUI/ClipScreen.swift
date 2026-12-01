@@ -307,6 +307,34 @@ struct VideoFacts: Equatable, Sendable {
   var bitRate: String?
   var audio: String?
   var converted = false
+  /// The clip's own date taken, place and camera, from its QuickTime metadata (an iPhone's
+  /// com.apple.quicktime.creationdate and .location.ISO6709): the catalogue dates a clip by its
+  /// file's time until the computer has read it, and has no map for one (owner, 2026-12-01).
+  var takenAt: Date?
+  var location: GeoPoint?
+  var camera: String?
+}
+
+extension VideoFacts {
+  /// "+51.5072-000.1276+012.000/" (ISO 6709: latitude, longitude, optional altitude).
+  static func point(iso6709 text: String) -> GeoPoint? {
+    var numbers: [Double] = []
+    var current = ""
+    for ch in text {
+      if ch == "+" || ch == "-" {
+        if !current.isEmpty, let n = Double(current) { numbers.append(n) }
+        current = String(ch)
+      } else if ch.isNumber || ch == "." {
+        current.append(ch)
+      } else {
+        break
+      }
+    }
+    if !current.isEmpty, let n = Double(current) { numbers.append(n) }
+    guard numbers.count >= 2, abs(numbers[0]) <= 90, abs(numbers[1]) <= 180,
+          !(numbers[0] == 0 && numbers[1] == 0) else { return nil }
+    return GeoPoint(latitude: numbers[0], longitude: numbers[1], altitude: numbers.count > 2 ? numbers[2] : nil)
+  }
 }
 
 extension ClipModel {
@@ -331,6 +359,34 @@ extension ClipModel {
       }
       if let bits = try? await video.load(.estimatedDataRate), bits > 0 {
         facts.bitRate = String(format: "%.1f Mbit/s", Double(bits) / 1_000_000)
+      }
+    }
+    // The file's own tags; a clip the server converts as it plays carries none.
+    if !isConverted, let items = try? await asset.load(.metadata) {
+      func value(_ id: AVMetadataIdentifier) async -> AVMetadataItem? {
+        AVMetadataItem.metadataItems(from: items, filteredByIdentifier: id).first
+      }
+      if let item = await value(.quickTimeMetadataCreationDate) {
+        if let date = try? await item.load(.dateValue) {
+          facts.takenAt = date
+        } else if let text = try? await item.load(.stringValue) {
+          facts.takenAt = ISO8601DateFormatter().date(from: text)
+        }
+      }
+      if let item = await value(.quickTimeMetadataLocationISO6709), let text = try? await item.load(.stringValue) {
+        facts.location = VideoFacts.point(iso6709: text)
+      }
+      let make = await value(.quickTimeMetadataMake)
+      let model = await value(.quickTimeMetadataModel)
+      let makeText = make != nil ? (try? await make!.load(.stringValue)) ?? nil : nil
+      let modelText = model != nil ? (try? await model!.load(.stringValue)) ?? nil : nil
+      if let modelText, !modelText.isEmpty {
+        // "Apple" + "iPhone 15 Pro": the model alone when it already names the maker.
+        if let makeText, !makeText.isEmpty, !modelText.lowercased().hasPrefix(makeText.lowercased()) {
+          facts.camera = "\(makeText) \(modelText)"
+        } else {
+          facts.camera = modelText
+        }
       }
     }
     if let audio = try? await asset.loadTracks(withMediaType: .audio).first,

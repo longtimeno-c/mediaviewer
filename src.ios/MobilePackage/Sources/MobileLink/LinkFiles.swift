@@ -451,6 +451,41 @@ public final class LinkFiles: @unchecked Sendable {
     return await heads.head(of: entry, link: link)
   }
 
+  /// The XMP sidecar beside an item ("IMG_1234.xmp"), where the desktop writes what the file
+  /// lacks: a live file's by its place, a catalogue item's found on the server first. nil when
+  /// there is none (the usual case), or it is too big to be one.
+  func sidecar(for item: MediaItem) async -> XmpSidecar? {
+    let path: FilePath?
+    if let entry = entry(for: item.id) {
+      path = entry.path
+    } else if item.id.catalogue != 0 {
+      path = await place(ofCatalogueItem: item.id.raw)
+    } else {
+      path = nil
+    }
+    guard let path, !path.rel.isEmpty, let link = await connection.awaitLink() else { return nil }
+    let rel = XmpSidecar.path(for: path.rel)
+    let data: Data? = await withLinkCancel { cancel in
+      await onLinkQueue {
+        final class Sink { var data = Data(); var tooBig = false }
+        let sink = Sink()
+        let status = path.root.withCString { root in
+          rel.withCString { r in
+            mv_files_read(link.raw, root, r, 0, UInt64(XmpSidecar.maxBytes) + 1, 0, cancel.raw, { ctx, _, bytes, count in
+              guard let ctx, let bytes else { return 0 }
+              let s = Unmanaged<Sink>.fromOpaque(ctx).takeUnretainedValue()
+              s.data.append(bytes, count: count)
+              if s.data.count > XmpSidecar.maxBytes { s.tooBig = true; return 0 }
+              return 1
+            }, Unmanaged.passUnretained(sink).toOpaque())
+          }
+        }
+        return status == 0 && !sink.tooBig ? sink.data : nil
+      }
+    }
+    return data.flatMap { XmpSidecar.parse($0) }
+  }
+
   func facts(for item: MediaItem) -> FileFacts? {
     guard let entry = entry(for: item.id) else { return nil }
     return lock.withLock { facts }?.facts(for: entry.stamp)

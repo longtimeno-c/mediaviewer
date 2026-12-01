@@ -79,11 +79,14 @@ serve::client::read_fn file_read_fn(io::file_reader& r) {
 
 }  // namespace
 
-bool valid_layout(int value) noexcept { return value == 1 || value == 2 || value == 4 || value == 5; }
+// Every layout the desktop's Photos backup has (owner, 2026-12-01: both backups the same).
+bool valid_layout(int value) noexcept { return value >= 0 && value <= 5; }
 
 std::string subdir(int year, int month, int day, layout l) {
   const std::string y = std::to_string(year);
   switch (l) {
+    case layout::year_day: return y + "/" + y + "-" + two(month) + "-" + two(day);
+    case layout::day: return y + "-" + two(month) + "-" + two(day);
     case layout::year: return y;
     case layout::year_month: return y + "/" + two(month);
     case layout::year_month_day: return y + "/" + two(month) + "/" + two(day);
@@ -1022,14 +1025,15 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
     ucv.notify_all();
   };
 
-  for (std::size_t idx = 0; idx < items_.size() && !halt; ++idx) {
+  // One photo's files queued for sending. False: the run stops (left, or a halt).
+  const auto queue_item = [&](std::size_t idx) -> bool {
     const auto& it = items_[idx];
     if (cancel && cancel->stopped()) {
       halt = state::idle;  // leaving the app: no ledger upload now; the next run sends it
-      break;
+      return false;
     }
-    if (item_done(it)) continue;
-    tracks[idx];
+    if (item_done(it)) return true;
+    tracks[idx] = item_track{};
     int ymd[3] = {it.year, it.month, it.day};
     for (std::size_t i = 0; i < it.resources.size() && !halt; ++i) {
       const auto& res = it.resources[i];
@@ -1141,9 +1145,35 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
     }
     tracks[idx].queued_all = true;
     item_finished(idx);
+    return !halt;
+  };
+  for (std::size_t idx = 0; idx < items_.size() && !halt; ++idx) {
+    if (!queue_item(idx)) break;
   }
   // What is on its way finishes (or fails with the link) before the run says how it ended.
   reap_while([] { return true; });
+  // A photo that failed (an iCloud download that timed out, a send the link dropped) is tried
+  // once more after all the others, as the desktop's backup does (owner, 2026-12-01: both the
+  // same); only what fails again is listed.
+  if (!halt && !st_.failures.empty()) {
+    std::set<std::string> failed;
+    for (const auto& f : st_.failures) failed.insert(f.key);
+    std::vector<std::size_t> again;
+    for (std::size_t idx = 0; idx < items_.size(); ++idx) {
+      if (failed.count(items_[idx].key) > 0 && !item_done(items_[idx])) again.push_back(idx);
+    }
+    if (!again.empty()) {
+      st_.failures.clear();
+      st_.retrying = again.size();
+      st_.retried = 0;
+      say();
+      for (const std::size_t idx : again) {
+        ++st_.retried;
+        if (!queue_item(idx)) break;
+      }
+      reap_while([] { return true; });
+    }
+  }
   if (halt) {
     if (*halt != state::idle && halt_copies_ledger && dirty) copy_ledger();
     return stop_with(*halt);

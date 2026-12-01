@@ -8,6 +8,8 @@
 // folder layouts (issue #414) with a manifest that finds a file in any of them.
 #include "catch_compat.h"
 
+#include <exiv2/exiv2.hpp>
+
 #include <sqlite3.h>
 
 #include <algorithm>
@@ -22,11 +24,14 @@
 #include <thread>
 #include <vector>
 
+#include "fixtures.h"
 #include "import_fixture.h"
 #include "io/content_hash.h"
 #include "io/file_port.h"
 #include "io/verified_copy.h"
+#include "meta/meta.h"
 #include "shell/photos_backup.h"
+#include "shell/photos_backup_complete.h"
 
 using namespace mv::test;
 namespace bk = mv::shell::backup;
@@ -47,6 +52,13 @@ class fake_library final : public bk::source {
   std::atomic<int> enumerations{0};
   // A fetch that waits, so a cancel can land mid-run.
   std::atomic<bool> slow_fetch{false};
+  // What Photos' history says was deleted, and what the run said it finished with.
+  std::vector<std::string> gone;
+  // Outlives the library, which the engine owns and frees.
+  std::shared_ptr<std::vector<std::string>> handled = std::make_shared<std::vector<std::string>>();
+
+  std::vector<std::string> deleted() override { return gone; }
+  void deleted_handled(const std::vector<std::string>& ids) override { *handled = ids; }
 
   mv::result<std::vector<bk::asset_file>> enumerate(const std::atomic<bool>*) override {
     ++enumerations;
@@ -196,10 +208,192 @@ TEST_CASE("a first backup copies every original into YYYY/YYYY-MM-DD, verified",
   CHECK(fs::exists(keep / "last-run.txt"));
 }
 
-TEST_CASE("a second run writes nothing; a file deleted from the backup is held until someone chooses",
+TEST_CASE("a copy carries the time its photo was taken; an older copy takes it on the next run",
           "[shell][photos_backup]") {
-  // Owner, 2026-11-14 (docs/plans/check-library.md §2.3, A+B): a photo removed
-  // from the folder after it was backed up is not brought back by itself.
+  // Owner, 2026-12-01: a photo taken days before showed in Finder, search and
+  // on the phone as taken the day it was backed up.
+  scratch_dir lib("pb_lib_time");
+  scratch_dir dest("pb_dest_time");
+  scratch_dir scratch("pb_scratch_time");
+  const auto source = [&] {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.JPG", kDay1, 40'000, 9, true));
+    s->files.push_back(make(lib, "B", bk::file_kind::original, "IMG_0002.MOV", kDay2, 60'000, 8, false));
+    return s;
+  };
+  const auto run = [&] {
+    bk::engine e;
+    REQUIRE(e.start(source(), {utf8(dest.root()), utf8(scratch / "tmp")}));
+    return run_to_end(e);
+  };
+  const auto mtime = [](const fs::path& p) {
+    const auto st = mv::io::stat_path(utf8(p));
+    REQUIRE(st);
+    return st->mtime_unix;
+  };
+  REQUIRE(run().done == 2);
+  const fs::path a = fs::path(bk::layout_dir(utf8(dest.root()), kDay1)) / "IMG_0001.JPG";
+  const fs::path b = fs::path(bk::layout_dir(utf8(dest.root()), kDay2)) / "IMG_0002.MOV";
+  CHECK(mtime(a) == kDay1);
+  CHECK(mtime(b) == kDay2);
+
+  // A copy made before this fix: the time it was copied. The next run stamps it.
+  const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+  REQUIRE(mv::io::set_file_times(utf8(a), now));
+  REQUIRE(mtime(a) == now);
+  const bk::progress p = run();
+  CHECK(p.done == 0);
+  CHECK(p.skipped == 2);
+  CHECK(mtime(a) == kDay1);
+  CHECK(mtime(b) == kDay2);
+}
+
+namespace {
+
+// A plain JPEG; `own_date`: one with its own DateTimeOriginal, as a camera writes.
+std::vector<std::uint8_t> plain_jpeg(bool own_date) {
+  std::vector<std::uint8_t> rgb(64 * 48 * 3, 128);
+  auto base = fixtures::jpeg_rgb(64, 48, rgb.data());
+  if (!own_date) return base;
+  auto image = Exiv2::ImageFactory::open(base.data(), base.size());
+  Exiv2::ExifData exif;
+  exif["Exif.Photo.DateTimeOriginal"] = "2022:03:04 05:06:07";
+  image->setExifData(exif);
+  image->writeMetadata();
+  Exiv2::BasicIo& io = image->io();
+  io.open();
+  Exiv2::DataBuf buf = io.read(io.size());
+  return {buf.c_data(), buf.c_data() + buf.size()};
+}
+
+fake_file located(const scratch_dir& lib, const char* id, const char* name, std::vector<std::uint8_t> bytes) {
+  fake_file f;
+  f.meta.id = id;
+  f.meta.kind = bk::file_kind::original;
+  f.meta.filename = name;
+  f.meta.created_unix = kDay1;
+  f.meta.has_location = true;
+  f.meta.lat = 51.7539;
+  f.meta.lon = -1.2595;
+  f.bytes = std::move(bytes);
+  f.path = utf8(lib / (std::string(id) + "-" + name));
+  write_bytes(fs::path(f.path), f.bytes);
+  return f;
+}
+
+}  // namespace
+
+TEST_CASE("a copy gets the place and date the library knows and it lacks, and is not copied again",
+          "[shell][photos_backup]") {
+  // Owner, 2026-12-01: "double check location"; "update the file, re upload or whatever".
+  scratch_dir lib("pb_lib_tags");
+  scratch_dir dest("pb_dest_tags");
+  scratch_dir scratch("pb_scratch_tags");
+  const auto source = [&] {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(located(lib, "A", "shared.jpg", plain_jpeg(false)));
+    s->files.push_back(located(lib, "B", "camera.jpg", plain_jpeg(true)));
+    return s;
+  };
+  const auto run = [&](bool complete) {
+    bk::engine e;
+    bk::options o{utf8(dest.root()), utf8(scratch / "tmp")};
+    if (complete) o.complete = &bk::complete_from_library;
+    REQUIRE(e.start(source(), std::move(o)));
+    return run_to_end(e);
+  };
+  REQUIRE(run(true).done == 2);
+  const std::string day = bk::layout_dir(utf8(dest.root()), kDay1);
+  const auto shared = mv::meta::read(utf8(fs::path(day) / "shared.jpg"));
+  const auto camera = mv::meta::read(utf8(fs::path(day) / "camera.jpg"));
+  REQUIRE(shared);
+  REQUIRE(camera);
+  REQUIRE(shared->s.where);
+  CHECK(std::abs(shared->s.where->lat - 51.7539) < 1e-4);
+  CHECK(std::abs(shared->s.where->lon - -1.2595) < 1e-4);
+  CHECK(shared->s.date_taken == local(kDay1, "%Y-%m-%d %H:%M:%S"));
+  // Its own date is never replaced; the place it lacked is added.
+  CHECK(camera->s.date_taken == "2022-03-04 05:06:07");
+  CHECK(camera->s.where);
+  // Written in place, never a sidecar, and the time is still the photo's.
+  CHECK_FALSE(fs::exists(fs::path(day) / "shared.xmp"));
+  CHECK(mv::io::stat_path(utf8(fs::path(day) / "shared.jpg"))->mtime_unix == kDay1);
+
+  // The manifest has the bytes as they are now: the next run copies nothing.
+  const bk::progress again = run(true);
+  CHECK(again.done == 0);
+  CHECK(again.skipped == 2);
+  CHECK(files_under(dest.root()).size() == 2);
+}
+
+TEST_CASE("a file the writer may not change in place is left as it came, with no sidecar beside it",
+          "[shell][photos_backup]") {
+  // Owner, 2026-12-01: "we shouldn't be writing our own .xmp".
+  scratch_dir lib("pb_lib_side");
+  scratch_dir dest("pb_dest_side");
+  scratch_dir scratch("pb_scratch_side");
+  std::vector<std::uint8_t> rgba(32 * 24 * 4, 200);
+  const auto png = fixtures::png_rgba(32, 24, rgba.data());
+  const auto source = [&] {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(located(lib, "A", "screenshot.png", png));
+    return s;
+  };
+  const auto run = [&] {
+    bk::engine e;
+    bk::options o{utf8(dest.root()), utf8(scratch / "tmp")};
+    o.complete = &bk::complete_from_library;
+    REQUIRE(e.start(source(), std::move(o)));
+    return run_to_end(e);
+  };
+  REQUIRE(run().done == 1);
+  const fs::path day(bk::layout_dir(utf8(dest.root()), kDay1));
+  CHECK(hex_of(day / "screenshot.png") == hex_of(fs::path(source()->files[0].path)));
+  CHECK_FALSE(fs::exists(day / "screenshot.xmp"));
+  CHECK(files_under(dest.root()).size() == 1);
+  // Its time is still the photo's.
+  CHECK(mv::io::stat_path(utf8(day / "screenshot.png"))->mtime_unix == kDay1);
+  CHECK(run().done == 0);
+}
+
+TEST_CASE("a copy made before this gets the library's place on the next run, once", "[shell][photos_backup]") {
+  scratch_dir lib("pb_lib_tags2");
+  scratch_dir dest("pb_dest_tags2");
+  scratch_dir scratch("pb_scratch_tags2");
+  const auto source = [&] {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(located(lib, "A", "shared.jpg", plain_jpeg(false)));
+    return s;
+  };
+  const auto run = [&](bool complete) {
+    bk::engine e;
+    bk::options o{utf8(dest.root()), utf8(scratch / "tmp")};
+    if (complete) o.complete = &bk::complete_from_library;
+    REQUIRE(e.start(source(), std::move(o)));
+    return run_to_end(e);
+  };
+  // An older build: copied as it was, with the time it was copied.
+  REQUIRE(run(false).done == 1);
+  const fs::path copy = fs::path(bk::layout_dir(utf8(dest.root()), kDay1)) / "shared.jpg";
+  REQUIRE(mv::io::set_file_times(utf8(copy), static_cast<std::int64_t>(std::time(nullptr))));
+  REQUIRE_FALSE(mv::meta::read(utf8(copy))->s.where);
+
+  const bk::progress p = run(true);
+  CHECK(p.done == 0);
+  CHECK(p.skipped == 1);
+  const auto now = mv::meta::read(utf8(copy));
+  REQUIRE(now);
+  CHECK(now->s.where);
+  CHECK(mv::io::stat_path(utf8(copy))->mtime_unix == kDay1);
+  // Not copied again, then or after.
+  CHECK(run(true).done == 0);
+  CHECK(files_under(dest.root()).size() == 1);
+}
+
+TEST_CASE("a second run writes nothing; a file deleted from the backup is copied back",
+          "[shell][photos_backup]") {
+  // Owner, 2026-12-01 (both backups the same; it was held before, 2026-11-14): a photo removed
+  // from the folder after it was backed up is copied back, as the phone's backup does.
   scratch_dir lib("pb_lib2");
   scratch_dir dest("pb_dest2");
   scratch_dir scratch("pb_scratch2");
@@ -228,33 +422,102 @@ TEST_CASE("a second run writes nothing; a file deleted from the backup is held u
   const fs::path gone = fs::path(bk::layout_dir(utf8(dest.root()), kDay1)) / "IMG_0002.MOV";
   REQUIRE(fs::exists(gone));
   fs::remove(gone);
-  {
-    const bk::progress p = run(source()).first;
-    CHECK(p.done == 0);
-    CHECK(p.held == 1);
-    CHECK(p.skipped == 1);
-    CHECK(p.bytes == 0);
-    CHECK_FALSE(fs::exists(gone));
-  }
-  // Check library lists it with what was chosen (nothing yet).
+  // Check library lists it as one to copy, not as deleted.
   {
     const auto [p, rep] = run(source(), true);
     CHECK(p.state == bk::run_state::done);
-    REQUIRE(rep.deleted.size() == 1);
-    CHECK(rep.deleted[0].asset == "B");
-    CHECK(rep.deleted[0].name == "IMG_0002.MOV");
-    CHECK_FALSE(rep.deleted[0].left);
+    CHECK(rep.deleted.empty());
+    CHECK(rep.to_copy == 1);
   }
-  // Copy again: the next run copies it back.
-  REQUIRE(bk::decide_deleted(utf8(dest.root()), {{"B", bk::file_kind::original, true}}));
   {
     const bk::progress p = run(source()).first;
     CHECK(p.done == 1);
     CHECK(p.held == 0);
+    CHECK(p.skipped == 1);
     CHECK(fs::exists(gone));
   }
   // An unknown file is refused and nothing changes.
   CHECK_FALSE(bk::decide_deleted(utf8(dest.root()), {{"Z", bk::file_kind::original, false}}));
+}
+
+TEST_CASE("a photo deleted from Photos has its copy moved to the trash, as on the phone", "[shell][photos_backup]") {
+  // Owner, 2026-12-01: both backups the same (src/mobile/backup.cpp trash_deleted).
+  scratch_dir lib("pb_lib_trash");
+  scratch_dir dest("pb_dest_trash");
+  scratch_dir scratch("pb_scratch_trash");
+  const auto run = [&](std::unique_ptr<fake_library> s) {
+    bk::engine e;
+    REQUIRE(e.start(std::move(s), {utf8(dest.root()), utf8(scratch / "tmp")}));
+    return run_to_end(e);
+  };
+  const auto all = [&] {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(make(lib, "A", bk::file_kind::original, "IMG_0001.HEIC", kDay1, 20'000, 1, true));
+    s->files.push_back(make(lib, "B", bk::file_kind::original, "IMG_0002.HEIC", kDay1, 21'000, 2, true));
+    s->files.push_back(make(lib, "B", bk::file_kind::paired_video, "IMG_0002.MOV", kDay1, 22'000, 3, true));
+    s->files.push_back(make(lib, "C", bk::file_kind::original, "IMG_0003.HEIC", kDay1, 23'000, 4, true));
+    return s;
+  };
+  REQUIRE(run(all()).done == 4);
+  const fs::path day(bk::layout_dir(utf8(dest.root()), kDay1));
+
+  // B deleted from Photos; C reported deleted but back in Photos (restored): stays.
+  auto s = all();
+  s->files.erase(std::remove_if(s->files.begin(), s->files.end(), [](const fake_file& f) { return f.meta.id == "B"; }),
+                 s->files.end());
+  s->gone = {"B", "C", "never-backed-up"};
+  const auto handled = s->handled;
+  const bk::progress p = run(std::move(s));
+  CHECK(p.trashed == 2);
+  CHECK(p.done == 0);
+  CHECK_FALSE(fs::exists(day / "IMG_0002.HEIC"));
+  CHECK_FALSE(fs::exists(day / "IMG_0002.MOV"));
+  CHECK(fs::exists(day / "IMG_0003.HEIC"));
+  const fs::path trash = dest.root() / ".mediaviewer-trash" / local(std::time(nullptr), "%Y-%m-%d") /
+                         fs::relative(day, dest.root());
+  CHECK(fs::exists(trash / "IMG_0002.HEIC"));
+  CHECK(fs::exists(trash / "IMG_0002.MOV"));
+  std::sort(handled->begin(), handled->end());
+  CHECK(*handled == std::vector<std::string>{"B", "C", "never-backed-up"});
+
+  // B is not copied again, and nothing else moves.
+  auto again = all();
+  again->files.erase(std::remove_if(again->files.begin(), again->files.end(),
+                                    [](const fake_file& f) { return f.meta.id == "B"; }),
+                     again->files.end());
+  const bk::progress q = run(std::move(again));
+  CHECK(q.done == 0);
+  CHECK(q.trashed == 0);
+}
+
+TEST_CASE("more photos deleted at once than a person deletes leaves every copy where it is",
+          "[shell][photos_backup]") {
+  scratch_dir lib("pb_lib_bulk");
+  scratch_dir dest("pb_dest_bulk");
+  scratch_dir scratch("pb_scratch_bulk");
+  const std::size_t n = bk::kMaxDeletedAtOnce + 1;
+  auto s = std::make_unique<fake_library>();
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::string id = "P" + std::to_string(i);
+    const std::string name = "IMG_" + std::to_string(1000 + i) + ".JPG";
+    s->files.push_back(make(lib, id.c_str(), bk::file_kind::original, name.c_str(), kDay1, 1'000, static_cast<std::uint8_t>(i), true));
+  }
+  {
+    bk::engine e;
+    REQUIRE(e.start(std::move(s), {utf8(dest.root()), utf8(scratch / "tmp")}));
+    REQUIRE(run_to_end(e).done == n);
+  }
+  // iCloud Photos turned off with "Remove from Mac": every one reads as deleted.
+  auto none = std::make_unique<fake_library>();
+  for (std::size_t i = 0; i < n; ++i) none->gone.push_back("P" + std::to_string(i));
+  const auto handled = none->handled;
+  bk::engine e;
+  REQUIRE(e.start(std::move(none), {utf8(dest.root()), utf8(scratch / "tmp")}));
+  const bk::progress p = run_to_end(e);
+  CHECK(p.trashed == 0);
+  CHECK_FALSE(fs::exists(dest.root() / ".mediaviewer-trash"));
+  CHECK(files_under(dest.root()).size() == n);
+  CHECK(handled->size() == n);  // done with, never mirrored later either
 }
 
 TEST_CASE("Leave deleted is remembered by hash, whatever asset the bytes come back as", "[shell][photos_backup]") {
@@ -792,12 +1055,14 @@ TEST_CASE("a backup to a server sends every original there and keeps its manifes
   CHECK(server->puts == 0);
   CHECK(server->stats == 3);
 
-  // Deleted on the server: held, not sent again by itself.
+  // Deleted on the server: sent again, as the phone's backup does (owner, 2026-12-01).
   fs::remove(far.root() / fs::path(day2) / "IMG_0002.MOV");
   p = run();
-  CHECK(p.held == 1);
+  CHECK(p.held == 0);
+  CHECK(p.done == 1);
   CHECK(p.skipped == 2);
-  CHECK(server->puts == 0);
+  CHECK(server->puts == 1);
+  CHECK(fs::exists(far.root() / fs::path(day2) / "IMG_0002.MOV"));
 }
 
 TEST_CASE("a server that cannot say is never taken for a deletion, and one that drops away stops the run",

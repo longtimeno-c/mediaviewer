@@ -615,6 +615,9 @@ add_library(mv_shell STATIC
   # docs/design/26: the Photos library backup engine (portable; PhotoKit is the host's).
   src/shell/photos_backup.cpp
   src/shell/photos_backup.h
+  # A copy gets the place and date the library knows and it lacks (meta/write.h).
+  src/shell/photos_backup_complete.cpp
+  src/shell/photos_backup_complete.h
   # Check library: the backup's index is the Import add-on's, through mv.import.1.
   src/shell/photos_backup_library.cpp
   src/shell/photos_backup_library.h

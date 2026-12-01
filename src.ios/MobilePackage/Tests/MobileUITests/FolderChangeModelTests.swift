@@ -140,6 +140,11 @@ private struct Changes: FolderChanges {
     try refused(entry.name)
     server.remove(entry.id, from: folder.id)
   }
+  func canDelete(_ item: MediaItem) async -> Bool { server.mayChange }
+  func delete(_ item: MediaItem) async throws {
+    try refused(item.fileName)
+    for folder in server.lock.withLock({ Array(server.items.keys) }) { server.remove(item.id.raw, from: folder) }
+  }
 }
 
 @MainActor
@@ -170,6 +175,26 @@ final class FolderChangeModelTests: XCTestCase {
     await settled { server.lock.withLock { server.asked } > before }
     XCTAssertGreaterThan(server.lock.withLock { server.asked }, before, "The page never asked")
     XCTAssertFalse(library.stack.last!.changeable, "A view device's page offers changes")
+  }
+
+  /// A photo deleted from the viewer (opened from All media, a search, a person): the server's
+  /// trash, and every page lists again without it; a refusal says why and leaves it shown.
+  func testAPhotoDeletedFromTheViewerLeavesEveryPage() async {
+    let server = Server()
+    let (library, page) = await opened(server)
+    let a = photo("a.jpg")
+    XCTAssertTrue(page.entries.indices.contains { page.entries[$0].item.id == a.id })
+    let canDelete = await library.changes.canDelete(a)
+    XCTAssertTrue(canDelete)
+    let why = await library.delete(item: a)
+    XCTAssertNil(why)
+    XCTAssertFalse(page.entries.indices.contains { page.entries[$0].item.id == a.id }, "The deleted photo is still on the page")
+
+    let b = photo("b.jpg")
+    server.refuseNames = ["b.jpg"]
+    let refused = await library.delete(item: b)
+    XCTAssertNotNil(refused)
+    XCTAssertTrue(page.entries.indices.contains { page.entries[$0].item.id == b.id })
   }
 
   /// A folder inside one this phone may change has its commands from the first frame.

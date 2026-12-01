@@ -622,6 +622,7 @@ typedef struct mv_chrome_photos_backup {
   uint64_t left_deleted;  // someone chose Leave deleted for these bytes
   uint64_t retrying;      // failed files the end-of-run pass tries once more (0 until it begins)
   uint64_t retried;       // of `retrying`, started so far
+  uint64_t trashed;       // copies moved to the trash: their photo was deleted from Photos
 } mv_chrome_photos_backup;
 // False when a run is going, the library is not available, or the folder is "".
 bool mv_chrome_photos_backup_start(const char* destination_utf8);
@@ -648,6 +649,10 @@ int32_t mv_chrome_make_folder(const char* parent_key, const char* name_utf8, cha
 // Used by the next start; files already backed up are never moved.
 int32_t mv_chrome_photos_backup_layout(void);
 void mv_chrome_set_photos_backup_layout(int32_t layout);
+// Automatic backups (owner, 2026-12-01: as the phone's): a run starts by itself when Photos
+// changes, and once soon after launch, while the Mac is on mains power. On unless turned off.
+bool mv_chrome_photos_backup_automatic(void);
+void mv_chrome_set_photos_backup_automatic(bool on);
 // The last run that finished, this session or an earlier one (persisted:
 // finished_unix, done, skipped, failed, state). False when there was none.
 bool mv_chrome_photos_backup_last(mv_chrome_photos_backup* out);

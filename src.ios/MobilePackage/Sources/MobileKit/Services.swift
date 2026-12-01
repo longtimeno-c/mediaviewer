@@ -149,10 +149,16 @@ public protocol CatalogueSync: Sendable {
   /// Sound search's download (§9): now, over mobile data too when the person says so. Progress and
   /// the outcome arrive as `ConnectionSnapshot.soundSearch`.
   func downloadSoundSearch(overMobileData: Bool) async
+  /// A newer catalogue being copied by itself (not the first copy, which has its own screen): shown
+  /// above the tab bar while it comes, then the library lists it. nil when none is; then every change.
+  func catalogueActivity() -> AsyncStream<TransferActivity?>
 }
 
 public extension CatalogueSync {
   func downloadSoundSearch(overMobileData: Bool) async {}
+  func catalogueActivity() -> AsyncStream<TransferActivity?> {
+    AsyncStream { $0.yield(nil); $0.finish() }
+  }
 }
 
 public enum ClipRoute {

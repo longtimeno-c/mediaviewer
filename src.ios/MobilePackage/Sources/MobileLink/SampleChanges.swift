@@ -158,6 +158,17 @@ struct SampleFolderChanges: FolderChanges {
     guard sample(folder) else { return try await other.delete(entry, in: folder) }
     book.delete(entry)
   }
+
+  /// The sample's photos: deleted on the phone's copy, from the viewer as from a folder.
+  func canDelete(_ item: MediaItem) async -> Bool {
+    library.active ? item.id.catalogue != 0 : await other.canDelete(item)
+  }
+
+  func delete(_ item: MediaItem) async throws {
+    guard library.active else { return try await other.delete(item) }
+    guard item.id.catalogue != 0 else { throw ChangeFailure.unsupported }
+    book.delete(.item(item))
+  }
 }
 
 /// Pictures of what was added on the phone, from its copy; everything else from the library.
@@ -176,6 +187,8 @@ struct SampleChangesImages: ImageLadder {
   }
 
   func face(for person: Person) async -> UIImage? { await base.face(for: person) }
+  /// The library's, for what it has: a photo added on the phone has none to read over the link.
+  func photoFacts(for item: MediaItem) async -> PhotoFacts? { added(item) ? nil : await base.photoFacts(for: item) }
   func cachedFace(for person: Person) -> UIImage? { base.cachedFace(for: person) }
 
   func thumbnail(for item: MediaItem) async -> UIImage? {

@@ -153,6 +153,7 @@
 #include "shell/photos_backup.h"
 #include "shell/lan_share_mac.h"
 #include "shell/photos_backup_mac.h"
+#include "shell/photos_backup_complete.h"
 #include "shell/photos_backup_library.h"
 #include "shell/photos_backup_server.h"
 
@@ -674,6 +675,10 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (void)photosBackupProgress:(mv_chrome_photos_backup*)out;
 - (std::string)photosBackupDestination;
 - (int32_t)photosBackupLayout;
+- (BOOL)photosBackupAutomatic;
+- (void)setPhotosBackupAutomatic:(BOOL)on;
+- (void)startPhotosBackupWatch;
+- (void)photosBackupByItself;
 - (void)setPhotosBackupLayout:(int32_t)layout;
 - (BOOL)photosBackupLast:(mv_chrome_photos_backup*)out;
 // Check library (docs/plans/check-library.md): a report-only run, its JSON,
@@ -2192,6 +2197,12 @@ extern "C" int32_t mv_chrome_photos_backup_layout(void) {
 }
 extern "C" void mv_chrome_set_photos_backup_layout(int32_t layout) {
   if (g_chrome_app) [g_chrome_app setPhotosBackupLayout:layout];
+}
+extern "C" bool mv_chrome_photos_backup_automatic(void) {
+  return g_chrome_app && [g_chrome_app photosBackupAutomatic] == YES;
+}
+extern "C" void mv_chrome_set_photos_backup_automatic(bool on) {
+  if (g_chrome_app) [g_chrome_app setPhotosBackupAutomatic:on ? YES : NO];
 }
 extern "C" bool mv_chrome_photos_backup_last(mv_chrome_photos_backup* out) {
   return g_chrome_app && out && [g_chrome_app photosBackupLast:out] == YES;
@@ -5065,6 +5076,7 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   [self scheduleEditSelfTest];
   [self scheduleAddonSelfTest];
   [self scheduleScriptSelfTest];
+  [self startPhotosBackupWatch];
 
   _snap.window_visible = YES;
   _snap.window_active = YES;
@@ -16898,6 +16910,7 @@ static NSString* const kPhotosBackupDestinationDefault = @"mv.photosBackup.desti
 static NSString* const kPhotosBackupLastDefault = @"mv.photosBackup.last";
 static NSString* const kPhotosBackupLayoutDefault = @"mv.photosBackup.layout";  // backup::layout
 static NSString* const kPhotosBackupScopeDefault = @"mv.photosBackup.scope";    // backup::library_scope
+static NSString* const kPhotosBackupAutomaticDefault = @"mv.photosBackup.automatic";  // absent: on
 
 // Import is about to unload (Remove, quit): a backup holding its table is
 // cancelled and stops calling it; true when no call is inside Import.
@@ -16919,6 +16932,7 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   out->left_deleted = p.left_deleted;
   out->retrying = p.retrying;
   out->retried = p.retried;
+  out->trashed = p.trashed;
   out->bytes = p.bytes;
   out->bytes_total = p.bytes_total;
   out->started_unix = p.started_unix;
@@ -16958,6 +16972,9 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   if (!opts.server) opts.index = mv::shell::backup::make_import_library(MvAddonsImportTable());
   opts.scope = static_cast<mv::shell::backup::library_scope>([self photosBackupScope]);
   opts.check_only = checkOnly == YES;
+  // A copy in a folder gets the place and date taken Photos knows and the file
+  // lacks (owner, 2026-12-01): into a plain JPEG in place, never a sidecar.
+  opts.complete = &mv::shell::backup::complete_from_library;
   if (opts.check_only && !opts.index) return NO;
   _photosBackupUsesIndex = opts.index ? YES : NO;
   MvAddonsSetImportUnloadHook(&MvPhotosBackupBeforeImportUnload);
@@ -17003,6 +17020,36 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
     }
                                               forKey:kPhotosBackupLastDefault];
   }
+}
+
+- (BOOL)photosBackupAutomatic {
+  id v = [[NSUserDefaults standardUserDefaults] objectForKey:kPhotosBackupAutomaticDefault];
+  return v ? [v boolValue] : YES;
+}
+
+- (void)setPhotosBackupAutomatic:(BOOL)on {
+  [[NSUserDefaults standardUserDefaults] setBool:on forKey:kPhotosBackupAutomaticDefault];
+}
+
+// Automatic backups (owner, 2026-12-01: as the phone's backup runs by itself): when Photos has
+// changed and been quiet a minute, and once two minutes after launch for what arrived while the
+// app was closed. Only with a folder chosen, the switch on, nothing running, the library
+// readable, and the Mac on mains power (background work waits for power, as indexing does).
+- (void)startPhotosBackupWatch {
+  __weak __typeof(self) weak = self;
+  mv::shell::backup::watch_photos(60, [weak] { [weak photosBackupByItself]; });
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(120 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    [weak photosBackupByItself];
+  });
+}
+
+- (void)photosBackupByItself {
+  if (![self photosBackupAutomatic]) return;
+  if (_photosBackup && _photosBackup->running()) return;
+  const std::string destination = [self photosBackupDestination];
+  if (destination.empty() || ![self photosLibraryAvailable]) return;
+  if (!mv::shell::backup::on_mains_power()) return;
+  (void)[self startPhotosBackupTo:destination];
 }
 
 - (std::string)photosBackupDestination {

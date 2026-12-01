@@ -787,7 +787,15 @@ phone lives on the catalogue and should still move and delete) a folder and its 
 the server first (`mv_files_folder_place`, `mv_asset_place`, the lookup an original's read makes),
 then changed as in file mode. The catalogue is what the computer last published, so what the phone
 moved away or deleted is left out of its listings (`CatalogueGone`, in `LiveServices`' ModeLibrary)
-until the next catalogue opens; a rename or an addition shows with that next publish. **The sample library** (a static copy on GitHub, no server) has it as a demo, said
+until a catalogue built half an hour or more after the change opens (2026-12-01: the computer sees
+a change made on the server on its next look at a network share, up to a quarter of an hour, so a
+catalogue built sooner may still list it); the list is kept in the library's folder, so a relaunch
+does not bring a deleted photo back, and anything still there after a day is let go. A rename or an
+addition shows with that next publish. The viewer has Delete too (owner, 2026-12-01), for a photo
+opened from anywhere (All media, a search, a person), when this phone may change its folder.
+While the app is open it looks for a newer catalogue every two minutes (a few kilobytes), not only
+at launch and on coming back; one being copied shows above the tab bar with its progress, and the
+library lists it once it is open. **The sample library** (a static copy on GitHub, no server) has it as a demo, said
 on its pages: the changes are kept on this iPhone in the library's own folder
 (`MobileKit/LocalChanges.swift`, `MobileLink/SampleChanges.swift`), laid over the sample, and go
 when the sample is opened again or forgotten; nothing is sent, and the published sample is

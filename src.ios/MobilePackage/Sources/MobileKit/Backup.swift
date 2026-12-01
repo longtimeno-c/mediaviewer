@@ -12,6 +12,9 @@ public enum BackupLayout: Int, CaseIterable, Hashable, Sendable {
   case yearMonth = 5
   case year = 1
   case yearMonthDay = 2
+  /// The desktop's layouts too (owner, 2026-12-01: both backups the same).
+  case yearAndDay = 0
+  case day = 3
   case oneFolder = 4
 
   public var title: String {
@@ -19,6 +22,8 @@ public enum BackupLayout: Int, CaseIterable, Hashable, Sendable {
     case .yearMonth: "Year and month"
     case .year: "Year"
     case .yearMonthDay: "Year, month and day"
+    case .yearAndDay: "Year, then day"
+    case .day: "A folder per day"
     case .oneFolder: "One folder"
     }
   }
@@ -29,6 +34,8 @@ public enum BackupLayout: Int, CaseIterable, Hashable, Sendable {
     case .yearMonth: "2026/09/IMG_0412.HEIC"
     case .year: "2026/IMG_0412.HEIC"
     case .yearMonthDay: "2026/09/21/IMG_0412.HEIC"
+    case .yearAndDay: "2026/2026-09-21/IMG_0412.HEIC"
+    case .day: "2026-09-21/IMG_0412.HEIC"
     case .oneFolder: "IMG_0412.HEIC"
     }
   }
@@ -152,6 +159,30 @@ public struct BackupListing: Hashable, Sendable {
   public var line: String { "Looked at \(looked.formatted()) of \(of.formatted()) photos" }
 }
 
+/// A finished run, for "Last backed up …" (owner, 2026-12-01: both backups the same).
+public struct BackupLastRun: Hashable, Sendable, Codable {
+  public var finished: Date
+  public var copied: Int
+  public var failed: Int
+  public var trashed: Int
+
+  public init(finished: Date, copied: Int, failed: Int, trashed: Int) {
+    self.finished = finished
+    self.copied = copied
+    self.failed = failed
+    self.trashed = trashed
+  }
+
+  /// "Last backed up 3 minutes ago · 12 copied · 1 failed"
+  public func line(now: Date = Date()) -> String {
+    let when = RelativeDateTimeFormatter().localizedString(for: finished, relativeTo: now)
+    var parts = ["Last backed up \(when)", "\(copied.formatted()) copied"]
+    if trashed > 0 { parts.append("\(trashed.formatted()) moved to the trash") }
+    if failed > 0 { parts.append("\(failed.formatted()) failed") }
+    return parts.joined(separator: " · ")
+  }
+}
+
 public struct BackupSnapshot: Hashable, Sendable {
   public var state: BackupState
   public var backedUp: Int
@@ -175,6 +206,12 @@ public struct BackupSnapshot: Hashable, Sendable {
   public var listing: BackupListing?
   /// While a run is under way: whether leaving the app stops it.
   public var afterLeaving: BackupAfterLeaving = .stops
+  /// The end-of-run pass that tries failed photos once more (as the desktop's): how many, and how
+  /// many it has started; 0 until it begins.
+  public var retrying: Int = 0
+  public var retried: Int = 0
+  /// The last run that finished, kept across launches (as the desktop keeps its).
+  public var lastRun: BackupLastRun?
 
   public init(state: BackupState = .off, backedUp: Int = 0, total: Int = 0, currentName: String? = nil,
               currentFraction: Double = 0, folder: BackupFolder? = nil, layout: BackupLayout = .yearMonth,

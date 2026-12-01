@@ -25,6 +25,8 @@ final class PhotosBackupStore: ObservableObject {
   @Published private(set) var destination = ""
   /// backup::layout, as mv_chrome_photos_backup_layout numbers it.
   @Published private(set) var layout: Int32 = 0
+  /// Backs up by itself when Photos changes (owner, 2026-12-01: as the phone's backup does).
+  @Published private(set) var automatic = true
   @Published private(set) var run = mv_chrome_photos_backup()
   @Published private(set) var last: mv_chrome_photos_backup?
   @Published private(set) var startFailed = false
@@ -97,6 +99,8 @@ final class PhotosBackupStore: ObservableObject {
     if shown != destinationName { destinationName = shown }
     let folders = mv_chrome_photos_backup_layout()
     if folders != layout { layout = folders }
+    let auto = mv_chrome_photos_backup_automatic()
+    if auto != automatic { automatic = auto }
     let s = mv_chrome_photos_backup_scope()
     if s != scope { scope = s }
     let i = mv_chrome_photos_library_index()
@@ -273,6 +277,11 @@ final class PhotosBackupStore: ObservableObject {
     }
   }
 
+  func setAutomatic(_ on: Bool) {
+    mv_chrome_set_photos_backup_automatic(on)
+    automatic = mv_chrome_photos_backup_automatic()
+  }
+
   func setLayout(_ l: Int32) {
     mv_chrome_set_photos_backup_layout(l)
     layout = mv_chrome_photos_backup_layout()
@@ -372,6 +381,7 @@ private func sameBackup(_ a: mv_chrome_photos_backup, _ b: mv_chrome_photos_back
     && a.failed == b.failed && a.fetched == b.fetched && a.bytes == b.bytes
     && a.found == b.found && a.bytes_total == b.bytes_total && a.held == b.held
     && a.left_deleted == b.left_deleted && a.retrying == b.retrying && a.retried == b.retried
+    && a.trashed == b.trashed
     && a.started_unix == b.started_unix && a.finished_unix == b.finished_unix
     && withUnsafeBytes(of: a.current) { Array($0) } == withUnsafeBytes(of: b.current) { Array($0) }
     && withUnsafeBytes(of: a.error) { Array($0) } == withUnsafeBytes(of: b.error) { Array($0) }
@@ -502,6 +512,7 @@ struct PhotosBackupSection: View {
     parts.append("\(countText(p.done)) copied")
     if p.found > 0 { parts.append("\(countText(p.found)) found in the library") }
     if p.held > 0 { parts.append("\(countText(p.held)) removed from the folder, not copied back") }
+    if p.trashed > 0 { parts.append("\(countText(p.trashed)) deleted from Photos, moved to the folder's trash") }
     parts.append("\(countText(p.skipped)) already there")
     if p.failed > 0 { parts.append("\(countText(p.failed)) failed") }
     return parts.joined(separator: " · ")
@@ -516,7 +527,7 @@ struct PhotosBackupSection: View {
           HStack(alignment: .top, spacing: MVTheme.space(24)) {
             VStack(alignment: .leading, spacing: MVTheme.space(4)) {
               Text("Back up originals to a folder").font(MVTheme.font()).foregroundStyle(MVTheme.title)
-              Text("Copies every original in your Photos library — iCloud Photos and hidden items included, a Live Photo's video and a RAW+JPEG pair's RAW too — into folders by date, and verifies each copy. "
+              Text("Copies every original in your Photos library — iCloud Photos included (hidden items are left out), a Live Photo's video and a RAW+JPEG pair's RAW too — into folders by date, and verifies each copy. "
                    + "Originals that are only in iCloud are downloaded for this. Run it again any time: only what is new or missing is copied. Your library is never changed. "
                    + "Changing the folders applies to files copied from then on; what is already backed up stays where it is.")
                 .font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
@@ -579,6 +590,14 @@ struct PhotosBackupSection: View {
               ForEach(backupLayouts, id: \.value) { Text($0.label).tag($0.value) }
             }
             .labelsHidden().controlSize(.small).fixedSize().disabled(store.running)
+            Spacer(minLength: 0)
+          }
+          HStack(spacing: MVTheme.space(8)) {
+            Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(MVTheme.body)
+            Toggle("Back up by itself when Photos changes", isOn: Binding(get: { store.automatic },
+                                                                       set: { store.setAutomatic($0) }))
+              .toggleStyle(.switch).controlSize(.small).font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
+              .help("A backup starts when new photos arrive, and shortly after MediaViewer opens, while this Mac is plugged in, as the iPhone's backup does.")
             Spacer(minLength: 0)
           }
           HStack(spacing: MVTheme.space(8)) {
