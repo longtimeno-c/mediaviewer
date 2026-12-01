@@ -30,6 +30,17 @@ class remote_folder final : public server_folder {
 
   result<bool> has(const std::string& place) override { return lib_.exists(key_of(place, false)); }
 
+  // Into the folder's trash on the server, where its owner can restore it. Gone already is done.
+  expected trash(const std::string& place) override {
+    const std::string key = key_of(place, false);
+    const auto there = lib_.exists(key);
+    if (!there) return err(there.error());
+    if (!there.value()) return {};
+    auto moved = lib_.remove(key);
+    if (!moved) return err(moved.error());
+    return {};
+  }
+
   result<std::string> put(const std::string& local_utf8, const std::string& sub, const std::string& name,
                           const std::atomic<bool>* cancel,
                           const std::function<void(std::uint64_t delta)>& on_bytes) override {

@@ -36,6 +36,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -61,6 +62,20 @@ struct asset_file {
   // resource size, iCloud-only files included); 0 when it does not say. Only
   // a hint for Check library: a match is always decided on the bytes.
   std::uint64_t size = 0;
+  // Where the library says it was taken; written into a copy that has no place
+  // of its own (options::complete).
+  bool has_location = false;
+  double lat = 0, lon = 0;
+  bool has_altitude = false;
+  double altitude = 0;
+};
+
+// What options::complete did to a copy.
+struct completed {
+  // Its bytes changed (a JPEG's own tags rewritten in place): the manifest and
+  // the library index take the new size and hash, or the next run would see
+  // another file at its place and copy it again.
+  bool bytes_changed = false;
 };
 
 class source {
@@ -73,6 +88,13 @@ class source {
   [[nodiscard]] virtual result<std::string> local_file(const asset_file& file) = 0;
   // [worker] Fetches the file's bytes to `tmp_utf8` (the whole file; a cancel
   // or a failure leaves nothing there).
+  // [worker] The asset ids Photos deleted since the last run that finished with them (its own
+  // deletion history, never "missing from the listing": a hidden photo, or one outside a limited
+  // selection, is not deleted). Their copies go to the destination's trash, as the phone's
+  // backup does (owner, 2026-12-01). None by default.
+  [[nodiscard]] virtual std::vector<std::string> deleted() { return {}; }
+  // [worker] The ids the run finished with (trashed, never backed up, or in Photos again).
+  virtual void deleted_handled(const std::vector<std::string>& ids) { (void)ids; }
   [[nodiscard]] virtual expected fetch(const asset_file& file, const std::string& tmp_utf8,
                                        const std::atomic<bool>* cancel) = 0;
 };
@@ -176,7 +198,18 @@ class server_folder {
   [[nodiscard]] virtual result<std::string> put(const std::string& local_utf8, const std::string& sub,
                                                 const std::string& name, const std::atomic<bool>* cancel,
                                                 const std::function<void(std::uint64_t delta)>& on_bytes) = 0;
+  // Moves the file at `place` into the folder's trash on the server (its owner can restore it).
+  // Gone already is done.
+  [[nodiscard]] virtual expected trash(const std::string& place) { (void)place; return err(status::unsupported_format); }
 };
+
+// The most backed-up photos one run moves to the trash for having been deleted from Photos;
+// more at once is not someone deleting photos (iCloud Photos turned off, a library reset), and
+// those copies stay. The phone's number (src/mobile/backup.h kMaxDeletedAtOnce).
+inline constexpr std::size_t kMaxDeletedAtOnce = 100;
+// Where a copy whose photo was deleted goes, under the destination: the trash the server keeps
+// (`.mediaviewer-trash/YYYY-MM-DD/<place>`), so both backups put them in the same place.
+inline constexpr const char* kTrashFolder = ".mediaviewer-trash";
 
 struct options {
   // The folder the user chose. With `server`: a folder on this machine that only keeps
@@ -195,6 +228,13 @@ struct options {
   // Set: the originals are sent here instead of copied into `destination`. No library
   // index then (`index` is ignored): Import's index knows folders on this machine.
   std::shared_ptr<server_folder> server{};
+  // [worker] Gives a copy in the folder what the library knows and the file
+  // lacks: its place, and its date taken (owner, 2026-12-01: "double check
+  // location"). Never replaces a value the file has. Only a plain JPEG, changed
+  // in place; never a sidecar file of our own. Run on each new
+  // copy, and once on each copy already there (with its time, below). Unset:
+  // nothing (the engine stays portable; the Mac host sets it, meta/write.h).
+  std::function<result<completed>(const std::string& path_utf8, const asset_file& file)> complete{};
 };
 
 enum class run_state : std::uint8_t {
@@ -215,6 +255,8 @@ struct progress {
   // chooses Copy again in Check library.
   std::uint64_t held = 0;
   std::uint64_t left_deleted = 0;  // someone chose Leave deleted for these bytes
+  // Copies moved to the trash this run because their photo was deleted from Photos.
+  std::uint64_t trashed = 0;
   // The end-of-run pass that tries each failed file once more: how many it
   // holds (0 until it begins) and how many of them it has started.
   std::uint64_t retrying = 0;
@@ -304,6 +346,11 @@ class engine {
 
  private:
   void run();
+  // options::complete on a copy at `path`. When its bytes changed: `bytes` and
+  // `hash` become the file's now, and the new hash is returned (the manifest
+  // records it). nullopt when nothing in the file changed.
+  std::optional<io::content_hash> complete_copy(const std::string& path, const asset_file& file,
+                                                std::uint64_t& bytes, io::content_hash& hash);
 
   std::unique_ptr<source> source_;
   options options_;

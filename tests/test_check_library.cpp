@@ -696,7 +696,8 @@ TEST_CASE("a photo found in another library stays found when the scope narrows, 
     REQUIRE(p.held == 0);
   }
   fs::remove(other);
-  // Back, and deleted for real (its folder answers and holds other files): held.
+  // Back, and deleted for real (its folder answers and holds other files): copied back into
+  // the backup, as the phone's backup does (owner, 2026-12-01; it was held before).
   fs::rename(r.dir / "Archive (away)", other);
   fs::remove(other / "IMG_0002 (archive).HEIC");
   {
@@ -705,8 +706,8 @@ TEST_CASE("a photo found in another library stays found when the scope narrows, 
     bk::engine e;
     REQUIRE(e.start(photos_of(photos_dir.root()), std::move(o)));
     const bk::progress p = run(e);
-    REQUIRE(p.held == 1);
-    REQUIRE(p.done == 0);
+    REQUIRE(p.held == 0);
+    REQUIRE(p.done == 1);
   }
 }
 

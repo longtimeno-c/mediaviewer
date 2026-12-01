@@ -222,6 +222,55 @@ class manifest {
     return out;
   }
 
+  struct asset_row {
+    int kind = 0;
+    std::string path;
+    bool found = false;
+  };
+  // Every row of one asset (its original, a Live Photo's video, a RAW).
+  [[nodiscard]] std::vector<asset_row> rows_of(const std::string& asset) {
+    std::vector<asset_row> out;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_,
+                           has_found_ ? "SELECT kind, path, found FROM files WHERE asset=?"
+                                      : "SELECT kind, path, 0 FROM files WHERE asset=?",
+                           -1, &st, nullptr) != SQLITE_OK) {
+      return out;
+    }
+    sqlite3_bind_text(st, 1, asset.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      asset_row r;
+      r.kind = sqlite3_column_int(st, 0);
+      const unsigned char* p = sqlite3_column_text(st, 1);
+      r.path = p ? reinterpret_cast<const char*>(p) : "";
+      r.found = sqlite3_column_int(st, 2) != 0;
+      out.push_back(std::move(r));
+    }
+    sqlite3_finalize(st);
+    return out;
+  }
+
+  // Another asset's row names the same place (the same picture twice in Photos, sent once).
+  [[nodiscard]] bool shared(const std::string& path, const std::string& asset) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT 1 FROM files WHERE path=? AND asset<>? LIMIT 1", -1, &st, nullptr) !=
+        SQLITE_OK) {
+      return true;  // unsure: kept
+    }
+    sqlite3_bind_text(st, 1, path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, asset.c_str(), -1, SQLITE_TRANSIENT);
+    const bool yes = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    return yes;
+  }
+
+  void forget(const std::string& asset, int kind) {
+    (void)exec_bound("DELETE FROM files WHERE asset=? AND kind=?", [&](sqlite3_stmt* st) {
+      sqlite3_bind_text(st, 1, asset.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int(st, 2, kind);
+    });
+  }
+
   [[nodiscard]] std::optional<row> lookup(const asset_file& f) {
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_,
@@ -393,6 +442,19 @@ void engine::join() noexcept {
 }
 
 bool engine::running() const noexcept { return running_.load(std::memory_order_acquire); }
+
+std::optional<io::content_hash> engine::complete_copy(const std::string& path, const asset_file& file,
+                                                      std::uint64_t& bytes, io::content_hash& hash) {
+  if (!options_.complete) return std::nullopt;
+  const auto done = options_.complete(path, file);
+  if (!done || !done->bytes_changed) return std::nullopt;
+  const auto st = io::stat_path(path);
+  auto h = st ? io::hash_file(path, io::read_mode::sequential, &cancel_) : result<io::content_hash>(err(status::io));
+  if (!h) return std::nullopt;
+  bytes = st->size;
+  hash = *h;
+  return hash;
+}
 
 progress engine::snapshot() const {
   std::lock_guard lock(mutex_);
@@ -589,12 +651,16 @@ void engine::run() {
   std::unordered_set<std::uint64_t> left_sizes;
   for (const auto& [hash, bytes] : left) left_sizes.insert(bytes);
   // A file backed up and then removed from the folder: held, or left deleted.
+  // A backed-up file gone from the folder is copied back, as the phone's backup does (owner,
+  // 2026-12-01, reversing 2026-11-14's "held until someone chooses"); only bytes someone chose
+  // to Leave deleted in Check library stay out. True: it stays out (the caller goes on).
   const auto hold = [&](const asset_file& f, const manifest::row& row, std::string place) {
-    const bool chosen = left.count(row.hash) > 0;
+    if (left.count(row.hash) == 0) return false;
     if (check_only) {
-      report.deleted.push_back({f.id, f.kind, f.filename, std::move(place), row.bytes, chosen});
+      report.deleted.push_back({f.id, f.kind, f.filename, std::move(place), row.bytes, true});
     }
-    set([&](progress& p) { ++(chosen ? p.left_deleted : p.held); });
+    set([&](progress& p) { ++p.left_deleted; });
+    return true;
   };
 
   report.index = lib.has_value();
@@ -662,72 +728,70 @@ void engine::run() {
         // An empty place: an asset whose bytes someone chose to leave deleted
         // (recorded so it is not fetched again each run; see below).
         if (row->path.empty()) {
-          hold(f, *row, row->path);
-          continue;
-        }
-        // Gone only when that is certain: nothing is at the place (not found,
-        // not merely a stat that failed), its folder answers (2026-11-09: an
-        // offline share is not a deletion), and the index, in a scope that can
-        // see the place, answered "nowhere". An error, a scope that cannot see
-        // it (found under "every library", checked now under "this folder"),
-        // or an unreachable folder all leave it found.
-        if (far) {  // no index there: nothing is ever recorded as found with a place
-          ++report.in_backup;
-          set([&](progress& p) { ++p.skipped; });
-          continue;
-        }
-        const bool outside = is_absolute(row->path);
-        const std::string where = outside ? row->path
-                                          : io::join_path(options_.destination, io::native_relative(row->path));
-        const auto st = io::stat_path(where);
-        io::content_hash h;
-        const bool index_sees = lib && io::content_hash::from_hex(row->hash, h) &&
-                                (!outside || options_.scope == library_scope::library);
-        enum class verdict { still, gone, recopy } v = verdict::still;
-        if (st && !st->is_directory && st->size == row->bytes) {
-          v = verdict::still;
-        } else if (st && !st->is_directory) {
-          // Something else at its place now (edited, replaced): copied again,
-          // as a copied file is, unless its bytes are elsewhere in the library.
-          const auto answer = index_sees ? find_answer(row->bytes, h) : std::nullopt;
-          v = answer && !answer->empty() ? verdict::still : answer || !index_sees ? verdict::recopy : verdict::still;
-        } else if (!st && st.error() == status::not_found) {
-          const std::string parent(io::parent_of(where));
-          const auto folder = io::stat_path(parent);
-          bool folder_answers = folder && folder->is_directory;
-          // Outside the backup, an empty folder is not proof: an offline
-          // share's mount point is often left behind empty. Its folder must
-          // hold something else for this file to count as removed.
-          if (folder_answers && outside) {
-            const auto children = io::list_children(parent, true);
-            folder_answers = children && !children->empty();
+          // Left deleted once: it stays out while that choice stands; else copied below.
+          if (hold(f, *row, row->path)) continue;
+        } else {
+          // Gone only when that is certain: nothing is at the place (not found,
+          // not merely a stat that failed), its folder answers (2026-11-09: an
+          // offline share is not a deletion), and the index, in a scope that can
+          // see the place, answered "nowhere". An error, a scope that cannot see
+          // it (found under "every library", checked now under "this folder"),
+          // or an unreachable folder all leave it found.
+          if (far) {  // no index there: nothing is ever recorded as found with a place
+            ++report.in_backup;
+            set([&](progress& p) { ++p.skipped; });
+            continue;
           }
-          if (!folder_answers) {
+          const bool outside = is_absolute(row->path);
+          const std::string where = outside ? row->path
+                                            : io::join_path(options_.destination, io::native_relative(row->path));
+          const auto st = io::stat_path(where);
+          io::content_hash h;
+          const bool index_sees = lib && io::content_hash::from_hex(row->hash, h) &&
+                                  (!outside || options_.scope == library_scope::library);
+          enum class verdict { still, gone, recopy } v = verdict::still;
+          if (st && !st->is_directory && st->size == row->bytes) {
             v = verdict::still;
-          } else if (index_sees) {
-            const auto answer = find_answer(row->bytes, h);
-            v = answer && answer->empty() ? verdict::gone : verdict::still;
-          } else {
-            v = verdict::gone;
+          } else if (st && !st->is_directory) {
+            // Something else at its place now (edited, replaced): copied again,
+            // as a copied file is, unless its bytes are elsewhere in the library.
+            const auto answer = index_sees ? find_answer(row->bytes, h) : std::nullopt;
+            v = answer && !answer->empty() ? verdict::still : answer || !index_sees ? verdict::recopy : verdict::still;
+          } else if (!st && st.error() == status::not_found) {
+            const std::string parent(io::parent_of(where));
+            const auto folder = io::stat_path(parent);
+            bool folder_answers = folder && folder->is_directory;
+            // Outside the backup, an empty folder is not proof: an offline
+            // share's mount point is often left behind empty. Its folder must
+            // hold something else for this file to count as removed.
+            if (folder_answers && outside) {
+              const auto children = io::list_children(parent, true);
+              folder_answers = children && !children->empty();
+            }
+            if (!folder_answers) {
+              v = verdict::still;
+            } else if (index_sees) {
+              const auto answer = find_answer(row->bytes, h);
+              v = answer && answer->empty() ? verdict::gone : verdict::still;
+            } else {
+              v = verdict::gone;
+            }
           }
-        }
-        if (v == verdict::still) {
-          ++report.in_backup;
-          set([&](progress& p) { ++p.skipped; });
-          continue;
-        }
-        if (v == verdict::gone) {
-          // Its bytes were in the library and someone removed them: deleted
-          // since, held like a copied file (below).
-          hold(f, *row, row->path);
-          continue;
+          if (v == verdict::still) {
+            ++report.in_backup;
+            set([&](progress& p) { ++p.skipped; });
+            continue;
+          }
+          // Its bytes were in the library and someone removed them: copied back, as a
+          // copied file is (below), unless someone chose to leave them deleted.
+          if (v == verdict::gone && hold(f, *row, row->path)) continue;
         }
       } else {
         // Wherever it was written, in whichever layout: a layout change moves nothing.
         const std::string place = stored_place(row->path);
         if (far) {
           // On the server: there, or the server could not say (never taken for deleted),
-          // or gone from it: held, as a file deleted from a folder is.
+          // or gone from it: sent again, as a file deleted from a folder is copied back.
           const auto there = far->has(place);
           // "Not there" or no answer is believed only from a folder that answers now: a
           // server gone, or its drive unplugged (which also reads as not found), stops the
@@ -736,48 +800,60 @@ void engine::run() {
             abort_why = "The server is no longer reachable; run again when it is back.";
             break;
           }
-          if (there && !there.value()) {
-            hold(f, *row, place);
-          } else {
+          if (!(there && !there.value())) {
             ++report.in_backup;
             set([&](progress& p) { ++p.skipped; });
+            continue;
           }
-          continue;
-        }
-        const std::string where = io::join_path(options_.destination, io::native_relative(place));
-        const auto st = io::stat_path(where);
-        if (st && !st->is_directory && st->size == row->bytes) {
-          ++report.in_backup;
-          set([&](progress& p) { ++p.skipped; });
-          continue;
-        }
-        // Something else is at its place now (edited in place, replaced):
-        // copied again beside it, as before (a new name, never an overwrite).
-        // Absent means not found: a stat that failed otherwise says nothing.
-        const bool absent = !st && st.error() == status::not_found;
-        if (!st && !absent) {
-          ++report.in_backup;
-          set([&](progress& p) { ++p.skipped; });
-          continue;
-        }
-        // Not where it was put, but its bytes are elsewhere in the library:
-        // moved (reorganised by someone), not deleted. Found, not copied again.
-        if (const auto it = moved.find(place); it != moved.end()) {
-          if (check_only) {
-            report.in_library.push_back({f.filename, {it->second}});
-          } else {
-            log.record(f, found_path(it->second), row->bytes, row->hash, true);
-            set([&](progress& p) { ++p.found; });
+          // Gone from the server: sent again (below), unless left deleted.
+          if (hold(f, *row, place)) continue;
+        } else {
+          const std::string where = io::join_path(options_.destination, io::native_relative(place));
+          const auto st = io::stat_path(where);
+          if (st && !st->is_directory && st->size == row->bytes) {
+            // Copies made before 2026-12-01 carry the time they were copied, so
+            // a 2022 photo read as 2026 wherever the file's time is the date.
+            // Each takes its photo's time once, on the next run that sees it,
+            // and with it the place and date the library knows and it lacks.
+            if (!check_only && f.created_unix > 0 && st->mtime_unix != f.created_unix) {
+              std::uint64_t bytes = st->size;
+              io::content_hash h;
+              const bool known = io::content_hash::from_hex(row->hash, h);
+              if (const auto now = complete_copy(where, f, bytes, h)) {
+                log.record(f, row->path, bytes, now->hex());
+              }
+              if (io::set_file_times(where, f.created_unix) && lib && known) {
+                options_.index->record(options_.destination, where, bytes, f.created_unix, h);
+              }
+            }
+            ++report.in_backup;
+            set([&](progress& p) { ++p.skipped; });
+            continue;
           }
-          continue;
-        }
-        // Deleted since it was backed up (owner, 2026-11-14): never copied
-        // back by itself. The destination answers and holds this manifest, so
-        // this is the real folder, not an offline share's empty mount point.
-        // Check library offers Copy again or Leave deleted.
-        if (absent) {
-          hold(f, *row, place);
-          continue;
+          // Something else is at its place now (edited in place, replaced):
+          // copied again beside it, as before (a new name, never an overwrite).
+          // Absent means not found: a stat that failed otherwise says nothing.
+          const bool absent = !st && st.error() == status::not_found;
+          if (!st && !absent) {
+            ++report.in_backup;
+            set([&](progress& p) { ++p.skipped; });
+            continue;
+          }
+          // Not where it was put, but its bytes are elsewhere in the library:
+          // moved (reorganised by someone), not deleted. Found, not copied again.
+          if (const auto it = moved.find(place); it != moved.end()) {
+            if (check_only) {
+              report.in_library.push_back({f.filename, {it->second}});
+            } else {
+              log.record(f, found_path(it->second), row->bytes, row->hash, true);
+              set([&](progress& p) { ++p.found; });
+            }
+            continue;
+          }
+          // Deleted since it was backed up: copied back (below), as the phone's backup does
+          // (owner, 2026-12-01), unless someone chose Leave deleted. The destination answers and
+          // holds this manifest, so this is the real folder, not an offline share's empty mount.
+          if (absent && hold(f, *row, place)) continue;
         }
       }
     }
@@ -938,18 +1014,98 @@ void engine::run() {
       if (fail_file(f)) break;
       continue;
     }
-    log.record(f, sub.empty() ? name : sub + "/" + name, copied->bytes, copied->source_hash.hex());
+    // What the library knows and the copy lacks (its place, its date taken)
+    // goes into it; then the copy carries the time its photo was taken, not
+    // the time it was copied: search, Finder and the phone date a file
+    // without a date of its own by it.
+    std::uint64_t bytes = copied->bytes;
+    io::content_hash hash = copied->source_hash;
+    (void)complete_copy(final_path, f, bytes, hash);
+    if (f.created_unix > 0) (void)io::set_file_times(final_path, f.created_unix);
+    log.record(f, sub.empty() ? name : sub + "/" + name, bytes, hash.hex());
     // The library index learns the copy, so Import (and the next check)
     // knows these bytes are here without reading them.
     if (lib) {
       if (const auto st = io::stat_path(final_path)) {
-        options_.index->record(options_.destination, final_path, st->size, st->mtime_unix, copied->source_hash);
+        options_.index->record(options_.destination, final_path, st->size, st->mtime_unix, hash);
       }
     }
     set([&](progress& p) {
       ++p.done;
       if (!tmp.empty()) ++p.fetched;
     });
+  }
+
+  // Photos deleted from Photos since the last run: their copies to the destination's trash, as
+  // the phone's backup does (owner, 2026-12-01; src/mobile/backup.cpp trash_deleted). Only after
+  // a whole run, so the listing it checks against is complete.
+  if (!check_only && !stopped && !abort_why && k >= order.size()) {
+    if (const std::vector<std::string> deleted = source_->deleted(); !deleted.empty()) {
+      std::unordered_set<std::string> in_photos;
+      for (const asset_file& f : files) in_photos.insert(f.id);
+      // Backed up here, and not in Photos again (restored from Recently Deleted: its copy stays).
+      // A found row is the person's own file elsewhere in the library, never ours to move.
+      std::vector<std::string> going;
+      for (const std::string& id : deleted) {
+        if (in_photos.count(id) > 0) continue;
+        const auto rows = log.rows_of(id);
+        if (std::any_of(rows.begin(), rows.end(), [](const auto& r) { return !r.found && !r.path.empty(); })) {
+          going.push_back(id);
+        }
+      }
+      const bool bulk = going.size() > kMaxDeletedAtOnce;
+      const std::unordered_set<std::string> to_go(going.begin(), going.end());
+      char day[16] = {};
+      const std::time_t now = std::time(nullptr);
+      std::tm tmv{};
+#if defined(_WIN32)
+      localtime_s(&tmv, &now);
+#else
+      localtime_r(&now, &tmv);
+#endif
+      std::strftime(day, sizeof(day), "%Y-%m-%d", &tmv);
+      std::vector<std::string> handled;
+      for (const std::string& id : deleted) {
+        if (cancel_.load(std::memory_order_acquire)) break;
+        bool finished = true;
+        if (to_go.count(id) > 0 && !bulk) {
+          for (const auto& r : log.rows_of(id)) {
+            if (r.found || r.path.empty()) continue;
+            const std::string place = stored_place(r.path);
+            if (!log.shared(r.path, id)) {
+              bool moved = false;
+              if (far) {
+                moved = static_cast<bool>(far->trash(place));
+              } else {
+                const std::string from = io::join_path(options_.destination, io::native_relative(place));
+                const std::string to_dir = io::join_path(
+                    options_.destination,
+                    io::native_relative(std::string(kTrashFolder) + "/" + day + "/" + std::string(io::parent_of(place))));
+                const auto st = io::stat_path(from);
+                if (!st && st.error() == status::not_found) {
+                  moved = true;  // gone already
+                } else if (st && io::make_directories(to_dir)) {
+                  const std::string name = io::unique_name(std::string(io::file_name_of(place)), [&](std::string_view c) {
+                    return io::file_exists(io::join_path(to_dir, c));
+                  });
+                  const auto r2 = name.empty() ? result<io::rename_outcome>(err(status::io))
+                                               : io::rename_no_replace(from, io::join_path(to_dir, name));
+                  moved = r2 && r2.value() == io::rename_outcome::renamed;
+                }
+              }
+              if (!moved) {
+                finished = false;
+                break;
+              }
+              set([&](progress& p) { ++p.trashed; });
+            }
+            log.forget(id, r.kind);
+          }
+        }
+        if (finished) handled.push_back(id);
+      }
+      source_->deleted_handled(handled);
+    }
   }
 
   // Stopped (paused, or the destination went) with files still to retry: they

@@ -533,7 +533,9 @@ result<std::vector<library_file>> enumerate_files(const std::atomic<bool>* cance
   std::vector<library_file> out;
   @autoreleasepool {
     PHFetchOptions* o = library_options();
-    o.includeHiddenAssets = YES;  // a backup keeps what the user hid, too
+    // The Hidden album stays out, as on the phone (owner, 2026-12-01: both backups the same;
+    // the phone's call B8). library_options() leaves it out already: said here so it stays out.
+    o.includeHiddenAssets = NO;
     // Newest first, as the phone's backup (src/mobile/backup.h): recent photos are safe soonest,
     // and a run stopped part-way has covered the same end of the library on both.
     o.sortDescriptors = @[ [NSSortDescriptor sortDescriptorWithKey:@"creationDate" ascending:NO] ];
@@ -554,6 +556,9 @@ result<std::vector<library_file>> enumerate_files(const std::atomic<bool>* cance
         const std::string key = std::string(kKeyPrefix) + utf8(a.localIdentifier);
         const std::int64_t created =
             a.creationDate ? static_cast<std::int64_t>(a.creationDate.timeIntervalSince1970) : 0;
+        CLLocation* loc = a.location;
+        const bool located = loc && CLLocationCoordinate2DIsValid(loc.coordinate) &&
+                             !(loc.coordinate.latitude == 0 && loc.coordinate.longitude == 0);
         for (PHAssetResource* r in [PHAssetResource assetResourcesForAsset:a]) {
           int kind = -1;
           switch (r.type) {
@@ -570,6 +575,15 @@ result<std::vector<library_file>> enumerate_files(const std::atomic<bool>* cance
           f.name = utf8(r.originalFilename);
           if (f.name.empty()) f.name = kind == 1 ? "Live Photo.MOV" : "Photo";
           f.created = created;
+          if (located) {
+            f.has_location = true;
+            f.lat = loc.coordinate.latitude;
+            f.lon = loc.coordinate.longitude;
+            if (loc.verticalAccuracy >= 0) {  // negative: no altitude known
+              f.has_altitude = true;
+              f.altitude = loc.altitude;
+            }
+          }
           // PHAssetResource has no public size property; `fileSize` is the
           // key Photos itself fills (KVC, read-only). Absent or not a number:
           // 0, unknown, and Check library treats the file as not matched.
@@ -588,6 +602,100 @@ result<std::vector<library_file>> enumerate_files(const std::atomic<bool>* cance
     if (stopped) return err(status::cancelled);
   }
   return out;
+}
+
+namespace {
+
+NSURL* deletions_file() {
+  NSURL* base = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory
+                                                       inDomains:NSUserDomainMask].firstObject;
+  NSURL* dir = [[base URLByAppendingPathComponent:@"MediaViewer" isDirectory:YES]
+      URLByAppendingPathComponent:@"Photos Backup" isDirectory:YES];
+  [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  return [dir URLByAppendingPathComponent:@"deletions.plist"];
+}
+
+struct deletions {
+  NSData* token = nil;  // a PHPersistentChangeToken, archived
+  std::vector<std::string> pending;
+};
+
+deletions load_deletions() {
+  deletions d;
+  NSDictionary* dict = [NSDictionary dictionaryWithContentsOfURL:deletions_file()];
+  if (![dict isKindOfClass:[NSDictionary class]]) return d;
+  if ([dict[@"token"] isKindOfClass:[NSData class]]) d.token = dict[@"token"];
+  if ([dict[@"pending"] isKindOfClass:[NSArray class]]) {
+    for (id k in (NSArray*)dict[@"pending"]) {
+      if ([k isKindOfClass:[NSString class]] && [(NSString*)k UTF8String]) d.pending.push_back(utf8(k));
+    }
+  }
+  return d;
+}
+
+void save_deletions(const deletions& d) {
+  NSMutableArray* pending = [NSMutableArray array];
+  for (const auto& k : d.pending) [pending addObject:ns(k)];
+  NSMutableDictionary* dict = [NSMutableDictionary dictionaryWithObject:pending forKey:@"pending"];
+  if (d.token) dict[@"token"] = d.token;
+  [dict writeToURL:deletions_file() atomically:YES];
+}
+
+std::mutex g_deletions_m;
+
+}  // namespace
+
+std::vector<std::string> pending_deletions() {
+  std::lock_guard lock(g_deletions_m);
+  deletions d = load_deletions();
+  @autoreleasepool {
+    PHPhotoLibrary* library = [PHPhotoLibrary sharedPhotoLibrary];
+    if ([PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite] == PHAuthorizationStatusAuthorized) {
+      PHPersistentChangeToken* token = nil;
+      if (d.token) {
+        token = [NSKeyedUnarchiver unarchivedObjectOfClass:[PHPersistentChangeToken class] fromData:d.token error:nil];
+      }
+      NSError* error = nil;
+      PHPersistentChangeFetchResult* changes = token ? [library fetchPersistentChangesSinceToken:token error:&error] : nil;
+      if (changes) {
+        std::set<std::string> gone(d.pending.begin(), d.pending.end());
+        // The token of the last change read, not the library's current one: a deletion made
+        // while these were read is in the next run's history, never skipped.
+        __block PHPersistentChangeToken* read = token;
+        std::set<std::string>* sink = &gone;
+        [changes enumerateChangesWithBlock:^(PHPersistentChange* change, BOOL*) {
+          read = change.changeToken;
+          PHPersistentObjectChangeDetails* details = [change changeDetailsForObjectType:PHObjectTypeAsset error:nil];
+          for (NSString* local in details.deletedLocalIdentifiers) {
+            if (local.UTF8String) sink->insert(std::string(kKeyPrefix) + utf8(local));
+          }
+        }];
+        d.pending.assign(gone.begin(), gone.end());
+        d.token = [NSKeyedArchiver archivedDataWithRootObject:read requiringSecureCoding:YES error:nil];
+      } else {
+        // No history yet, or too old to read: from now on (nothing is taken for deleted).
+        d.token = [NSKeyedArchiver archivedDataWithRootObject:library.currentChangeToken requiringSecureCoding:YES error:nil];
+      }
+    } else {
+      // Limited access: a photo taken out of the selection would read as deleted. Start again
+      // from full access, if it is given.
+      d.token = nil;
+    }
+    save_deletions(d);
+  }
+  return d.pending;
+}
+
+void deletions_handled(const std::vector<std::string>& keys) {
+  if (keys.empty()) return;
+  std::lock_guard lock(g_deletions_m);
+  deletions d = load_deletions();
+  const std::set<std::string> done(keys.begin(), keys.end());
+  d.pending.erase(std::remove_if(d.pending.begin(), d.pending.end(), [&](const std::string& k) { return done.count(k) > 0; }),
+                  d.pending.end());
+  @autoreleasepool {
+    save_deletions(d);
+  }
 }
 
 result<std::string> local_original(std::string_view key, int kind) {
