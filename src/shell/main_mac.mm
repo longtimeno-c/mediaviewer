@@ -2074,6 +2074,11 @@ extern "C" int32_t mv_chrome_remote_admin_request(const char* server_key_utf8, c
   auto r = lib->admin(*id, request_json_utf8, &refusal);
   return MvCopyOut(MvAdminLine(r, refusal), buf, size);
 }
+extern "C" int32_t mv_chrome_remote_admin_own_key(const char* server_key_utf8, char* buf, int32_t size) {
+  mv::remote::library* lib = mv::remote::library::shared();
+  const auto id = MvAdminServer(server_key_utf8);
+  return MvCopyOut(lib && id ? lib->own_key_hex(*id) : std::string{}, buf, size);
+}
 extern "C" void mv_chrome_remote_admin_lock(const char* server_key_utf8) {
   mv::remote::library* lib = mv::remote::library::shared();
   if (const auto id = MvAdminServer(server_key_utf8); lib && id) lib->admin_lock(*id);

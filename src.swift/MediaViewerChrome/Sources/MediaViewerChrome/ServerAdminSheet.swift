@@ -16,6 +16,9 @@ struct AdminDevice: Identifiable, Equatable {
   let computer: Bool
   /// "change" or "view": a phone on the unlimited list always changes (it backs up).
   let role: String
+  /// On the unlimited list (`devices`): a phone that backs up. It has no view/change choice here;
+  /// the host's own card turns its backup off.
+  let unlimited: Bool
   let person: String
   let guest: Bool
   let expires: Int64
@@ -87,6 +90,12 @@ final class ServerAdmin: ObservableObject {
   @Published var message = ""
   @Published var devices: [AdminDevice] = []
   @Published var people: [AdminPerson] = []
+  /// This Mac's own key on the server's lists ("" unknown): its row says so and cannot remove itself.
+  @Published var ownKey = ""
+  /// Locked out after too many wrong passphrases, until this (unix seconds; 0 not).
+  @Published var lockedUntil: Int64 = 0
+
+  var lockedOut: Bool { lockedUntil > Int64(Date().timeIntervalSince1970) }
 
   init(serverKey: String, serverName: String) {
     self.serverKey = serverKey
@@ -112,6 +121,11 @@ final class ServerAdmin: ObservableObject {
 
   func start() async {
     let key = serverKey
+    ownKey = await Task.detached(priority: .userInitiated) { () -> String in
+      var buf = [CChar](repeating: 0, count: 128)
+      let n = key.withCString { k in buf.withUnsafeMutableBufferPointer { mv_chrome_remote_admin_own_key(k, $0.baseAddress, Int32($0.count)) } }
+      return n > 0 && Int(n) < buf.count ? String(cString: buf) : ""
+    }.value
     offered = await Task.detached(priority: .userInitiated) { key.withCString { mv_chrome_remote_admin_offered($0) } }.value
     // Unlocked in the last ten minutes (the core kept the key): straight in.
     if offered == true {
@@ -133,8 +147,12 @@ final class ServerAdmin: ObservableObject {
     busy = false
     guard got.ok else {
       message = got.words
+      if got.why == "locked-out" {
+        lockedUntil = got.until > 0 ? got.until : Int64(Date().timeIntervalSince1970) + 15 * 60
+      }
       return
     }
+    lockedUntil = 0
     unlocked = true
     await refresh()
   }
@@ -173,14 +191,14 @@ final class ServerAdmin: ObservableObject {
     var list: [AdminDevice] = []
     for d in phones.answer["devices"] as? [[String: Any]] ?? [] {
       list.append(AdminDevice(key: d["key"] as? String ?? "", name: d["name"] as? String ?? "",
-                              computer: d["desktop"] as? Bool ?? false, role: "change",
+                              computer: d["desktop"] as? Bool ?? false, role: "change", unlimited: true,
                               person: d["person"] as? String ?? "", guest: false, expires: 0,
                               adminNow: d["admin_now"] as? Bool ?? false))
     }
     for g in limited.answer["grants"] as? [[String: Any]] ?? [] {
       list.append(AdminDevice(key: g["key"] as? String ?? "", name: g["name"] as? String ?? "",
                               computer: g["desktop"] as? Bool ?? false,
-                              role: (g["backup"] as? Bool ?? false) ? "change" : "view",
+                              role: (g["backup"] as? Bool ?? false) ? "change" : "view", unlimited: false,
                               person: g["person"] as? String ?? "", guest: g["guest"] as? Bool ?? false,
                               expires: (g["expires"] as? NSNumber)?.int64Value ?? 0,
                               adminNow: g["admin_now"] as? Bool ?? false))
@@ -232,8 +250,12 @@ struct ServerAdminSheet: View {
         }
       }
       if !admin.message.isEmpty {
-        Text(admin.message).font(MVTheme.font(12)).foregroundStyle(MVTheme.title)
-          .fixedSize(horizontal: false, vertical: true)
+        // A refusal: the icon set's triangle in the accent, as the bar's warnings are.
+        HStack(alignment: .firstTextBaseline, spacing: MVTheme.space(6)) {
+          Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
+          Text(admin.message).font(MVTheme.font(12)).fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(MVTheme.accent)
       }
       HStack {
         if admin.unlocked {
@@ -289,55 +311,66 @@ struct ServerAdminSheet: View {
 
   private var unlockView: some View {
     VStack(alignment: .leading, spacing: MVTheme.space(10)) {
-      Text("Enter the server's admin passphrase to manage its devices, people and settings from this Mac. It's checked by the server and never kept here.")
+      Text("Enter the server's admin passphrase to manage its phones, computers and people from this Mac. It's checked by the server and never kept here.")
         .font(MVTheme.font(12)).foregroundStyle(MVTheme.body).fixedSize(horizontal: false, vertical: true)
       HStack {
         SecureField("Admin passphrase", text: $passphrase)
           .textFieldStyle(.roundedBorder)
           .onSubmit(unlock)
+          .disabled(admin.lockedOut)
         Button("Unlock", action: unlock)
           .keyboardShortcut(.defaultAction)
-          .disabled(passphrase.isEmpty || admin.busy)
+          .disabled(passphrase.isEmpty || admin.busy || admin.lockedOut)
       }
     }
   }
 
   private func unlock() {
+    guard !admin.lockedOut else { return }
     let typed = passphrase
     passphrase = ""
     guard !typed.isEmpty else { return }
     Task { await admin.unlock(typed) }
   }
 
-  private var manageView: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: MVTheme.space(6)) {
-        Text("Phones and computers").font(MVTheme.font(13)).fontWeight(.semibold).foregroundStyle(MVTheme.title)
-        if admin.devices.isEmpty {
-          Text("Nothing is paired.").font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
-        }
-        ForEach(admin.devices) { deviceRow($0) }
-        Text("A computer's Finder share follows its role after Finish… on the server itself.")
-          .font(MVTheme.font(11)).foregroundStyle(MVTheme.body).padding(.bottom, MVTheme.space(10))
-
-        HStack {
-          Text("People").font(MVTheme.font(13)).fontWeight(.semibold).foregroundStyle(MVTheme.title)
-          Spacer()
-          Button("Add Person…") {
-            personName = ""
-            addingPerson = true
-          }
-          .disabled(admin.busy)
-        }
-        if admin.people.isEmpty {
-          Text("No one yet. A person's role is every one of their devices' role.")
-            .font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
-        }
-        ForEach(admin.people) { personRow($0) }
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
+  /// A short list sits at its own height; only a long one scrolls in a fixed box.
+  @ViewBuilder private var manageView: some View {
+    if admin.devices.count + admin.people.count > 6 {
+      ScrollView { manageList }.frame(minHeight: 260, maxHeight: 460)
+    } else {
+      manageList
     }
-    .frame(minHeight: 260, maxHeight: 460)
+  }
+
+  private var manageList: some View {
+    VStack(alignment: .leading, spacing: MVTheme.space(6)) {
+      Text("Phones and computers").font(MVTheme.font(13)).fontWeight(.semibold).foregroundStyle(MVTheme.title)
+      if admin.devices.isEmpty {
+        Text("Nothing is paired.").font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
+      }
+      ForEach(admin.devices) { deviceRow($0) }
+      if admin.devices.contains(where: { $0.computer && !$0.unlimited }) {
+        Text("A computer's role reaches its Finder share once someone presses Finish… on the server itself.")
+          .font(MVTheme.font(11)).foregroundStyle(MVTheme.body).fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer().frame(height: MVTheme.space(10))
+
+      HStack {
+        Text("People").font(MVTheme.font(13)).fontWeight(.semibold).foregroundStyle(MVTheme.title)
+        Spacer()
+        Button("Add Person…") {
+          personName = ""
+          addingPerson = true
+        }
+        .disabled(admin.busy)
+      }
+      if admin.people.isEmpty {
+        Text("No one yet. A person's role is every one of their devices' role.")
+          .font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
+      }
+      ForEach(admin.people) { personRow($0) }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private func roleBinding(_ current: String, apply: @escaping (String) -> Void) -> Binding<String> {
@@ -354,7 +387,10 @@ struct ServerAdminSheet: View {
         }
       }
       Spacer(minLength: MVTheme.space(8))
-      if d.person.isEmpty {
+      if d.unlimited {
+        Text("Can change files").font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
+          .help("A phone that backs up. Its backup is turned off on the server's own card.")
+      } else if d.person.isEmpty {
         Picker("", selection: roleBinding(d.role) { role in
           Task { await admin.change(["do": "grant", "key": d.key, "role": role]) }
         }) {
@@ -376,12 +412,14 @@ struct ServerAdminSheet: View {
             }
           }
         }
-        Divider()
-        Button("Remove…", role: .destructive) { removing = d }
+        if d.key != admin.ownKey {
+          Divider()
+          Button("Remove…", role: .destructive) { removing = d }
+        }
       } label: {
         Image(systemName: "ellipsis.circle")
       }
-      .menuStyle(.borderlessButton).fixedSize().disabled(admin.busy)
+      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(admin.busy)
       .accessibilityLabel("More for \(d.name)")
     }
     .padding(.vertical, MVTheme.space(3))
@@ -389,12 +427,13 @@ struct ServerAdminSheet: View {
 
   private func deviceNote(_ d: AdminDevice) -> String? {
     var parts: [String] = []
-    if !d.person.isEmpty { parts.append("\(d.person)’s · " + (d.role == "change" ? "Can change files" : "Can view files")) }
+    if d.key == admin.ownKey { parts.append("This Mac") }
+    if !d.person.isEmpty { parts.append("\(d.person)'s · " + (d.role == "change" ? "Can change files" : "Can view files")) }
     if d.guest { parts.append("Guest") }
     if d.expires > 0 {
       parts.append("Until " + Date(timeIntervalSince1970: TimeInterval(d.expires)).formatted(date: .abbreviated, time: .shortened))
     }
-    if d.adminNow { parts.append("Signed in as admin") }
+    if d.adminNow && d.key != admin.ownKey { parts.append("Signed in as admin") }
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 

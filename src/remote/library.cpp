@@ -18,6 +18,7 @@
 #include "io/replace.h"
 #include "io/verified_copy.h"
 #include "mobile/link_payload.h"
+#include "wire/keys.h"
 #include "wire/serve.h"
 #include "wire/serve_wire.h"
 
@@ -559,6 +560,14 @@ result<std::string> library::admin(std::string_view id, const std::string& reque
   auto s = find(id);
   if (!s || !s->link) return err(status::not_found);
   return s->link->admin(request_json, refusal);
+}
+
+std::string library::own_key_hex(std::string_view id) const {
+  auto s = find(id);
+  if (!s) return {};
+  key32 pub{};
+  if (crypto_scalarmult_base(pub.data(), s->device_key.data()) != 0) return {};
+  return driftwire::key_hex(pub);
 }
 
 void library::admin_lock(std::string_view id) {

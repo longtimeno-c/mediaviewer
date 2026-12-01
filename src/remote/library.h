@@ -202,6 +202,9 @@ class library {
   [[nodiscard]] result<std::string> admin(std::string_view id, const std::string& request_json,
                                           std::string* refusal = nullptr);
   void admin_lock(std::string_view id);
+  // This computer's own device key for the server, as the server's lists show it (64 hex),
+  // so the sheet can say which row is this Mac. "" when unknown. Never blocks.
+  [[nodiscard]] std::string own_key_hex(std::string_view id) const;
 
   // ---- reads; every one BLOCKS ------------------------------------------------
   // `person`: the person asked (opened, expanded), so a server in its retry

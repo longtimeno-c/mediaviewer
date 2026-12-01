@@ -583,6 +583,9 @@ int32_t mv_chrome_remote_admin_unlock(const char* server_key_utf8, const char* p
 int32_t mv_chrome_remote_admin_request(const char* server_key_utf8, const char* request_json_utf8, char* buf,
                                        int32_t size);
 void mv_chrome_remote_admin_lock(const char* server_key_utf8);
+// This Mac's own device key for the server, as the server's lists show it (64 hex; "" unknown),
+// so the sheet can mark its own row. [any-thread][no-block]
+int32_t mv_chrome_remote_admin_own_key(const char* server_key_utf8, char* buf, int32_t size);
 
 // docs/plans/desktop-client.md §6a: a paired server's SMB shares in the Finder. `auto`: whether
 // they mount by themselves when the server answers at home (on by default); `mount` mounts now,
