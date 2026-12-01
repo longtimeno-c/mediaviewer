@@ -1073,9 +1073,9 @@ void engine::run() {
             if (r.found || r.path.empty()) continue;
             const std::string place = stored_place(r.path);
             if (!log.shared(r.path, id)) {
-              bool moved = false;
+              bool in_trash = false;
               if (far) {
-                moved = static_cast<bool>(far->trash(place));
+                in_trash = static_cast<bool>(far->trash(place));
               } else {
                 const std::string from = io::join_path(options_.destination, io::native_relative(place));
                 const std::string to_dir = io::join_path(
@@ -1083,17 +1083,17 @@ void engine::run() {
                     io::native_relative(std::string(kTrashFolder) + "/" + day + "/" + std::string(io::parent_of(place))));
                 const auto st = io::stat_path(from);
                 if (!st && st.error() == status::not_found) {
-                  moved = true;  // gone already
+                  in_trash = true;  // gone already
                 } else if (st && io::make_directories(to_dir)) {
                   const std::string name = io::unique_name(std::string(io::file_name_of(place)), [&](std::string_view c) {
                     return io::file_exists(io::join_path(to_dir, c));
                   });
                   const auto r2 = name.empty() ? result<io::rename_outcome>(err(status::io))
                                                : io::rename_no_replace(from, io::join_path(to_dir, name));
-                  moved = r2 && r2.value() == io::rename_outcome::renamed;
+                  in_trash = r2 && r2.value() == io::rename_outcome::renamed;
                 }
               }
-              if (!moved) {
+              if (!in_trash) {
                 finished = false;
                 break;
               }
