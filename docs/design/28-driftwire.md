@@ -1214,8 +1214,9 @@ present the canvas.
 
 ## Privacy (rule 6)
 
-- No path, file name, pixel, EXIF, address or peer name in logs (`log` is ASCII without them),
-  telemetry or crash reports ([13](13-updates-and-telemetry.md)).
+- No path, file name, pixel, EXIF, address or peer name in logs (`log` is ASCII without them; the
+  host puts each line in the OS's log on that machine, never a file), telemetry or crash reports
+  ([13](13-updates-and-telemetry.md)).
 - Beacon/INFO: random id, port, protocol; the name only while the window or a `driftwire` session is
   open; otherwise `MediaViewer` and a rotating id. The long-term identity never appears in a nearby
   handshake.
