@@ -92,6 +92,16 @@ public protocol FolderChanges: Sendable {
   func rename(_ entry: FolderEntry, in folder: Folder, to name: String) async throws
   /// Moves `entry` to the trash on the server, where its owner can restore it.
   func delete(_ entry: FolderEntry, in folder: Folder) async throws
+  /// Whether this phone may delete `item` wherever it is shown (the viewer, All media, a search,
+  /// a person): its folder on the server is found first.
+  func canDelete(_ item: MediaItem) async -> Bool
+  /// `item` to the trash on the server, from wherever it is shown.
+  func delete(_ item: MediaItem) async throws
+}
+
+public extension FolderChanges {
+  func canDelete(_ item: MediaItem) async -> Bool { false }
+  func delete(_ item: MediaItem) async throws { throw ChangeFailure.unsupported }
 }
 
 /// A library with no changes: no server, or the fixtures' read-only libraries.

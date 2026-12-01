@@ -62,6 +62,12 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
   private var soundCancel: LinkCancel?
   // One first copy at a time: a new one (Copy over mobile data) waits for the old one's defer.
   private let oneCopy = OneAtATime()
+  /// A newer catalogue being copied quietly (quietSync), for the line above the tab bar; under `lock`.
+  private var catalogueCopying: TransferActivity?
+  private var lastActivityStep: ContinuousClock.Instant?
+  private var activityListeners: [UUID: AsyncStream<TransferActivity?>.Continuation] = [:]
+  /// The open app's look for a newer catalogue (startCatalogueWatch); main actor only.
+  @MainActor private var catalogueWatch: Task<Void, Never>?
   // Everything that writes into the library: Forget cancels it and waits before deleting.
   private let work = TrackedWork()
   private let continued = ContinuedCopy()  // the BGContinuedProcessingTask's bookkeeping (iOS 26)
@@ -126,10 +132,16 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     // A copy the system did not take still gets the short time iOS gives an app that was just
     // left (a message, the camera), rather than stopping at once.
     NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-      MainActor.assumeIsolated { self?.beginCopyGrace() }
+      MainActor.assumeIsolated {
+        self?.beginCopyGrace()
+        self?.stopCatalogueWatch()
+      }
     }
     NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-      MainActor.assumeIsolated { self?.endCopyGrace() }
+      MainActor.assumeIsolated {
+        self?.endCopyGrace()
+        self?.startCatalogueWatch()
+      }
     }
   }
 
@@ -719,6 +731,39 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     }
   }
 
+  /// How often an open app looks for a newer catalogue. The look is a few kilobytes (§8.4); only a
+  /// newer one is copied, on Wi-Fi.
+  static let catalogueCheckSeconds: UInt64 = 120
+
+  /// While the app is in front, a newer catalogue is looked for every couple of minutes, not only
+  /// when the app comes back or the network changes: what another phone or the computer changed
+  /// arrives while the app stays open (owner, 2026-12-01: "catalogue items dont update very well").
+  @MainActor private func startCatalogueWatch() {
+    catalogueWatch?.cancel()
+    catalogueWatch = Task.detached(priority: .utility) { [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(nanoseconds: Self.catalogueCheckSeconds * 1_000_000_000)
+        guard !Task.isCancelled, let self else { return }
+        self.lookForNewCatalogue()
+      }
+    }
+  }
+
+  @MainActor private func stopCatalogueWatch() {
+    catalogueWatch?.cancel()
+    catalogueWatch = nil
+  }
+
+  /// One look, on a live link to the paired library while no copy the person started is running.
+  private func lookForNewCatalogue() {
+    let link = lock.withLock { () -> LinkHandle? in
+      guard !forgotten, copyCancel == nil, case .reachable = snapshot.synology else { return nil }
+      return handle
+    }
+    guard let link else { return }
+    work.run(priority: .utility) { [weak self] in await self?.quietSync(link) }
+  }
+
   /// A newer generation, on Wi-Fi only: the catalogue the person is using stays until it is ready.
   /// In file mode the same check is how the first catalogue arrives (phone-in-the-app.md §4).
   private func quietSync(_ link: LinkHandle) async {
@@ -736,8 +781,75 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
       return
     }
     guard report.outcome == 16, mayCopyQuietly else { return }
-    let (done, _) = await copy(link: link, cancel: nil, allowExpensive: false, progress: nil)
-    if done == 0, let info = await catalogueNow(link: link) { publishCatalogue(info, from: link) }
+    // Shown above the tab bar while it comes (owner, 2026-12-01: relaunching and "nothing is
+    // happening"); the library lists it once it is open.
+    let started = ContinuousClock.now
+    showCatalogueActivity(done: 0, total: report.total_bytes)
+    let (done, _) = await copy(link: link, cancel: nil, allowExpensive: false) { [weak self] done, total in
+      self?.showCatalogueActivity(done: done, total: total)
+    }
+    if done == 0, let info = await catalogueNow(link: link) {
+      publishCatalogue(info, from: link)
+      // A small catalogue arrives in a blink: the line stays long enough to be read, and says it
+      // arrived, so every update is seen (owner, 2026-12-01: "saw no bottom tab accessory").
+      showCatalogueActivity(arrived: true)
+      let shown = ContinuousClock.now - started
+      try? await Task.sleep(for: max(.seconds(2), .seconds(4) - shown))
+    }
+    endCatalogueActivity()
+  }
+
+  // MARK: A newer catalogue on its way
+
+  public func catalogueActivity() -> AsyncStream<TransferActivity?> {
+    let id = UUID()
+    return AsyncStream { continuation in
+      let now: TransferActivity? = lock.withLock {
+        activityListeners[id] = continuation
+        return catalogueCopying
+      }
+      continuation.yield(now)
+      continuation.onTermination = { [weak self] _ in
+        guard let self else { return }
+        self.lock.withLock { self.activityListeners[id] = nil }
+      }
+    }
+  }
+
+  /// At most four steps a second reach the screen; how far along, by bytes. `arrived`: the last
+  /// step, always shown.
+  private func showCatalogueActivity(done: UInt64 = 0, total: UInt64 = 0, arrived: Bool = false) {
+    let activity = arrived
+      ? TransferActivity(line: "Catalogue updated", shortLine: "Catalogue updated", fraction: 1)
+      : Self.catalogueLine(done: done, total: total)
+    let targets = lock.withLock { () -> [AsyncStream<TransferActivity?>.Continuation] in
+      let now = ContinuousClock.now
+      if !arrived, catalogueCopying != nil, let last = lastActivityStep, now - last < .milliseconds(250) { return [] }
+      lastActivityStep = now
+      catalogueCopying = activity
+      return Array(activityListeners.values)
+    }
+    for c in targets { c.yield(activity) }
+  }
+
+  private func endCatalogueActivity() {
+    let targets = lock.withLock { () -> [AsyncStream<TransferActivity?>.Continuation] in
+      guard catalogueCopying != nil else { return [] }
+      catalogueCopying = nil
+      lastActivityStep = nil
+      return Array(activityListeners.values)
+    }
+    for c in targets { c.yield(nil) }
+  }
+
+  static func catalogueLine(done: UInt64, total: UInt64) -> TransferActivity {
+    let bytes = { (n: UInt64) in ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
+    guard total > 0 else {
+      return TransferActivity(line: "Getting the latest catalogue", shortLine: "Updating catalogue", fraction: nil)
+    }
+    let amounts = "\(bytes(min(done, total))) of \(bytes(total))"
+    return TransferActivity(line: "Getting the latest catalogue · \(amounts)", shortLine: "Catalogue · \(amounts)",
+                            fraction: min(1, Double(done) / Double(total)))
   }
 
   public func forget() async { await removeLibrary(keepingDeviceKey: false) }

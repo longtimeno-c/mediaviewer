@@ -64,9 +64,16 @@ public final class LinkImages: ImageLadder, @unchecked Sendable {
   private let factsCache = ScopedCache<FactsBox>(countLimit: 64)
 
   public func photoFacts(for item: MediaItem) async -> PhotoFacts? {
-    guard item.kind == .photo else { return nil }
     let library = connection.libraryID
     if let known = factsCache.object(library: library, generation: item.id.catalogue, id: item.id.raw) { return known.facts }
+    // A clip's own tags come from its stream (ClipScreen's VideoFacts); what the desktop wrote
+    // beside it, a place and date its file lacks, comes from its sidecar.
+    guard item.kind == .photo else {
+      guard let side = await files.sidecar(for: item), !Task.isCancelled else { return nil }
+      let facts = Self.filling(PhotoFacts(), from: side)
+      factsCache.set(FactsBox(facts), library: library, generation: item.id.catalogue, id: item.id.raw)
+      return facts
+    }
     let head: Data?
     if FilePath.isFile(item.id.raw) {
       head = await files.head(for: item)
@@ -78,8 +85,24 @@ public final class LinkImages: ImageLadder, @unchecked Sendable {
     let facts = await withCheckedContinuation { (out: CheckedContinuation<PhotoFacts?, Never>) in
       decodeQueue.async { out.resume(returning: FileTags.photo(head: head).map(Self.photoFacts)) }
     }
-    if let facts { factsCache.set(FactsBox(facts), library: library, generation: item.id.catalogue, id: item.id.raw) }
-    return facts
+    // What the file lacks may be in its sidecar (a HEIC or PNG the desktop's backup gave the
+    // place and date Photos knows, owner 2026-12-01). Looked for only then.
+    var filled = facts
+    if facts?.location == nil || facts?.capturedAt == nil, let side = await files.sidecar(for: item) {
+      filled = Self.filling(facts ?? PhotoFacts(), from: side)
+    }
+    if let filled { factsCache.set(FactsBox(filled), library: library, generation: item.id.catalogue, id: item.id.raw) }
+    return filled
+  }
+
+  /// `facts` with what it lacks taken from a sidecar; nothing it has is replaced.
+  static func filling(_ facts: PhotoFacts, from side: XmpSidecar) -> PhotoFacts {
+    var out = facts
+    if out.location == nil, let lat = side.latitude, let lon = side.longitude {
+      out.location = GeoPoint(latitude: lat, longitude: lon, altitude: side.altitude)
+    }
+    if out.capturedAt == nil { out.capturedAt = side.takenAt }
+    return out
   }
 
   static func photoFacts(_ head: PhotoHead) -> PhotoFacts {

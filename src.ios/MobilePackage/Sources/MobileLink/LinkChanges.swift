@@ -115,6 +115,23 @@ public struct FileModeChanges: FolderChanges {
     if !LinkFiles.isFileID(entry.id) { gone.insert(entry.id) }
   }
 
+  public func canDelete(_ item: MediaItem) async -> Bool {
+    guard let path = try? await place(.item(item)), let link = await connection.awaitLink() else { return false }
+    return await onLinkQueue {
+      var can: Int32 = 0
+      guard mv_files_can_change(link.raw, &can) == 0, can == 1 else { return false }
+      return Self.writableRoots(link).contains(path.root)
+    }
+  }
+
+  public func delete(_ item: MediaItem) async throws {
+    let source = try await place(.item(item))
+    _ = try await run { link, out in
+      source.root.withCString { r in source.rel.withCString { mv_files_delete(link.raw, r, $0, out) } }
+    }
+    if !LinkFiles.isFileID(item.id.raw) { gone.insert(item.id.raw) }
+  }
+
   private func move(_ source: FilePath, to target: FilePath) async throws {
     _ = try await run { link, out in
       source.root.withCString { r in

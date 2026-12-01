@@ -172,6 +172,21 @@ extension LibraryModel {
     }
   }
 
+  /// One photo or clip deleted from wherever it shows (the viewer): it goes to the trash on the
+  /// server, and every page lists again without it. nil when it went; else why not.
+  public func delete(item: MediaItem) async -> String? {
+    do {
+      try await changes.delete(item)
+    } catch {
+      return ChangeCopy.line(for: (error as? ChangeFailure) ?? .failed, name: item.fileName)
+    }
+    forgetListings { _ in true }
+    forgetPreviews { _ in true }
+    let loads = ([root] + stack).map { load($0, animated: true) }
+    for task in loads { await task.value }
+    return nil
+  }
+
   enum Verb {
     case newFolder
     case rename(String)

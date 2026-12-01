@@ -12,6 +12,7 @@ struct ViewerScreen: View {
 
   @Environment(AppModel.self) private var model
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.horizontalSizeClass) private var sizeClass
 
   @State private var index: Int
   @State private var chromeShown = true
@@ -34,6 +35,11 @@ struct ViewerScreen: View {
   @State private var screen = ScreenEdges()
   /// Save to Photos and Share: the original, one at a time (OriginalActions.swift).
   @State private var transfer = OriginalTransfer()
+  /// The photos this phone may delete on the server, as asked of each one shown.
+  @State private var deletable: [MediaID: Bool] = [:]
+  @State private var confirmingDelete = false
+  @State private var deleting = false
+  @State private var deleteFailure: String?
 
   private struct ScreenEdges: Equatable {
     var bottom: CGFloat = 0
@@ -48,6 +54,12 @@ struct ViewerScreen: View {
   }
 
   private var current: GridEntry { request.entries[index] }
+
+  private var details: some View {
+    DetailsScreen(item: current.item, clip: live.index == index ? live.clip : nil)
+  }
+
+  private var showsDelete: Bool { model.library.itemsDeletable || deletable[current.item.id] == true }
 
   var body: some View {
     ZStack {
@@ -77,10 +89,14 @@ struct ViewerScreen: View {
     .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: chromeShown && !pulling)
     .statusBarHidden(!chromeShown)
     .persistentSystemOverlays(chromeShown ? .automatic : .hidden)
-    .inspector(isPresented: $showDetails) {
-      DetailsScreen(item: current.item, clip: live.index == index ? live.clip : nil)
-        .presentationDetents([.medium, .large])
-        .inspectorColumnWidth(min: 300, ideal: 340, max: 420)
+    // A column on an iPad; a sheet on an iPhone. The inspector's own sheet there, swiped away,
+    // could leave showDetails true, so Details never opened again until the viewer was closed
+    // (owner, 2026-12-01: "the i button isn't working").
+    .inspector(isPresented: sizeClass == .compact ? .constant(false) : $showDetails) {
+      details.inspectorColumnWidth(min: 300, ideal: 340, max: 420)
+    }
+    .sheet(isPresented: sizeClass == .compact ? $showDetails : .constant(false)) {
+      details.presentationDetents([.medium, .large])
     }
     .navigationTransition(.zoom(sourceID: "\(request.context)/\(index)", in: namespace))
     .interactiveDismissDisabled(zoomed)
@@ -122,6 +138,40 @@ struct ViewerScreen: View {
     model.closeViewer(reduceMotion: reduceMotion)
   }
 
+  /// Delete asks first; a photo this phone may not delete (its folder, its role) says so instead.
+  private func askDelete() {
+    let item = current.item
+    Task {
+      let can: Bool
+      if let known = deletable[item.id] {
+        can = known
+      } else {
+        can = await model.library.changes.canDelete(item)
+        deletable[item.id] = can
+      }
+      if can {
+        confirmingDelete = true
+      } else {
+        deleteFailure = ChangeCopy.line(for: .notAllowed, name: item.fileName)
+      }
+    }
+  }
+
+  /// The photo on screen to the server's trash; the viewer closes onto the grid without it.
+  private func deleteCurrent() {
+    let item = current.item
+    deleting = true
+    Task {
+      let why = await model.deleteFromViewer(item)
+      deleting = false
+      if let why {
+        deleteFailure = why
+      } else {
+        model.closeViewer(reduceMotion: reduceMotion)
+      }
+    }
+  }
+
   private var chrome: some View {
     VStack(spacing: 0) {
       controls
@@ -147,10 +197,32 @@ struct ViewerScreen: View {
             .accessibilityIdentifier(zoomed ? "viewer-close-zoomed" : "viewer-close")
           ShareOriginalButton(item: current.item, transfer: transfer)
           Spacer(minLength: 0)
+          // There for every photo once this library has let one be deleted, so it does not come
+          // and go (pushing Save under a finger) as photos are swiped; one this phone may not
+          // delete says so when tapped.
+          if showsDelete {
+            Button { askDelete() } label: { Image(systemName: "trash") }
+              .buttonStyle(ChromeIconStyle())
+              .disabled(deleting)
+              .accessibilityLabel("Delete")
+              .accessibilityIdentifier("viewer-delete")
+          }
           SaveOriginalButton(item: current.item, transfer: transfer)
           Button { showDetails = true } label: { Image(systemName: "info") }
             .buttonStyle(ChromeIconStyle())
             .accessibilityLabel("Details")
+        }
+        // Delete from wherever the photo was opened (All media, a search, a person), not only from
+        // a folder's Select (owner, 2026-12-01): it goes to the trash on the server.
+        .confirmationDialog(ChangeCopy.deleteTitle(1, name: current.item.fileName), isPresented: $confirmingDelete,
+                            titleVisibility: .visible) {
+          Button("Delete", role: .destructive) { deleteCurrent() }
+          Button("Cancel", role: .cancel) {}
+        } message: {
+          Text(ChangeCopy.deleteMessage(1, sample: model.connection.isSample))
+        }
+        .alert(deleteFailure ?? "", isPresented: Binding(get: { deleteFailure != nil }, set: { if !$0 { deleteFailure = nil } })) {
+          Button("OK", role: .cancel) {}
         }
         // Centred on the screen whatever sits at either end, kept clear of the buttons.
         Text((takenDates[current.item.id] ?? current.item.capturedAt).formatted(date: .abbreviated, time: .shortened))
@@ -162,7 +234,9 @@ struct ViewerScreen: View {
           .background(Capsule().fill(.black.opacity(0.5)))
           .dynamicTypeSize(...DynamicTypeSize.xxLarge)
           .padding(.top, 7)
-          .padding(.horizontal, 96)
+          // Clear of the buttons at each end: a third on the right when Delete is there.
+          .padding(.leading, 96)
+          .padding(.trailing, showsDelete ? 148 : 96)
       }
       .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { headerBottom = $0 }
       // The photo's own date taken, from its file: right when the catalogue dated it by the
@@ -170,6 +244,13 @@ struct ViewerScreen: View {
       .task(id: current.item.id) {
         let item = current.item
         if let date = await model.services.images.photoFacts(for: item)?.capturedAt { takenDates[item.id] = date }
+      }
+      .task(id: current.item.id) {
+        let item = current.item
+        guard deletable[item.id] == nil else { return }
+        let can = await model.library.changes.canDelete(item)
+        deletable[item.id] = can
+        if can { model.library.itemsDeletable = true }
       }
       Spacer(minLength: 0)
       bottomSlot
@@ -387,13 +468,14 @@ struct DetailsScreen: View {
       VStack(spacing: 12) {
         InfoCard {
           // The file's own date taken wins: the catalogue's falls back to the file's time.
-          InfoRow(label: "Date", value: (facts?.capturedAt ?? item.capturedAt).formatted(date: .long, time: .shortened))
+          InfoRow(label: "Date", value: (facts?.capturedAt ?? video?.takenAt ?? item.capturedAt).formatted(date: .long, time: .shortened))
           if let place = details?.place { InfoRow(label: "Place", value: place) }
           if let duration = item.duration { InfoRow(label: "Length", value: .clockFrom(duration)) }
         }
-        if let location = facts?.location { LocationCard(point: location, place: details?.place) }
+        // A clip's place from its own tags too, as a photo's from its head.
+        if let location = facts?.location ?? video?.location { LocationCard(point: location, place: details?.place) }
         if item.kind == .clip { videoCard }
-        let camera = facts?.camera ?? details?.camera
+        let camera = facts?.camera ?? details?.camera ?? video?.camera
         let lens = facts?.lens ?? details?.lens
         let exposure = facts?.exposure ?? details?.exposure
         if camera != nil || lens != nil || exposure != nil {
