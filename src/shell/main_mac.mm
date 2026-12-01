@@ -2018,6 +2018,67 @@ extern "C" void mv_chrome_remote_forget(const char* server_key_utf8) {
   [g_chrome_app forgetFolder:mv::remote::server_key(id)];  // its pin on the card, if it has one
   std::thread([lib, id] { (void)lib->forget(id); }).detach();
 }
+// docs/plans/remote-admin.md: administering a paired server, behind the owner's passphrase.
+// [any-thread][blocks]
+namespace {
+std::optional<std::string> MvAdminServer(const char* server_key_utf8) {
+  if (!server_key_utf8) return std::nullopt;
+  auto k = mv::remote::parse_key(server_key_utf8);
+  if (!k) return std::nullopt;
+  return k->server;
+}
+std::string MvAdminLine(const mv::result<std::string>& r, const std::string& refusal) {
+  if (r) {
+    const std::string& a = r.value();
+    return "{\"ok\":true,\"answer\":" + (a.empty() ? std::string("{}") : a) + "}";
+  }
+  const auto doc = mv::json::parse(refusal, 2);
+  const std::string* why = doc ? doc->str("why") : nullptr;
+  mv::json::writer w;
+  w.begin_object().key("ok").boolean(false).key("error").string(mv::status_name(r.error()));
+  w.key("why").string(why ? *why : std::string()).end_object();
+  std::string line = w.take();
+  line.pop_back();  // the service's own refusal JSON, as it came
+  return line + ",\"refusal\":" + (doc ? refusal : std::string("{}")) + "}";
+}
+}  // namespace
+
+extern "C" bool mv_chrome_remote_admin_offered(const char* server_key_utf8) {
+  mv::remote::library* lib = mv::remote::library::shared();
+  const auto id = MvAdminServer(server_key_utf8);
+  if (!lib || !id) return false;
+  auto r = lib->admin_offered(*id);
+  return r && r.value();
+}
+extern "C" int32_t mv_chrome_remote_admin_unlock(const char* server_key_utf8, const char* passphrase_utf8, char* buf,
+                                                 int32_t size) {
+  (void)mv::shell::crash::note_native_call();
+  mv::remote::library* lib = mv::remote::library::shared();
+  const auto id = MvAdminServer(server_key_utf8);
+  if (!lib || !id || !passphrase_utf8) return MvCopyOut("{\"ok\":false,\"error\":\"not_found\",\"why\":\"\",\"refusal\":{}}", buf, size);
+  // NFC, as the host's own card sends it (owner_pass.h: the caller normalises).
+  NSString* typed = [[NSString stringWithUTF8String:passphrase_utf8] precomposedStringWithCanonicalMapping];
+  std::string pass = typed ? std::string([typed UTF8String]) : std::string(passphrase_utf8);
+  std::string refusal;
+  auto r = lib->admin_unlock(*id, pass, &refusal);
+  std::fill(pass.begin(), pass.end(), '\0');
+  return MvCopyOut(MvAdminLine(r, refusal), buf, size);
+}
+extern "C" int32_t mv_chrome_remote_admin_request(const char* server_key_utf8, const char* request_json_utf8, char* buf,
+                                                  int32_t size) {
+  (void)mv::shell::crash::note_native_call();
+  mv::remote::library* lib = mv::remote::library::shared();
+  const auto id = MvAdminServer(server_key_utf8);
+  if (!lib || !id || !request_json_utf8) return MvCopyOut("{\"ok\":false,\"error\":\"not_found\",\"why\":\"\",\"refusal\":{}}", buf, size);
+  std::string refusal;
+  auto r = lib->admin(*id, request_json_utf8, &refusal);
+  return MvCopyOut(MvAdminLine(r, refusal), buf, size);
+}
+extern "C" void mv_chrome_remote_admin_lock(const char* server_key_utf8) {
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (const auto id = MvAdminServer(server_key_utf8); lib && id) lib->admin_lock(*id);
+}
+
 // docs/plans/desktop-client.md §6a: Settings' "Mount shares in the Finder at home". [main-thread]
 static NSString* const kLanShareAutoDefault = @"mv.lanShare.autoMount";
 

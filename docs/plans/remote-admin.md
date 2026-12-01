@@ -1,6 +1,6 @@
 # Administering the server from another computer
 
-**Status: slices 1–2 built (2026-11-30); slices 3–5 planned.** The owner's ask, 2026-11-30: "a remote
+**Status: slices 0–3 built (2026-12-01; the Mac's sheet unverified until macOS CI); slices 4–5 planned.** The owner's ask, 2026-11-30: "a remote
 client should be able to manage settings of the host from its MediaViewer app … I should just have to
 put in the admin passphrase. It should let me update the device's software, manage users and other
 settings as I would", and "control AI indexing / pause / start it as part of this". The owner's
@@ -42,12 +42,13 @@ unlocks, and again after the host restarts, with nothing typed).
   tells the service.
 - `remote::library::admin_offered / admin_unlock / admin / admin_lock (server id)`.
 
-## 3. The Mac's sheet (next)
+## 3. The Mac's sheet (built: devices and people)
 
 - **Bridge:** `mv_chrome_remote_admin_*` in `mv_chrome_bridge.h` and `main_mac.mm`, beside the
   other `mv_chrome_remote_*` calls, over the library calls above. Every call runs on a worker.
 - **Entry:** "Administer This Server…" in `RemoteServerRow`'s context menu (`FolderTreeView.swift`),
-  plus a row per server in Settings → Servers. It is shown when `admin_offered`.
+  while the server is online. The sheet (`ServerAdminSheet.swift`) asks `admin_offered` and says
+  plainly when it is not (an older server, a guest pairing). Not yet: a row in Settings → Servers.
 - **Sheet:** the passphrase in a `SecureField`, never kept by the chrome. Then sections that call the
   verbs the host's card already uses:
   - phones and computers: rename, role, belongs to, remove, guest code;
