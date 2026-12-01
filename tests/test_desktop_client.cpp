@@ -340,7 +340,11 @@ TEST_CASE("a desktop administers its server behind the owner's passphrase, and a
   REQUIRE(d.lib->admin_unlock(*id, pass, &why));
   auto devices = d.lib->admin(*id, "{\"do\":\"devices\"}");
   REQUIRE(devices);
-  CHECK(devices->find("Test Desktop") != std::string::npos);
+  // A computer is on the grants list (it starts as "can view files"), marked signed in as admin.
+  auto computers = d.lib->admin(*id, "{\"do\":\"grants\"}");
+  REQUIRE(computers);
+  CHECK(computers->find("Test Desktop") != std::string::npos);
+  CHECK(computers->find("\"admin_now\":true") != std::string::npos);
 
   // The host restarts (an update): the new session unlocks with the kept key, nothing typed.
   h.stop();
