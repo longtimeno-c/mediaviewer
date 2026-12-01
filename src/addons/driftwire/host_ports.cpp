@@ -303,10 +303,16 @@ std::vector<std::string> advice(const report& r) {
     out.push_back(std::move(line));
   }
   if (missing) {
+    // Nothing here tests from outside, so a forward set by hand is invisible:
+    // say so rather than read as "your forward is broken".
     if (!r.router_found) {
-      out.insert(out.begin(), "No router was found on this network to ask for a port.");
+      out.insert(out.begin(),
+                 "No router was found on this network to ask for a port. If you already forward these by hand, "
+                 "nothing more is needed.");
     } else if (all_silent) {
-      out.insert(out.begin(), "Your router did not answer a request to open a port (UPnP or NAT-PMP may be off in its settings).");
+      out.insert(out.begin(),
+                 "Your router did not answer a request to open a port (UPnP or NAT-PMP may be off in its settings). "
+                 "If you already forward these by hand, nothing more is needed.");
     }
   }
   return out;

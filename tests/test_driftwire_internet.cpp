@@ -1130,6 +1130,7 @@ TEST_CASE("host ports: a router that offers nothing gets the one port to forward
   const auto a = hp::advice(r);
   REQUIRE(a.size() == 3);
   CHECK(a[0].find("did not answer") != std::string::npos);
+  CHECK(a[0].find("If you already forward these by hand, nothing more is needed.") != std::string::npos);
   CHECK(a[1] == "Forward TCP port 7878 on your router to this computer (the service).");
   CHECK(a[2] == "Forward TCP port 8443 on your router to this computer (the relay); outside port 443 instead if "
                 "nothing else uses it.");
@@ -1305,7 +1306,8 @@ TEST_CASE("host ports in the running host: a router silent at the start is asked
   std::string why;
   auto host = cli::host_service::start(o, why);
   REQUIRE(host);
-  REQUIRE(eventually([&] { return state_of(l).find(" not open") != std::string::npos; }, 10));
+  REQUIRE(eventually([&] { return state_of(l).find(" not opened automatically") != std::string::npos; }, 10));
+  CHECK(state_of(l).find("forward these by hand, nothing more is needed") != std::string::npos);
   answering.store(true);
   REQUIRE(eventually([&] { return state_of(l).find("open (PCP)") != std::string::npos; }, 10));
   host->stop();
