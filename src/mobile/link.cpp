@@ -14,6 +14,7 @@
 
 #include <sodium.h>
 
+#include "core/json.h"
 #include "wire/net.h"
 #include "io/content_hash.h"
 #include "io/file_port.h"
@@ -54,6 +55,7 @@ serve::client::options options_for(const service_config& c) {
   // service older than them, or a "view" device, leaves them out or refuses each request.
   o.ops = serve::kAllOps | serve::kWriteOp | serve::kWritesAtOnceOp | serve::kConvertOp | serve::kChangeOps;
   if (c.upgrade) o.ops |= serve::kUpgradeOp;  // granted only on a relayed link
+  if (c.admin) o.ops |= serve::kAdminOp;  // granted to a device paired for good, behind the passphrase
   return o;
 }
 
@@ -1297,4 +1299,117 @@ expected link_session::read_meta(const std::string& root, const std::string& rel
   }
 }
 
+// ---- administering the server (docs/plans/remote-admin.md) ----------------------------------------
+
+struct link_session::kept_key {
+  serve::owner::signer signer;
+  serve::owner::salt_t salt{};
+  std::uint64_t ops = 0, mem = 0;
+  std::chrono::steady_clock::time_point until;
+};
+
+serve::client::derive_fn link_session::kept_derive() {
+  std::shared_ptr<kept_key> k;
+  {
+    std::lock_guard lock(key_m_);
+    k = key_;
+  }
+  return [k](const serve::owner::salt_t& salt, std::uint64_t ops, std::uint64_t mem) -> std::optional<serve::owner::signer> {
+    if (!k || std::chrono::steady_clock::now() >= k->until || salt != k->salt || ops != k->ops || mem != k->mem) {
+      return std::nullopt;
+    }
+    return k->signer;
+  };
+}
+
+result<bool> link_session::admin_offered() {
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  return ((*c)->caps().ops & serve::kAdminOp) != 0;
+}
+
+namespace {
+std::string why_of(const std::string& refusal) {
+  const auto d = json::parse(refusal, 2);
+  const std::string* w = d ? d->str("why") : nullptr;
+  return w ? *w : std::string();
+}
+}  // namespace
+
+result<std::string> link_session::unlock(const std::string& passphrase, std::string* refusal) {
+  std::shared_ptr<kept_key> made;
+  const auto derive = [&](const serve::owner::salt_t& salt, std::uint64_t ops, std::uint64_t mem)
+      -> std::optional<serve::owner::signer> {
+    if (made && made->salt == salt && made->ops == ops && made->mem == mem) return made->signer;  // the retry
+    auto s = serve::owner::derive(passphrase, salt, ops, mem);
+    if (s) {
+      made = std::make_shared<kept_key>();
+      made->signer = *s;
+      made->salt = salt;
+      made->ops = ops;
+      made->mem = mem;
+    }
+    return s;
+  };
+  std::string why;
+  result<std::string> r = err(status::internal);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto c = client(nullptr);
+    if (!c) return err(c.error());
+    why.clear();
+    r = (*c)->unlock(derive, &why);
+    if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+    // The service answers at most one passphrase a second (a typo, then the right one at
+    // once): wait that out and answer again with the key already made, rather than refuse.
+    if (r || why_of(why) != "slow-down") break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  }
+  if (refusal) *refusal = why;
+  std::lock_guard lock(key_m_);
+  key_ = r ? made : nullptr;
+  if (key_) key_->until = std::chrono::steady_clock::now() + std::chrono::seconds(serve::owner::kUnlockSeconds);
+  return r;
+}
+
+result<std::string> link_session::admin(const std::string& request_json, std::string* refusal) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto c = client(nullptr);
+    if (!c) return err(c.error());
+    std::string why;
+    auto r = (*c)->admin(request_json, nullptr, &why);
+    if (!r && why_of(why) == "needs-unlock") {
+      // A new session after a drop, or the ten minutes on the service's clock: the kept key again.
+      bool have = false;
+      {
+        std::lock_guard lock(key_m_);
+        have = key_ && std::chrono::steady_clock::now() < key_->until;
+      }
+      std::string unlock_why;
+      if (have && (*c)->unlock(kept_derive(), &unlock_why)) {
+        why.clear();
+        r = (*c)->admin(request_json, nullptr, &why);
+      } else if (have) {
+        const std::string reason = why_of(unlock_why);
+        if (reason == "passphrase" || reason == "passphrase-changed") {
+          std::lock_guard lock(key_m_);
+          key_.reset();
+        }
+      }
+    }
+    if (refusal) *refusal = why;
+    if (r || (r.error() != status::io && r.error() != status::timeout)) return r;
+    dropped(*c);  // a dropped link: once more on a new one
+  }
+  return err(status::io);
+}
+
+void link_session::lock() {
+  {
+    std::lock_guard lock(key_m_);
+    key_.reset();
+  }
+  if (auto c = client(nullptr)) (void)(*c)->admin("{\"do\":\"lock\"}");
+}
+
 }  // namespace mv::mobile
+

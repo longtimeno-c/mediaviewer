@@ -41,6 +41,7 @@
 #include "wire/grants.h"
 #include "wire/known.h"
 #include "wire/net.h"
+#include "wire/owner_pass.h"
 #include "wire/secrets.h"
 #include "wire/serve.h"
 
@@ -313,6 +314,50 @@ TEST_CASE("a desktop pairs from the code alone and is listed with the phones", "
 // The owner paired at home, then added a DuckDNS name (2026-11-18): the desktop learns it from the
 // service at its next connect and keeps it, so it reaches the server from outside without pairing
 // again. An address the service leaves out never wipes the one kept.
+TEST_CASE("a desktop administers its server behind the owner's passphrase, and again after a drop",
+          "[desktop-client][remote-admin]") {
+  host h;
+  desktop d;
+  auto id = d.lib->pair(h.code(), std::time(nullptr));
+  REQUIRE(id);
+  // Offered, but the service has no passphrase yet: nothing (docs/plans/remote-admin.md).
+  auto offered = d.lib->admin_offered(*id);
+  REQUIRE(offered);
+  CHECK(*offered);
+  std::string why;
+  CHECK_FALSE(d.lib->admin(*id, "{\"do\":\"devices\"}", &why));
+  CHECK(why.find("no-passphrase") != std::string::npos);
+
+  // The owner's passphrase, at the cheapest cost a desktop pays (the floor).
+  const std::string pass = "a long owner passphrase";
+  const auto v = serve::owner::make(pass, 1, serve::owner::kFloorOps, serve::owner::kFloorMem);
+  REQUIRE(v);
+  REQUIRE(serve::owner::save(*h.store, *v));
+  CHECK_FALSE(d.lib->admin(*id, "{\"do\":\"devices\"}", &why));
+  CHECK(why.find("needs-unlock") != std::string::npos);
+  CHECK_FALSE(d.lib->admin_unlock(*id, "not the passphrase at all", &why));
+  CHECK(why.find("\"passphrase\"") != std::string::npos);
+  REQUIRE(d.lib->admin_unlock(*id, pass, &why));
+  auto devices = d.lib->admin(*id, "{\"do\":\"devices\"}");
+  REQUIRE(devices);
+  // A computer is on the grants list (it starts as "can view files"), marked signed in as admin.
+  auto computers = d.lib->admin(*id, "{\"do\":\"grants\"}");
+  REQUIRE(computers);
+  CHECK(computers->find("Test Desktop") != std::string::npos);
+  CHECK(computers->find("\"admin_now\":true") != std::string::npos);
+
+  // The host restarts (an update): the new session unlocks with the kept key, nothing typed.
+  h.stop();
+  h.start(h.port);
+  devices = d.lib->admin(*id, "{\"do\":\"devices\"}", &why);
+  if (!devices) FAIL("after the restart: " << mv::status_name(devices.error()) << " " << why);
+
+  // Locked: the key is gone here too.
+  d.lib->admin_lock(*id);
+  CHECK_FALSE(d.lib->admin(*id, "{\"do\":\"devices\"}", &why));
+  CHECK(why.find("needs-unlock") != std::string::npos);
+}
+
 TEST_CASE("a desktop learns the server's public name after pairing and keeps it", "[desktop-client]") {
   host h;
   desktop d;

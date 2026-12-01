@@ -190,6 +190,22 @@ class library {
   // Bumped whenever a server is added, forgotten, or changes state.
   [[nodiscard]] std::uint64_t generation() const noexcept { return gen_.load(std::memory_order_acquire); }
 
+  // ---- administering the server (docs/plans/remote-admin.md); every one BLOCKS ----
+  // The owner's verbs on this computer's session, behind the owner's passphrase. unlock()
+  // runs Argon2id here (about a second); admin() sends one {"do":...} request and returns its
+  // JSON, re-unlocking with the key kept in memory for ten minutes after a drop. `refusal`
+  // gets the service's {"why":...}: "no-passphrase", "needs-unlock", "passphrase",
+  // "locked-out" (with "until"). status::not_found: no such server.
+  [[nodiscard]] result<bool> admin_offered(std::string_view id);
+  [[nodiscard]] result<std::string> admin_unlock(std::string_view id, const std::string& passphrase,
+                                                 std::string* refusal = nullptr);
+  [[nodiscard]] result<std::string> admin(std::string_view id, const std::string& request_json,
+                                          std::string* refusal = nullptr);
+  void admin_lock(std::string_view id);
+  // This computer's own device key for the server, as the server's lists show it (64 hex),
+  // so the sheet can say which row is this Mac. "" when unknown. Never blocks.
+  [[nodiscard]] std::string own_key_hex(std::string_view id) const;
+
   // ---- reads; every one BLOCKS ------------------------------------------------
   // `person`: the person asked (opened, expanded), so a server in its retry
   // pause is tried again now.

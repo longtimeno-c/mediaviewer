@@ -41,6 +41,14 @@ class child_process {
   virtual void kill() = 0;
 };
 
+// Windows: starts `program` with `args` on its own (no pipe, no console,
+// out of this process's job when the job allows it), so it outlives this
+// process; true when started. The supervisor's update hands over this way
+// (host_cmd.cpp): Task Scheduler would only start it again at its next
+// 5-minute repetition. Elsewhere false: launchd and systemd start the new
+// program themselves on exit 75, and kill a process left behind (systemd).
+[[nodiscard]] bool start_on_its_own(const std::string& program, const std::vector<std::string>& args);
+
 // Blocks until stdin is at its end (or fails); for the child's watcher thread.
 void wait_for_stdin_end();
 

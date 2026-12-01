@@ -109,6 +109,7 @@ struct counters {
   std::uint64_t evicted = 0;        // a waiting hello closed to make room for a newer connection
   std::uint64_t wrong_passphrase = 0;  // owner or claim answers that did not verify
   std::uint64_t unlocks = 0;           // owner sessions unlocked by the passphrase
+  std::uint64_t remote_unlocks = 0;    // of those, another paired device's (remote-admin.md)
   std::uint64_t expired = 0;           // limited devices refused or cut because their time was up
   std::uint64_t relayed = 0;           // connections that came through the relay
   std::uint64_t punched = 0;           // direct paths a relayed phone moved to (nas-relay.md §9)

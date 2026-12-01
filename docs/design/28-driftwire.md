@@ -511,8 +511,10 @@ becomes `owner`; the answer carries the access key; `<folder>/.mediaviewer` beco
 `Catalogue`. The desktop deletes the token. Owned: only the owner's key may re-claim (same keys);
 others are closed after the handshake. `driftwire serve disown` forgets the owner.
 
-**Who may do what.** Phones hold read-only grants. Only the owner's session has `kAdminOp` and may
-send `serve_admin` (devices, add/revoke, pairing code, named folders); others get `refused`.
+**Who may do what.** Phones hold read-only grants. The owner's session has `kAdminOp` and may
+send `serve_admin` (devices, add/revoke, pairing code, named folders). A computer paired for good
+gets it too, but behind the owner's passphrase for every verb ([remote-admin.md](../plans/remote-admin.md));
+others get `refused`.
 
 **Pairing.** Single-use code on the service's clock; a new one withdraws the last (`pair_cancel`).
 `serve_pair` before `serve_hello`; failure `bad-code`; a paired phone rescanning gets `serve_paired`.
@@ -845,6 +847,9 @@ leaves it (`terminal::run_cooked`: raw mode off, the live region erased) and the
 - **Updates.** The supervisor looks at its program every minute; replaced (an install channel's
   update, `driftwire update`, or a new Phone access add-on installing its copy), it stops the child
   and ends 75, and the entry starts the new one: the phones see one reconnect, `serve/` is untouched.
+  On Windows it starts the new one itself first (`start_on_its_own`: detached, out of Task
+  Scheduler's job, the lock let go before), since the task only repeats every 5 minutes; 75 only
+  when that fails ([remote-admin.md](../plans/remote-admin.md) §0).
 - **Sleep.** While hosting it holds the OS's "system required" request through `power::hold_for`
   ("Driftwire is hosting your server"): the display may still sleep. `host stay-awake off` drops it.
 - **Elevation.** Refused as root or elevated, as `serve`.

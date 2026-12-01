@@ -1421,25 +1421,125 @@ TEST_CASE("phone pairing: the Mac can tell when its code has been used", "[phone
 
 // ---- who may administer ----------------------------------------------------------------------
 
-TEST_CASE("phone pairing: only the owner's session can administer", "[phone-pairing]") {
+TEST_CASE("phone pairing: a computer administers only behind the owner's passphrase; a phone never", "[phone-pairing][remote-admin]") {
   nas n;
   desktop mac;
   REQUIRE(mac.d->claim(utf8(n.share), n.local(), ""));
   auto p = mac.d->start_pairing();
   REQUIRE(p);
+  // A phone paired for good is never offered it: it is never told the salt.
   const key32 phone = random_key();
   REQUIRE(n.phone(phone, p->code));
+  serve::client::options po;
+  po.access_key = n.access;
+  po.device_key = phone;
+  po.service_key = n.identity;
+  po.id = "bbbbbbbbbbbbbbbb";
+  po.ops = serve::kAllOps | serve::kAdminOp;
+  {
+    auto pc = serve::client::open(n.connect(), po);
+    REQUIRE(pc);
+    CHECK(((*pc)->caps().ops & serve::kAdminOp) == 0);
+    auto refused = (*pc)->admin("{\"do\":\"challenge\"}");
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error() == mv::status::permission_denied);
+  }
 
+  // A computer (the Mac administering the PC): paired as a desktop.
+  p = mac.d->start_pairing();
+  REQUIRE(p);
+  const key32 laptop = random_key();
   serve::client::options o;
   o.access_key = n.access;
-  o.device_key = phone;
+  o.device_key = laptop;
+  o.service_key = n.identity;
+  o.id = "cccccccccccccccc";
+  o.device_name = "MacBook";
+  o.device_kind = serve::kDeviceDesktop;
+  o.pair_code = p->code;
+  o.ops = serve::kAllOps | serve::kAdminOp;
+  REQUIRE(serve::client::open(n.connect(), o));
+  o.pair_code.clear();
+  const auto open = [&] {
+    auto c = serve::client::open(n.connect(), o);
+    REQUIRE(c);
+    return std::move(*c);
+  };
+  auto c = open();
+  // Offered (remote-admin.md), but it is not the owner: no passphrase set, so nothing at all
+  // (where the owner's own key would be enough).
+  REQUIRE(((c)->caps().ops & serve::kAdminOp) != 0);
+  CHECK(c->caps().role == "view");  // its own role, not "admin"
+  std::string refusal;
+  CHECK_FALSE(c->admin("{\"do\":\"devices\"}", nullptr, &refusal));
+  CHECK(why_in(refusal) == "no-passphrase");
+  CHECK_FALSE(c->admin("{\"do\":\"challenge\"}", nullptr, &refusal));
+  CHECK(why_in(refusal) == "no-passphrase");
+
+  // With one set: even reading needs the unlock.
+  init_passphrase(n);
+  CHECK_FALSE(c->admin("{\"do\":\"devices\"}", nullptr, &refusal));
+  CHECK(why_in(refusal) == "needs-unlock");
+  CHECK_FALSE(c->admin("{\"do\":\"people\"}", nullptr, &refusal));
+  CHECK(why_in(refusal) == "needs-unlock");
+  CHECK(c->admin("{\"do\":\"owner_status\"}"));  // only says whether it is unlocked
+
+  // A wrong passphrase counts toward the owner's lock-out like any other.
+  CHECK_FALSE(c->unlock([](const owner::salt_t& salt, std::uint64_t ops, std::uint64_t mem) {
+    return owner::derive("not the passphrase at all", salt, ops, mem);
+  }, &refusal, owner::kMinOps, owner::kMinMem));
+  CHECK(why_in(refusal) == "passphrase");
+
+  // The right one: the owner's verbs, for this session alone, and the host sees it.
+  const auto pass = with_passphrase(kPass);
+  REQUIRE(c->unlock(pass.sign, &refusal, owner::kMinOps, owner::kMinMem));
+  CHECK(c->admin("{\"do\":\"devices\"}"));
+  // The host's own card says so on the computer's row (a computer is on the grants list).
+  auto owner_view = c->admin("{\"do\":\"grants\"}");
+  REQUIRE(owner_view);
+  CHECK(owner_view->find("\"admin_now\":true") != std::string::npos);
+  CHECK(c->admin("{\"do\":\"person_set\",\"name\":\"Tristan\",\"role\":\"change\"}"));
+  CHECK(n.srv->stats().remote_unlocks == 1);
+  auto other = open();
+  CHECK_FALSE(other->admin("{\"do\":\"devices\"}", nullptr, &refusal));
+  CHECK(why_in(refusal) == "needs-unlock");
+
+  // Locked again: back to nothing, and the host no longer lists it as signed in.
+  REQUIRE(c->admin("{\"do\":\"lock\"}"));
+  CHECK_FALSE(c->admin("{\"do\":\"devices\"}", nullptr, &refusal));
+  CHECK(why_in(refusal) == "needs-unlock");
+  REQUIRE(c->unlock(pass.sign, nullptr, owner::kMinOps, owner::kMinMem));
+  n.steady_skew_s = owner::kUnlockSeconds + 1;
+  CHECK_FALSE(c->admin("{\"do\":\"devices\"}", nullptr, &refusal));
+  CHECK(why_in(refusal) == "needs-unlock");
+}
+
+TEST_CASE("phone pairing: a guest or a timed device is never offered admin", "[phone-pairing][remote-admin]") {
+  nas n;
+  init_passphrase(n);
+  claimer m(n);
+  const auto pass = with_passphrase(kPass);
+  REQUIRE(m.claim(&pass));
+  auto s = m.session();
+  REQUIRE(s);
+  REQUIRE((*s)->unlock(pass.sign, nullptr, owner::kMinOps, owner::kMinMem));
+  const std::string code(32, 'c');
+  REQUIRE((*s)->admin("{\"do\":\"guest_code\",\"code\":\"" + code + "\",\"ttl_ms\":60000,\"for_s\":3600}"));
+  // A computer that paired with a guest code: timed, so never.
+  const key32 guest = random_key();
+  serve::client::options o;
+  o.access_key = n.access;
+  o.device_key = guest;
   o.service_key = n.identity;
   o.id = "bbbbbbbbbbbbbbbb";
+  o.device_name = "Visitor's laptop";
+  o.device_kind = serve::kDeviceDesktop;
+  o.pair_code = code;
   o.ops = serve::kAllOps | serve::kAdminOp;
   auto c = serve::client::open(n.connect(), o);
   REQUIRE(c);
-  CHECK(((*c)->caps().ops & serve::kAdminOp) == 0);  // never offered to a phone
-  auto refused = (*c)->admin("{\"do\":\"devices\"}");
+  CHECK(((*c)->caps().ops & serve::kAdminOp) == 0);
+  auto refused = (*c)->admin("{\"do\":\"challenge\"}");
   REQUIRE_FALSE(refused);
   CHECK(refused.error() == mv::status::permission_denied);
 }

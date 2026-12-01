@@ -18,6 +18,7 @@
 #include "io/replace.h"
 #include "io/verified_copy.h"
 #include "mobile/link_payload.h"
+#include "wire/keys.h"
 #include "wire/serve.h"
 #include "wire/serve_wire.h"
 
@@ -300,6 +301,7 @@ std::unique_ptr<mobile::link_session> make_link(const config& cfg, const std::st
   c.device_key = device;
   c.device_name = cfg.device_name;
   c.upgrade = true;  // a desktop is never on mobile data: the direct path is always wanted
+  c.admin = true;    // offered behind the owner's passphrase (docs/plans/remote-admin.md)
   c.loopback_only = cfg.loopback_only;
   return std::make_unique<mobile::link_session>(std::move(c));
 }
@@ -540,6 +542,36 @@ std::optional<route_seen> library::last_route(std::string_view id) const {
 bool library::share_login(std::string_view id, std::string& user, std::string& password) const {
   auto s = find(id);
   return s && s->link && s->link->share_login(user, password);
+}
+
+result<bool> library::admin_offered(std::string_view id) {
+  auto s = find(id);
+  if (!s || !s->link) return err(status::not_found);
+  return s->link->admin_offered();
+}
+
+result<std::string> library::admin_unlock(std::string_view id, const std::string& passphrase, std::string* refusal) {
+  auto s = find(id);
+  if (!s || !s->link) return err(status::not_found);
+  return s->link->unlock(passphrase, refusal);
+}
+
+result<std::string> library::admin(std::string_view id, const std::string& request_json, std::string* refusal) {
+  auto s = find(id);
+  if (!s || !s->link) return err(status::not_found);
+  return s->link->admin(request_json, refusal);
+}
+
+std::string library::own_key_hex(std::string_view id) const {
+  auto s = find(id);
+  if (!s) return {};
+  key32 pub{};
+  if (crypto_scalarmult_base(pub.data(), s->device_key.data()) != 0) return {};
+  return driftwire::key_hex(pub);
+}
+
+void library::admin_lock(std::string_view id) {
+  if (auto s = find(id); s && s->link) s->link->lock();
 }
 
 std::shared_ptr<library::server_rt> library::find(std::string_view id) const {

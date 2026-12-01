@@ -567,6 +567,26 @@ int32_t mv_chrome_remote_open_key(char* buf, int32_t size);
 void mv_chrome_remote_pair(const char* code_utf8);
 void mv_chrome_remote_connect(void);
 void mv_chrome_remote_forget(const char* server_key_utf8);
+// docs/plans/remote-admin.md: administering a paired server from this Mac, behind the
+// owner's passphrase. Each BLOCKS (a network round trip; unlock runs Argon2id, about a
+// second): call them off the main thread. `server_key` is the server's "remote:…/" key.
+// `offered`: whether the server lets this Mac administer it (connects if needed).
+// `unlock` and `request` write one JSON line into `buf`: {"ok":true,"answer":{…}} or
+// {"ok":false,"error":"<status>","why":"<refusal>","refusal":{…}}; why is
+// "no-passphrase", "needs-unlock", "passphrase", "locked-out" (refusal.until) or "".
+// The return is the line's length; a longer one than `size` is cut, never asked again,
+// so pass 256 KiB. `request_json` is one {"do":…} verb as the host's own card sends it.
+// The passphrase is never kept here: the key made from it stays in memory for ten
+// minutes (re-unlocking after a drop); `lock` forgets it. [any-thread][blocks]
+bool mv_chrome_remote_admin_offered(const char* server_key_utf8);
+int32_t mv_chrome_remote_admin_unlock(const char* server_key_utf8, const char* passphrase_utf8, char* buf, int32_t size);
+int32_t mv_chrome_remote_admin_request(const char* server_key_utf8, const char* request_json_utf8, char* buf,
+                                       int32_t size);
+void mv_chrome_remote_admin_lock(const char* server_key_utf8);
+// This Mac's own device key for the server, as the server's lists show it (64 hex; "" unknown),
+// so the sheet can mark its own row. [any-thread][no-block]
+int32_t mv_chrome_remote_admin_own_key(const char* server_key_utf8, char* buf, int32_t size);
+
 // docs/plans/desktop-client.md §6a: a paired server's SMB shares in the Finder. `auto`: whether
 // they mount by themselves when the server answers at home (on by default); `mount` mounts now,
 // showing the OS's sign-in if it has none saved; `unmount` takes every server share away.

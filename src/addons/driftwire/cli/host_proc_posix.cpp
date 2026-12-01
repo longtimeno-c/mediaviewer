@@ -106,6 +106,8 @@ std::unique_ptr<child_process> child_process::start(const std::string& program, 
   return std::make_unique<posix_child>(pid, fds[1]);
 }
 
+bool start_on_its_own(const std::string&, const std::vector<std::string>&) { return false; }
+
 void wait_for_stdin_end() {
   char buf[256];
   for (;;) {

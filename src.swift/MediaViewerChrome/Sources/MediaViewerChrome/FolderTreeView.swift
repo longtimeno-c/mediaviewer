@@ -289,6 +289,8 @@ private struct RemoteServerRow: View {
   @ObservedObject var server: RemoteServer
   @ObservedObject var node: TreeNode
   let current: String
+  /// docs/plans/remote-admin.md: the admin sheet, open.
+  @State private var administering = false
 
   init(server: RemoteServer, current: String) {
     self.server = server
@@ -330,10 +332,16 @@ private struct RemoteServerRow: View {
         Button("Mount Shares in Finder") { mv_chrome_lan_share_mount() }
         Button("Unmount Shares") { mv_chrome_lan_share_unmount() }
         Divider()
+        Button("Administer This Server…") { administering = true }
+          .disabled(server.state != "online")
+        Divider()
         Button("Forget This Server") { server.key.withCString { mv_chrome_remote_forget($0) } }
       }
     }
     .id(server.key)
+    .sheet(isPresented: $administering) {
+      ServerAdminSheet(serverKey: server.key, serverName: server.name) { administering = false }
+    }
   }
 }
 

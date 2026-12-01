@@ -318,9 +318,9 @@ of the share, and the card's one list is **Phones and computers**.
   They are machine-made, one per computer, in the owner-only store beside the pairing keys, and
   never logged or listed. A person's password is still never kept.
 
-**Not built yet:** admin from another computer. A paired computer given **admin** gets the owner's
-admin verbs, behind the same passphrase unlock, so it can rename and set roles from its own card.
-Today the card that edits the list is the host's own.
+**Admin from another computer:** built in the service and the Mac's core, behind the owner's
+passphrase, for a computer paired for good ([remote-admin.md](remote-admin.md)); the Mac's sheet is
+next.
 
 **Tests:** `[device-shares]` (the store, names, when the step runs, a pairing's role and folders),
 `[host-users]` "a paired computer gets its own account…" (made, kept, changed, taken away),
