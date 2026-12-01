@@ -66,10 +66,13 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   // Concurrent: a run blocks one thread for as long as it lasts, while the screen still asks for folders.
   private let queue = DispatchQueue(label: "mediaviewer.backup", qos: .utility, attributes: .concurrent)
   private let defaults = UserDefaults.standard
+  /// This run's copied and trashed counts, as the core last said (under `lock`).
+  private var runCounts: (copied: Int, trashed: Int) = (0, 0)
 
   private enum Key {
     static let folderID = "backup.folderID", folderLabel = "backup.folderLabel", layout = "backup.layout"
     static let automatic = "backup.automatic", allowsSleep = "backup.allowsSleep", library = "backup.library"
+    static let lastRun = "backup.lastRun"
   }
 
   /// Application Support, excluded from iCloud backup (§8.3): the ledger and the sample "NAS".
@@ -92,6 +95,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       s.folder = BackupFolder(id: id, label: label, writable: true)
     }
     s.isSample = connection.current.isSample
+    if let data = defaults.data(forKey: Key.lastRun) { s.lastRun = try? JSONDecoder().decode(BackupLastRun.self, from: data) }
     snapshot = s
     connection.setBeforeRemoval { [weak self] in await self?.removeForForget() }
     monitor.pathUpdateHandler = { [weak self] path in self?.pathChanged(path) }
@@ -468,6 +472,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       $0.state = .checking
       $0.failures = []
     }
+    lock.withLock { runCounts = (0, 0) }
     guard let h = await openHandle() else {
       change { $0.state = .unreachable }
       return
@@ -537,7 +542,16 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       $0.currentName = nil
       $0.listing = nil
       $0.failures = failures
+      $0.retrying = 0
+      $0.retried = 0
       if let space { $0.space = space }
+    }
+    // A run that went to its end is the last run, kept across launches (as the desktop's is).
+    if final == 3 || final == 12 {
+      let last = lock.withLock { runCounts }
+      let run = BackupLastRun(finished: Date(), copied: last.copied, failed: failures.count, trashed: last.trashed)
+      if let data = try? JSONEncoder().encode(run) { defaults.set(data, forKey: Key.lastRun) }
+      change { $0.lastRun = run }
     }
     withExtendedLifetime(h) {}
   }
@@ -836,8 +850,11 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       guard let base = raw.baseAddress else { return "" }
       return String(cString: base.assumingMemoryBound(to: CChar.self))
     }
+    lock.withLock { runCounts = (Int(s.copied), Int(s.trashed)) }
     change {
       if s.state != 0 { $0.state = Self.state(s.state) }  // idle comes only from a stop: finishStopped says why
+      $0.retrying = Int(s.retrying)
+      $0.retried = Int(s.retried)
       $0.total = Int(s.total)
       $0.backedUp = Int(s.backed_up)
       $0.currentFraction = s.current_fraction
@@ -931,7 +948,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       self.listingCache.removeAll()
       try? FileManager.default.removeItem(at: Self.scratch)
     }
-    for key in [Key.folderID, Key.folderLabel, Key.library] { defaults.removeObject(forKey: key) }
+    for key in [Key.folderID, Key.folderLabel, Key.library, Key.lastRun] { defaults.removeObject(forKey: key) }
     change {
       $0 = BackupSnapshot(layout: $0.layout, automatic: $0.automatic, allowsSleep: $0.allowsSleep)
     }

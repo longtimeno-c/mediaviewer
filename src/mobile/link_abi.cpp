@@ -1392,6 +1392,8 @@ int32_t mv_backup_run(mv_backup* b, const char* folder_id, int32_t layout, mv_ca
       out.current_fraction = r.current_fraction;
       out.failed = r.failures.size();
       out.trashed = r.trashed;
+      out.retrying = r.retrying;
+      out.retried = r.retried;
       put(out.current, r.current);
       status_fn(ctx, &out);
     });

@@ -133,10 +133,19 @@ struct BackupScreen: View {
             .accessibilityIdentifier("backup.line")
           ProgressTrack(fraction: backup.total > 0 ? (Double(backup.backedUp) + (backup.state == .running ? backup.currentFraction : 0)) / Double(backup.total) : 0,
                         faded: backup.state != .running)
-          if backup.state == .running, let name = backup.currentName {
+          if backup.state == .running, backup.retrying > 0 {
+            // The end-of-run pass, as the desktop's backup has (owner, 2026-12-01).
+            Text("Trying \(backup.retried.formatted()) of \(backup.retrying.formatted()) again that didn't copy the first time")
+              .font(.footnote).foregroundStyle(Theme.body).lineLimit(2)
+              .accessibilityIdentifier("backup.retrying")
+          } else if backup.state == .running, let name = backup.currentName {
             Text("Copying \(name)").font(.footnote).foregroundStyle(Theme.body).lineLimit(1)
           } else if backup.state == .done && backup.failures.isEmpty && backup.toGo == 0 {
             Text("Everything is backed up.").font(.footnote).foregroundStyle(Theme.body)
+          }
+          if backup.state != .running && backup.state != .checking, let last = backup.lastRun {
+            Text(last.line()).font(.footnote.monospacedDigit()).foregroundStyle(Theme.body)
+              .accessibilityIdentifier("backup.lastRun")
           }
         }
         if backup.state == .running || backup.state == .checking {

@@ -43,8 +43,10 @@ namespace mv::mobile::backup {
 // How files are filed under the folder (§10b), from the photo's own capture date.
 // The values are the desktop Photos backup's (shell/photos_backup.h, backup::layout).
 enum class layout : std::uint8_t {
+  year_day = 0,        // 2026/2026-09-21/IMG_0412.HEIC (the desktop's default)
   year = 1,            // 2026/IMG_0412.HEIC
   year_month_day = 2,  // 2026/09/21/IMG_0412.HEIC
+  day = 3,             // 2026-09-21/IMG_0412.HEIC
   flat = 4,            // IMG_0412.HEIC
   year_month = 5,      // 2026/09/IMG_0412.HEIC (the default)
 };
@@ -244,6 +246,10 @@ struct status_report {
   std::string current;            // the file being copied (this phone's own screen only)
   double current_fraction = 0;
   std::vector<failure> failures;  // this run's
+  // The end-of-run pass that tries each failed photo once more (as the desktop's): how many it
+  // holds (0 until it begins) and how many it has started.
+  std::uint64_t retrying = 0;
+  std::uint64_t retried = 0;
 };
 
 struct options {

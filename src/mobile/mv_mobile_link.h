@@ -529,11 +529,13 @@ typedef struct mv_backup_status {
   char current[256];        /* the file being copied: this phone's own screen only */
   uint64_t failed;
   uint64_t trashed;         /* files moved into the folder's trash this run (photos deleted from Photos) */
+  uint64_t retrying;        /* the end-of-run pass: failed photos tried once more (0 until it begins) */
+  uint64_t retried;         /* of those, started so far */
 } mv_backup_status;
 typedef void (*mv_backup_status_fn)(void* ctx, const mv_backup_status* status);
 
-/* BLOCKS, until done, a state that stops it, or `cancel`. layout: 1 year, 2 year/month/day,
- * 4 one folder, 5 year/month (the default). MV_LINK_OK with the last mv_backup_state in *state_out,
+/* BLOCKS, until done, a state that stops it, or `cancel`. layout: 0 year/year-month-day,
+ * 1 year, 2 year/month/day, 3 year-month-day, 4 one folder, 5 year/month (the default). MV_LINK_OK with the last mv_backup_state in *state_out,
  * or a mv_link_status for a bad argument. */
 int32_t mv_backup_run(mv_backup* b, const char* folder_id, int32_t layout, mv_cancel* cancel,
                       mv_backup_export_fn export_fn, mv_backup_status_fn status_fn, void* ctx, int32_t* state_out);
