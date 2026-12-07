@@ -171,6 +171,21 @@ struct ModeLibrary: LibraryStore {
     return dropped ? ArrayMediaList(kept) : list
   }
   func people() async throws -> [Person] { try await store(for: nil).people() }
+
+  /// Only the server's folders are dated after listing; without what the phone moved away or deleted.
+  func redated() -> AsyncStream<RedatedList> {
+    let source = files.redated()
+    let library = self
+    return AsyncStream { continuation in
+      let task = Task {
+        for await redated in source {
+          continuation.yield(RedatedList(folderID: redated.folderID, list: library.without(library.gone, redated.list)))
+        }
+        continuation.finish()
+      }
+      continuation.onTermination = { _ in task.cancel() }
+    }
+  }
   /// Always the server's: a library with a catalogue shows them beside its own folders too.
   func offlineFolders() async -> [Folder] { await files.offlineFolders() }
   func preview(of folder: Folder, count: Int) async -> FolderPreview { await store(for: folder).preview(of: folder, count: count) }

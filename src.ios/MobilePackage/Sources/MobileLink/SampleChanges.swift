@@ -90,6 +90,8 @@ struct SampleChangesLibrary: LibraryStore {
 
   func people() async throws -> [Person] { try await base.people() }
   func offlineFolders() async -> [Folder] { await base.offlineFolders() }
+  /// The sample is a catalogue, dated when it lists: only a live folder's are passed on.
+  func redated() -> AsyncStream<RedatedList> { base.redated() }
 
   static func items(of list: any MediaList) -> [MediaItem] { (0..<list.count).map { list.item(at: $0) } }
 }

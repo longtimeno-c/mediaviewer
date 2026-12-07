@@ -9,23 +9,54 @@ import Foundation
 
 /// What file search keeps of one file: its fields in the desktop's why-order, and the two the
 /// viewer's details show. A clip has no fields; it keeps its length, learnt when its poster was
-/// made (a cache from before lengths decodes with none).
+/// made (a cache from before lengths decodes with none). Both keep when the file was taken: a
+/// listing's time is when it was copied, so a folder copied today would all be today's.
 public struct FileFacts: Codable, Hashable, Sendable {
   public let fields: [String]
   public let camera: String
   public let lens: String
   /// A clip's length in seconds; nil for a photo, or a clip whose length is not known.
   public let seconds: Double?
+  /// When it was taken (EXIF DateTimeOriginal, a clip's movie header); nil when it says none.
+  public let takenAt: Date?
+  /// The file has been looked at for `takenAt`. False in a cache from before dates were kept, so
+  /// those files are read again once.
+  public let dated: Bool
 
-  public init(fields: [String], camera: String, lens: String, seconds: Double? = nil) {
+  public init(fields: [String], camera: String, lens: String, seconds: Double? = nil, takenAt: Date? = nil,
+              dated: Bool = false) {
     self.fields = fields
     self.camera = camera
     self.lens = lens
     self.seconds = seconds
+    self.takenAt = takenAt
+    self.dated = dated
   }
 
   /// A clip's: its length, and nothing for search.
   public static func clip(seconds: Double) -> FileFacts { FileFacts(fields: [], camera: "", lens: "", seconds: seconds) }
+
+  /// These facts with a clip's length; what else was known stays.
+  public func with(seconds: Double) -> FileFacts {
+    FileFacts(fields: fields, camera: camera, lens: lens, seconds: seconds, takenAt: takenAt, dated: dated)
+  }
+
+  /// These facts with when the file was taken (nil: it says none); what else was known stays.
+  public func with(takenAt: Date?) -> FileFacts {
+    FileFacts(fields: fields, camera: camera, lens: lens, seconds: seconds, takenAt: takenAt, dated: true)
+  }
+
+  private enum CodingKeys: String, CodingKey { case fields, camera, lens, seconds, takenAt, dated }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    fields = try c.decode([String].self, forKey: .fields)
+    camera = try c.decode(String.self, forKey: .camera)
+    lens = try c.decode(String.self, forKey: .lens)
+    seconds = try c.decodeIfPresent(Double.self, forKey: .seconds)
+    takenAt = try c.decodeIfPresent(Date.self, forKey: .takenAt)
+    dated = try c.decodeIfPresent(Bool.self, forKey: .dated) ?? false
+  }
 }
 
 public final class FileFactCache: @unchecked Sendable {
@@ -63,10 +94,14 @@ public final class FileFactCache: @unchecked Sendable {
 
   public func facts(for stamp: String) -> FileFacts? { lock.withLock { fields[stamp] } }
 
-  public func set(_ value: FileFacts, for stamp: String) {
+  public func set(_ value: FileFacts, for stamp: String) { update(stamp) { _ in value } }
+
+  /// Changes one file's facts in one step (nil: none yet), so a clip's length and its date, learnt
+  /// at once by different reads, both stay.
+  public func update(_ stamp: String, _ change: (FileFacts?) -> FileFacts) {
     lock.withLock {
       if fields.count >= limit, fields[stamp] == nil { fields.removeAll(keepingCapacity: true) }
-      fields[stamp] = value
+      fields[stamp] = change(fields[stamp])
       dirty = true
       changes += 1
     }

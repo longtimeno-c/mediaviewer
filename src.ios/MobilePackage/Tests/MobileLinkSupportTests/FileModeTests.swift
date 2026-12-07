@@ -171,6 +171,15 @@ final class FileTagsTests: XCTestCase {
     XCTAssertEqual(photo.madeWith, "13.5.1")
   }
 
+  func testTheTagsAndTheDateComeFromOneRead() throws {
+    let utc = TimeZone(identifier: "UTC")!
+    let read = try XCTUnwrap(FileTags.readDated(head: iPhoneJPEG(), timeZone: utc))
+    XCTAssertEqual(read.values.model, "iPhone 11")
+    XCTAssertEqual(read.takenAt, FileTags.exifDate("2020:06:15 12:00:00", timeZone: utc))
+    XCTAssertNil(try XCTUnwrap(FileTags.readDated(head: taggedJPEG())).takenAt, "it says no date")
+    XCTAssertNil(FileTags.readDated(head: Data("not a picture at all".utf8)))
+  }
+
   func testTheWallClockFormatsTheSameInAnyZone() throws {
     let zone = TimeZone(identifier: "America/New_York")!
     let date = try XCTUnwrap(FileTags.exifDate("2020:12:25 08:30:00", timeZone: zone))
@@ -261,6 +270,39 @@ final class FileFactCacheTests: XCTestCase {
     cache.load()
     XCTAssertEqual(cache.facts(for: "k"), FileFacts(fields: ["Canon EOS R5"], camera: "Canon EOS R5", lens: ""))
     XCTAssertNil(cache.facts(for: "k")?.seconds)
+  }
+
+  func testACacheFromBeforeDatesIsReadForThemOnce() throws {
+    let file = dir.appendingPathComponent("facts.json")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try Data(#"{"k":{"fields":["Canon EOS R5"],"camera":"Canon EOS R5","lens":"","seconds":4}}"#.utf8).write(to: file)
+    let cache = FileFactCache(file: file)
+    cache.load()
+    let old = try XCTUnwrap(cache.facts(for: "k"))
+    XCTAssertFalse(old.dated, "never looked at for its date")
+    XCTAssertNil(old.takenAt)
+    XCTAssertEqual(old.fields, ["Canon EOS R5"])
+    XCTAssertEqual(old.seconds, 4)
+  }
+
+  func testAClipsLengthAndDateBothStayAcrossARestart() {
+    let file = dir.appendingPathComponent("facts.json")
+    let taken = Date(timeIntervalSince1970: 1_763_127_942)
+    let first = FileFactCache(file: file)
+    // Learnt in either order, by different reads: neither loses the other.
+    first.update("a") { $0?.with(seconds: 12) ?? .clip(seconds: 12) }
+    first.update("a") { ($0 ?? FileFacts(fields: [], camera: "", lens: "")).with(takenAt: taken) }
+    first.update("b") { ($0 ?? FileFacts(fields: [], camera: "", lens: "")).with(takenAt: nil) }
+    first.update("b") { $0?.with(seconds: 3) ?? .clip(seconds: 3) }
+    first.save()
+    let again = FileFactCache(file: file)
+    again.load()
+    XCTAssertEqual(again.facts(for: "a")?.seconds, 12)
+    XCTAssertEqual(again.facts(for: "a")?.takenAt, taken)
+    XCTAssertEqual(again.facts(for: "a")?.dated, true)
+    XCTAssertEqual(again.facts(for: "b")?.seconds, 3)
+    XCTAssertNil(again.facts(for: "b")?.takenAt, "it says no date")
+    XCTAssertEqual(again.facts(for: "b")?.dated, true, "and is not read again for one")
   }
 
   func testARefusedWriteStaysToBeWritten() {

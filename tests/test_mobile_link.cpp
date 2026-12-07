@@ -3302,6 +3302,142 @@ TEST_CASE("file mode: what a folder shows, by the D5 table", "[mobile-files]") {
   CHECK((out[2].name == "x.txt" && out[2].k == kind::other && !out[2].dir));
 }
 
+namespace {
+
+// A clip as its boxes, with the media's bytes never made: reads inside `mdat` give zeros.
+struct sparse_clip {
+  std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> parts;
+  std::uint64_t size = 0;
+  std::uint64_t bytes_read = 0;
+  int reads = 0;
+
+  static void put32(std::vector<std::uint8_t>& b, std::uint64_t v) {
+    for (int s = 24; s >= 0; s -= 8) b.push_back(static_cast<std::uint8_t>(v >> s));
+  }
+  static void put64(std::vector<std::uint8_t>& b, std::uint64_t v) {
+    put32(b, v >> 32);
+    put32(b, v & 0xffffffffu);
+  }
+  void add(std::vector<std::uint8_t> bytes) {
+    parts.emplace_back(size, bytes);
+    size += bytes.size();
+  }
+  void box(std::string_view type, std::vector<std::uint8_t> body) {
+    std::vector<std::uint8_t> b;
+    put32(b, body.size() + 8);
+    b.insert(b.end(), type.begin(), type.end());
+    b.insert(b.end(), body.begin(), body.end());
+    add(std::move(b));
+  }
+  // A media box of `length` bytes of body, only its header stored; `large`: a 64-bit size.
+  void mdat(std::uint64_t length, bool large = false) {
+    std::vector<std::uint8_t> b;
+    put32(b, large ? 1 : length + 8);
+    b.insert(b.end(), {'m', 'd', 'a', 't'});
+    if (large) put64(b, length + 16);
+    add(std::move(b));
+    size += length;
+  }
+  // moov holding an mvhd whose creation time is `t` (seconds since 1904); `trak_first`: after a udta.
+  void moov(std::uint64_t t, int version = 0, bool trak_first = false) {
+    std::vector<std::uint8_t> mvhd{static_cast<std::uint8_t>(version), 0, 0, 0};
+    if (version == 1) put64(mvhd, t); else put32(mvhd, t);
+    mvhd.resize(mvhd.size() + 80, 0);
+    std::vector<std::uint8_t> body;
+    if (trak_first) {  // a child before mvhd, larger than one read's worth
+      put32(body, 8 + 200);
+      body.insert(body.end(), {'u', 'd', 't', 'a'});
+      body.resize(body.size() + 200, 0);
+    }
+    put32(body, mvhd.size() + 8);
+    body.insert(body.end(), {'m', 'v', 'h', 'd'});
+    body.insert(body.end(), mvhd.begin(), mvhd.end());
+    box("moov", std::move(body));
+  }
+  mob::files::range_reader reader() {
+    return [this](std::uint64_t at, std::size_t length) {
+      ++reads;
+      std::vector<std::uint8_t> out;
+      for (std::uint64_t i = at; i < std::min(size, at + length); ++i) {
+        std::uint8_t v = 0;
+        for (const auto& [start, bytes] : parts) {
+          if (i >= start && i < start + bytes.size()) v = bytes[static_cast<std::size_t>(i - start)];
+        }
+        out.push_back(v);
+      }
+      bytes_read += out.size();
+      return out;
+    };
+  }
+};
+
+constexpr std::uint64_t k1904 = 2082844800;  // 1970-01-01 in mvhd's seconds
+const std::vector<std::uint8_t> kFtyp{'q', 't', ' ', ' ', 0, 0, 0, 0, 'q', 't', ' ', ' '};
+
+}  // namespace
+
+TEST_CASE("file mode: a clip's capture time is its mvhd's, read without the media", "[mobile-files]") {
+  const std::int64_t taken = 1'763'127'942;  // 2025-11-14 13:45:42 UTC
+  SECTION("moov after 2 GB of media, as an iPhone or a camera writes it") {
+    sparse_clip c;
+    c.box("ftyp", kFtyp);
+    c.box("wide", {});
+    c.mdat(2'000'000'000ull);
+    c.moov(taken + k1904);
+    const auto got = mob::files::clip_taken(c.size, c.reader());
+    REQUIRE(got);
+    CHECK(*got == taken);
+    CHECK(c.reads <= 2);  // the headers up to mdat in one, moov's in another
+    CHECK(c.bytes_read < 1024);
+  }
+  SECTION("moov first (fast start), version 1, and a 64-bit media size") {
+    sparse_clip first;
+    first.box("ftyp", kFtyp);
+    first.moov(taken + k1904, 1);
+    first.mdat(10'000);
+    CHECK(mob::files::clip_taken(first.size, first.reader()) == taken);
+
+    sparse_clip large;
+    large.box("ftyp", kFtyp);
+    large.mdat(5'000'000'000ull, true);
+    large.moov(taken + k1904);
+    CHECK(mob::files::clip_taken(large.size, large.reader()) == taken);
+  }
+  SECTION("mvhd after another child of moov") {
+    sparse_clip c;
+    c.box("ftyp", kFtyp);
+    c.mdat(1000);
+    c.moov(taken + k1904, 0, true);
+    CHECK(mob::files::clip_taken(c.size, c.reader()) == taken);
+  }
+  SECTION("no time: a zero mvhd, no moov, not an MP4, a cut-off file, a failed read") {
+    sparse_clip zero;
+    zero.box("ftyp", kFtyp);
+    zero.moov(0);
+    CHECK_FALSE(mob::files::clip_taken(zero.size, zero.reader()));
+
+    sparse_clip none;
+    none.box("ftyp", kFtyp);
+    none.mdat(1000);
+    CHECK_FALSE(mob::files::clip_taken(none.size, none.reader()));
+
+    sparse_clip jpeg;
+    jpeg.add({0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10, 'E', 'x', 'i', 'f', 0, 0, 0, 0, 0, 0});
+    CHECK_FALSE(mob::files::clip_taken(jpeg.size, jpeg.reader()));
+
+    sparse_clip cut;
+    cut.box("ftyp", kFtyp);
+    cut.mdat(1000);
+    cut.moov(taken + k1904);
+    CHECK_FALSE(mob::files::clip_taken(cut.size - 200, cut.reader()));  // moov runs past the end
+
+    sparse_clip whole;
+    whole.box("ftyp", kFtyp);
+    whole.moov(taken + k1904);
+    CHECK_FALSE(mob::files::clip_taken(whole.size, [](std::uint64_t, std::size_t) { return std::vector<std::uint8_t>{}; }));
+  }
+}
+
 TEST_CASE("file mode: the fields are the desktop's, in its why-order", "[mobile-files]") {
   using mob::files::tag;
   CHECK(mob::files::camera_line("Canon", "Canon EOS R5") == "Canon EOS R5");

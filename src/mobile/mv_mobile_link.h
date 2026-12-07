@@ -335,6 +335,12 @@ int32_t mv_files_folder_place(mv_mobile_link* link, const char* folder_key, char
 /* BLOCKS. A range of one file, as mv_file_read. */
 int32_t mv_files_read(mv_mobile_link* link, const char* root, const char* rel, uint64_t at, uint64_t length, int32_t bulk,
                       mv_cancel* cancel, mv_sink_fn sink, void* ctx);
+/* BLOCKS. A clip's capture time (MP4/MOV `mvhd`), Unix seconds (UTC), into `taken_out`: a listing's
+ * mtime is when the file was copied. A few small reads to its movie header wherever it is, never the
+ * whole clip. `size` is the file's, as listed. MV_LINK_NOT_FOUND when the clip says none (zero, or not
+ * an MP4 or a MOV); a failed read's status otherwise, so the caller asks again later. */
+int32_t mv_files_clip_taken(mv_mobile_link* link, const char* root, const char* rel, uint64_t size, mv_cancel* cancel,
+                            int64_t* taken_out);
 
 /* ---- changing the shared folders (file mode; serve_client.h "changing the shared folders") ----
  * Add, New folder, Move, Rename and Delete, for a device the service lets change files: shown only

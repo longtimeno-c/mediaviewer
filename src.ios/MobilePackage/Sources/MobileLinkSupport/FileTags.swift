@@ -94,6 +94,25 @@ public enum FileTags {
     return values(properties: properties, metadata: metadata)
   }
 
+  /// The tags in `head` and when the photo was taken (as `PhotoHead.takenAt`), from one parse.
+  /// nil when ImageIO cannot read it.
+  public static func readDated(head: Data, timeZone: TimeZone = .current) -> (values: FileTagValues, takenAt: Date?)? {
+    guard let source = CGImageSourceCreateWithData(head as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+          CGImageSourceGetCount(source) > 0 else { return nil }
+    let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+    let metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil)
+    return (values(properties: properties, metadata: metadata), takenAt(properties: properties, timeZone: timeZone))
+  }
+
+  /// EXIF DateTimeOriginal, else DateTimeDigitized, as that wall clock in `timeZone`.
+  static func takenAt(properties: [CFString: Any], timeZone: TimeZone) -> Date? {
+    let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+    for key in [kCGImagePropertyExifDateTimeOriginal, kCGImagePropertyExifDateTimeDigitized] {
+      if let date = exifDate(text(exif[key]), timeZone: timeZone) { return date }
+    }
+    return nil
+  }
+
   /// The photo's facts in `head`, the first bytes of a file (or all of it). nil when ImageIO
   /// cannot read it.
   public static func photo(head: Data, timeZone: TimeZone = .current) -> PhotoHead? {
@@ -109,13 +128,7 @@ public enum FileTags {
     let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
     let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
     let tags = values(properties: properties, metadata: metadata)
-
-    for key in [kCGImagePropertyExifDateTimeOriginal, kCGImagePropertyExifDateTimeDigitized] {
-      if let date = exifDate(text(exif[key]), timeZone: timeZone) {
-        out.takenAt = date
-        break
-      }
-    }
+    out.takenAt = takenAt(properties: properties, timeZone: timeZone)
 
     if let lat = number(gps[kCGImagePropertyGPSLatitude]), let lon = number(gps[kCGImagePropertyGPSLongitude]),
        abs(lat) <= 90, abs(lon) <= 180, !(lat == 0 && lon == 0) {

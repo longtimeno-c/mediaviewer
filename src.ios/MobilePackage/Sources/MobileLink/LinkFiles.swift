@@ -194,18 +194,37 @@ public final class LinkFiles: @unchecked Sendable {
                                 modified: Date(timeIntervalSince1970: TimeInterval(row.mtime))))
         continue
       }
-      // A clip's length when its poster was made before (the folder lists names, sizes and times only).
-      let seconds = row.kind == 2 ? cache?.facts(for: path.stamp(size: row.size, mtime: row.mtime))?.seconds : nil
-      let item = MediaItem(id: MediaID(path.id), kind: row.kind == 2 ? .clip : .photo,
-                           capturedAt: Date(timeIntervalSince1970: TimeInterval(row.mtime)), pixelWidth: 0, pixelHeight: 0,
-                           duration: seconds, fileName: row.name)
+      // What was learnt of it before: a clip's length, and when it was taken (the folder lists
+      // names, sizes and times only, and a file's time is when it was copied there).
+      let known = cache?.facts(for: path.stamp(size: row.size, mtime: row.mtime))
+      let item = Self.item(path: path, name: row.name, kind: row.kind, mtime: row.mtime, facts: known)
       files.append(FileEntry(path: path, size: row.size, mtime: row.mtime, kind: row.kind, item: item))
     }
     folders.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    files.sort { $0.mtime != $1.mtime ? $0.mtime > $1.mtime : $0.path.rel < $1.path.rel }
+    files.sort(by: Self.newestFirst)
     others.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     remember(files, in: folder)
     return FolderListing(folders: folders, files: files, others: others)
+  }
+
+  /// A listed file as the grid shows it: dated when it was taken when that is known, else when it
+  /// was copied to the server.
+  static func item(path: FilePath, name: String, kind: Int32, mtime: Int64, facts: FileFacts?) -> MediaItem {
+    MediaItem(id: MediaID(path.id), kind: kind == 2 ? .clip : .photo,
+              capturedAt: FileDates.capturedAt(facts, mtime: mtime), pixelWidth: 0, pixelHeight: 0,
+              duration: kind == 2 ? facts?.seconds : nil, fileName: name)
+  }
+
+  /// The order every list the screens show is in.
+  static func newestFirst(_ a: FileEntry, _ b: FileEntry) -> Bool {
+    FileDates.newestFirst((a.item.capturedAt, a.path.rel), (b.item.capturedAt, b.path.rel))
+  }
+
+  /// A file with what the cache knows of it now.
+  func dated(_ file: FileEntry, cache: FileFactCache?) -> FileEntry {
+    let item = Self.item(path: file.path, name: file.item.fileName, kind: file.kind, mtime: file.mtime,
+                         facts: cache?.facts(for: file.stamp))
+    return FileEntry(path: file.path, size: file.size, mtime: file.mtime, kind: file.kind, item: item)
   }
 
   /// A catalogue folder's other files: the catalogue holds only photos and clips, so the folder's
@@ -321,6 +340,9 @@ public final class LinkFiles: @unchecked Sendable {
     /// The pass is over, however it ended (done, stopped, or never able to start): nothing is
     /// still being read, so search stops saying so.
     func endPass() { lock.withLock { ended = true } }
+
+    /// When to pass it on again, re-sorted, as its files' capture dates are read.
+    let redates = RedatePace(pace: LinkFiles.redatePace)
     var progress: SearchAnswer.Progress? {
       lock.withLock { !ended && read < toRead ? SearchAnswer.Progress(done: read, total: toRead) : nil }
     }
@@ -329,7 +351,7 @@ public final class LinkFiles: @unchecked Sendable {
   var shownFolder: Shown? { lock.withLock { showing } }
 
   /// The library has put this folder on screen (nil: the named folders, which hold no files).
-  /// Search looks here, and its tags start to be read; a folder left stops its pass.
+  /// Search looks here, and its tags and capture dates start to be read; a folder left stops its pass.
   func show(_ folder: FilePath?, name: String, files: [FileEntry]) {
     let shown = Shown(folder: folder, name: name, files: files)
     let mine = lock.withLock { () -> Int in
@@ -337,11 +359,57 @@ public final class LinkFiles: @unchecked Sendable {
       generation += 1
       return generation
     }
-    guard folder != nil, shown.toRead > 0 else {
+    guard folder != nil, !files.isEmpty else {
       shown.endPass()
       return
     }
     Task.detached(priority: .utility) { [self] in await readTags(of: shown, generation: mine) }
+  }
+
+  /// How often a folder being dated is passed on again, re-sorted.
+  static let redatePace: TimeInterval = 1.5
+  private var redatedStreams: [UUID: AsyncStream<RedatedList>.Continuation] = [:]
+
+  func redated() -> AsyncStream<RedatedList> {
+    let id = UUID()
+    return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+      lock.withLock { redatedStreams[id] = continuation }
+      continuation.onTermination = { [weak self] _ in
+        guard let self else { return }
+        self.lock.withLock { self.redatedStreams[id] = nil }
+      }
+    }
+  }
+
+  /// The folder on screen again, newest first by what is known now, to whoever listens; its files
+  /// kept for opening with their new dates.
+  private func passOn(_ shown: Shown, cache: FileFactCache) {
+    guard let folder = shown.folder else { return }
+    let files = shown.files.map { dated($0, cache: cache) }.sorted(by: Self.newestFirst)
+    let list = RedatedList(folderID: folder.id, list: ArrayMediaList(files.map(\.item)))
+    let targets = lock.withLock { () -> [AsyncStream<RedatedList>.Continuation] in
+      for f in files where known[f.item.id.raw] != nil { known[f.item.id.raw] = f }
+      return Array(redatedStreams.values)
+    }
+    for c in targets { c.yield(list) }
+  }
+
+  /// When a clip was taken, from its movie header (mv_files_clip_taken): `.some(nil)` when it says
+  /// none, nil when it could not be read (asked again next time).
+  private func clipTaken(_ file: FileEntry, link: LinkHandle) async -> Date?? {
+    await withLinkCancel { cancel in
+      await onLinkQueue { () -> Date?? in
+        var taken: Int64 = 0
+        let status = file.path.root.withCString { root in
+          file.path.rel.withCString { rel in mv_files_clip_taken(link.raw, root, rel, file.size, cancel.raw, &taken) }
+        }
+        switch status {
+        case 0: return .some(Date(timeIntervalSince1970: TimeInterval(taken)))
+        case 9: return .some(nil)  // MV_LINK_NOT_FOUND: no time in it
+        default: return nil
+        }
+      }
+    }
   }
 
   private func isCurrent(_ generation: Int) -> Bool { lock.withLock { self.generation == generation } }
@@ -360,54 +428,86 @@ public final class LinkFiles: @unchecked Sendable {
     return cache
   }
 
-  /// The background tag pass: what the cache knows at once, then each photo's head, two at a time.
+  /// The background pass: what the cache knows at once, then two files at a time: each clip's
+  /// capture date (a few small reads, so first), then each photo's head for its tags and date.
   /// Each head read also makes the file's grid picture when the head holds one, so a file's head
-  /// is read once for both.
+  /// is read once for all three. As dates come in the folder is passed on again, re-sorted.
   private func readTags(of shown: Shown, generation: Int) async {
     defer { shown.endPass() }
     guard let cache = factCache(), let link = await connection.awaitLink() else { return }
-    var unread: [(Int, FileEntry)] = []
-    for (i, file) in shown.files.enumerated() where file.kind != 2 {
-      if let known = cache.facts(for: file.stamp) {
+    enum Work: Sendable {
+      case clip(FileEntry)
+      /// `counts`: its tags are not known yet, so search's progress waits on it.
+      case photo(Int, FileEntry, counts: Bool)
+    }
+    var clips: [Work] = []
+    var unread: [Work] = []
+    var undated: [Work] = []
+    for (i, file) in shown.files.enumerated() {
+      let known = cache.facts(for: file.stamp)
+      if file.kind == 2 {
+        if known?.dated != true { clips.append(.clip(file)) }
+        continue
+      }
+      if let known {
         shown.index.setFields(i, known.fields)
         shown.noteRead()
+        if !known.dated { undated.append(.photo(i, file, counts: false)) }  // a cache from before dates
       } else {
-        unread.append((i, file))
+        unread.append(.photo(i, file, counts: true))
       }
     }
-    let work = { @Sendable [self] (i: Int, file: FileEntry) async -> Void in
+    // Whether the file's date is not the one it was listed with.
+    let moved = { @Sendable (file: FileEntry) -> Bool in
+      cache.facts(for: file.stamp)?.takenAt.map { $0 != file.item.capturedAt } ?? false
+    }
+    let work = { @Sendable [self] (job: Work) async -> Void in
       guard isCurrent(generation), !Task.isCancelled else { return }
-      // A tile may have read this head meanwhile, and learnt its tags with it.
-      if cache.facts(for: file.stamp) == nil, let head = await heads.head(of: file, link: link) {
-        await use(head, of: file, link: link, cache: cache, thumbnail: true)
+      switch job {
+      case .clip(let file):
+        guard let taken = await clipTaken(file, link: link) else { return }
+        cache.update(file.stamp) { ($0 ?? FileFacts(fields: [], camera: "", lens: "")).with(takenAt: taken) }
+        if moved(file) { shown.redates.noteLearnt() }
+      case .photo(let i, let file, let counts):
+        // A tile may have read this head meanwhile, and learnt its tags and date with it.
+        if cache.facts(for: file.stamp)?.dated != true, let head = await heads.head(of: file, link: link) {
+          await use(head, of: file, link: link, cache: cache, thumbnail: true)
+        }
+        if let known = cache.facts(for: file.stamp) { shown.index.setFields(i, known.fields) }
+        if moved(file) { shown.redates.noteLearnt() }
+        if counts { shown.noteRead() }
       }
-      if let known = cache.facts(for: file.stamp) { shown.index.setFields(i, known.fields) }
-      shown.noteRead()
     }
-    var queue = unread[...]
+    var queue = (clips + unread + undated)[...]
     await withTaskGroup(of: Void.self) { group in
       for _ in 0..<2 {
-        guard let (i, file) = queue.popFirst() else { break }
-        group.addTask(priority: .utility) { await work(i, file) }
+        guard let job = queue.popFirst() else { break }
+        group.addTask(priority: .utility) { await work(job) }
       }
       while await group.next() != nil {
         guard isCurrent(generation) else {
           group.cancelAll()
           break
         }
-        if let (i, file) = queue.popFirst() { group.addTask(priority: .utility) { await work(i, file) } }
+        if shown.redates.take() { passOn(shown, cache: cache) }
+        if let job = queue.popFirst() { group.addTask(priority: .utility) { await work(job) } }
       }
+    }
+    if isCurrent(generation), shown.redates.take(finished: true) {
+      passOn(shown, cache: cache)
     }
     await saveFacts(force: false)
   }
 
-  /// Everything a head gives: the file's tags (into the cache, and into the search index if its
-  /// folder is on screen) and, with `thumbnail`, its grid picture when the head holds one.
+  /// Everything a head gives: the file's tags and capture date (into the cache, and the tags into
+  /// the search index if its folder is on screen) and, with `thumbnail`, its grid picture when the
+  /// head holds one.
   private func use(_ head: Data, of file: FileEntry, link: LinkHandle, cache: FileFactCache?, thumbnail: Bool) async {
-    if let cache, file.kind != 2, cache.facts(for: file.stamp) == nil {
-      let values = FileTags.read(head: head)
-      let facts = values.map { FileFacts(fields: Self.fields(of: $0), camera: Self.cameraLine($0), lens: $0.lens) }
-        ?? FileFacts(fields: [], camera: "", lens: "")
+    if let cache, file.kind != 2, cache.facts(for: file.stamp)?.dated != true {
+      let read = FileTags.readDated(head: head)
+      let facts = (read.map { FileFacts(fields: Self.fields(of: $0.values), camera: Self.cameraLine($0.values),
+                                        lens: $0.values.lens) } ?? FileFacts(fields: [], camera: "", lens: ""))
+        .with(takenAt: read?.takenAt)
       cache.set(facts, for: file.stamp)
       if let shown = shownFolder, let i = shown.positions[file.stamp] { shown.index.setFields(i, facts.fields) }
     }
@@ -671,7 +771,7 @@ public final class LinkFiles: @unchecked Sendable {
 
   private func remember(seconds: Double, of file: FileEntry) {
     guard let value = remembered(seconds), let cache = factCache() else { return }
-    cache.set(.clip(seconds: value), for: file.stamp)
+    cache.update(file.stamp) { $0?.with(seconds: value) ?? .clip(seconds: value) }
   }
 
   /// A length worth keeping: a real one, not AVFoundation's indefinite or a header's zero.
@@ -1020,6 +1120,8 @@ public struct FileModeLibrary: LibraryStore {
 
   public func people() async throws -> [Person] { [] }
 
+  public func redated() -> AsyncStream<RedatedList> { files.redated() }
+
   public func details(for item: MediaItem) async throws -> MediaDetails {
     let entry = files.entry(for: item.id)
     let facts = files.facts(for: item)
@@ -1051,12 +1153,16 @@ public struct FileModeSearch: SearchService {
       return SearchAnswer(hits: [], outOf: 0, folderName: nil)
     }
     let typed = query.trimmingCharacters(in: .whitespaces)
+    // With the capture date learnt since the folder was listed.
+    let latest = { (file: FileEntry) -> MediaItem in files.entry(for: file.item.id)?.item ?? file.item }
     var hits: [SearchHit]
     if typed.isEmpty {
-      hits = shown.files.map { SearchHit(item: $0.item, moment: nil) }
+      hits = shown.files.map { SearchHit(item: latest($0), moment: nil) }.sorted {
+        $0.item.capturedAt != $1.item.capturedAt ? $0.item.capturedAt > $1.item.capturedAt : $0.item.id.raw < $1.item.id.raw
+      }
     } else {
       hits = shown.index.match(typed).compactMap { i, why in
-        shown.files.indices.contains(i) ? SearchHit(item: shown.files[i].item, moment: nil, why: why) : nil
+        shown.files.indices.contains(i) ? SearchHit(item: latest(shown.files[i]), moment: nil, why: why) : nil
       }
     }
     if let kind = filters.kind { hits = hits.filter { $0.item.kind == kind } }

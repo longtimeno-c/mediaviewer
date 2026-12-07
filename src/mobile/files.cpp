@@ -84,6 +84,84 @@ std::vector<entry> shown(std::span<const driftwire::serve::list_entry> listing) 
   return out;
 }
 
+namespace {
+
+std::uint32_t be32(const std::uint8_t* p) {
+  return (std::uint32_t{p[0]} << 24) | (std::uint32_t{p[1]} << 16) | (std::uint32_t{p[2]} << 8) | p[3];
+}
+std::uint64_t be64(const std::uint8_t* p) { return (std::uint64_t{be32(p)} << 32) | be32(p + 4); }
+
+struct box {
+  std::string_view type;  // into the bytes it was read from
+  std::uint64_t body = 0, end = 0;
+};
+
+// The box whose header starts `bytes`, read at `at`, inside [.., limit).
+std::optional<box> box_at(std::span<const std::uint8_t> bytes, std::uint64_t at, std::uint64_t limit) {
+  if (bytes.size() < 8 || at >= limit) return std::nullopt;
+  std::uint64_t size = be32(bytes.data());
+  std::uint64_t header = 8;
+  if (size == 1) {
+    if (bytes.size() < 16) return std::nullopt;
+    size = be64(bytes.data() + 8);
+    header = 16;
+  } else if (size == 0) {
+    size = limit - at;  // to the end
+  }
+  if (size < header || size > limit - at) return std::nullopt;
+  for (std::size_t i = 4; i < 8; ++i) {
+    if (bytes[i] < 0x20 || bytes[i] > 0x7e) return std::nullopt;  // not a box: not an MP4 or a MOV
+  }
+  return box{{reinterpret_cast<const char*>(bytes.data() + 4), 4}, at + header, at + size};
+}
+
+}  // namespace
+
+std::optional<std::int64_t> clip_taken(std::uint64_t size, const range_reader& read) {
+  constexpr std::size_t kPeek = 64;  // the next few headers, and at `moov` its `mvhd` too, in one read
+  constexpr std::size_t kNeed = 32;  // a 64-bit header and mvhd's time
+  constexpr int kMaxBoxes = 64;
+  constexpr std::uint64_t k1904To1970 = 2082844800;  // mvhd counts from 1904
+  std::vector<std::uint8_t> bytes;
+  std::uint64_t bytes_at = 0;
+  // Bytes from `at` (up to kPeek, never past `limit`), from the last read when it holds enough.
+  const auto window = [&](std::uint64_t at, std::uint64_t limit) -> std::span<const std::uint8_t> {
+    const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(kPeek, limit - at));
+    const std::size_t need = std::min(want, kNeed);
+    if (at < bytes_at || at - bytes_at + need > bytes.size()) {
+      bytes = read(at, want);
+      bytes_at = at;
+    }
+    const std::size_t from = static_cast<std::size_t>(at - bytes_at);
+    return std::span<const std::uint8_t>(bytes).subspan(from, std::min(want, bytes.size() - from));
+  };
+  std::uint64_t at = 0;
+  for (int i = 0; i < kMaxBoxes && at < size; ++i) {
+    const auto top = box_at(window(at, size), at, size);
+    if (!top) return std::nullopt;
+    if (top->type == "moov") {
+      std::uint64_t child_at = top->body;
+      for (int j = 0; j < kMaxBoxes && child_at < top->end; ++j) {
+        const auto seen = window(child_at, top->end);
+        const auto child = box_at(seen, child_at, top->end);
+        if (!child) return std::nullopt;
+        if (child->type == "mvhd") {
+          // version, flags, then the creation time: 32 bits, or 64 in version 1.
+          const auto body = seen.subspan(std::min<std::size_t>(seen.size(), child->body - child_at));
+          if (body.size() < 8 || body[0] > 1 || (body[0] == 1 && body.size() < 12)) return std::nullopt;
+          const std::uint64_t t = body[0] == 1 ? be64(body.data() + 4) : be32(body.data() + 4);
+          if (t <= k1904To1970 || t - k1904To1970 > static_cast<std::uint64_t>(INT64_MAX)) return std::nullopt;
+          return static_cast<std::int64_t>(t - k1904To1970);
+        }
+        child_at = child->end;
+      }
+      return std::nullopt;
+    }
+    at = top->end;
+  }
+  return std::nullopt;
+}
+
 std::string camera_line(std::string_view make_in, std::string_view model_in) {
   const std::string_view make = trim(make_in), model = trim(model_in);
   if (make.empty() || starts_with_nocase(model, make)) return std::string(model);

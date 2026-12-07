@@ -11,7 +11,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -40,6 +42,15 @@ struct entry {
 // What a folder shows: its folders, its photos and clips, and its other files, hidden (dot) names
 // and companion files left out, in the listing's order.
 [[nodiscard]] std::vector<entry> shown(std::span<const driftwire::serve::list_entry> listing);
+
+// A clip's capture time, Unix seconds (UTC), from its movie header (ISO BMFF `moov/mvhd`: MP4 and
+// QuickTime alike). A listing's time is when the file was copied, not taken, so a folder of clips
+// copied today would all be today's. Walks the top-level box headers a few bytes at a time to `moov`
+// wherever it is (a phone's or a camera's clip keeps it after the media), so a clip is never read
+// whole. `read(at, length)` gives up to `length` bytes at `at`, fewer or none on failure. nullopt
+// when the clip has no time (zero, as many exports leave it), is not such a file, or a read failed.
+using range_reader = std::function<std::vector<std::uint8_t>(std::uint64_t at, std::size_t length)>;
+[[nodiscard]] std::optional<std::int64_t> clip_taken(std::uint64_t size, const range_reader& read);
 
 // One value ImageIO read, under the Exiv2 key the desktop's search_facts_of reads it by
 // ("Exif.Image.Software", "Iptc.Application2.Keywords", "Xmp.dc.subject" as "a, b").
