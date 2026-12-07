@@ -75,6 +75,7 @@ public static partial class IslandHost
     /// <summary>The other half of <see cref="BindTile"/>, for RecycleElement.</summary>
     private static void UnbindTile(UIElement element)
     {
+        UntrackThumbTile(element);
         if (element is not Border { Tag: Action unsubscribe } tile) return;
         unsubscribe();
         tile.Tag = null;

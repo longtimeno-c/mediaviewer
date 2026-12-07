@@ -113,6 +113,13 @@ class job_system {
   // generation before doing preparatory work.
   job_id submit_at(generation gen, job_fn fn, job_done_fn on_done = {}) noexcept;
 
+  // [any-thread] As submit_at, but at the front of its lane: it runs before
+  // everything already queued there. For work the user is waiting on now
+  // inside a long sweep, such as the thumbnails of the tiles on screen ahead
+  // of the folder's backfill (docs/design/04, "Thumbnails / filmstrip"). Of
+  // several, the last one submitted runs first.
+  job_id submit_front(generation gen, job_fn fn, job_done_fn on_done = {}) noexcept;
+
   // [any-thread, no-block] Bumps the view generation. Everything queued or
   // running at the old generation is abandoned at its next check.
   generation bump_generation() noexcept;
@@ -158,6 +165,8 @@ class job_system {
   std::uint32_t worker_count_{0};
   std::atomic<std::uint32_t> fg_queued_{0};
   std::atomic<std::uint32_t> fg_running_{0};
+
+  job_id enqueue(generation gen, job_fn fn, job_done_fn on_done, bool front) noexcept;
 };
 
 }  // namespace mv

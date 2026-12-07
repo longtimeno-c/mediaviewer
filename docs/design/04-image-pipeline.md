@@ -287,9 +287,22 @@ JPEG encode) and `thumb_store.cpp` (the SQLite index).
   appended.
 - The ABI returns a UTF-8 **path** to the JPEG; the filmstrip loads it as a bitmap. Pixels do not
   cross the ABI ([14-abi.md](14-abi.md)).
-- Visible-first: after `FOLDER_READY` the host reports the on-screen range with
-  `mv_folder_thumbs_visible`; those are generated first, then the rest, at the **folder**
-  generation so arrow-key navigation does not cancel the filmstrip.
+- Visible-first: a listing queues one thumbnail job per file, the selected one first, then folder
+  order, at the **folder** generation so arrow-key navigation does not cancel the filmstrip. The
+  tiles on screen jump that queue: `mv_folder_thumbs_visible` puts them at the front of the
+  background lane (`job_system::submit_front`; the call made last runs first, and inside one call
+  the first index), and the backlog's own job for a tile already made ends without a second
+  `THUMB_READY`. On Windows the filmstrip and the gallery report the tiles they realised without
+  a thumbnail once per dispatcher tick, only those inside the viewport and each once while it stays
+  there (`src.managed/Shared/OnScreenThumbs.cs`): the repeater's scroll cache grows a few tiles a
+  frame, and reporting those would put them ahead of the tiles in view. The Mac asks per tile
+  (`folder_model::request_thumb`) and has no backlog. A watcher refresh no longer throws away a
+  thumbnail decoded under the old listing: it is stored (the cache key is path, mtime and size)
+  and only the tile write is skipped, so the refresh's job for it is a hit.
+  Measured with `mv_tests "[bench][thumbs]"` (1,500 12-megapixel JPEGs, opened on the middle one,
+  40 tiles in view, Ryzen 7 5700X3D, 2026-12-07). Before (tiles not reported): the 40 tiles took
+  11.4 to 13.5 s. After: 1.3 to 1.9 s. The first tile is the opened file's, queued first in both
+  cases, so it took about 0.5 s either way.
 - The Explorer thumbnail handler uses `make_thumb_rgba` pixels directly for a still, and
   `player::poster_frame` over a seekable reader for a clip (#610), so Explorer and Finder show the
   same poster as the filmstrip ([09](09-build-and-test.md#windows-integration)).

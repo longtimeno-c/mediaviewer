@@ -583,7 +583,12 @@ public static partial class IslandHost
             UseSystemFocusVisuals = false,
         };
         _galleryScroll.CharacterReceived += OnTypeahead;
-        _galleryScroll.SizeChanged += (_, _) => ReportGalleryColumns();
+        _galleryScroll.SizeChanged += (_, _) =>
+        {
+            ReportGalleryColumns();
+            QueueThumbFlush();
+        };
+        _galleryScroll.ViewChanged += (_, _) => QueueThumbFlush();
         _galleryScroll.KeyDown += (_, e) =>
         {
             switch (e.Key)
@@ -1301,6 +1306,7 @@ public static partial class IslandHost
                     PaintRange();
             }
             BindTile(border, vm, OnChanged, unsubscribeBadges);
+            TrackThumbTile(border, vm, _galleryScroll);  // on screen first (IslandHost.ThumbOrder.cs)
 
             border.Tapped += (_, _) =>
             {
