@@ -378,6 +378,9 @@ std::optional<running_state> parse_state(std::string_view text) {
     s.convert_busy = c->boolean("busy").value_or(false);
     if (const std::string* e = c->str("encoder"); e && e->size() <= 64) s.convert_encoder = *e;
   }
+  if (const json::value* t = doc->find("tidy_mac"); t && t->k == json::kind::object) {
+    s.tidy_removed = count(*t, "removed");
+  }
   if (const json::value* k = doc->find("keepers"); k && k->k == json::kind::array) {
     for (const auto& line : k->a) {
       if (line.k != json::kind::string || !line.s.starts_with("drives ")) continue;
@@ -494,6 +497,7 @@ host_status read_status(const where& w) {
     s.duckdns = parse_duckdns(*text);
     if (const auto doc = json::parse(*text, 4); doc && doc->k == json::kind::object) {
       s.convert_on = doc->boolean("convert").value_or(true);
+      s.tidy_mac = doc->boolean("tidy_mac").value_or(false);
       if (const std::string* d = doc->str("domain")) s.domain = *d;
       if (const std::string* h = doc->str("convert_helper")) s.convert_helper = *h;
     }
@@ -525,6 +529,7 @@ host_status read_status(const where& w) {
       s.convert_available = st->convert_available;
       s.convert_busy = st->convert_busy;
       s.convert_encoder = st->convert_encoder;
+      s.tidy_removed = st->tidy_removed;
       s.vpn_on = st->vpn && st->relay_port != 0;
       s.tls_failed = st->tls_failed;
       s.relay_outside_port = st->relay_outside_port;

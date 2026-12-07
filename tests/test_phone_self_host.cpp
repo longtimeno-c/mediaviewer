@@ -102,6 +102,9 @@ TEST_CASE("phone self host: state.json and host.json are read as the host writes
   CHECK(conv->convert_busy);
   CHECK(conv->convert_encoder == "VideoToolbox");
   CHECK_FALSE(sh::parse_state(R"({"service_port":7878})")->convert_available);
+  // `host tidy-mac`: there only while on.
+  CHECK(sh::parse_state(R"({"tidy_mac":{"removed":12}})")->tidy_removed == 12);
+  CHECK(sh::parse_state(R"({"service_port":7878})")->tidy_removed == 0);
   // Out of range ports are none; a broken file is nothing.
   CHECK(sh::parse_state(R"({"service_port":70000})")->service_port == 0);
   CHECK_FALSE(sh::parse_state("[1]"));

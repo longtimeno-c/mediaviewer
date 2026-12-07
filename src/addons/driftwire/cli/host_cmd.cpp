@@ -242,6 +242,7 @@ std::string state_json(const host_snapshot& s, const std::vector<std::string>& k
   if (!s.convert_encoder.empty()) w.key("encoder").string(s.convert_encoder);
   if (s.convert_busy) w.key("busy").boolean(true);
   w.end_object();
+  if (s.tidy_on) w.key("tidy_mac").begin_object().key("removed").integer(static_cast<std::int64_t>(s.tidy_removed)).end_object();
   if (!s.clients.empty()) {
     w.key("clients").begin_array();
     for (const auto& c : s.clients) {
@@ -352,6 +353,11 @@ std::optional<host_settings> parse_host_settings(std::string_view text) {
     if (!v) return std::nullopt;
     s.convert = *v;
   }
+  if (doc->find("tidy_mac")) {
+    const auto v = doc->boolean("tidy_mac");
+    if (!v) return std::nullopt;
+    s.tidy_mac = *v;
+  }
   if (doc->find("convert_helper")) {
     const std::string* v = doc->str("convert_helper");
     if (!v || v->size() > 4096) return std::nullopt;
@@ -414,6 +420,7 @@ std::string host_settings_json(const host_settings& s) {
   if (s.quit_stamp != 0) w.key("quit_stamp").integer(s.quit_stamp);
   if (!s.convert) w.key("convert").boolean(false);
   if (!s.convert_helper.empty()) w.key("convert_helper").string(s.convert_helper);
+  if (s.tidy_mac) w.key("tidy_mac").boolean(true);
   w.end_object();
   return w.take();
 }
@@ -550,6 +557,7 @@ struct host_service::state {
   std::string conv_helper;  // the helper `conv` (or the failed check) was made for
   bool conv_checked = false;
   convert_check conv_found;
+  std::unique_ptr<mac_tidy> tidy;  // host_tidy.h: its own thread, told the folders each pass
   std::chrono::steady_clock::time_point serve_retry{}, relay_retry{}, next_roots{};
   std::size_t offline = 0;
   bool tls_failed = false;
@@ -943,6 +951,8 @@ struct host_service::state {
     s.convert_available = conv != nullptr;
     s.convert_encoder = conv ? conv_found.family : std::string();
     s.convert_busy = conv && conv->now().busy;
+    s.tidy_on = settings.tidy_mac;
+    s.tidy_removed = tidy ? tidy->removed() : 0;
     s.clients = clients;
     s.day = usage.day;
     s.read_today = usage.total.read;
@@ -1039,7 +1049,19 @@ struct host_service::state {
       recheck_roots_locked();
       next_roots = now + std::chrono::milliseconds(o.roots_every_ms);
     }
+    apply_tidy_locked();
     write_state_locked();
+  }
+
+  // host_tidy.h: on while hosting (not paused), over the folders as serve.json has them now.
+  void apply_tidy_locked() {
+    if (!tidy) return;
+    std::vector<std::string> folders;
+    if (settings.tidy_mac && !settings.paused) {
+      for (const auto& r : cfg.roots) folders.push_back(r.path);
+    }
+    const bool on = !folders.empty();
+    tidy->want(on, std::move(folders));
   }
 
   void run_loop() {
@@ -1114,6 +1136,8 @@ std::unique_ptr<host_service> host_service::start(host_service_options o, std::s
     st.recheck_roots_locked();
     st.next_roots = std::chrono::steady_clock::now() + std::chrono::milliseconds(st.o.roots_every_ms);
     st.set_awake_locked();
+    st.tidy = std::make_unique<mac_tidy>(st.o.tidy_every_ms);
+    st.apply_tidy_locked();
     // The keepers last: they need the ports.
     for (const auto& make : {st.o.keepers.ddns, st.o.keepers.router, st.o.keepers.drives, st.o.keepers.cert,
                              st.o.keepers.copy}) {
@@ -1156,6 +1180,12 @@ void host_service::stop() noexcept {
   }
   for (auto& kp : keepers) kp->stop();
   keepers.clear();
+  std::unique_ptr<mac_tidy> tidy;
+  {
+    std::lock_guard lock(st_->m);
+    tidy.swap(st_->tidy);
+  }
+  tidy.reset();  // its sweep ends within one file, outside the lock
   std::lock_guard lock(st_->m);
   if (st_->srv) {
     // "Tray": its last bytes kept for today (usage.json) before it goes.
@@ -1288,6 +1318,16 @@ int run_host_convert(const args& a, const host_layout& l) {
   } else {
     print("Clips a phone can't play are converted on this computer's graphics hardware as it watches.\n");
   }
+  return 0;
+}
+
+int run_tidy_mac(const args& a, const host_layout& l) {
+  if (!make_host_folders(l)) return fail("its folder must be this user's alone (mode 700).", 1);
+  host_settings s = load_settings(l);
+  s.tidy_mac = a.on;
+  if (!write_whole(l.settings, host_settings_json(s))) return fail("could not write host.json.", 1);
+  print(a.on ? "The .DS_Store files a Mac leaves in the shared folders are removed while it hosts.\n"
+             : "The shared folders' .DS_Store files are left as they are.\n");
   return 0;
 }
 
@@ -1459,6 +1499,14 @@ std::string status_text(const host_layout& l, bool test_hooks) {
   }
   const bool held = state && state->boolean("awake").value_or(false);
   out += std::string("stay awake  ") + (s.stay_awake ? (running ? (held ? "on" : "on (the OS refused)") : "on") : "off") + "\n";
+  if (s.tidy_mac) {
+    const json::value* t = state ? state->find("tidy_mac") : nullptr;
+    const auto n = t && t->k == json::kind::object ? t->integer("removed").value_or(0) : 0;
+    out += std::string("tidy Mac    on") +
+           (running ? ", " + std::to_string(n) + " .DS_Store removed since it started" : std::string()) + "\n";
+  } else {
+    out += "tidy Mac    off\n";
+  }
   out += std::string("at login    ") + (autostart_is_on(autostart_where(l)) ? "on" : "off") + "\n";
   if (state) {
     if (const json::value* k = state->find("keepers"); k && k->k == json::kind::array) {
@@ -1761,6 +1809,8 @@ int run_host(const args& a, bool test_hooks, const char* version) {
       return run_host_vpn(a, l, test_hooks);
     case host_action::convert:
       return run_host_convert(a, l);
+    case host_action::tidy_mac:
+      return run_tidy_mac(a, l);
     case host_action::users:
       return run_host_users(a, l, test_hooks);
     case host_action::smb_apply:

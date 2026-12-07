@@ -16,7 +16,7 @@
 //   driftwire host status           name, ports, folders (by label), phones,
 //                                   VPN, staying awake, start at login: never a
 //                                   path or an address (rule 6)
-//   driftwire host start-at-login on|off | stay-awake on|off
+//   driftwire host start-at-login on|off | stay-awake on|off | tidy-mac on|off
 //   driftwire host setup            the guided run (host_setup.h, slice 5)
 //   driftwire host name duckdns|none   the DuckDNS name; the token typed or pasted
 //   driftwire host pair             a phone's pairing QR in the terminal
@@ -56,6 +56,7 @@
 #include "addons/driftwire/cli/args.h"
 #include "addons/driftwire/cli/host_keepers.h"
 #include "addons/driftwire/cli/host_proc.h"
+#include "addons/driftwire/cli/host_tidy.h"
 #include "addons/driftwire/cli/volume.h"
 #include "core/json.h"
 #include "wire/net.h"
@@ -99,6 +100,9 @@ struct host_settings {
   // unless turned off, with the app's clip helper that the card names ("": none known).
   bool convert = true;
   std::string convert_helper;
+  // A Mac's .DS_Store files removed from the shared folders (`host tidy-mac on|off`,
+  // host_tidy.h): off unless turned on.
+  bool tidy_mac = false;
 };
 [[nodiscard]] std::optional<host_settings> parse_host_settings(std::string_view json);
 // The port the relay's web-site look listens on: 0 without the VPN or with the look off.
@@ -165,6 +169,7 @@ struct host_service_options {
   std::int64_t quit_since_ms = 0;
   // The tests: the relay's options last (forward to a loopback echo server).
   std::function<void(relay::server::options&)> relay_tweak;
+  int tidy_every_ms = kHostTidyEveryMs;  // host_tidy.h: the shared folders swept for .DS_Store
 };
 
 struct host_snapshot {
@@ -196,6 +201,9 @@ struct host_snapshot {
   // Converting: turned on, a hardware encoder found ("VideoToolbox"), and a job running now.
   bool convert_on = false, convert_available = false, convert_busy = false;
   std::string convert_encoder;
+  // `host tidy-mac`: on, and the .DS_Store files removed since the host started.
+  bool tidy_on = false;
+  std::uint64_t tidy_removed = 0;
 };
 
 class host_service {

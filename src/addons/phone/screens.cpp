@@ -62,6 +62,9 @@ struct host_row {
   // Clips the phone can't play (docs/plans/phone-clip-convert.md): the switch, and what the host found.
   bool convert_on = true, convert_available = false, convert_busy = false, convert_helper = false;
   std::string convert_encoder;
+  // A Mac's .DS_Store files removed from the shared folders (`host tidy-mac`), and how many so far.
+  bool tidy_mac = false;
+  std::int64_t tidy_removed = 0;
 };
 struct user_row {
   std::string name, role;
@@ -289,6 +292,8 @@ view parse(std::string_view text) {
     r.convert_busy = b_of(*h, "convert_busy");
     r.convert_helper = b_of(*h, "convert_helper");
     r.convert_encoder = s_of(*h, "convert_encoder");
+    r.tidy_mac = b_of(*h, "tidy_mac");
+    r.tidy_removed = i_of(*h, "tidy_removed");
     r.vpn = b_of(*h, "vpn");
     r.vpn_on = b_of(*h, "vpn_on");
     r.tls_failed = b_of(*h, "tls_failed");
@@ -1337,7 +1342,7 @@ std::string screen::build(std::string_view state_json, std::int64_t now) {
   else if (s.busy == "grant") busy_text = "Changing the phone's access";
   else if (s.busy == "phone_lock") busy_text = "Changing the phones' lock";
   else if (s.busy == "host_start") busy_text = "Starting the server";
-  else if (s.busy == "host_convert") busy_text = "Changing the server's setting";
+  else if (s.busy == "host_convert" || s.busy == "host_tidy_mac") busy_text = "Changing the server's setting";
   else if (s.busy == "host_stop") busy_text = "Stopping the server";
   else if (s.busy == "host_name") busy_text = "Naming it on DuckDNS";
   else if (s.busy == "host_vpn") busy_text = "Changing the VPN";
@@ -1403,6 +1408,22 @@ std::string screen::build(std::string_view state_json, std::int64_t now) {
       }
       row(w, "host_convert_row", "Clips your phone can't play", detail);
       toggle(w, "host_convert", "Convert them for your phone", h.convert_on, busy);
+      end_row(w);
+    }
+    // The .DS_Store files a Mac's Finder leaves in every shared folder it opens.
+    {
+      std::string detail;
+      if (!h.tidy_mac) {
+        detail = "Off. A Mac that opens the shared folders leaves a .DS_Store file in each one.";
+      } else if (!h.running || h.paused) {
+        detail = "The .DS_Store files a Mac leaves in the shared folders are removed while " + me + " hosts.";
+      } else if (h.tidy_removed > 0) {
+        detail = "Removed every 10 minutes: " + std::to_string(h.tidy_removed) + " so far.";
+      } else {
+        detail = "Removed every 10 minutes. None found yet.";
+      }
+      row(w, "host_tidy_mac_row", "Mac .DS_Store files", detail);
+      toggle(w, "host_tidy_mac", "Remove them from the shared folders", h.tidy_mac, busy);
       end_row(w);
     }
   };
@@ -2062,6 +2083,7 @@ std::string screen::build(std::string_view state_json, std::int64_t now) {
   else if (r == "host_name") e = s.host_said.empty() ? "DuckDNS didn't take the name." : "DuckDNS: " + s.host_said;
   else if (r == "host_start") e = s.host_said.empty() ? "The server didn't start." : "The server didn't start: " + s.host_said;
   else if (r == "host_convert") e = s.host_said.empty() ? "The server's setting wasn't changed." : "The server's setting wasn't changed: " + s.host_said;
+  else if (r == "host_tidy_mac") e = s.host_said.empty() ? "The server's setting wasn't changed." : "The server's setting wasn't changed: " + s.host_said;
   else if (r == "host_stop") e = s.host_said.empty() ? "The server didn't stop." : "The server didn't stop: " + s.host_said;
   else if (r == "host_vpn") e = s.host_said.empty() ? "The VPN wasn't changed." : "The VPN wasn't changed: " + s.host_said;
   else if (r == "host_not_listening") e = "The server started but isn't answering yet. Another program may be using its port.";
@@ -2226,6 +2248,8 @@ std::vector<std::string> screen::handle(std::string_view node, std::uint32_t kin
       out.push_back(req("phone_lock").b("on", value_bool(value_json)).done());
     } else if (node == "host_convert") {
       out.push_back(req("host_convert").b("on", value_bool(value_json)).done());
+    } else if (node == "host_tidy_mac") {
+      out.push_back(req("host_tidy_mac").b("on", value_bool(value_json)).done());
     } else if (node == "new_no_limit") {
       new_no_limit_ = value_bool(value_json);
     } else if (node == "edit_no_limit") {

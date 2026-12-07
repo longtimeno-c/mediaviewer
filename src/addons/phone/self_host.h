@@ -118,6 +118,8 @@ struct running_state {
   // Converting (state.json "convert"): on, a hardware encoder found (its name), a job running now.
   bool convert_on = false, convert_available = false, convert_busy = false;
   std::string convert_encoder;
+  // `host tidy-mac` (state.json "tidy_mac", there only while on): .DS_Store files removed since it started.
+  std::uint64_t tidy_removed = 0;
 };
 // The keepers' lines are tidied for a card: "DuckDNS     home…" becomes
 // "DuckDNS: home…", each line of a line trimmed.
@@ -152,6 +154,10 @@ struct host_status {
   // helper it was given, and what the running host found ("VideoToolbox"; "" for none).
   bool convert_on = true, convert_available = false, convert_busy = false;
   std::string convert_helper, convert_encoder;
+  // A Mac's .DS_Store files removed from the shared folders (`host tidy-mac`): host.json's
+  // switch (off unless turned on), and how many the running host removed.
+  bool tidy_mac = false;
+  std::uint64_t tidy_removed = 0;
   // The VPN (`host vpn on|off`, docs/design/28 "Self-hosting"): `vpn` is what
   // host.json asks for, `vpn_on` what the running host's relay does now (it
   // takes host.json within 2 s); the web-site look's port (0: none) and whether

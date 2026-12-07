@@ -25,6 +25,7 @@
 #include "addons/driftwire/cli/args.h"
 #include "addons/driftwire/cli/autostart.h"
 #include "addons/driftwire/cli/host_cmd.h"
+#include "addons/driftwire/cli/host_tidy.h"
 #include "addons/driftwire/cli/volume.h"
 #include "core/json.h"
 #include "import_fixture.h"
@@ -121,6 +122,12 @@ TEST_CASE("driftwire host: the arguments", "[host]") {
   CHECK_FALSE(parse({"host", "share"}).error.empty());
   CHECK_FALSE(parse({"host", "start-at-login"}).error.empty());
   CHECK_FALSE(parse({"host", "stay-awake", "maybe"}).error.empty());
+  p = parse({"host", "tidy-mac", "on"});
+  REQUIRE(p.error.empty());
+  CHECK(p.a.host == cli::host_action::tidy_mac);
+  CHECK(p.a.on);
+  CHECK_FALSE(parse({"host", "tidy-mac", "off"}).a.on);
+  CHECK_FALSE(parse({"host", "tidy-mac"}).error.empty());
   CHECK(parse({"host", "vpn", "on"}).a.host == cli::host_action::vpn);  // slice 7 (more in [host-setup])
   CHECK(parse({"host", "setup"}).a.host == cli::host_action::setup);    // slice 5
   CHECK_FALSE(parse({"host", "status", "--backup"}).error.empty());
@@ -164,6 +171,10 @@ TEST_CASE("driftwire host: host.json, and what serve.json keeps of a drive", "[h
   CHECK_FALSE(conv->convert);
   CHECK(conv->convert_helper == s.convert_helper);
   CHECK_FALSE(cli::parse_host_settings("{\"convert\":1}"));
+  CHECK_FALSE(cli::parse_host_settings("{}")->tidy_mac);  // off unless turned on
+  s.tidy_mac = true;
+  CHECK(cli::parse_host_settings(cli::host_settings_json(s))->tidy_mac);
+  CHECK_FALSE(cli::parse_host_settings("{\"tidy_mac\":\"yes\"}"));
   CHECK_FALSE(cli::parse_host_settings("{\"relay_port\":0}"));
   CHECK_FALSE(cli::parse_host_settings("{\"vpn\":\"yes\"}"));
   CHECK_FALSE(cli::parse_host_settings("[]"));
@@ -438,6 +449,50 @@ TEST_CASE("driftwire host: after the child ends", "[host]") {
   CHECK(cli::decide_after_child(e, false) == cli::after_child::restart);
 }
 
+// host_tidy.h: only files named exactly .DS_Store go, at any depth; never a folder of that
+// name, an AppleDouble file, a photo, or anything behind a link out of the folder.
+TEST_CASE("driftwire host: tidy-mac removes a Mac's .DS_Store files and nothing else", "[host]") {
+  scratch_dir s("host_tidy");
+  fs::create_directories(s / "Share/2026/Trip/.DS_Store");  // a folder of that name stays
+  fs::create_directories(s / "Outside");
+  write_text(s / "Share/.DS_Store", "x");
+  write_text(s / "Share/2026/.DS_Store", "x");
+  write_text(s / "Share/2026/Trip/a.jpg", "jpeg");
+  write_text(s / "Share/2026/Trip/._a.jpg", "appledouble");
+  write_text(s / "Share/2026/Trip/a.DS_Store", "x");
+  write_text(s / "Share/2026/Trip/.ds_store", "x");
+  write_text(s / "Outside/.DS_Store", "x");
+  bool linked = false;
+  {
+    std::error_code ec;
+    fs::create_directory_symlink(s / "Outside", s / "Share/link", ec);  // Windows: needs the right
+    linked = !ec;
+  }
+
+  CHECK(cli::remove_ds_store({utf8(s / "Share"), utf8(s / "Missing")}) == 2);
+  CHECK_FALSE(fs::exists(s / "Share/.DS_Store"));
+  CHECK_FALSE(fs::exists(s / "Share/2026/.DS_Store"));
+  CHECK(fs::is_directory(s / "Share/2026/Trip/.DS_Store"));
+  CHECK(fs::exists(s / "Share/2026/Trip/a.jpg"));
+  CHECK(fs::exists(s / "Share/2026/Trip/._a.jpg"));
+  CHECK(fs::exists(s / "Share/2026/Trip/a.DS_Store"));
+  CHECK(fs::exists(s / "Outside/.DS_Store"));  // behind the link: not the share's
+  if (linked) CHECK(fs::exists(s / "Share/link"));
+  CHECK(cli::remove_ds_store({utf8(s / "Share")}) == 0);
+
+  std::atomic<bool> stopped{true};
+  write_text(s / "Share/.DS_Store", "x");
+  CHECK(cli::remove_ds_store({utf8(s / "Share")}, &stopped) == 0);
+  CHECK(fs::exists(s / "Share/.DS_Store"));
+
+  // The host's thread: turned on, it sweeps at once (not at its next 10 minutes).
+  cli::mac_tidy tidy(60 * 60 * 1000);
+  tidy.want(false, {utf8(s / "Share")});
+  tidy.want(true, {utf8(s / "Share")});
+  CHECK(eventually([&] { return tidy.removed() == 1; }));
+  CHECK_FALSE(fs::exists(s / "Share/.DS_Store"));
+}
+
 TEST_CASE("driftwire host: the service and the relay in one process, on loopback", "[host]") {
   REQUIRE(sodium_init() >= 0);
   scratch_dir s("host_service");
@@ -530,13 +585,20 @@ TEST_CASE("driftwire host: the service and the relay in one process, on loopback
     CHECK(c->roots[1].path == utf8(s / "Moved"));
   }
 
-  // VPN on in host.json: the relay starts again with forwarding.
+  // VPN on in host.json: the relay starts again with forwarding. With `host tidy-mac on` too,
+  // a Mac's .DS_Store goes from the shared folders at once; the photo stays.
+  write_text(s / "Photos/.DS_Store", "finder");
   {
     cli::host_settings hs_on;
     hs_on.vpn = true;
+    hs_on.tidy_mac = true;
     write_text(l.settings, cli::host_settings_json(hs_on));
   }
   REQUIRE(eventually([&] { return hs->snapshot().vpn; }));
+  REQUIRE(eventually([&] { return hs->snapshot().tidy_removed == 1; }));
+  CHECK_FALSE(fs::exists(s / "Photos/.DS_Store"));
+  CHECK(fs::exists(s / "Photos/a.jpg"));
+  CHECK(hs->snapshot().tidy_on);
   CHECK(accepts(hs->snapshot().relay_port));
 
   // A serve.json that is not valid: the folders stay as they were.

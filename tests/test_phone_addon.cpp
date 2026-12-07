@@ -1244,6 +1244,28 @@ TEST_CASE("phone access: the server row says whether clips are converted, and th
   CHECK(asked[0].find(R"("on":false)") != std::string::npos);
 }
 
+// host_tidy.h: the server's row for a Mac's .DS_Store files, off until turned on; the switch
+// asks the host to change it.
+TEST_CASE("phone access: the server row offers to remove a Mac's .DS_Store files", "[phone-addon]") {
+  const auto tree_for = [](const std::string& extra) {
+    screen c(mv::phone::card::computer::pc);
+    const std::string state = R"({"host":{"installed":true,"set_up":true,"running":true,"service_port":7878)" + extra + "}}";
+    const std::string tree = c.build(state, kNow);
+    require_valid(tree);
+    return tree;
+  };
+  CHECK(tree_for("").find("Off. A Mac that opens the shared folders leaves a .DS_Store") != std::string::npos);
+  CHECK(tree_for(R"(,"tidy_mac":true)").find("None found yet.") != std::string::npos);
+  CHECK(tree_for(R"(,"tidy_mac":true,"tidy_removed":3)").find("3 so far.") != std::string::npos);
+
+  screen c(mv::phone::card::computer::pc);
+  (void)c.build(R"({"host":{"installed":true,"set_up":true,"running":true}})", kNow);
+  const auto asked = c.on_event("host_tidy_mac", kChange, "true", kNow);
+  REQUIRE(asked.size() == 1);
+  CHECK(asked[0].find(R"("do":"host_tidy_mac")") != std::string::npos);
+  CHECK(asked[0].find(R"("on":true)") != std::string::npos);
+}
+
 // docs/plans/mobile.md §12: the owner can require every phone to lock MediaViewer, on a server
 // that offers it; the switch asks the server, and its words say what each state means.
 TEST_CASE("phone access: the owner can require phones to lock the app", "[phone-addon]") {

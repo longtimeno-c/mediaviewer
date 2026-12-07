@@ -795,6 +795,11 @@ driftwire host status                       name, ports, folders by label (offli
                                             VPN, staying awake, start at login
 driftwire host start-at-login on|off        per user, no administrator
 driftwire host stay-awake on|off            the "system required" request while hosting (off for laptops)
+driftwire host tidy-mac on|off              off by default; on, the .DS_Store files a Mac leaves in the shared
+                                            folders are removed when turned on, when the folders change and
+                                            every 10 min (host_tidy.h; the card's "Mac .DS_Store files" switch).
+                                            The only file the host ever deletes in a shared folder; never a
+                                            ._ file, never behind a link
 driftwire host setup                        the guided run: a name, a folder, the router, a phone, the VPN (slice 5)
 driftwire host name duckdns|none            the DuckDNS name; subdomain and token typed or pasted, never arguments
 driftwire host name domain NAME|none        your own domain for the VPN (a CNAME to the DuckDNS name)
@@ -818,7 +823,7 @@ leaves it (`terminal::run_cooked`: raw mode off, the live region erased) and the
   not this user's, its keys cannot be read) ends the supervisor with 3, which the systemd unit does
   not restart (`RestartPreventExitStatus=3`; launchd and Task Scheduler still try every 30 s / 5 min). Inside the child, a service
   whose port is taken is tried again every 30 s without stopping the other.
-- **Its folder** is `<data dir>/host` (0700): `host.json` (`relay_port`, `vpn`, `stay_awake`; from
+- **Its folder** is `<data dir>/host` (0700): `host.json` (`relay_port`, `vpn`, `stay_awake`, `tidy_mac`; from
   slice 5 `ddns` and `ddns_stamp`, `tls_port`, `library_id`),
   `serve/` (`serve.json` and the service's secrets, the layout `driftwire serve --data` reads),
   `relay/secrets` (the relay's key, made at the first run, never printed: slice 7 prints the relay
