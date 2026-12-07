@@ -3,8 +3,11 @@
 #include "shellext/thumb_poster.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <new>
 #include <utility>
 
@@ -24,6 +27,93 @@ class poster_work final : public detail::thumb_work {
  private:
   std::unique_ptr<player::byte_source> source_;
   std::uint32_t cx_;
+};
+
+// The decode thread's reads, done by the thread waiting on it
+// (render_poster_relayed). One read at a time: FFmpeg reads from one thread.
+class read_relay final : public detail::caller_service {
+ public:
+  explicit read_relay(player::byte_source& backing) noexcept : backing_(&backing) {}
+
+  // Decode thread. `out` stays valid: this waits until it is filled or the
+  // relay closes, and a closed relay never writes to it.
+  result<std::size_t> read_at(std::uint64_t offset, std::span<std::uint8_t> out) noexcept {
+    std::function<void()> wake;
+    {
+      std::lock_guard lock(mu_);
+      if (!backing_) return err(status::io);
+      offset_ = offset;
+      out_ = out;
+      asked_ = true;
+      answered_ = false;
+      wake = wake_;
+    }
+    if (wake) wake();
+    std::unique_lock lock(mu_);
+    cv_.wait(lock, [&] { return answered_ || !backing_; });
+    asked_ = false;
+    if (!answered_) return err(status::io);
+    answered_ = false;
+    return std::exchange(answer_, result<std::size_t>(err(status::io)));
+  }
+
+  void bind(std::function<void()> wake) override {
+    std::lock_guard lock(mu_);
+    wake_ = std::move(wake);
+  }
+
+  // Waiting thread. close() runs on this thread too, so `backing_` cannot go
+  // while the read is done outside the lock.
+  void serve() override {
+    std::uint64_t offset = 0;
+    std::span<std::uint8_t> out;
+    player::byte_source* backing = nullptr;
+    {
+      std::lock_guard lock(mu_);
+      if (!asked_ || answered_ || !backing_) return;
+      offset = offset_;
+      out = out_;
+      backing = backing_;
+    }
+    result<std::size_t> got = backing->read_at(offset, out);
+    std::lock_guard lock(mu_);
+    answer_ = std::move(got);
+    answered_ = true;
+    cv_.notify_all();
+  }
+
+  void close() override {
+    std::lock_guard lock(mu_);
+    backing_ = nullptr;
+    wake_ = nullptr;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  player::byte_source* backing_;  // null once closed
+  std::function<void()> wake_;
+  bool asked_ = false;
+  bool answered_ = false;
+  std::uint64_t offset_ = 0;
+  std::span<std::uint8_t> out_;
+  result<std::size_t> answer_ = err(status::io);
+};
+
+// What the decode thread reads: the relay, shared with the waiting thread.
+class relayed_source final : public player::byte_source {
+ public:
+  relayed_source(std::shared_ptr<read_relay> relay, std::uint64_t size) noexcept
+      : relay_(std::move(relay)), size_(size) {}
+  result<std::size_t> read_at(std::uint64_t offset, std::span<std::uint8_t> out) noexcept override {
+    return relay_->read_at(offset, out);
+  }
+  std::uint64_t size() const noexcept override { return size_; }
+
+ private:
+  std::shared_ptr<read_relay> relay_;
+  std::uint64_t size_;
 };
 
 int seek_to(std::FILE* f, std::uint64_t offset) noexcept {
@@ -128,6 +218,21 @@ result<bgra_thumb> render_poster_by(std::unique_ptr<player::byte_source> source,
     return err(status::out_of_memory);
   }
   return detail::run_bounded(std::move(work), deadline);
+}
+
+result<bgra_thumb> render_poster_relayed(player::byte_source& backing, std::uint32_t cx,
+                                         std::chrono::milliseconds deadline) {
+  const std::uint64_t size = backing.size();
+  if (size == 0) return err(status::corrupt);
+  std::shared_ptr<read_relay> relay;
+  std::unique_ptr<detail::thumb_work> work;
+  try {
+    relay = std::make_shared<read_relay>(backing);
+    work = std::make_unique<poster_work>(std::make_unique<relayed_source>(relay, size), cx);
+  } catch (const std::bad_alloc&) {
+    return err(status::out_of_memory);
+  }
+  return detail::run_bounded(std::move(work), deadline, relay.get());
 }
 
 }  // namespace mv::shellext

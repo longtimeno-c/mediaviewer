@@ -78,6 +78,42 @@ class failing_source final : public mv::player::byte_source {
   std::uint64_t size() const noexcept override { return 1u << 20; }
 };
 
+// A clip whose reads remember the threads they ran on.
+class thread_noting_source final : public mv::player::byte_source {
+ public:
+  explicit thread_noting_source(std::span<const std::uint8_t> bytes) : inner_(bytes) {}
+  mv::result<std::size_t> read_at(std::uint64_t offset, std::span<std::uint8_t> out) noexcept override {
+    reads_.fetch_add(1);
+    if (std::this_thread::get_id() != owner_) foreign_.fetch_add(1);
+    return inner_.read_at(offset, out);
+  }
+  std::uint64_t size() const noexcept override { return inner_.size(); }
+  int reads() const noexcept { return reads_.load(); }
+  int foreign_reads() const noexcept { return foreign_.load(); }
+
+ private:
+  mv::shellext::span_source inner_;
+  std::thread::id owner_ = std::this_thread::get_id();
+  std::atomic<int> reads_{0};
+  std::atomic<int> foreign_{0};
+};
+
+// A clip whose first read waits for open(): a decode that holds its slot for
+// exactly as long as a test needs.
+class gated_source final : public mv::player::byte_source {
+ public:
+  gated_source(std::span<const std::uint8_t> bytes, std::atomic<bool>& gate) : inner_(bytes), gate_(gate) {}
+  mv::result<std::size_t> read_at(std::uint64_t offset, std::span<std::uint8_t> out) noexcept override {
+    while (!gate_.load()) std::this_thread::yield();
+    return inner_.read_at(offset, out);
+  }
+  std::uint64_t size() const noexcept override { return inner_.size(); }
+
+ private:
+  mv::shellext::span_source inner_;
+  std::atomic<bool>& gate_;
+};
+
 void wait_for_idle(std::chrono::seconds limit) {
   for (auto end = std::chrono::steady_clock::now() + limit;
        mv::shellext::decodes_in_flight() != 0 && std::chrono::steady_clock::now() < end;)
@@ -227,6 +263,84 @@ TEST_CASE("the clip deadline path answers, abandons, and shares the cap", "[shel
   CHECK(mv::shellext::decodes_in_flight() <= mv::shellext::kMaxInFlight);
   wait_for_idle(std::chrono::seconds(60));
   CHECK(mv::shellext::decodes_in_flight() == 0);
+}
+
+// Explorer's IStream is a proxy bound to the handler's apartment. Read from
+// the decode thread, each call came back through that apartment, which was
+// waiting on the decode: every clip sat out the deadline and got no thumbnail.
+TEST_CASE("a relayed clip is read only on the thread that asked", "[shellext][poster]") {
+  scratch_dir d("thumb_poster_relay");
+  const auto bytes = clip_bytes(d, "clip.mp4", "mp4");
+  thread_noting_source src(bytes);
+  auto t = mv::shellext::render_poster_relayed(src, 64, std::chrono::seconds(10));
+  REQUIRE(t);
+  CHECK(t->width == 64);
+  CHECK(src.reads() > 0);
+  CHECK(src.foreign_reads() == 0);
+  wait_for_idle(std::chrono::seconds(30));
+}
+
+TEST_CASE("a relayed clip's reader is let go when the answer is given", "[shellext][poster]") {
+  // The provider releases the stream as soon as GetThumbnail returns: the
+  // decode, even one abandoned at the deadline, must not read it after that.
+  scratch_dir d("thumb_poster_relay_late");
+  const auto bytes = clip_bytes(d, "clip.mkv", "matroska");
+  thread_noting_source src(bytes);
+  auto late = mv::shellext::render_poster_relayed(src, 256, std::chrono::milliseconds(0));
+  REQUIRE_FALSE(late);
+  const int at_answer = src.reads();
+  wait_for_idle(std::chrono::seconds(30));
+  CHECK(mv::shellext::decodes_in_flight() == 0);
+  CHECK(src.reads() == at_answer);
+  CHECK(src.foreign_reads() == 0);
+}
+
+TEST_CASE("a request at a full cap waits for a slot, and is busy only past its deadline",
+          "[shellext][poster]") {
+  // Explorer asks for several thumbnails at once and remembers a refusal: a
+  // request turned away on the spot left its tile showing the file-type icon.
+  scratch_dir d("thumb_poster_cap");
+  const auto bytes = clip_bytes(d, "clip.mkv", "matroska");
+  std::atomic<bool> gate{false};
+  std::vector<std::thread> holders;
+  std::atomic<int> held_ok{0};
+  for (std::uint32_t i = 0; i < mv::shellext::kMaxInFlight; ++i) {
+    holders.emplace_back([&] {
+      auto r = mv::shellext::render_poster_by(std::make_unique<gated_source>(bytes, gate), 64,
+                                              std::chrono::seconds(60));
+      if (r) held_ok.fetch_add(1);
+    });
+  }
+  for (auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+       mv::shellext::decodes_in_flight() < mv::shellext::kMaxInFlight && std::chrono::steady_clock::now() < end;)
+    std::this_thread::yield();
+  REQUIRE(mv::shellext::decodes_in_flight() == mv::shellext::kMaxInFlight);
+
+  // Every slot stays held: the request waits out its deadline, then is busy,
+  // having started nothing (busy is not abandoned: the DLL does not pin).
+  constexpr auto kWait = std::chrono::milliseconds(200);
+  const auto start = std::chrono::steady_clock::now();
+  auto refused = mv::shellext::render_poster_by(
+      std::make_unique<mv::shellext::span_source>(std::span<const std::uint8_t>(bytes)), 64, kWait);
+  CHECK(std::chrono::steady_clock::now() - start >= kWait);
+  REQUIRE_FALSE(refused);
+  CHECK(refused.error() == mv::status::busy);
+  CHECK(mv::shellext::decodes_in_flight() == mv::shellext::kMaxInFlight);
+
+  // A slot frees while one waits: it gets the slot and its thumbnail.
+  mv::result<mv::shellext::bgra_thumb> waited = mv::err(mv::status::internal);
+  std::thread asker([&] {
+    waited = mv::shellext::render_poster_by(
+        std::make_unique<mv::shellext::span_source>(std::span<const std::uint8_t>(bytes)), 64,
+        std::chrono::seconds(60));
+  });
+  gate.store(true);
+  asker.join();
+  for (auto& t : holders) t.join();
+  REQUIRE(waited);
+  CHECK(waited->width == 64);
+  CHECK(held_ok.load() == static_cast<int>(mv::shellext::kMaxInFlight));
+  wait_for_idle(std::chrono::seconds(30));
 }
 
 TEST_CASE("a clip on disk posterises through the file reader", "[shellext][poster]") {

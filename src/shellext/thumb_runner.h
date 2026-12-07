@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -30,11 +31,32 @@ class thumb_work {
   [[nodiscard]] virtual result<bgra_thumb> run(const job_context& ctx) = 0;
 };
 
-// Runs `work` on its own thread, waited for at most `deadline`. Late:
-// status::cancelled and `ctx` is cancelled; at the cap: status::busy and
-// nothing started. Never throws.
+// Work the decode thread hands back to the thread waiting on it: a clip's
+// reads, when the stream may only be used on the thread that was handed it
+// (thumb_poster.h, render_poster_relayed). All three run on the waiting
+// thread except `wake`'s target, which the decode thread calls.
+class caller_service {
+ public:
+  caller_service() = default;
+  caller_service(const caller_service&) = delete;
+  caller_service& operator=(const caller_service&) = delete;
+  virtual ~caller_service() = default;
+  // Before the decode starts: what to call when there is work to serve.
+  virtual void bind(std::function<void()> wake) = 0;
+  // While waiting, after a wake: do the work handed back.
+  virtual void serve() = 0;
+  // The wait is over (answered or abandoned): no more work is served, and
+  // whatever is handed back from now on fails.
+  virtual void close() = 0;
+};
+
+// Runs `work` on its own thread, waited for at most `deadline` all told. At
+// the cap it first waits for a slot; none within the deadline: status::busy
+// and nothing started. Late: status::cancelled and `ctx` is cancelled. With a
+// `service`, the waiting thread serves it until the wait ends. Never throws.
 [[nodiscard]] result<bgra_thumb> run_bounded(std::unique_ptr<thumb_work> work,
-                                             std::chrono::milliseconds deadline) noexcept;
+                                             std::chrono::milliseconds deadline,
+                                             caller_service* service = nullptr) noexcept;
 
 // Straight RGBA -> BGRA, premultiplied where not opaque (a DIB with alpha is
 // premultiplied). Takes the buffer over; no copy.

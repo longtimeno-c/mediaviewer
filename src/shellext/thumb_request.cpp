@@ -25,12 +25,37 @@ struct pending {
   std::mutex mu;
   std::condition_variable done_cv;
   bool done = false;
+  bool woken = false;  // the decode handed work back (caller_service)
   std::optional<result<bgra_thumb>> answer;
   std::atomic<generation> current{1};  // bumped to cancel
   std::unique_ptr<detail::thumb_work> work;
 };
 
+// Decode threads running, abandoned ones included. Atomic for
+// decodes_in_flight(); changed only under g_slot_mu, so a request waiting for
+// a slot hears when one frees.
 std::atomic<std::uint32_t> g_in_flight{0};
+std::mutex g_slot_mu;
+std::condition_variable g_slot_cv;
+
+// Explorer asks for several thumbnails at once. A request over the cap used
+// to be refused on the spot, and Explorer keeps a refusal: the tile showed the
+// file-type icon until the cache was cleared. Now it waits, within its own
+// deadline, for one of the others to finish.
+bool take_slot(std::chrono::steady_clock::time_point end) {
+  std::unique_lock lock(g_slot_mu);
+  if (!g_slot_cv.wait_until(lock, end, [] { return g_in_flight.load(std::memory_order_acquire) < kMaxInFlight; })) {
+    return false;
+  }
+  g_in_flight.fetch_add(1, std::memory_order_acq_rel);
+  return true;
+}
+
+void give_slot() noexcept {
+  std::lock_guard lock(g_slot_mu);
+  g_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+  g_slot_cv.notify_one();
+}
 
 // A still: the bytes, read whole by the host under kMaxSourceBytes.
 class still_work final : public detail::thumb_work {
@@ -71,18 +96,35 @@ bgra_thumb to_bgra(std::uint32_t width, std::uint32_t height,
 }
 
 result<bgra_thumb> run_bounded(std::unique_ptr<thumb_work> work,
-                               std::chrono::milliseconds deadline) noexcept {
+                               std::chrono::milliseconds deadline,
+                               caller_service* service) noexcept {
   if (!work) return err(status::invalid_arg);
+  const auto end = std::chrono::steady_clock::now() + deadline;
   // Reserve a slot before starting the thread; the thread gives it back as
   // the last thing it does, after it has released everything it holds.
-  if (g_in_flight.fetch_add(1, std::memory_order_acq_rel) >= kMaxInFlight) {
-    g_in_flight.fetch_sub(1, std::memory_order_acq_rel);
-    return err(status::busy);  // refused, not abandoned: nothing of ours is running
+  try {
+    if (!take_slot(end)) {
+      if (service) service->close();
+      return err(status::busy);  // refused, not abandoned: nothing of ours is running
+    }
+  } catch (...) {  // std::system_error from the mutex: no slot was taken
+    if (service) service->close();
+    return err(status::internal);
   }
   std::shared_ptr<pending> job;
   try {
     job = std::make_shared<pending>();
     job->work = std::move(work);
+    if (service) {
+      // Weak: the work (which may hold what calls this) is owned by `job`.
+      service->bind([weak = std::weak_ptr<pending>(job)] {
+        if (auto j = weak.lock()) {
+          std::lock_guard lock(j->mu);
+          j->woken = true;
+          j->done_cv.notify_all();
+        }
+      });
+    }
     std::thread([job]() mutable {
       result<bgra_thumb> r = err(status::internal);
       try {
@@ -101,21 +143,35 @@ result<bgra_thumb> run_bounded(std::unique_ptr<thumb_work> work,
         job->done_cv.notify_all();
       }
       job.reset();
-      g_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+      give_slot();
     }).detach();
   } catch (const std::bad_alloc&) {
-    g_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    give_slot();
+    if (service) service->close();
     return err(status::out_of_memory);
   } catch (...) {
-    g_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    give_slot();
+    if (service) service->close();
     return err(status::internal);  // no thread could be started
   }
   std::unique_lock lock(job->mu);
-  if (!job->done_cv.wait_for(lock, deadline, [&] { return job->done; })) {
-    job->current.store(2, std::memory_order_relaxed);  // tell the decode to stop
-    return err(status::cancelled);
+  for (;;) {
+    if (!job->done_cv.wait_until(lock, end, [&] { return job->done || job->woken; })) {
+      job->current.store(2, std::memory_order_relaxed);  // tell the decode to stop
+      lock.unlock();
+      if (service) service->close();  // and fail the reads it is waiting on
+      return err(status::cancelled);
+    }
+    if (job->done) break;
+    job->woken = false;
+    lock.unlock();
+    service->serve();  // only a service wakes this thread
+    lock.lock();
   }
-  return std::move(*job->answer);
+  result<bgra_thumb> answer = std::move(*job->answer);
+  lock.unlock();
+  if (service) service->close();
+  return answer;
 }
 
 }  // namespace detail
