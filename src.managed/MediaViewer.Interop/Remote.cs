@@ -88,4 +88,97 @@ public static partial class RemoteNative
         try { _ = mv_remote_forget(serverKey); }
         catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { }
     }
+
+    // ---- ABI 0.47: administering a paired server (docs/plans/remote-admin.md) ----------------
+    // Offered, unlock, request and lock BLOCK (a round trip; unlock runs Argon2id): a worker only.
+
+    [LibraryImport(NativeMethods.Library, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MvStatus mv_remote_admin_offered(string serverKey, out byte offered);
+
+    [LibraryImport(NativeMethods.Library, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static unsafe partial MvStatus mv_remote_admin_unlock(string serverKey, byte* passphrase, byte* utf8, uint cap,
+                                                                  out uint outBytes);
+
+    [LibraryImport(NativeMethods.Library, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static unsafe partial MvStatus mv_remote_admin_request(string serverKey, string requestJson, byte* utf8,
+                                                                   uint cap, out uint outBytes);
+
+    [LibraryImport(NativeMethods.Library, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MvStatus mv_remote_admin_lock(string serverKey);
+
+    [LibraryImport(NativeMethods.Library, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static unsafe partial MvStatus mv_remote_admin_own_key(string serverKey, byte* utf8, uint cap, out uint outBytes);
+
+    // A core older than 0.47, or no core: said as a server that did not answer.
+    private const string AdminNoCore = "{\"ok\":false,\"error\":\"io\",\"why\":\"\",\"refusal\":{}}";
+    // The core cuts a longer line rather than be asked again (a request may have changed something).
+    private const int AdminLineBytes = 256 * 1024;
+
+    private unsafe delegate MvStatus AdminFn(byte* utf8, uint cap, out uint outBytes);
+
+    private static unsafe string AdminLine(AdminFn fn)
+    {
+        try
+        {
+            byte[] buf = new byte[AdminLineBytes];
+            MvStatus s;
+            fixed (byte* b = buf) s = fn(b, (uint)buf.Length, out _);
+            if (s != MvStatus.Ok) return AdminNoCore;
+            int n = Array.IndexOf(buf, (byte)0);
+            return Encoding.UTF8.GetString(buf, 0, n < 0 ? buf.Length : n);
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { return AdminNoCore; }
+    }
+
+    /// <summary>Whether the server lets this PC administer it (connects if needed). BLOCKS.</summary>
+    public static bool AdminOffered(string serverKey)
+    {
+        try { return mv_remote_admin_offered(serverKey, out byte on) == MvStatus.Ok && on != 0; }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { return false; }
+    }
+
+    /// <summary>
+    /// Unlocks with the owner's passphrase: {"ok":true,…} or a refusal line. BLOCKS (Argon2id).
+    /// The passphrase is normalised to NFC here, as the Mac's bridge and the host's own card do
+    /// (owner_pass.h: the caller normalises), and its UTF-8 copy is zeroed after the call. A
+    /// managed string cannot be wiped; the caller keeps none.
+    /// </summary>
+    public static unsafe string AdminUnlock(string serverKey, string passphrase)
+    {
+        string nfc = passphrase.Normalize(NormalizationForm.FormC);
+        byte[] pass = new byte[Encoding.UTF8.GetMaxByteCount(nfc.Length) + 1];  // zeroed: NUL-ended
+        try
+        {
+            Encoding.UTF8.GetBytes(nfc, 0, nfc.Length, pass, 0);
+            fixed (byte* p = pass)
+            {
+                byte* pp = p;
+                return AdminLine((byte* b, uint cap, out uint need) => mv_remote_admin_unlock(serverKey, pp, b, cap, out need));
+            }
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(pass);
+        }
+    }
+
+    /// <summary>One {"do":…} verb as the host's own card sends it; the answer line. BLOCKS.</summary>
+    public static unsafe string AdminRequest(string serverKey, string requestJson) =>
+        AdminLine((byte* b, uint cap, out uint need) => mv_remote_admin_request(serverKey, requestJson, b, cap, out need));
+
+    /// <summary>Forgets the unlock here and tells the server. BLOCKS (a send).</summary>
+    public static void AdminLock(string serverKey)
+    {
+        try { _ = mv_remote_admin_lock(serverKey); }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { }
+    }
+
+    /// <summary>This PC's own device key on the server's lists (64 hex; "" unknown). Never blocks.</summary>
+    public static unsafe string AdminOwnKey(string serverKey) =>
+        Read((byte* p, uint cap, out uint need) => mv_remote_admin_own_key(serverKey, p, cap, out need), "");
 }

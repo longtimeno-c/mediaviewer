@@ -1,6 +1,6 @@
 # Administering the server from another computer
 
-**Status: slices 0–3 built (2026-12-01; the Mac's sheet unverified until macOS CI); slices 4–5 planned.** The owner's ask, 2026-11-30: "a remote
+**Status: slices 0–3 built (2026-12-01; the Mac's sheet unverified until macOS CI), the Windows sheet built 2026-12-07; slices 4–5 planned.** The owner's ask, 2026-11-30: "a remote
 client should be able to manage settings of the host from its MediaViewer app … I should just have to
 put in the admin passphrase. It should let me update the device's software, manage users and other
 settings as I would", and "control AI indexing / pause / start it as part of this". The owner's
@@ -59,6 +59,28 @@ unlocks, and again after the host restarts, with nothing typed).
 
   The host-only parts of the card stay on the host: set up this computer, drives, DuckDNS and the
   share's Finish… step (UAC).
+
+## 3a. The Windows sheet (built: devices and people)
+
+Until 2026-12-07 only the Mac had a sheet, so a Windows PC paired to a Windows host could not
+administer it at all.
+
+- **ABI 0.47:** `mv_remote_admin_offered / _unlock / _request / _lock / _own_key`
+  (`src/abi/remote_abi.cpp`), the Mac bridge's contract: one JSON line from `remote::admin_line`
+  (shared with nothing else yet; the Mac's `MvAdminLine` is the same text). A line longer than the
+  buffer is cut with MV_OK, never asked for again. The C# chrome normalises the passphrase to NFC
+  (`string.Normalize(FormC)`, `RemoteNative.AdminUnlock`), zeroes its UTF-8 copy after the call,
+  and the core zeroes its own.
+- **Entry:** the folder tree's server row, right-click or Shift+F10 / the menu key: "Administer This
+  Server…" while it is online, and Forget (`IslandHost.Remote.cs`).
+- **Sheet:** `IslandHost.ServerAdmin.cs`, centred like the export sheet, with the Mac's states and
+  words ("this PC" for "this Mac"): asking, not offered, the passphrase (a `FakeInput` with
+  `Secret`; PasswordBox fail-fasts in the islands), no passphrase / wrong / locked out until, then
+  phones and computers (this PC marked and never removable, rename, role, belongs to, remove; no
+  role on a phone that backs up) and people (add, role, remove). Rename, Remove and Add Person ask
+  inside the sheet. Every native call runs on a worker; Done, Lock, Esc or any close locks.
+  Answers, lists, words and verbs: `src.managed/Shared/ServerAdminWords.cs`, tested in
+  `ServerAdminWordsTests`.
 
 ## 4. Updates from the Mac (planned)
 
