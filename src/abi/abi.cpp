@@ -802,7 +802,9 @@ status copy_utf8(const std::string& s, char* buf, uint32_t cap, uint32_t* out_by
   return status::ok;
 }
 
-void submit_thumb_at(mv_session* session, uint32_t index) {
+// `front`: the tile is on screen (mv_folder_thumbs_visible), so its job goes
+// ahead of the folder's backfill instead of behind it.
+void submit_thumb_at(mv_session* session, uint32_t index, bool front = false) {
   mv_session::folder_item item;
   std::uint32_t folder_gen = 0;
   {
@@ -819,118 +821,126 @@ void submit_thumb_at(mv_session* session, uint32_t index) {
   }
 
   const auto correlation = mv::abi::current_correlation_id();
-  (void)session->jobs.submit_at(
-      mv::background_generation,
-      [session, item, index, folder_gen](const mv::job_context& ctx) -> status {
-        if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
-          return status::cancelled;
+  auto job = [session, item, index, folder_gen](const mv::job_context& ctx) -> status {
+    if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
+      return status::cancelled;
+    }
+    // Sets the tile's thumbnail, unless a watcher refresh relisted the
+    // folder meanwhile: the file is in the cache either way (keyed by
+    // path, mtime and size), so the refresh's own job for it is a hit.
+    auto land = [&](std::string thumb) {
+      std::lock_guard lock(session->folder_mutex);
+      if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) return;
+      if (index < session->folder_items.size() &&
+          session->folder_items[index].path == item.path) {
+        session->folder_items[index].thumb_path = std::move(thumb);
+      }
+    };
+    // Already there: a visible tile's job ran ahead of this one (the
+    // backfill's), or the other way round. Nothing to do or to report.
+    {
+      std::lock_guard lock(session->folder_mutex);
+      if (index < session->folder_items.size() &&
+          session->folder_items[index].path == item.path &&
+          !session->folder_items[index].thumb_path.empty()) {
+        return status::cancelled;
+      }
+    }
+    // Milestone H: a result list's clip tile shows its matched moment (the
+    // pack's `path#t=ms` row, image/thumb.h), made here from that one frame
+    // when the pack has not stored it; the poster below if it cannot be.
+    // #354: a document's moment is its matched page (page 0 is its own tile).
+    if ((item.moment_ms >= 0 && video_path(item.path)) ||
+        (item.moment_ms > 0 && mv::io::is_document_name(item.path))) {
+      const mv::image::thumb_key mkey =
+          mv::image::moment_thumb_key(item.path, item.moment_ms, item.mtime_unix, item.size);
+      std::string moment_file;
+      if (auto mhit = session->thumbs.lookup(mkey); mhit && !mhit.value().empty()) {
+        moment_file = std::move(mhit).value();
+      } else if (auto frame = mv::addon::media::encode_moment_thumb(item.path, item.moment_ms)) {
+        if (auto mstored = session->thumbs.store(mkey, frame.value())) {
+          moment_file = std::move(mstored).value();
         }
-        // Milestone H: a result list's clip tile shows its matched moment (the
-        // pack's `path#t=ms` row, image/thumb.h), made here from that one frame
-        // when the pack has not stored it; the poster below if it cannot be.
-        // #354: a document's moment is its matched page (page 0 is its own tile).
-        if ((item.moment_ms >= 0 && video_path(item.path)) ||
-            (item.moment_ms > 0 && mv::io::is_document_name(item.path))) {
-          const mv::image::thumb_key mkey =
-              mv::image::moment_thumb_key(item.path, item.moment_ms, item.mtime_unix, item.size);
-          std::string moment_file;
-          if (auto mhit = session->thumbs.lookup(mkey); mhit && !mhit.value().empty()) {
-            moment_file = std::move(mhit).value();
-          } else if (auto frame = mv::addon::media::encode_moment_thumb(item.path, item.moment_ms)) {
-            if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
-              return status::cancelled;
-            }
-            if (auto mstored = session->thumbs.store(mkey, frame.value())) {
-              moment_file = std::move(mstored).value();
-            }
-          }
-          if (!moment_file.empty()) {
-            std::lock_guard lock(session->folder_mutex);
-            if (index < session->folder_items.size() &&
-                session->folder_items[index].path == item.path) {
-              session->folder_items[index].thumb_path = std::move(moment_file);
-            }
-            return status::ok;
-          }
-        }
-        mv::image::thumb_key key{item.path, item.mtime_unix, item.size};
-        if (auto hit = session->thumbs.lookup(key)) {
-          if (!hit.value().empty()) {
-            std::lock_guard lock(session->folder_mutex);
-            if (index < session->folder_items.size() &&
-                session->folder_items[index].path == item.path) {
-              session->folder_items[index].thumb_path = hit.value();
-            }
-            return status::ok;
-          }
-        }
-        // A camera dump is photos and clips in one folder. Skipping the clips
-        // here is what listed every video as a blank tile: the strip and the
-        // gallery both read this path, so "no thumb" is the whole carousel.
-        // The poster frame is a one-shot software decode on this pool thread —
-        // it never touches the D3D11VA session the playing clip is using.
-        std::vector<std::uint8_t> jpeg_bytes;
-        if (mv::remote::is_key(item.path)) {
-          // 0.44: another computer's file: its tile (whole for a small still,
-          // its head for a large one, a clip's poster by range reads).
-          auto tile = mv::abi::remote_source::tile(item.path, &ctx);
-          if (!tile) return tile.error();
-          if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
-            return status::cancelled;
-          }
-          jpeg_bytes = std::move(tile).value();
-        } else if (video_path(item.path)) {
-          auto poster = mv::player::poster_frame(item.path.c_str(), mv::image::kThumbLongEdge, &ctx);
-          if (!poster) return poster.error();
-          if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
-            return status::cancelled;
-          }
-          auto encoded = mv::image::encode_thumb_rgba(poster.value().rgba, poster.value().width,
-                                                      poster.value().height);
-          if (!encoded) return encoded.error();
-          jpeg_bytes = std::move(encoded).value();
-        } else {
-          auto bytes = mv::io::read_all(item.path);
-          if (!bytes) return bytes.error();
-          if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
-            return status::cancelled;
-          }
-          auto jpeg = mv::image::make_thumb_jpeg(bytes.value(), &ctx);
-          if (!jpeg) return jpeg.error();
-          jpeg_bytes = std::move(jpeg).value();
-        }
-        const auto& jpeg = jpeg_bytes;
-        auto stored = session->thumbs.store(key, jpeg);
-        if (!stored) return stored.error();
-        std::lock_guard lock(session->folder_mutex);
-        if (index < session->folder_items.size() &&
-            session->folder_items[index].path == item.path) {
-          session->folder_items[index].thumb_path = stored.value();
-        }
+      }
+      if (!moment_file.empty()) {
+        land(std::move(moment_file));
         return status::ok;
-      },
-      [session, correlation, index, folder_gen](mv::job_id id, mv::generation, status result) {
-        if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) return;
-        mv_completion c{};
-        c.kind = MV_COMPLETION_THUMB_READY;
-        c.status = static_cast<uint32_t>(result);
-        c.job_id = id;
-        c.correlation_id = correlation;
-        c.generation = folder_gen;
-        c.payload = static_cast<int64_t>(index);
-        session->push_completion(c);
-      });
+      }
+    }
+    mv::image::thumb_key key{item.path, item.mtime_unix, item.size};
+    if (auto hit = session->thumbs.lookup(key)) {
+      if (!hit.value().empty()) {
+        land(std::move(hit).value());
+        return status::ok;
+      }
+    }
+    // A camera dump is photos and clips in one folder. Skipping the clips
+    // here is what listed every video as a blank tile: the strip and the
+    // gallery both read this path, so "no thumb" is the whole carousel.
+    // The poster frame is a one-shot software decode on this pool thread —
+    // it never touches the D3D11VA session the playing clip is using.
+    std::vector<std::uint8_t> jpeg_bytes;
+    if (mv::remote::is_key(item.path)) {
+      // 0.44: another computer's file: its tile (whole for a small still,
+      // its head for a large one, a clip's poster by range reads).
+      auto tile = mv::abi::remote_source::tile(item.path, &ctx);
+      if (!tile) return tile.error();
+      jpeg_bytes = std::move(tile).value();
+    } else if (video_path(item.path)) {
+      auto poster = mv::player::poster_frame(item.path.c_str(), mv::image::kThumbLongEdge, &ctx);
+      if (!poster) return poster.error();
+      auto encoded = mv::image::encode_thumb_rgba(poster.value().rgba, poster.value().width,
+                                                  poster.value().height);
+      if (!encoded) return encoded.error();
+      jpeg_bytes = std::move(encoded).value();
+    } else {
+      auto bytes = mv::io::read_all(item.path);
+      if (!bytes) return bytes.error();
+      if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
+        return status::cancelled;
+      }
+      auto jpeg = mv::image::make_thumb_jpeg(bytes.value(), &ctx);
+      if (!jpeg) return jpeg.error();
+      jpeg_bytes = std::move(jpeg).value();
+    }
+    const auto& jpeg = jpeg_bytes;
+    auto stored = session->thumbs.store(key, jpeg);
+    if (!stored) return stored.error();
+    land(std::move(stored).value());
+    return status::ok;
+  };
+  auto done = [session, correlation, index, folder_gen](mv::job_id id, mv::generation, status result) {
+    if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) return;
+    if (result == status::cancelled) return;
+    mv_completion c{};
+    c.kind = MV_COMPLETION_THUMB_READY;
+    c.status = static_cast<uint32_t>(result);
+    c.job_id = id;
+    c.correlation_id = correlation;
+    c.generation = folder_gen;
+    c.payload = static_cast<int64_t>(index);
+    session->push_completion(c);
+  };
+  if (front) {
+    (void)session->jobs.submit_front(mv::background_generation, std::move(job), std::move(done));
+  } else {
+    (void)session->jobs.submit_at(mv::background_generation, std::move(job), std::move(done));
+  }
 }
 
-void submit_thumb_jobs(mv_session* session, uint32_t first, uint32_t count) {
+// The tiles on screen, ahead of the folder's backfill. Each goes to the front
+// of the lane, so walking the range last to first leaves `first` to run first.
+// A tile whose job the backfill already ran is skipped at submit; one whose
+// backfill job is still queued finds the thumbnail set when it gets there.
+void submit_visible_thumbs(mv_session* session, uint32_t first, uint32_t count) {
   uint32_t n = 0;
   {
     std::lock_guard lock(session->folder_mutex);
     n = static_cast<uint32_t>(session->folder_items.size());
   }
   if (first >= n || count == 0) return;
-  const uint32_t last = first + count > n ? n : first + count;
-  for (uint32_t i = first; i < last; ++i) submit_thumb_at(session, i);
+  const uint32_t last = count > n - first ? n : first + count;
+  for (uint32_t i = last; i > first; --i) submit_thumb_at(session, i - 1, true);
 }
 
 // A cancelled open is navigation, not a failure; only a real error reaches the
@@ -3057,7 +3067,7 @@ mv_status MV_CALL mv_folder_selected(mv_session_t session, uint32_t* out_index) 
 mv_status MV_CALL mv_folder_thumbs_visible(mv_session_t session, uint32_t first, uint32_t count) {
   return static_cast<mv_status>(guard("mv_folder_thumbs_visible", [&]() -> status {
     MV_REQUIRE(valid(session), "session must not be null");
-    submit_thumb_jobs(session, first, count);
+    submit_visible_thumbs(session, first, count);
     return status::ok;
   }));
 }

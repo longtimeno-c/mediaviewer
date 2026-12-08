@@ -326,6 +326,51 @@ TEST_CASE("view-tied work does not queue behind the background sweep",
   jobs.shutdown();
 }
 
+TEST_CASE("submit_front jumps its own lane, last submitted first",
+          "[core][jobs][priority]") {
+  // The thumbnails of the tiles on screen are asked for after the folder's
+  // backfill has queued a job per file; they must not wait behind it
+  // (docs/design/04, "Thumbnails / filmstrip").
+  mv::job_system jobs;
+  REQUIRE(jobs.start(1) == mv::status::ok);
+
+  std::atomic<bool> started{false};
+  std::atomic<bool> release{false};
+  std::mutex mutex;
+  std::vector<int> ran;
+
+  // Occupy the single worker, and wait until it has the job, so nothing
+  // submitted below can overtake it.
+  jobs.submit_at(mv::background_generation, [&](const mv::job_context&) {
+    started.store(true, std::memory_order_release);
+    while (!release.load(std::memory_order_acquire)) std::this_thread::sleep_for(1ms);
+    return mv::status::ok;
+  });
+  REQUIRE(wait_for([&] { return started.load(std::memory_order_acquire); }));
+
+  auto record = [&](int tag) {
+    return [&, tag](const mv::job_context&) {
+      std::lock_guard lock(mutex);
+      ran.push_back(tag);
+      return mv::status::ok;
+    };
+  };
+  for (int i = 0; i < 50; ++i) jobs.submit_at(mv::background_generation, record(i));
+  jobs.submit_front(mv::background_generation, record(1001));
+  jobs.submit_front(mv::background_generation, record(1000));
+
+  release.store(true, std::memory_order_release);
+  REQUIRE(wait_for([&] {
+    std::lock_guard lock(mutex);
+    return ran.size() == 52;
+  }));
+  std::lock_guard lock(mutex);
+  CHECK(ran[0] == 1000);
+  CHECK(ran[1] == 1001);
+  for (int i = 0; i < 50; ++i) CHECK(ran[static_cast<std::size_t>(i) + 2] == i);
+  jobs.shutdown();
+}
+
 TEST_CASE("workers run at the platform's job priority", "[core][jobs][priority]") {
   // Issue #170: name, priority and QoS moved behind core/job_system_platform.h.
   // Apple: a view-tied job runs at USER_INITIATED (the performance cores), a

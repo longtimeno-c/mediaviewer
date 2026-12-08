@@ -163,8 +163,9 @@ stop (page 0 is what `mv_folder_select` showed).
   stop. The folder is watched; a change relists → `FOLDER_CHANGED`.
 - `mv_folder_select` bumps the view generation, publishes an LRU hit or opens, prefetches ±2, and
   pushes `FOLDER_SELECTED` ([04](04-image-pipeline.md)).
-- Thumb path is empty until that index's `THUMB_READY`; `mv_folder_thumbs_visible` prioritises
-  on-screen thumbs (all are generated regardless).
+- Thumb path is empty until that index's `THUMB_READY`; `mv_folder_thumbs_visible` puts the
+  range ahead of the folder's backlog, first index first, the latest call ahead of earlier ones
+  (all are generated regardless; one `THUMB_READY` per index).
 - **Page sidebar:** `mv_folder_page_thumbs` replaces the requested window; one background job
   renders from one open (`image/page_thumbs.h`), cached as `path#page=N`; nothing is asked twice.
   A completion with an older serial is stale; `mv_folder_page_thumb_path` is `MV_ERR_NOT_FOUND`

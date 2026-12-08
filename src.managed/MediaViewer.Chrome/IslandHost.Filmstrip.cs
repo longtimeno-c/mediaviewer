@@ -239,6 +239,7 @@ public static partial class IslandHost
     {
         if (_folderSession is null) return;
         _galleryRange.Clear();  // #413: indices of the old listing
+        ResetThumbOrder();      // and the tiles reported on screen (IslandHost.ThumbOrder.cs)
         Items.Clear();
         _selectedIndex = -1;
         // Milestone H: a result list (mv_folder_open_list) rather than a
@@ -443,6 +444,8 @@ public static partial class IslandHost
         AutomationProperties_SetName(_filmstripScroll, "Filmstrip");
         var scroll = _filmstripScroll;
         scroll.CharacterReceived += OnTypeahead;  // docs/design/16 typeahead
+        scroll.ViewChanged += (_, _) => QueueThumbFlush();
+        scroll.SizeChanged += (_, _) => QueueThumbFlush();
         scroll.KeyDown += (_, e) =>
         {
             if (e.Key == Windows.System.VirtualKey.Left) { Send(Command.Prev); e.Handled = true; }
@@ -488,6 +491,7 @@ public static partial class IslandHost
                 if (e.PropertyName is nameof(FolderItemVm.Selected) or null) SetOutline(outline, vm.Selected);
             }
             BindTile(border, vm, OnChanged);
+            TrackThumbTile(border, vm, _filmstripScroll);  // on screen first (IslandHost.ThumbOrder.cs)
 
             border.Tapped += (_, _) => Send(Command.SelectItem, vm.Index);
             // docs/design/25, issue #402: the add-ons' context-menu entries, as on the

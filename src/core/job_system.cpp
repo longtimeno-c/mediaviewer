@@ -221,6 +221,14 @@ job_id job_system::submit(job_fn fn, job_done_fn on_done) noexcept {
 }
 
 job_id job_system::submit_at(generation gen, job_fn fn, job_done_fn on_done) noexcept {
+  return enqueue(gen, std::move(fn), std::move(on_done), false);
+}
+
+job_id job_system::submit_front(generation gen, job_fn fn, job_done_fn on_done) noexcept {
+  return enqueue(gen, std::move(fn), std::move(on_done), true);
+}
+
+job_id job_system::enqueue(generation gen, job_fn fn, job_done_fn on_done, bool front) noexcept {
   if (!impl_ || !fn) return invalid_job;
 
   const job_id id = next_id_.fetch_add(1, std::memory_order_relaxed);
@@ -228,7 +236,12 @@ job_id job_system::submit_at(generation gen, job_fn fn, job_done_fn on_done) noe
     std::lock_guard lock(impl_->mutex);
     if (!impl_->running) return invalid_job;
     auto& q = gen == background_generation ? impl_->background : impl_->foreground;
-    q.push_back(job_record{id, gen, std::move(fn), std::move(on_done)});
+    job_record job{id, gen, std::move(fn), std::move(on_done)};
+    if (front) {
+      q.push_front(std::move(job));
+    } else {
+      q.push_back(std::move(job));
+    }
     if (gen != background_generation) fg_queued_.fetch_add(1, std::memory_order_relaxed);
   }
   submitted_.fetch_add(1, std::memory_order_relaxed);

@@ -331,8 +331,9 @@ MV_API mv_status MV_CALL mv_folder_selected(mv_session_t session, uint32_t* out_
 MV_API mv_status MV_CALL mv_folder_select_page(mv_session_t session, uint32_t page,
                                                uint64_t* out_job_id);
 
-/* [any-thread][no-block] Visible-first thumbs. Skipping still generates every
- * thumb, just not visible-first. */
+/* [any-thread][no-block] Visible-first thumbs: [first, first + count) go ahead
+ * of the folder's backlog, `first` first, and ahead of earlier calls. Skipping
+ * still generates every thumb, just not visible-first. */
 MV_API mv_status MV_CALL mv_folder_thumbs_visible(mv_session_t session, uint32_t first,
                                                   uint32_t count);
 

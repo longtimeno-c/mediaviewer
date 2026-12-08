@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cwchar>
 #include <fstream>
 #include <string>
@@ -980,4 +981,146 @@ TEST_CASE("mv_folder_set_sort by date taken orders by EXIF, not by name or mtime
 
   REQUIRE(mv_folder_close(session.handle) == MV_OK);
   mv::io::set_thumb_cache_dir_override({});
+}
+
+namespace {
+
+// A folder of `count` copies of one noisy JPEG, named p0000.jpg on: every copy
+// is its own thumbnail (the cache key is the path), and each costs a real decode.
+std::wstring thumb_folder(std::uint32_t count, std::uint32_t w, std::uint32_t h) {
+  const auto dir = temp_dir();
+  std::vector<std::uint8_t> rgb(static_cast<std::size_t>(w) * h * 3);
+  std::uint32_t seed = 12345;
+  for (auto& b : rgb) {
+    seed = seed * 1664525u + 1013904223u;
+    b = static_cast<std::uint8_t>(seed >> 24);
+  }
+  const auto bytes = fixtures::jpeg_rgb(w, h, rgb.data());
+  const std::wstring original = dir + L"\\p0000.jpg";
+  for (std::uint32_t i = 0; i < count; ++i) {
+    wchar_t name[32]{};
+    std::swprintf(name, 32, L"\\p%04u.jpg", i);
+    // Hard links where the volume has them: a big folder for one file's bytes.
+    if (i > 0 && ::CreateHardLinkW((dir + name).c_str(), original.c_str(), nullptr)) continue;
+    std::ofstream f(dir + name, std::ios::binary);
+    REQUIRE(f.good());
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  }
+  REQUIRE(::CreateDirectoryW((dir + L"\\thumbs").c_str(), nullptr));
+  mv::io::set_thumb_cache_dir_override(utf8(dir + L"\\thumbs"));
+  return dir;
+}
+
+struct thumb_run {
+  std::vector<std::int64_t> order;        // THUMB_READY indices, as they landed
+  std::chrono::milliseconds first_visible{-1};
+  std::chrono::milliseconds all_visible{-1};
+};
+
+// Opens `dir` on item `open_on`, and at FOLDER_READY reports [first, first +
+// count) on screen when `report` (the chrome's mv_folder_thumbs_visible), then
+// waits until those tiles have their thumbnails. Times are from the open.
+thumb_run open_scrolled(mv_session_t s, const std::wstring& dir, std::uint32_t open_on,
+                        std::uint32_t first, std::uint32_t count, bool report) {
+  wchar_t name[32]{};
+  std::swprintf(name, 32, L"\\p%04u.jpg", open_on);
+  thumb_run run;
+  const auto start = std::chrono::steady_clock::now();
+  uint64_t job = 0;
+  REQUIRE(mv_folder_open(s, utf8(dir).c_str(), utf8(dir + name).c_str(), &job) == MV_OK);
+  HANDLE wait = static_cast<HANDLE>(mv_completion_wait_handle(s));
+  const auto deadline = start + 120s;
+  std::uint32_t visible_done = 0;
+  mv_completion buf[64]{};
+  while (visible_done < count && std::chrono::steady_clock::now() < deadline) {
+    if (::WaitForSingleObject(wait, 50) != WAIT_OBJECT_0) continue;
+    const uint32_t n = mv_completion_drain(s, buf, 64);
+    for (uint32_t i = 0; i < n; ++i) {
+      if (buf[i].kind == MV_COMPLETION_FOLDER_READY && report) {
+        REQUIRE(mv_folder_thumbs_visible(s, first, count) == MV_OK);
+      }
+      if (buf[i].kind != MV_COMPLETION_THUMB_READY || buf[i].status != MV_OK) continue;
+      run.order.push_back(buf[i].payload);
+      if (buf[i].payload >= first && buf[i].payload < first + count) {
+        const auto at = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start);
+        if (visible_done++ == 0) run.first_visible = at;
+        if (visible_done == count) run.all_visible = at;
+      }
+    }
+  }
+  return run;
+}
+
+}  // namespace
+
+TEST_CASE("the tiles on screen get their thumbnails before the folder's backlog",
+          "[abi][folder][thumbs]") {
+  // docs/design/04 "Thumbnails / filmstrip": opening a folder queues a
+  // thumbnail per file in folder order; the tiles the chrome reports on screen
+  // jump that queue. Two workers leave one for the background lane, so the
+  // order is the queue's.
+  const auto dir = thumb_folder(120, 640, 480);
+  session_guard session(2);
+  const thumb_run run = open_scrolled(session.handle, dir, 100, 98, 5, true);
+  REQUIRE(run.all_visible.count() >= 0);
+
+  // Each of the five landed before the backlog got anywhere near them: well
+  // inside the first 30 thumbnails, where folder order would have put them
+  // after 98 others.
+  std::size_t last_visible = 0;
+  for (std::size_t i = 0; i < run.order.size(); ++i) {
+    if (run.order[i] >= 98 && run.order[i] < 103) last_visible = i;
+  }
+  CHECK(last_visible < 30);
+
+  // The backlog's own jobs for those tiles find them made: one THUMB_READY each.
+  (void)drain_kinds(session.handle, 300ms);
+  REQUIRE(mv_folder_close(session.handle) == MV_OK);
+  mv::io::set_thumb_cache_dir_override({});
+}
+
+TEST_CASE("a backlog job for a tile already made reports nothing", "[abi][folder][thumbs]") {
+  const auto dir = thumb_folder(40, 320, 240);
+  session_guard session(2);
+  const thumb_run run = open_scrolled(session.handle, dir, 30, 30, 8, true);
+  REQUIRE(run.all_visible.count() >= 0);
+  // Let the backlog finish, then every index has landed exactly once.
+  std::vector<std::int64_t> order = run.order;
+  HANDLE wait = static_cast<HANDLE>(mv_completion_wait_handle(session.handle));
+  mv_completion buf[64]{};
+  const auto deadline = std::chrono::steady_clock::now() + 30s;
+  while (order.size() < 40 && std::chrono::steady_clock::now() < deadline) {
+    if (::WaitForSingleObject(wait, 50) != WAIT_OBJECT_0) continue;
+    const uint32_t n = mv_completion_drain(session.handle, buf, 64);
+    for (uint32_t i = 0; i < n; ++i) {
+      if (buf[i].kind == MV_COMPLETION_THUMB_READY && buf[i].status == MV_OK) order.push_back(buf[i].payload);
+    }
+  }
+  (void)drain_kinds(session.handle, 300ms);
+  std::sort(order.begin(), order.end());
+  CHECK(order.size() == 40);
+  CHECK(std::adjacent_find(order.begin(), order.end()) == order.end());
+  REQUIRE(mv_folder_close(session.handle) == MV_OK);
+  mv::io::set_thumb_cache_dir_override({});
+}
+
+// Not run by default: the before/after numbers for docs/design/04. A camera
+// dump's size and shape: 1500 12-megapixel JPEGs, opened on the middle one
+// with a gallery's worth (40 tiles) on screen around it. "Before" does not
+// report the tiles, which is what the old mv_folder_thumbs_visible amounted
+// to (it queued them again behind the backlog).
+TEST_CASE("bench: time to the first on-screen thumbnail in a big folder", "[.][bench][thumbs]") {
+  const std::uint32_t files = 1500;
+  const std::uint32_t mid = files / 2;
+  for (const bool report : {false, true}) {
+    const auto dir = thumb_folder(files, 4000, 3000);
+    session_guard session(0);
+    const thumb_run run = open_scrolled(session.handle, dir, mid, mid - 20, 40, report);
+    std::printf("%s: first on-screen tile %lld ms, all 40 %lld ms (%zu thumbnails landed)\n",
+                report ? "after " : "before", static_cast<long long>(run.first_visible.count()),
+                static_cast<long long>(run.all_visible.count()), run.order.size());
+    REQUIRE(mv_folder_close(session.handle) == MV_OK);
+    mv::io::set_thumb_cache_dir_override({});
+  }
 }
