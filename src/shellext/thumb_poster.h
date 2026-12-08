@@ -36,12 +36,23 @@ namespace mv::shellext {
 
 // render_poster on its own thread, as render_thumbnail_by: waited for at most
 // `deadline` (late: status::cancelled, and the reads and the decode are told
-// to stop), refused unstarted at the shared kMaxInFlight cap (status::busy).
+// to stop), refused unstarted when no slot of the shared kMaxInFlight cap
+// frees within it (status::busy).
 // The thread owns `source` and releases it when the decode ends, which may be
 // after this returns. Never throws.
 [[nodiscard]] result<bgra_thumb> render_poster_by(std::unique_ptr<player::byte_source> source,
                                                   std::uint32_t cx,
                                                   std::chrono::milliseconds deadline = kDeadline);
+
+// As render_poster_by, for a reader that may only be used on the calling
+// thread: Explorer's IStream, a proxy bound to the handler's apartment. The
+// decode thread hands each read back to this thread, which does it while it
+// waits. Handing the stream itself to the decode thread routed every read back
+// through this thread's apartment, which was busy waiting: no clip ever got a
+// thumbnail, and the stuck decodes held the slots the photos needed. `backing`
+// is never touched after this returns; a read the decode asks for later fails.
+[[nodiscard]] result<bgra_thumb> render_poster_relayed(player::byte_source& backing, std::uint32_t cx,
+                                                       std::chrono::milliseconds deadline = kDeadline);
 
 // A byte_source over memory the caller keeps alive (tests, fuzz_thumbnail).
 class span_source final : public player::byte_source {

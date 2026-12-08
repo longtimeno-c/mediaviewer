@@ -33,9 +33,11 @@ inline constexpr std::uint32_t kMaxThumbEdge = 1024;
 inline constexpr std::chrono::milliseconds kDeadline{4000};
 // Decode threads allowed at once, abandoned ones included. A decoder that
 // ignores cancellation keeps its thread and its copy of the bytes; past this
-// many, a new request is refused unstarted (status::busy) rather than piling
-// up another 512 MB in a surrogate other handlers share. Stills and clip
-// posters (thumb_poster.h) take slots from this one cap.
+// many, a new request waits for a slot within its deadline, and is refused
+// unstarted (status::busy) if none frees, rather than piling up another 512 MB
+// in a surrogate other handlers share. Explorer asks for several at once, and
+// keeps a refusal, so refusing on the spot left tiles iconless for good.
+// Stills and clip posters (thumb_poster.h) take slots from this one cap.
 inline constexpr std::uint32_t kMaxInFlight = 4;
 
 // How much of a file's head classify() needs. A host reads this much first,
@@ -63,10 +65,11 @@ struct bgra_thumb {
                                                   std::uint32_t cx,
                                                   const job_context* ctx = nullptr);
 
-// render_thumbnail on its own thread, waited for at most `deadline`. Late:
-// status::cancelled, and the decode is told to stop; the thread owns its
-// copy of the bytes and ends on its own. Refused at the kMaxInFlight cap:
-// status::busy, and no thread was started. Any exception (out of memory in a
+// render_thumbnail on its own thread, waited for at most `deadline` all told
+// (a wait for a slot included). Late: status::cancelled, and the decode is
+// told to stop; the thread owns its copy of the bytes and ends on its own. No
+// slot of the kMaxInFlight cap free within the deadline: status::busy, and no
+// thread was started. Any exception (out of memory in a
 // decoder) is status::out_of_memory / internal, never a throw into COM.
 [[nodiscard]] result<bgra_thumb> render_thumbnail_by(std::vector<std::uint8_t> bytes,
                                                      std::uint32_t cx,

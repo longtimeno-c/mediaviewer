@@ -280,10 +280,15 @@ Velopack keeps one full package for rollback. `build-release.ps1` fails above 25
   clip gets the filmstrip's poster: the same frame, sample aspect and display matrix, software
   decode on one thread, no GPU. Both paths share one runner (`shellext/thumb_runner.h`): ≤ 1024 px
   long edge, 4 s deadline (a clip's reads and FFmpeg's interrupt callback poll it), 4 in flight;
-  it answers "no thumbnail" rather than working hard. FFmpeg's DLLs join the versioned handler
+  it answers "no thumbnail" rather than working hard. A request that finds all 4 busy waits for a
+  slot within its deadline: Explorer asks for several at once and remembers a refusal, so
+  refusing on the spot left tiles showing the file-type icon. FFmpeg's DLLs join the versioned handler
   folder through the PE import closure, so `avcodec` is mapped in `dllhost`, never in Explorer.
-  The stream is marshalled to the decode thread (`CoMarshalInterThreadInterfaceInStream`), which
-  joins the MTA to read it. No state is shared with the app process and nothing process-wide is changed (the
+  The stream is a proxy bound to the handler's apartment, so it is read only on the thread that
+  was handed it: the decode thread hands each read back (`render_poster_relayed`) and that thread
+  does it while it waits, and never after it answers. (Marshalling the stream to the decode thread
+  routed every read back through that waiting apartment: each clip sat out the deadline, and the
+  stuck decodes held the slots.) No state is shared with the app process and nothing process-wide is changed (the
   surrogate may host other handlers). The entry point has its own fuzz harness, with stills and
   clips (`tests/data/seeds/video`). No property handler: it needs an HKLM registration a per-user
   install cannot make (macOS has a Spotlight importer instead).
