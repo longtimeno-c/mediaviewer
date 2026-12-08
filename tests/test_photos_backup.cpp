@@ -709,7 +709,11 @@ TEST_CASE("a destination that disappears stops the run instead of failing every 
   src->inner.files.push_back(make(lib, "C", bk::file_kind::original, "IMG_0003.JPG", kDay2, 10'000, 16, false));
   vanishing_destination* raw = src.get();
   bk::engine e;
-  REQUIRE(e.start(std::move(src), {utf8(dest / "nas"), utf8(scratch / "tmp")}));
+  // One file at a time, so the count below is exact (fetched ahead, the next few would be in
+  // flight when the folder goes; the run then stops them and removes what they fetched).
+  bk::options o{utf8(dest / "nas"), utf8(scratch / "tmp")};
+  o.fetch_ahead = 0;
+  REQUIRE(e.start(std::move(src), std::move(o)));
   const bk::progress p = run_to_end(e);
   // Windows will not delete a folder holding an open file, and the run keeps
   // its manifest open in the destination, so the folder cannot be pulled away
@@ -763,9 +767,12 @@ TEST_CASE("a file that fails is tried once more after the others; one that fails
   src->fail_times["A"] = 1;  // a passing fault: the retry gets it
   src->fail_times["C"] = 5;  // fails both times
   flaky_downloads* raw = src.get();
+  // One file at a time: the order of the downloads is what is checked.
+  bk::options one_at_a_time{utf8(dest.root()), utf8(scratch / "tmp")};
+  one_at_a_time.fetch_ahead = 0;
 
   bk::engine e;
-  REQUIRE(e.start(std::move(src), {utf8(dest.root()), utf8(scratch / "tmp")}));
+  REQUIRE(e.start(std::move(src), one_at_a_time));
   const bk::progress p = run_to_end(e);
   CHECK(p.state == bk::run_state::done);
   CHECK(p.total == 3);
@@ -790,7 +797,7 @@ TEST_CASE("a file that fails is tried once more after the others; one that fails
     again->inner.files = raw->inner.files;
     flaky_downloads* raw2 = again.get();
     bk::engine e2;
-    REQUIRE(e2.start(std::move(again), {utf8(dest.root()), utf8(scratch / "tmp")}));
+    REQUIRE(e2.start(std::move(again), one_at_a_time));
     const bk::progress p2 = run_to_end(e2);
     CHECK(p2.done == 1);
     CHECK(p2.skipped == 2);
@@ -1145,4 +1152,149 @@ TEST_CASE("cancelling a backup to a server tells the send in flight to stop", "[
   CHECK(p.state == bk::run_state::cancelled);
   CHECK(server->stops.load() >= 1);
   CHECK(server->puts == 0);
+}
+
+// ---- fetched ahead (options::fetch_ahead; owner, 2026-12-07: "anyway to speed this up") ----
+
+namespace {
+
+// A library whose downloads take a while and count how many run at once.
+class timed_downloads final : public bk::source {
+ public:
+  fake_library inner;
+  std::atomic<int> active{0};
+  std::atomic<int> most{0};
+  std::atomic<int> fetches{0};
+  std::chrono::milliseconds each{40};
+
+  mv::result<std::vector<bk::asset_file>> enumerate(const std::atomic<bool>* c) override { return inner.enumerate(c); }
+  mv::result<std::string> local_file(const bk::asset_file& f) override { return inner.local_file(f); }
+  mv::expected fetch(const bk::asset_file& f, const std::string& tmp, const std::atomic<bool>* c) override {
+    ++fetches;
+    const int now = ++active;
+    for (int seen = most.load(); now > seen && !most.compare_exchange_weak(seen, now);) {
+    }
+    for (auto waited = std::chrono::milliseconds(0); waited < each && !(c && c->load());
+         waited += std::chrono::milliseconds(5)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    --active;
+    if (c && c->load()) return mv::err(mv::status::cancelled);
+    return inner.fetch(f, tmp, c);
+  }
+};
+
+}  // namespace
+
+TEST_CASE("the next iCloud originals are fetched while one is sent, a few at once", "[shell][photos_backup]") {
+  scratch_dir lib{"pb_ahead_lib"}, far{"pb_ahead_far"}, here{"pb_ahead_here"};
+  auto server = std::make_shared<fake_server>();
+  server->root = far.root();
+  auto src = std::make_unique<timed_downloads>();
+  for (int i = 0; i < 8; ++i) {
+    const std::string id = "A" + std::to_string(i);
+    const std::string name = "IMG_000" + std::to_string(i) + ".HEIC";
+    src->inner.files.push_back(make(lib, id.c_str(), bk::file_kind::original, name.c_str(), kDay1, 20'000,
+                                    static_cast<std::uint8_t>(40 + i), false));
+  }
+  // One on this Mac among them: read in place, never fetched.
+  src->inner.files.push_back(make(lib, "L", bk::file_kind::original, "IMG_0100.HEIC", kDay2, 20'000, 60, true));
+  timed_downloads* raw = src.get();
+  bk::options o = opts_for(here.root(), here, bk::layout::flat);
+  o.server = server;
+  o.fetch_ahead = 3;
+  bk::engine e;
+  REQUIRE(e.start(std::move(src), std::move(o)));
+  const bk::progress p = run_to_end(e);
+  CHECK(p.state == bk::run_state::done);
+  CHECK(p.done == 9);
+  CHECK(p.fetched == 8);
+  CHECK(p.failed == 0);
+  CHECK(raw->fetches == 8);
+  CHECK(raw->most >= 2);  // overlapped
+  CHECK(raw->most <= 3);  // never more than asked for
+  CHECK(files_under(far.root()).size() == 9);
+  for (int i = 0; i < 8; ++i) {
+    CHECK(fs::file_size(far.root() / ("IMG_000" + std::to_string(i) + ".HEIC")) == 20'000);
+  }
+  CHECK_FALSE(fs::exists(here / "tmp"));
+
+  // Again: every file has its row, so nothing is fetched ahead or at all.
+  auto again = std::make_unique<timed_downloads>();
+  again->inner.files = raw->inner.files;
+  timed_downloads* raw2 = again.get();
+  bk::options o2 = opts_for(here.root(), here, bk::layout::flat);
+  o2.server = server;
+  bk::engine e2;
+  REQUIRE(e2.start(std::move(again), std::move(o2)));
+  const bk::progress p2 = run_to_end(e2);
+  CHECK(p2.skipped == 9);
+  CHECK(raw2->fetches == 0);
+}
+
+TEST_CASE("files fetched ahead stay within the byte budget, and a larger one still goes", "[shell][photos_backup]") {
+  scratch_dir lib{"pb_budget_lib"}, dest{"pb_budget_dest"}, scratch{"pb_budget_scratch"};
+  auto src = std::make_unique<timed_downloads>();
+  for (int i = 0; i < 4; ++i) {
+    const std::string id = "B" + std::to_string(i);
+    const std::string name = "CLIP_" + std::to_string(i) + ".MOV";
+    fake_file f = make(lib, id.c_str(), bk::file_kind::original, name.c_str(), kDay1, 10'000,
+                       static_cast<std::uint8_t>(70 + i), false);
+    f.meta.size = 10'000;
+    src->inner.files.push_back(std::move(f));
+  }
+  timed_downloads* raw = src.get();
+  bk::options o{utf8(dest.root()), utf8(scratch / "tmp")};
+  o.fetch_ahead = 3;
+  o.fetch_ahead_bytes = 15'000;  // room for one of them, not three
+  bk::engine e;
+  REQUIRE(e.start(std::move(src), std::move(o)));
+  bk::progress p = run_to_end(e);
+  CHECK(p.state == bk::run_state::done);
+  CHECK(p.done == 4);
+  // Room for one ahead, plus the next file the run needs, which never waits on the budget.
+  CHECK(raw->most <= 2);
+
+  // Larger than the whole budget: fetched anyway, the next one the run waits for first.
+  scratch_dir dest2{"pb_budget_dest2"};
+  auto big = std::make_unique<timed_downloads>();
+  big->inner.files = raw->inner.files;
+  timed_downloads* raw2 = big.get();
+  bk::options o2{utf8(dest2.root()), utf8(scratch / "tmp")};
+  o2.fetch_ahead = 3;
+  o2.fetch_ahead_bytes = 5'000;
+  bk::engine e2;
+  REQUIRE(e2.start(std::move(big), std::move(o2)));
+  p = run_to_end(e2);
+  CHECK(p.state == bk::run_state::done);
+  CHECK(p.done == 4);
+  CHECK(raw2->most == 1);
+}
+
+TEST_CASE("a cancel stops every fetch ahead and leaves nothing in the scratch folder", "[shell][photos_backup]") {
+  scratch_dir lib{"pb_ahead_cancel_lib"}, dest{"pb_ahead_cancel_dest"}, scratch{"pb_ahead_cancel_scratch"};
+  auto src = std::make_unique<timed_downloads>();
+  src->each = std::chrono::milliseconds(5'000);
+  for (int i = 0; i < 6; ++i) {
+    const std::string id = "C" + std::to_string(i);
+    const std::string name = "IMG_10" + std::to_string(i) + ".JPG";
+    src->inner.files.push_back(make(lib, id.c_str(), bk::file_kind::original, name.c_str(), kDay1, 10'000,
+                                    static_cast<std::uint8_t>(90 + i), false));
+  }
+  timed_downloads* raw = src.get();
+  bk::options o{utf8(dest.root()), utf8(scratch / "tmp")};
+  o.fetch_ahead = 3;
+  bk::engine e;
+  REQUIRE(e.start(std::move(src), std::move(o)));
+  for (int i = 0; i < 400 && raw->active.load() < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  CHECK(raw->active.load() == 3);
+  const auto asked = std::chrono::steady_clock::now();
+  e.cancel();
+  const bk::progress p = run_to_end(e);
+  CHECK(std::chrono::steady_clock::now() - asked < std::chrono::seconds(2));  // not the 5 s downloads
+  CHECK(p.state == bk::run_state::cancelled);
+  CHECK(p.done == 0);
+  CHECK(raw->active.load() == 0);
+  CHECK_FALSE(fs::exists(scratch / "tmp"));
+  CHECK(files_under(dest.root()).empty());  // no photo, no part file
 }

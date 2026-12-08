@@ -225,6 +225,15 @@ the deep network path once docs/design/24's PR 49 lands, since the copy goes thr
 - **iCloud-only originals are downloaded for this** — owner call, this is the user asking for a
   copy of them — into `~/Library/Caches/MediaViewer/Photos Backup/`, copied verified, removed.
   The index's rule (never download) and the viewer's (only on view) are unchanged.
+- **Fetched ahead (owner, 2026-12-07: about 2 MB/s to the server with one file at a time).**
+  While one file is hashed and sent (or copied), up to three of the next new files (no manifest
+  row) are looked up in the library and, when only in iCloud, fetched into the scratch folder at
+  once (`options::fetch_ahead`, `prefetcher` in `photos_backup.cpp`), so iCloud's per-file wait
+  and the download overlap the send. Files fetched ahead take up to 2 GB of scratch (PhotoKit's size
+  hint), beside the file being sent and the next one the run needs, which is always fetched,
+  however large. The retry pass is not fetched ahead (a failed file still waits for every other). A file with a row (already backed
+  up, or held) is never fetched ahead. Cancel, or a destination that goes, stops every fetch in
+  flight and removes what they fetched. Still one send at a time.
 - **One run at a time,** on its own thread; it survives Settings closing; quit cancels it between
   buffers and leaves no part file. Progress (counts, bytes, the file being copied) is polled by
   Settings at 2 Hz; the last run is remembered.

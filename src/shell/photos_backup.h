@@ -84,7 +84,8 @@ class source {
   // [worker] Every file to back up. `cancel` stops a long enumeration.
   [[nodiscard]] virtual result<std::vector<asset_file>> enumerate(const std::atomic<bool>* cancel) = 0;
   // [worker] A file on this machine to copy from, in place; "" when the bytes
-  // must be fetched. Never written.
+  // must be fetched. Never written. With options::fetch_ahead, local_file and
+  // fetch are called from several threads at once (each for a different file).
   [[nodiscard]] virtual result<std::string> local_file(const asset_file& file) = 0;
   // [worker] Fetches the file's bytes to `tmp_utf8` (the whole file; a cancel
   // or a failure leaves nothing there).
@@ -235,6 +236,15 @@ struct options {
   // copy, and once on each copy already there (with its time, below). Unset:
   // nothing (the engine stays portable; the Mac host sets it, meta/write.h).
   std::function<result<completed>(const std::string& path_utf8, const asset_file& file)> complete{};
+  // Fetched ahead (docs/design/26 "Backup"; owner, 2026-12-07: about 2 MB/s to the server with
+  // one file at a time): while one file is sent or copied, up to this many of the next new files
+  // (no manifest row) are looked up and, when only in iCloud, fetched into `scratch` at once, so
+  // the download and the send overlap and iCloud's per-file wait is paid in parallel. 0: one file
+  // at a time, as before. Files fetched ahead take up to `fetch_ahead_bytes` of `scratch` (by the
+  // library's size hint), beside the file being sent and the next one the run needs, which is
+  // always fetched, however large. Files fetched again after a failure are not fetched ahead.
+  std::size_t fetch_ahead = 3;
+  std::uint64_t fetch_ahead_bytes = 2ull << 30;
 };
 
 enum class run_state : std::uint8_t {

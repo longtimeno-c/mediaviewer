@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <functional>
+#include <map>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -370,6 +372,214 @@ void write_report(const std::string& dir, const progress& p, const std::vector<s
   std::fclose(f);
 }
 
+// Where a fetched original waits for its copy: one name per file, so a file
+// fetched ahead and one fetched by the run never share a part file.
+std::string scratch_file(const std::string& scratch, const asset_file& f) {
+  return io::join_path(scratch, sanitize(f.id) + "-" + std::to_string(static_cast<int>(f.kind)) + "-" +
+                                    sanitize(f.filename));
+}
+
+// The next files' bytes, made ready while the run sends the one before them (options::fetch_ahead).
+// Each file is known by its place in the run's order. Workers ask the library for a file on this
+// machine first and fetch only when there is none, the lowest place first. Files fetched ahead
+// take up to the byte budget in the scratch folder; the place the run is at (the file it will
+// wait for) is always fetched, so a file larger than the budget never stalls the run. A place the
+// run passed without taking it is dropped (its file removed, its bytes given back). A cancel seen
+// by take(), and destroying it, stop every fetch in flight; destroying it removes every fetched
+// file nobody took.
+class prefetcher {
+ public:
+  struct ready_file {
+    bool ok = false;
+    std::string src;  // what to copy from: the library's own file, or `tmp`
+    std::string tmp;  // fetched into the scratch folder: the taker removes it ("" when local)
+  };
+
+  prefetcher(source& src, std::string scratch, std::size_t workers, std::uint64_t byte_cap)
+      : source_(src), scratch_(std::move(scratch)), byte_cap_(byte_cap) {
+    workers_.reserve(workers);
+    for (std::size_t i = 0; i < workers; ++i) workers_.emplace_back([this] { work(); });
+  }
+  prefetcher(const prefetcher&) = delete;
+  prefetcher& operator=(const prefetcher&) = delete;
+  ~prefetcher() {
+    {
+      std::lock_guard lock(m_);
+      stop_.store(true, std::memory_order_release);
+    }
+    cv_.notify_all();
+    for (std::thread& t : workers_) t.join();
+    for (auto& [pos, j] : jobs_) {
+      if (!j.out.tmp.empty()) (void)io::remove_file(j.out.tmp);
+    }
+  }
+
+  // Not yet taken, fetched or not.
+  [[nodiscard]] std::size_t outstanding() {
+    std::lock_guard lock(m_);
+    return jobs_.size();
+  }
+  [[nodiscard]] bool has(std::size_t pos) {
+    std::lock_guard lock(m_);
+    return jobs_.count(pos) > 0;
+  }
+  // The run is at `pos`: a place below it was passed without being taken (it
+  // had a row after all, or the same file came twice) and is dropped.
+  void advance(std::size_t pos) {
+    {
+      std::lock_guard lock(m_);
+      floor_ = pos;
+      for (auto it = jobs_.begin(); it != jobs_.end() && it->first < pos;) {
+        job& j = it->second;
+        if (j.state == job::state_t::running) {
+          j.abandoned = true;  // its worker drops it when done
+          ++it;
+          continue;
+        }
+        release(j);
+        it = jobs_.erase(it);
+      }
+    }
+    cv_.notify_all();
+  }
+  // `file` outlives this (the run's listing).
+  void add(std::size_t pos, const asset_file& file) {
+    {
+      std::lock_guard lock(m_);
+      job& j = jobs_[pos];
+      j.file = &file;
+    }
+    cv_.notify_all();
+  }
+  // Waits for the file at `pos`; nullopt when `cancel` is set first (the file
+  // stays here and goes with this). Its fetched file is the caller's to remove.
+  [[nodiscard]] std::optional<ready_file> take(std::size_t pos, const std::atomic<bool>& cancel) {
+    std::unique_lock lock(m_);
+    floor_ = pos;
+    cv_.notify_all();
+    for (;;) {
+      const auto it = jobs_.find(pos);
+      if (it == jobs_.end()) return ready_file{};
+      if (it->second.state == job::state_t::ready) {
+        ready_file out = std::move(it->second.out);
+        if (it->second.counted) scratch_bytes_ -= it->second.file->size;
+        jobs_.erase(it);
+        lock.unlock();
+        cv_.notify_all();  // the budget and the lowest place may have changed
+        return out;
+      }
+      if (cancel.load(std::memory_order_acquire)) {
+        // The fetches in flight stop now, not when the run gets round to destroying this.
+        stop_.store(true, std::memory_order_release);
+        cv_.notify_all();
+        return std::nullopt;
+      }
+      cv_.wait_for(lock, std::chrono::milliseconds(100));
+    }
+  }
+
+ private:
+  struct job {
+    enum class state_t : std::uint8_t { queued, running, ready } state = state_t::queued;
+    const asset_file* file = nullptr;
+    bool counted = false;    // its size is in scratch_bytes_
+    bool abandoned = false;  // passed by the run while running: dropped when done
+    ready_file out;
+  };
+  // [m_ held] A job nobody will take: its fetched file goes, its bytes come back.
+  void release(job& j) {
+    if (!j.out.tmp.empty()) (void)io::remove_file(j.out.tmp);
+    j.out.tmp.clear();
+    if (j.counted) scratch_bytes_ -= j.file->size;
+    j.counted = false;
+  }
+
+  void work() {
+    std::unique_lock lock(m_);
+    for (;;) {
+      job* next = nullptr;
+      std::size_t pos = 0;
+      cv_.wait(lock, [&] {
+        if (stop_.load(std::memory_order_acquire)) return true;
+        for (auto& [p, j] : jobs_) {
+          if (j.state == job::state_t::queued) {
+            next = &j;
+            pos = p;
+            return true;
+          }
+        }
+        return false;
+      });
+      if (stop_.load(std::memory_order_acquire)) return;
+      next->state = job::state_t::running;
+      const asset_file& f = *next->file;
+      lock.unlock();
+
+      ready_file out;
+      if (auto local = stop_.load(std::memory_order_acquire) ? result<std::string>(std::string())
+                                                             : source_.local_file(f);
+          local && !local->empty()) {
+        out.ok = true;
+        out.src = std::move(local).value();
+        lock.lock();
+        finish(pos, std::move(out));
+        continue;
+      }
+
+      lock.lock();
+      job& me = jobs_.at(pos);  // running: never erased under it
+      cv_.wait(lock, [&] {
+        return stop_.load(std::memory_order_acquire) || me.abandoned || scratch_bytes_ + f.size <= byte_cap_ ||
+               pos <= floor_;
+      });
+      if (stop_.load(std::memory_order_acquire) || me.abandoned) {
+        finish(pos, std::move(out));
+        continue;
+      }
+      me.counted = true;
+      scratch_bytes_ += f.size;
+      lock.unlock();
+
+      const std::string tmp = scratch_file(scratch_, f);
+      (void)io::remove_file(tmp);
+      if (source_.fetch(f, tmp, &stop_)) {
+        out.ok = true;
+        out.src = tmp;
+        out.tmp = tmp;
+      } else {
+        (void)io::remove_file(tmp);
+      }
+      lock.lock();
+      finish(pos, std::move(out));
+    }
+  }
+  // [m_ held]
+  void finish(std::size_t pos, ready_file out) {
+    job& j = jobs_[pos];
+    j.out = std::move(out);
+    j.state = job::state_t::ready;
+    if (j.abandoned) {
+      release(j);
+      jobs_.erase(pos);
+    }
+    cv_.notify_all();
+  }
+
+  source& source_;
+  const std::string scratch_;
+  const std::uint64_t byte_cap_;
+  std::mutex m_;
+  std::condition_variable cv_;
+  std::atomic<bool> stop_{false};
+  std::map<std::size_t, job> jobs_;
+  std::uint64_t scratch_bytes_ = 0;
+  std::size_t floor_ = 0;  // the place the run is at: fetched whatever the budget
+  std::vector<std::thread> workers_;
+};
+
+// How far past the file being copied the run looks for new files to fetch ahead.
+constexpr std::size_t kFetchAheadLookahead = 64;
+
 }  // namespace
 
 std::string layout_subdir(std::int64_t created_unix, layout folders) {
@@ -704,6 +914,26 @@ void engine::run() {
     }
     return false;
   };
+  // Fetched ahead (options::fetch_ahead): a new file (no manifest row, so the loop below will need
+  // its bytes) a little past this one is handed to the prefetcher. A file with a row is fetched
+  // here as before, if at all: most are already backed up and need nothing. So is the retry pass:
+  // a file that failed is fetched again only after every other file, as before.
+  std::unique_ptr<prefetcher> ahead;
+  if (!check_only && have_log && options_.fetch_ahead > 0) {
+    ahead = std::make_unique<prefetcher>(*source_, options_.scratch, options_.fetch_ahead, options_.fetch_ahead_bytes);
+  }
+  std::size_t scanned = 0;  // places in `order` already considered for fetching ahead
+  const auto plan_ahead = [&] {
+    if (!ahead) return;
+    ahead->advance(k);
+    if (scanned < k) scanned = k;  // this file too: the run waits for it below
+    while (scanned < first_pass && scanned <= k + kFetchAheadLookahead &&
+           ahead->outstanding() < options_.fetch_ahead) {
+      const asset_file& next = files[order[scanned]];
+      if (!log.lookup(next)) ahead->add(scanned, next);
+      ++scanned;
+    }
+  };
   for (; k < order.size(); ++k) {
     const asset_file& f = files[order[k]];
     if (k >= first_pass) {
@@ -717,6 +947,7 @@ void engine::run() {
       stopped = true;
       break;
     }
+    plan_ahead();
     if (k >= first_pass) set([&](progress& p) { ++p.retried; });
     set([&](progress& p) { p.current = f.filename; });
 
@@ -893,11 +1124,26 @@ void engine::run() {
 
     std::string src;
     std::string tmp;
-    if (auto local = source_->local_file(f); local && !local->empty()) {
+    if (ahead && ahead->has(k)) {
+      auto got = ahead->take(k, cancel_);
+      if (!got) {
+        stopped = true;
+        break;
+      }
+      if (!got->ok) {
+        if (cancel_.load(std::memory_order_acquire)) {
+          stopped = true;
+          break;
+        }
+        if (fail_file(f)) break;
+        continue;
+      }
+      src = std::move(got->src);
+      tmp = std::move(got->tmp);
+    } else if (auto local = source_->local_file(f); local && !local->empty()) {
       src = std::move(local).value();
     } else {
-      tmp = io::join_path(options_.scratch, sanitize(f.id) + "-" + std::to_string(static_cast<int>(f.kind)) + "-" +
-                                                 sanitize(f.filename));
+      tmp = scratch_file(options_.scratch, f);
       (void)io::remove_file(tmp);
       if (auto fetched = source_->fetch(f, tmp, &cancel_); !fetched) {
         (void)io::remove_file(tmp);
@@ -1035,6 +1281,9 @@ void engine::run() {
       if (!tmp.empty()) ++p.fetched;
     });
   }
+
+  // Every fetch ahead stops; a file fetched for a place the loop never reached is removed.
+  ahead.reset();
 
   // Photos deleted from Photos since the last run: their copies to the destination's trash, as
   // the phone's backup does (owner, 2026-12-01; src/mobile/backup.cpp trash_deleted). Only after

@@ -332,8 +332,15 @@ expected stream_resource(PHAssetResource* res, NSURL* dst, const std::atomic<boo
                              ok = error == nil;
                              dispatch_semaphore_signal(done);
                            }];
-  // No deadline: a 4K clip over a slow link takes what it takes; cancel stops it.
-  dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+  // No deadline: a 4K clip over a slow link takes what it takes; cancel stops it. Waited in
+  // slices, so a cancel lands even while iCloud sends nothing (no handler runs then to see it);
+  // PhotoKit then calls the completion, which ends the wait.
+  while (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0) {
+    if (halted() && !stopped) {
+      stopped = true;
+      [mgr cancelDataRequest:request];
+    }
+  }
   [sink closeFile];
   if (!ok || write_failed || halted()) {
     [fm removeItemAtURL:part error:nil];
