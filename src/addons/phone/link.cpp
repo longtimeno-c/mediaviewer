@@ -1133,6 +1133,18 @@ void link::run(const std::string& request) {
     read_host();
     return;
   }
+  if (what == "host_tidy_mac") {
+    // A Mac's .DS_Store files removed from the shared folders (host_tidy.h), or left.
+    const bool on = doc->boolean("on").value_or(false);
+    const auto r = self_host::run_host(host_where(), {"tidy-mac", on ? "on" : "off"});
+    if (!r || r->code != 0) {
+      std::lock_guard lock(m_);
+      v_.host_said = r ? first_line(r->output) : std::string();
+      v_.error = "host_tidy_mac";
+    }
+    read_host();
+    return;
+  }
   if (what == "host_start") {
     const auto w = host_where();
     if (w.program.empty()) {
@@ -2099,6 +2111,7 @@ std::string link::state_json() const {
     w.key("convert_on").boolean(h.convert_on).key("convert_available").boolean(h.convert_available);
     w.key("convert_busy").boolean(h.convert_busy).key("convert_encoder").string(h.convert_encoder);
     w.key("convert_helper").boolean(!h.convert_helper.empty());
+    w.key("tidy_mac").boolean(h.tidy_mac).key("tidy_removed").integer(static_cast<std::int64_t>(h.tidy_removed));
     w.key("vpn").boolean(h.vpn).key("vpn_on").boolean(h.vpn_on).key("tls_port").integer(h.tls_port);
     w.key("tls_failed").boolean(h.tls_failed).key("relay_outside_port").integer(h.relay_outside_port);
     w.key("tls_outside_port").integer(h.tls_outside_port).key("relay_tls_port").integer(h.relay_tls_port);

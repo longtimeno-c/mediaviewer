@@ -14,7 +14,7 @@
 //                    | passphrase set|reset] [--data DIR] [--passphrase-stdin | --no-passphrase]
 //   driftwire host [setup | share PATH [--label L] [--backup [--limit GB|none]] | unshare LABEL | status | pair
 //                   | name duckdns|none | name domain NAME|none | vpn on [--tls-port N|off] | vpn off
-//                   | start-at-login on|off | stay-awake on|off
+//                   | start-at-login on|off | stay-awake on|off | tidy-mac on|off
 //                   | users [add NAME | role NAME ROLE | password NAME | remove NAME | apply]
 //                     [--role R] [--folders L1,L2|all] [--input-stdin]] [--data DIR]
 //                   | drives [list | choices DRIVE... | combine CHOICE DRIVE... --label L
@@ -54,6 +54,7 @@ enum class serve_action : std::uint8_t { run, init, devices, add, revoke, pair_c
 // or change what it shares and how it starts.
 enum class host_action : std::uint8_t { run, child, share, unshare, status, start_at_login, stay_awake, setup, name, pair, vpn,
                                         convert,  // host convert on [--helper PATH] | off (phone-clip-convert.md)
+                                        tidy_mac, // host tidy-mac on|off (host_tidy.h)
                                         // The LAN share's users (docs/plans/self-host-users-smb.md): `host users …`, and
                                         // the elevated step it starts (`host smb-apply`, never typed).
                                         users, smb_apply,

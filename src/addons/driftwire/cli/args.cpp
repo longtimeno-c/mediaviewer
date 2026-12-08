@@ -65,7 +65,8 @@ std::string help_text() {
          "                               caps it, none (the default) leaves only 1 GB free; given\n"
          "                               for a folder shared already, it changes that), host unshare\n"
          "                               LABEL takes one back, host status shows it, host\n"
-         "                               start-at-login on|off and host stay-awake on|off change\n"
+         "                               start-at-login on|off, host stay-awake on|off and host\n"
+         "                               tidy-mac on|off (a Mac's .DS_Store files removed) change\n"
          "                               how it runs (no administrator needed); host setup walks\n"
          "                               through it all (a DuckDNS name, a folder, the router, a\n"
          "                               phone, the VPN), host name duckdns|none sets the name (the\n"
@@ -385,6 +386,7 @@ parsed_args parse_args(std::span<const std::string> argv, bool test_hooks) {
       } else if (what == "stay-awake" && on_off(host_action::stay_awake)) {
       } else if (what == "vpn" && on_off(host_action::vpn)) {
       } else if (what == "convert" && on_off(host_action::convert)) {
+      } else if (what == "tidy-mac" && on_off(host_action::tidy_mac)) {
       } else if (what == "setup" && words.size() == 1) {
         a.host = host_action::setup;
       } else if (what == "pair" && words.size() == 1) {
@@ -413,7 +415,7 @@ parsed_args parse_args(std::span<const std::string> argv, bool test_hooks) {
       } else {
         out.error = "host takes setup, share PATH [--label L] [--backup [--limit GB|none]], unshare LABEL, status, pair, "
                     "name duckdns|none, name domain NAME|none, vpn on [--tls-port N|off]|off, convert on [--helper PATH]|off, "
-                    "start-at-login on|off, stay-awake on|off, "
+                    "start-at-login on|off, stay-awake on|off, tidy-mac on|off, "
                     "users …, drives …, pause, resume or quit";
         return out;
       }
