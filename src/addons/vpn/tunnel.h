@@ -233,6 +233,10 @@ class proxy {
   proxy(const proxy&) = delete;
   proxy& operator=(const proxy&) = delete;
   [[nodiscard]] std::uint16_t port() const noexcept;
+  // Ends the streams open now (new ones are taken as before): when this computer's
+  // proxy setting stops pointing here, apps that kept connections alive through it
+  // (a browser's) go direct instead of staying in the Tunnel for minutes.
+  void cut_streams() noexcept { cut_.fetch_add(1); }
   [[nodiscard]] snapshot state() const;
 
  private:
@@ -252,6 +256,7 @@ class proxy {
   std::unique_ptr<net::listener> listener_;
   std::thread accept_thread_;
   std::atomic<bool> stop_{false};
+  std::atomic<std::uint64_t> cut_{0};  // cut_streams()'s count
   mutable std::mutex m_;
   struct worker {
     std::thread t;
