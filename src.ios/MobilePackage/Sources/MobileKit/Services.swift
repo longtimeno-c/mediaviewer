@@ -27,9 +27,27 @@ public protocol LibraryStore: Sendable {
   /// The whole file on the phone, under its own name so the phone's preview knows what it is.
   /// `progress`: bytes done and in all, from any thread.
   func download(_ file: OtherFile, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> URL
+  /// A folder listed live from the server (file mode) again, newest first, as its files' capture
+  /// dates are read after the listing: the server lists only when each file was copied there. At
+  /// most every second or so while a folder is being read, and once when it is done. Each call is
+  /// its own stream; empty for a catalogue, whose dates are known when it lists.
+  func redated() -> AsyncStream<RedatedList>
+}
+
+/// A folder's items with the capture dates learnt since it was listed (LibraryStore.redated).
+public struct RedatedList: Sendable {
+  /// The folder's id (`Folder.id`).
+  public let folderID: String
+  public let list: any MediaList
+
+  public init(folderID: String, list: any MediaList) {
+    self.folderID = folderID
+    self.list = list
+  }
 }
 
 extension LibraryStore {
+  public func redated() -> AsyncStream<RedatedList> { AsyncStream { $0.finish() } }
   public func offlineFolders() async -> [Folder] { [] }
   public func otherFiles(in folder: Folder) async throws -> [OtherFile] { [] }
   public func download(_ file: OtherFile, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> URL {

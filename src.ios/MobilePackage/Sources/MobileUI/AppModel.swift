@@ -782,9 +782,37 @@ public final class LibraryModel {
   public internal(set) var uploads: [Upload] = []
   @ObservationIgnored var uploading: Task<Void, Never>?
 
+  /// Hears of live folders re-sorted as their files' capture dates are read (LibraryStore.redated).
+  @ObservationIgnored private var redating: Task<Void, Never>?
+
   init(store: LibraryStore, changes: FolderChanges = NoFolderChanges()) {
     self.store = store
     self.changes = changes
+    redating = Task { [weak self, store] in
+      for await redated in store.redated() {
+        guard let self else { return }
+        await self.apply(redated)
+      }
+    }
+  }
+
+  /// A live folder's photos and clips again, newest first by the capture dates read since it was
+  /// listed: every page showing it, and what it listed last, take the new order and months; its
+  /// folders and other files stay as they are. A page still loading gets the dates from its listing.
+  func apply(_ redated: RedatedList) async {
+    let key = redated.folderID
+    guard ([root] + stack).contains(where: { $0.folder?.id == key }) || listings[key] != nil else { return }
+    let built = await Task.detached(priority: .utility) { Self.grid(of: redated.list) }.value
+    for page in [root] + stack where page.folder?.id == key && !page.isLoading {
+      page.apply(FolderListing(subfolders: page.subfolders, others: page.others, sections: built.sections,
+                               entries: built.entries, signature: built.signature))
+    }
+    if var known = listings[key] {
+      known.sections = built.sections
+      known.entries = built.entries
+      known.signature = built.signature
+      listings[key] = known
+    }
   }
 
   /// The page on screen.
@@ -1042,7 +1070,11 @@ public final class LibraryModel {
     }
     var hasher = Hasher()
     hasher.combine(list.count)
-    for i in 0..<list.count { hasher.combine(list.item(at: i).id.raw) }
+    for i in 0..<list.count {
+      let item = list.item(at: i)
+      hasher.combine(item.id.raw)
+      hasher.combine(item.capturedAt)  // a file-mode item's date can be learnt after it is listed
+    }
     return (sections, GridSource(list: list), hasher.finalize())
   }
 }

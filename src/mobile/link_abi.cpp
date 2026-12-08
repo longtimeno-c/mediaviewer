@@ -901,6 +901,34 @@ int32_t mv_files_read(mv_mobile_link* l, const char* root, const char* rel, uint
   });
 }
 
+int32_t mv_files_clip_taken(mv_mobile_link* l, const char* root, const char* rel, uint64_t size, mv_cancel* cancel,
+                            int64_t* taken_out) {
+  return catch_all([&]() -> int32_t {
+    if (!l || !root || !rel || !taken_out) return MV_LINK_INVALID;
+    const std::string r = root, p = rel;
+    if (p.empty() || !driftwire::safe_relative(p)) return MV_LINK_INVALID;
+    std::optional<status> failed;
+    const auto taken = mv::mobile::files::clip_taken(size, [&](std::uint64_t at, std::size_t length) {
+      std::vector<std::uint8_t> out;
+      if (failed) return out;
+      auto done = l->remote->read_range(
+          r, p, at, length,
+          [&](std::uint64_t, std::span<const std::uint8_t> bytes) {
+            out.insert(out.end(), bytes.begin(), bytes.end());
+            return true;
+          },
+          cancel ? cancel->flag.get() : nullptr, false);
+      if (!done) failed = done.error();
+      return out;
+    });
+    if (taken) {
+      *taken_out = *taken;
+      return MV_LINK_OK;
+    }
+    return failed ? status_of_read(*failed) : MV_LINK_NOT_FOUND;
+  });
+}
+
 // ---- changing the shared folders ---------------------------------------------------------------
 
 namespace {

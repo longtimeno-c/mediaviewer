@@ -100,6 +100,15 @@ catalogue) opens in **file mode**:
   title, caption, creator, #291), with "N of M", no walk of the library. Tags come from each file's
   head, read with `read_range` (the first 256 KiB) as the folder is shown and kept in the phone's
   cache by path, size and mtime; ImageIO parses them on iOS.
+- **Dates are when each file was taken**, not its mtime: the server lists only the mtime, which is
+  when the file was copied there, so a camera roll copied in one go would all sit in that month.
+  The grid shows the mtime until the real date is read, then re-sorts (owner, 2026-12-07: show at
+  once, then re-sort). As the folder is shown the same pass reads each clip's movie header
+  (`mv_files_clip_taken`: `mvhd` creation time, a couple of small reads to `moov` wherever it is,
+  usually after the media), then each photo's head (EXIF DateTimeOriginal with the tags). The dates
+  go in the same cache, so a folder opened again is in order at once. The folder is passed on
+  re-sorted (`LibraryStore.redated`) at most every 1.5 s while it is read, and once at the end.
+  A file that says no date (many exports leave `mvhd` zero) keeps its mtime.
 - A line above the results: "Smart search (words, faces, places and sounds) needs Local search.
   Install it on your Mac or PC and index this library."
 - **Other files** (owner, 2026-11-18): a NAS folder also holds PDFs, game saves, archives and the
