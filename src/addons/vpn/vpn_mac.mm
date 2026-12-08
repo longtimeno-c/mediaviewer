@@ -155,12 +155,17 @@ std::string refused(NSInteger code) {
     case OSSystemExtensionErrorUnsupportedParentBundleLocation:
       return "All traffic (VPN) needs MediaViewer in your Applications folder: macOS installs its network extension "
              "only from there. Move MediaViewer to Applications, open it from there, and turn All traffic on again.";
-    case OSSystemExtensionErrorMissingEntitlement:
     case OSSystemExtensionErrorExtensionNotFound:
     case OSSystemExtensionErrorExtensionMissingIdentifier:
     case OSSystemExtensionErrorUnknownExtensionCategory:
-    case OSSystemExtensionErrorCodeSignatureInvalid:
     case OSSystemExtensionErrorValidationFailed:
+      // A signed, notarized copy gets these when the extension's Info.plist or
+      // entitlements are wrong (v0.1.51: no usage description): a build fault,
+      // which installing the same copy again does not fix.
+      return "macOS refused MediaViewer's network extension: this version's extension isn't packaged the way "
+             "macOS requires" + n + ". Update MediaViewer, then turn All traffic on again.";
+    case OSSystemExtensionErrorMissingEntitlement:
+    case OSSystemExtensionErrorCodeSignatureInvalid:
       return "macOS refused MediaViewer's network extension: this copy isn't signed the way macOS requires for it" + n +
              ". Install MediaViewer again from a release download, then turn All traffic on again.";
     case OSSystemExtensionErrorForbiddenBySystemPolicy:

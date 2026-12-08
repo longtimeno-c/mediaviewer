@@ -603,6 +603,10 @@ void service::apply_system_proxy(std::uint16_t port, bool want) {
         proxy_record_.reset();
         write_proxy_record();
         host_.log(2, "vpn: system proxy restored");
+        // Apps that followed it keep their connections through the Tunnel alive
+        // (a browser's, for minutes): ended now, they come back direct.
+        std::lock_guard lock(tunnel_m_);
+        if (proxy_) proxy_->cut_streams();
       } else {
         // Declined (or it failed): said plainly, with how to undo it by hand.
         note = "This computer's proxy setting still points at the Tunnel: putting it back was not allowed. Apps "

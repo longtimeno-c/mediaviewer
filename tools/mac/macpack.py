@@ -604,6 +604,27 @@ def bundle_id_of(bundle: Path) -> str:
         return plistlib.load(f)["CFBundleIdentifier"]
 
 
+def app_of_sysext(sysext: Path) -> Path:
+    """The .app holding `sysext` (<app>/Contents/Library/SystemExtensions/<x>)."""
+    return sysext.parents[3]
+
+
+USAGE_KEY = "NSSystemExtensionUsageDescription"
+
+
+def tunnel_plist_problem(info: dict, group: str) -> str | None:
+    """Why sysextd would refuse the extension's Info.plist `info` (error 9,
+    validationFailed), or None: a network extension needs a usage description,
+    and its Mach service must begin with an app group it holds (`group`). Pure; tested."""
+    if not isinstance(info.get(USAGE_KEY), str) or not info[USAGE_KEY].strip():
+        return f"the VPN extension's Info.plist has no {USAGE_KEY} (macOS refuses it, error 9)"
+    mach = (info.get("NetworkExtension") or {}).get("NEMachServiceName")
+    if not isinstance(mach, str) or not mach.startswith(group + "."):
+        return (f"the VPN extension's NEMachServiceName {mach!r} does not begin with its app group "
+                f"{group} (macOS refuses it, error 9): configure with -DMV_FCP_TEAM_ID=<team>")
+    return None
+
+
 def check_profiles(app: Path, team_id: str | None, app_profile: Path | None,
                    tunnel_profile: Path | None,
                    read: Callable[[Path], dict] = read_profile) -> None:
@@ -621,6 +642,10 @@ def check_profiles(app: Path, team_id: str | None, app_profile: Path | None,
                          "with Developer ID provisioning profiles: pass --team-id, --app-profile and "
                          "--tunnel-profile (docs/DEVELOPMENT.md, \"The VPN's provisioning profiles\"), "
                          "or build without -DMV_DRIFTWIRE_PACKET_TUNNEL")
+    with open(sysexts[0] / "Contents" / "Info.plist", "rb") as f:
+        problem = tunnel_plist_problem(plistlib.load(f), driftwire_group(team_id, bundle_id_of(app)))
+    if problem:
+        raise SystemExit(f"macpack: {problem}")
     for path, bundle, needs in ((app_profile, app, APP_PROFILE_NEEDS),
                                 (tunnel_profile, sysexts[0], TUNNEL_PROFILE_NEEDS)):
         if not path.is_file():
@@ -640,6 +665,8 @@ def tunnel_entitlements(sysext: Path, team_id: str, into: Path) -> Path:
         ent = plistlib.load(f)
     ent[APP_ID_KEY] = f"{team_id}.{bundle_id_of(sysext)}"
     ent[TEAM_ID_KEY] = team_id
+    # Its NEMachServiceName must begin with an app group it holds: the app's.
+    ent[APP_GROUPS] = [driftwire_group(team_id, bundle_id_of(app_of_sysext(sysext)))]
     with open(into, "wb") as f:
         plistlib.dump(ent, f)
     return into

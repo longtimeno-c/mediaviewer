@@ -1486,6 +1486,35 @@ TEST_CASE("driftwire tunnel: SOCKS5, CONNECT and a plain request go through the 
   CHECK((*s)->snapshot().forwarded == 3);
 }
 
+TEST_CASE("driftwire tunnel: cut_streams ends the streams open now; the next goes through as before",
+          "[driftwire]") {
+  // Use for all apps going off: a browser's kept-alive connections must not stay in the Tunnel.
+  echo_server echo;
+  auto s = relay::server::start(forward_options(echo.port()));
+  REQUIRE(s);
+  tunnel::proxy::options o;
+  o.relay = "127.0.0.1:" + std::to_string((*s)->port()) + "#" + kKey;
+  auto p = tunnel::proxy::start(o);
+  REQUIRE(p);
+  const std::string to = "127.0.0.1:" + std::to_string(echo.port());
+  const auto connect = [&] {
+    auto l = dial((*p)->port());
+    say(*l, "CONNECT " + to + " HTTP/1.1\r\nHost: " + to + "\r\n\r\n");
+    CHECK(hear_until(*l, "\r\n\r\n").rfind("HTTP/1.1 200", 0) == 0);
+    say(*l, "kept");
+    CHECK(hear(*l, 4) == "KEPT");
+    return l;
+  };
+  auto kept = connect();
+  CHECK((*p)->state().open == 1);
+  (*p)->cut_streams();
+  CHECK(closed_soon(*kept));
+  for (int i = 0; i < 100 && (*p)->state().open != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK((*p)->state().open == 0);
+  auto next = connect();
+  CHECK((*p)->state().open == 1);
+}
+
 TEST_CASE("driftwire tunnel: a relay that does not take the key, or does not forward, is said", "[driftwire]") {
   echo_server echo;
   auto o = forward_options(echo.port());

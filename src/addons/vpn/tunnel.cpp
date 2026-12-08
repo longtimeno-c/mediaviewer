@@ -639,6 +639,7 @@ void proxy::serve(std::shared_ptr<link> local, const std::shared_ptr<remote_slot
     }
     if (!rest.empty() && !stream->write_all(rest)) return;
   }
+  const std::uint64_t cut = cut_.load();
   {
     std::lock_guard lock(m_);
     ++snap_.open;
@@ -647,7 +648,7 @@ void proxy::serve(std::shared_ptr<link> local, const std::shared_ptr<remote_slot
   relay::limits lim;
   lim.max_bytes = ~std::uint64_t{0} >> 1;
   lim.idle_ms = 10 * 60 * 1000;
-  (void)relay::splice(*local, *stream, lim, [this] { return stop_.load(); });
+  (void)relay::splice(*local, *stream, lim, [this, cut] { return stop_.load() || cut_.load() != cut; });
   {
     std::lock_guard lock(m_);
     --snap_.open;

@@ -615,7 +615,10 @@ class DriftwireTunnelPackTests(unittest.TestCase):
         exe.write_bytes(b"\xcf\xfa\xed\xfe")
         plist = root / "Info.plist"
         with open(plist, "wb") as f:
-            plistlib.dump({"CFBundleIdentifier": "com.example.MediaViewer.DriftwireTunnel"}, f)
+            plistlib.dump({"CFBundleIdentifier": "com.example.MediaViewer.DriftwireTunnel",
+                           macpack.USAGE_KEY: "All traffic (VPN).",
+                           "NetworkExtension": {"NEMachServiceName":
+                                                "ABCDE12345.com.example.MediaViewer.driftwire.tunnel"}}, f)
         with open(contents / "Info.plist", "wb") as f:
             plistlib.dump({"CFBundleIdentifier": "com.example.MediaViewer"}, f)
         macpack.embed_tunnel(contents, exe, plist)
@@ -654,6 +657,21 @@ class DriftwireTunnelPackTests(unittest.TestCase):
                 ent = plistlib.load(f)
             self.assertTrue(ent[macpack.SYSEXT_INSTALL])
             self.assertEqual(ent[macpack.NETWORK_EXTENSION], ["packet-tunnel-provider-systemextension"])
+
+
+    def test_its_info_plist_is_one_macos_accepts(self):
+        # sysextd's error 9 on v0.1.51: no usage description, then a Mach
+        # service outside the extension's app group.
+        group = "ABCDE12345.com.example.MediaViewer.driftwire"
+        good = {macpack.USAGE_KEY: "All traffic (VPN).",
+                "NetworkExtension": {"NEMachServiceName": group + ".tunnel"}}
+        self.assertIsNone(macpack.tunnel_plist_problem(good, group))
+        for usage in (None, "", "  "):
+            bad = dict(good, **{macpack.USAGE_KEY: usage})
+            self.assertIn(macpack.USAGE_KEY, macpack.tunnel_plist_problem(bad, group))
+        for mach in (None, "ABCDE12345.com.example.MediaViewer.DriftwireTunnel", group, "dev." + group):
+            bad = dict(good, NetworkExtension={"NEMachServiceName": mach})
+            self.assertIn("NEMachServiceName", macpack.tunnel_plist_problem(bad, group), mach)
 
 
 class ProvisioningProfileTests(unittest.TestCase):
@@ -724,6 +742,17 @@ class ProvisioningProfileTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as e:
                 macpack.check_profiles(app, self.TEAM, a, t, read=swapped.__getitem__)
             self.assertIn("app.provisionprofile", str(e.exception))
+            # A plist macOS would refuse stops the release before signing.
+            info = app / "Contents/Library/SystemExtensions/com.example.MediaViewer.DriftwireTunnel.systemextension/Contents/Info.plist"
+            with open(info, "rb") as f:
+                kept = plistlib.load(f)
+            with open(info, "wb") as f:
+                plistlib.dump({k: v for k, v in kept.items() if k != macpack.USAGE_KEY}, f)
+            with self.assertRaises(SystemExit) as e:
+                macpack.check_profiles(app, self.TEAM, a, t, read=good.__getitem__)
+            self.assertIn(macpack.USAGE_KEY, str(e.exception))
+            with open(info, "wb") as f:
+                plistlib.dump(kept, f)
             # The app's profile must let it claim Driftwire's keychain group.
             no_keychain = dict(good)
             no_keychain[a] = self.profile("com.example.MediaViewer", macpack.APP_PROFILE_NEEDS)
@@ -777,6 +806,7 @@ class ProvisioningProfileTests(unittest.TestCase):
             self.assertEqual(seen[app][macpack.APP_ID_KEY], f"{self.TEAM}.com.example.MediaViewer")
             self.assertEqual(seen[sysext][macpack.APP_ID_KEY], f"{self.TEAM}.com.example.MediaViewer.DriftwireTunnel")
             self.assertEqual(seen[sysext][macpack.NETWORK_EXTENSION], [macpack.PACKET_TUNNEL])
+            self.assertEqual(seen[sysext][macpack.APP_GROUPS], [f"{self.TEAM}.com.example.MediaViewer.driftwire"])
             self.assertEqual(seen[app][macpack.TEAM_ID_KEY], self.TEAM)
             # Driftwire's group, as an app group and as the keychain's (-34018 without it).
             group = f"{self.TEAM}.com.example.MediaViewer.driftwire"
