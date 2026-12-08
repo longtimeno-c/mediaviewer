@@ -162,6 +162,9 @@ public static partial class IslandHost
                 _remoteGen = ulong.MaxValue;
             };
             row.Children.Add(forget);
+            // Right-click, Shift+F10 or the menu key on the row: Administer This Server… (while it
+            // answers; docs/plans/remote-admin.md) and Forget, as the Mac's RemoteServerRow menu.
+            AttachServerRowMenu(row, key, name, state);
             _remoteRows.Children.Add(row);
         }
     }

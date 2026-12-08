@@ -54,6 +54,10 @@ enum class reach : std::uint8_t {
 [[nodiscard]] std::string open_problem_words(status st, reach r, std::string_view server);
 [[nodiscard]] std::string pair_problem_words(status st, std::string_view server);
 [[nodiscard]] std::string stale_words(std::string_view server);
+// docs/plans/remote-admin.md: one answer of library::admin_unlock / admin as the hosts' chromes
+// read it, one JSON line: {"ok":true,"answer":{...}} or {"ok":false,"error":"<status>","why":
+// "<refusal's why>","refusal":{...}}, `refusal` the service's own JSON as it came ({} when none).
+[[nodiscard]] std::string admin_line(const result<std::string>& r, const std::string& refusal);
 
 struct server_info {
   std::string id;    // 16 hex: from the service's identity

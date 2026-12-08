@@ -5,6 +5,7 @@
 // the image pipeline and the poster, and the mv_remote_* calls the C# chrome
 // makes. Portable C++ (no Win32 here); only built into mediaviewer_core.
 #include <mediaviewer/mediaviewer.h>
+#include <sodium.h>
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <ctime>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -381,6 +383,84 @@ MV_API mv_status MV_CALL mv_remote_fetch(const char* key_utf8, mv_remote_progres
     auto r = lib->fetch(key_utf8, &p.flag, [&](std::uint64_t got, std::uint64_t) { p(got); });
     if (!r) return r.error();
     return write_done(r.value(), out_path, cap, out_bytes);
+  }));
+}
+
+// ---- 0.47: administering a paired server (docs/plans/remote-admin.md) ----------------------
+// The Mac's mv_chrome_remote_admin_* (main_mac.mm), for the Windows chrome. A key that is not a
+// server's answers as a server this computer does not know, without loading the library.
+
+}  // extern "C"
+
+namespace {
+std::optional<std::string> admin_server(const char* server_key_utf8) {
+  auto k = mv::remote::parse_key(server_key_utf8);
+  if (!k) return std::nullopt;
+  return k->server;
+}
+std::string admin_unknown() { return mv::remote::admin_line(mv::result<std::string>(mv::err(status::not_found)), {}); }
+}  // namespace
+
+extern "C" {
+
+MV_API mv_status MV_CALL mv_remote_admin_offered(const char* server_key_utf8, uint8_t* out_offered) {
+  return static_cast<mv_status>(mv::abi::guard("mv_remote_admin_offered", [&]() -> status {
+    MV_REQUIRE(server_key_utf8 && out_offered, "server_key_utf8 and out_offered are required");
+    *out_offered = 0;
+    const auto id = admin_server(server_key_utf8);
+    mv::remote::library* lib = id ? rs::library() : nullptr;
+    if (!lib) return status::ok;
+    auto r = lib->admin_offered(*id);
+    *out_offered = r && r.value() ? 1 : 0;
+    return status::ok;
+  }));
+}
+
+MV_API mv_status MV_CALL mv_remote_admin_unlock(const char* server_key_utf8, const char* passphrase_utf8, char* utf8,
+                                                uint32_t cap, uint32_t* out_bytes) {
+  return static_cast<mv_status>(mv::abi::guard("mv_remote_admin_unlock", [&]() -> status {
+    MV_REQUIRE(server_key_utf8 && passphrase_utf8, "server_key_utf8 and passphrase_utf8 are required");
+    const auto id = admin_server(server_key_utf8);
+    mv::remote::library* lib = id ? rs::library() : nullptr;
+    if (!lib) return write_done(admin_unknown(), utf8, cap, out_bytes);
+    // Already NFC: the caller normalises, as the host's own card does (owner_pass.h).
+    std::string pass(passphrase_utf8);
+    std::string refusal;
+    auto r = lib->admin_unlock(*id, pass, &refusal);
+    sodium_memzero(pass.data(), pass.size());
+    return write_done(mv::remote::admin_line(r, refusal), utf8, cap, out_bytes);
+  }));
+}
+
+MV_API mv_status MV_CALL mv_remote_admin_request(const char* server_key_utf8, const char* request_json_utf8,
+                                                 char* utf8, uint32_t cap, uint32_t* out_bytes) {
+  return static_cast<mv_status>(mv::abi::guard("mv_remote_admin_request", [&]() -> status {
+    MV_REQUIRE(server_key_utf8 && request_json_utf8, "server_key_utf8 and request_json_utf8 are required");
+    const auto id = admin_server(server_key_utf8);
+    mv::remote::library* lib = id ? rs::library() : nullptr;
+    if (!lib) return write_done(admin_unknown(), utf8, cap, out_bytes);
+    std::string refusal;
+    auto r = lib->admin(*id, request_json_utf8, &refusal);
+    return write_done(mv::remote::admin_line(r, refusal), utf8, cap, out_bytes);
+  }));
+}
+
+MV_API mv_status MV_CALL mv_remote_admin_lock(const char* server_key_utf8) {
+  return static_cast<mv_status>(mv::abi::guard("mv_remote_admin_lock", [&]() -> status {
+    MV_REQUIRE(server_key_utf8, "server_key_utf8 is required");
+    const auto id = admin_server(server_key_utf8);
+    if (mv::remote::library* lib = id ? mv::remote::library::shared() : nullptr) lib->admin_lock(*id);
+    return status::ok;
+  }));
+}
+
+MV_API mv_status MV_CALL mv_remote_admin_own_key(const char* server_key_utf8, char* utf8, uint32_t cap,
+                                                 uint32_t* out_bytes) {
+  return static_cast<mv_status>(mv::abi::guard("mv_remote_admin_own_key", [&]() -> status {
+    MV_REQUIRE(server_key_utf8, "server_key_utf8 is required");
+    const auto id = admin_server(server_key_utf8);
+    mv::remote::library* lib = id ? mv::remote::library::shared() : nullptr;
+    return write_out(lib ? lib->own_key_hex(*id) : std::string(), utf8, cap, out_bytes);
   }));
 }
 

@@ -311,6 +311,11 @@ set; keymap packs native applies).
 - **`mv_remote_*`** (0.44, [plan](../plans/desktop-client.md), #686): another computer's folders,
   a host or a Synology paired from its code, as a pinned remote folder; read-only until the server
   grants "change". Listings and reads run on workers; the viewer opens a remote file as a list item.
+  `mv_remote_admin_*` (0.47, [plan](../plans/remote-admin.md)): the owner's verbs on a paired
+  server, behind its passphrase, as the Mac's `mv_chrome_remote_admin_*`. Unlock and request
+  answer one JSON line (`remote::admin_line`), MV_OK even when cut since a request may have changed
+  something; they block, so the chrome calls them on a worker. The passphrase arrives already NFC
+  (the C# chrome normalises it) and the core wipes its copy.
 - **`mv_host_tray_start` / `_stop`**: the server's menu while `driftwire host` runs (the base app's
   shell keep), started by the first window's process; `_stop` at quit never waits on a `host` verb.
 

@@ -29,6 +29,10 @@
 #include <vector>
 
 #include "clip_fixture.h"
+#include "core/json.h"
+#if defined(_WIN32)
+#include "mediaviewer/mediaviewer.h"  // only Windows builds mediaviewer_core
+#endif
 #include "shell/photos_backup_server.h"
 #include "fixtures.h"
 #include "import_fixture.h"
@@ -327,6 +331,21 @@ TEST_CASE("a desktop administers its server behind the owner's passphrase, and a
   std::string why;
   CHECK_FALSE(d.lib->admin(*id, "{\"do\":\"devices\"}", &why));
   CHECK(why.find("no-passphrase") != std::string::npos);
+  {
+    // The line a chrome reads (Windows' mv_remote_admin_*, the Mac's bridge): the refusal's why
+    // and the service's own refusal, whole.
+    std::string refusal;
+    const auto line = mv::json::parse(rm::admin_line(d.lib->admin(*id, "{\"do\":\"devices\"}", &refusal), refusal), 4);
+    REQUIRE(line);
+    CHECK(line->boolean("ok") == false);
+    REQUIRE(line->str("why"));
+    CHECK(*line->str("why") == "no-passphrase");
+    REQUIRE(line->str("error"));
+    CHECK_FALSE(line->str("error")->empty());
+    CHECK(*line->str("error") != mv::status_name(mv::status::ok));
+    REQUIRE(line->find("refusal"));
+    CHECK(line->find("refusal")->str("why"));
+  }
 
   // The owner's passphrase, at the cheapest cost a desktop pays (the floor).
   const std::string pass = "a long owner passphrase";
@@ -337,9 +356,26 @@ TEST_CASE("a desktop administers its server behind the owner's passphrase, and a
   CHECK(why.find("needs-unlock") != std::string::npos);
   CHECK_FALSE(d.lib->admin_unlock(*id, "not the passphrase at all", &why));
   CHECK(why.find("\"passphrase\"") != std::string::npos);
+  {
+    std::string refusal;
+    const auto line = mv::json::parse(rm::admin_line(d.lib->admin_unlock(*id, "still not it", &refusal), refusal), 4);
+    REQUIRE(line);
+    CHECK(line->boolean("ok") == false);
+    REQUIRE(line->str("why"));
+    CHECK(*line->str("why") == "passphrase");
+  }
   REQUIRE(d.lib->admin_unlock(*id, pass, &why));
   auto devices = d.lib->admin(*id, "{\"do\":\"devices\"}");
   REQUIRE(devices);
+  {
+    // An answer goes in whole under "answer".
+    const auto line = mv::json::parse(rm::admin_line(devices, {}), 6);
+    REQUIRE(line);
+    CHECK(line->boolean("ok") == true);
+    REQUIRE(line->find("answer"));
+    CHECK(line->find("answer")->find("devices"));
+    CHECK_FALSE(line->find("refusal"));
+  }
   // A computer is on the grants list (it starts as "can view files"), marked signed in as admin.
   auto computers = d.lib->admin(*id, "{\"do\":\"grants\"}");
   REQUIRE(computers);
@@ -357,6 +393,87 @@ TEST_CASE("a desktop administers its server behind the owner's passphrase, and a
   CHECK_FALSE(d.lib->admin(*id, "{\"do\":\"devices\"}", &why));
   CHECK(why.find("needs-unlock") != std::string::npos);
 }
+
+// The one line both hosts' chromes read (remote::admin_line): an answer whole under "answer", a
+// refusal's why lifted out with the service's own JSON kept, and no refusal at all said plainly.
+TEST_CASE("admin_line: an answer, a refusal with its why and until, none", "[desktop-client][remote-admin]") {
+  const auto ok = mv::json::parse(rm::admin_line(mv::result<std::string>(std::string("{\"people\":[]}")), {}), 6);
+  REQUIRE(ok);
+  CHECK(ok->boolean("ok") == true);
+  REQUIRE(ok->find("answer"));
+  CHECK(ok->find("answer")->find("people"));
+  CHECK_FALSE(ok->find("refusal"));
+  // An empty answer is an empty object, never a bare "answer":.
+  const auto empty = mv::json::parse(rm::admin_line(mv::result<std::string>(std::string()), {}), 4);
+  REQUIRE(empty);
+  REQUIRE(empty->find("answer"));
+
+  const std::string refusal = "{\"why\":\"locked-out\",\"until\":1765000000}";
+  const auto no = mv::json::parse(
+      rm::admin_line(mv::result<std::string>(mv::err(mv::status::permission_denied)), refusal), 4);
+  REQUIRE(no);
+  CHECK(no->boolean("ok") == false);
+  REQUIRE(no->str("error"));
+  CHECK(*no->str("error") == mv::status_name(mv::status::permission_denied));
+  REQUIRE(no->str("why"));
+  CHECK(*no->str("why") == "locked-out");
+  REQUIRE(no->find("refusal"));
+  CHECK(no->find("refusal")->find("until"));
+
+  // No refusal, or one that is not JSON: why is "", refusal {}, and the line still parses.
+  for (const std::string& r : {std::string(), std::string("not json")}) {
+    const auto line = mv::json::parse(rm::admin_line(mv::result<std::string>(mv::err(mv::status::io)), r), 4);
+    REQUIRE(line);
+    REQUIRE(line->str("why"));
+    CHECK(line->str("why")->empty());
+    REQUIRE(line->find("refusal"));
+  }
+}
+
+#if defined(_WIN32)
+// The Windows chrome's calls (ABI 0.47): what is not a server's key answers as an unknown server
+// in the same one line, without loading this computer's paired servers; a missing argument is
+// refused; a short buffer still gets MV_OK, the line cut, and the whole size (a request may have
+// changed something, so it is never asked again).
+TEST_CASE("mv_remote_admin_*: a key that is not a server's, a missing argument, a short buffer",
+          "[desktop-client][remote-admin]") {
+  char buf[512] = {};
+  uint32_t need = 0;
+  REQUIRE(mv_remote_admin_request("C:\\Photos", "{\"do\":\"devices\"}", buf, sizeof buf, &need) == MV_OK);
+  CHECK(need == std::strlen(buf) + 1);
+  {
+    const auto line = mv::json::parse(buf, 4);
+    REQUIRE(line);
+    CHECK(line->boolean("ok") == false);
+    REQUIRE(line->str("error"));
+    CHECK(*line->str("error") == mv::status_name(mv::status::not_found));
+    REQUIRE(line->str("why"));
+    CHECK(line->str("why")->empty());
+    REQUIRE(line->find("refusal"));
+  }
+  std::memset(buf, 0, sizeof buf);
+  REQUIRE(mv_remote_admin_unlock("not a key", "a test passphrase", buf, sizeof buf, &need) == MV_OK);
+  CHECK(std::string(buf).find("\"ok\":false") != std::string::npos);
+  CHECK(std::string(buf).find("a test passphrase") == std::string::npos);
+
+  char tiny[8] = {};
+  REQUIRE(mv_remote_admin_request("nope", "{\"do\":\"people\"}", tiny, sizeof tiny, &need) == MV_OK);
+  CHECK(need > sizeof tiny);
+  CHECK(std::strlen(tiny) == sizeof tiny - 1);
+
+  uint8_t offered = 7;
+  REQUIRE(mv_remote_admin_offered("nope", &offered) == MV_OK);
+  CHECK(offered == 0);
+  CHECK(mv_remote_admin_offered(nullptr, &offered) == MV_ERR_INVALID_ARG);
+  CHECK(mv_remote_admin_offered("nope", nullptr) == MV_ERR_INVALID_ARG);
+  CHECK(mv_remote_admin_unlock("nope", nullptr, buf, sizeof buf, &need) == MV_ERR_INVALID_ARG);
+  CHECK(mv_remote_admin_request("nope", nullptr, buf, sizeof buf, &need) == MV_ERR_INVALID_ARG);
+  CHECK(mv_remote_admin_lock(nullptr) == MV_ERR_INVALID_ARG);
+  CHECK(mv_remote_admin_lock("nope") == MV_OK);
+  REQUIRE(mv_remote_admin_own_key("nope", buf, sizeof buf, &need) == MV_OK);
+  CHECK(std::string(buf).empty());
+}
+#endif
 
 TEST_CASE("a desktop learns the server's public name after pairing and keeps it", "[desktop-client]") {
   host h;

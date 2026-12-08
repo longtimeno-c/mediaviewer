@@ -171,6 +171,21 @@ std::string pair_problem_words(status st, std::string_view server) {
   }
 }
 
+std::string admin_line(const result<std::string>& r, const std::string& refusal) {
+  if (r) {
+    const std::string& a = r.value();
+    return "{\"ok\":true,\"answer\":" + (a.empty() ? std::string("{}") : a) + "}";
+  }
+  const auto doc = json::parse(refusal, 2);
+  const std::string* why = doc ? doc->str("why") : nullptr;
+  json::writer w;
+  w.begin_object().key("ok").boolean(false).key("error").string(status_name(r.error()));
+  w.key("why").string(why ? *why : std::string()).end_object();
+  std::string line = w.take();
+  line.pop_back();  // the service's own refusal JSON, as it came
+  return line + ",\"refusal\":" + (doc ? refusal : std::string("{}")) + "}";
+}
+
 std::string stale_words(std::string_view server) {
   const std::string name(server.empty() ? std::string_view("the server") : server);
   return "Can't reach " + name + " right now. This folder is shown as it was; what was opened here before still opens.";
