@@ -8,6 +8,8 @@
 #include <memory>
 
 #include "addons/enhance/memory.h"
+#include "addons/enhance/merge.h"
+#include "core/json.h"
 #include "addons/enhance/stream_model.h"
 
 namespace mv::enhance {
@@ -48,6 +50,13 @@ bool has_picture_rows(const mv_host_api* h) {
 bool has_keep_rows(const mv_host_api* h) {
   return h->struct_size >= offsetof(mv_host_api, sound_keep) + sizeof(h->sound_keep) && h->frames_keep &&
          h->sound_keep;
+}
+
+// Merge's rows (docs/design/29 "Merge"), appended after face_hints.
+bool has_merge_rows(const mv_host_api* h) {
+  return h->struct_size >= offsetof(mv_host_api, still_write_merged) + sizeof(h->still_write_merged) &&
+         h->still_open_as_shot && h->still_pixels16 && h->still_pixels && h->still_close && h->tag_values &&
+         h->still_write_merged;
 }
 
 namespace {
@@ -300,6 +309,93 @@ run_port run_port_of(const mv_host_api* h, const std::string& self_dir) {
     MV_TRY(auto model, face_model::open(*rt, models_dir + "/" + *file, io, threads));
     return std::unique_ptr<face_restorer>(std::move(model));
   };
+  // Merge (docs/design/29 "Merge"), when the host has its rows.
+  if (has_merge_rows(h)) {
+    p.open_frame = [h](const std::string& path, bool linear) -> mv::result<merge::frame> {
+      mv_addon_still_info info{};
+      info.struct_size = sizeof info;
+      void* raw = nullptr;
+      const mv_status st =
+          h->still_open_as_shot(h->host, path.c_str(), linear ? MV_ADDON_STILL_SCENE_LINEAR : 0u, &info, &raw);
+      if (st != MV_OK || !raw) {
+        return mv::err(st == MV_ERR_OUT_OF_MEMORY ? mv::status::out_of_memory : mv::status::unsupported_format);
+      }
+      std::shared_ptr<void> still(raw, [h](void* s) { h->still_close(h->host, s); });
+      merge::frame f;
+      f.width = info.width;
+      f.height = info.height;
+      const std::size_t samples = std::size_t{info.width} * info.height * 3;
+      try {
+        if (info.reserved == 16) {
+          f.linear.resize(samples);
+          if (h->still_pixels16(h->host, still.get(), f.linear.data(), samples) != MV_OK) {
+            return mv::err(mv::status::corrupt);
+          }
+        } else {
+          f.srgb.resize(samples);
+          if (h->still_pixels(h->host, still.get(), f.srgb.data(), samples) != MV_OK) return mv::err(mv::status::corrupt);
+        }
+      } catch (const std::bad_alloc&) {
+        return mv::err(mv::status::out_of_memory);
+      }
+      return f;
+    };
+    p.tags = [h](const std::string& path) -> mv::result<std::vector<merge::tag_pair>> {
+      const std::span<const char* const> keys = merge::wanted_keys();
+      std::string buf(4096, '\0');
+      std::uint32_t needed = 0;
+      mv_status st = h->tag_values(h->host, path.c_str(), keys.data(), static_cast<std::uint32_t>(keys.size()),
+                                   buf.data(), static_cast<std::uint32_t>(buf.size()), &needed);
+      if (st == MV_ERR_INVALID_ARG && needed > buf.size() && needed < (1u << 20)) {
+        buf.assign(needed, '\0');
+        st = h->tag_values(h->host, path.c_str(), keys.data(), static_cast<std::uint32_t>(keys.size()), buf.data(),
+                           static_cast<std::uint32_t>(buf.size()), &needed);
+      }
+      if (st != MV_OK) return mv::err(static_cast<mv::status>(st));
+      buf.resize(std::strlen(buf.c_str()));
+      const auto doc = json::parse(buf, 4);
+      if (!doc || doc->k != json::kind::object) return mv::err(mv::status::corrupt);
+      std::vector<merge::tag_pair> out;
+      for (const auto& [key, v] : doc->o) {
+        if (v.k == json::kind::string) out.push_back({key, v.s});
+      }
+      return out;
+    };
+    p.write_merged = [h](const merge::merged& m, std::span<const std::string> sources, const std::string& suffix,
+                         const std::string& kind) -> mv::result<std::string> {
+      std::vector<const char*> names;
+      for (const std::string& s : sources) names.push_back(s.c_str());
+      mv_addon_merge_out out{};
+      out.struct_size = sizeof out;
+      out.width = m.width;
+      out.height = m.height;
+      out.channels = m.channels;
+      out.stride = m.width * m.channels;
+      out.source_count = static_cast<std::uint32_t>(names.size());
+      out.pixels = m.pixels.data();
+      out.sources_utf8 = names.data();
+      out.suffix_ascii = suffix.c_str();
+      out.kind_ascii = kind.c_str();
+      char buf[4096] = {};
+      const mv_status st = h->still_write_merged(h->host, &out, buf, sizeof buf);
+      if (st != MV_OK) return mv::err(static_cast<mv::status>(st));
+      return std::string(buf);
+    };
+  }
+  if (h->struct_size >= offsetof(mv_host_api, decode_still_rgb) + sizeof(h->decode_still_rgb) && h->decode_still_rgb) {
+    p.small = [h](const std::string& path, std::uint32_t edge) -> mv::result<run_port::still> {
+      run_port::still out;
+      std::vector<std::uint8_t> buf(std::size_t{edge} * edge * 3);
+      std::uint32_t w = 0, hh = 0;
+      mv_status st = h->decode_still_rgb(h->host, path.c_str(), edge, buf.data(), buf.size(), &w, &hh);
+      if (st != MV_OK) return mv::err(static_cast<mv::status>(st));
+      buf.resize(std::size_t{w} * hh * 3);
+      out.width = w;
+      out.height = hh;
+      out.rgb = std::move(buf);
+      return out;
+    };
+  }
   p.load_tiles = [runtime](const model_spec& spec, const std::string& models_dir) {
     // Core ML's compiled model, kept beside the weights (Remove deletes it).
     return runtime->open_tiles(spec, models_dir, cache_dir_for(models_dir, spec.id));

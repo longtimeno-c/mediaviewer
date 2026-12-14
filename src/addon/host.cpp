@@ -1273,6 +1273,7 @@ void MV_CALL t_clip_write_close(void*, void* writer) {
 
 struct still_box {
   rgb_image img;
+  rgb16_image img16;  // still_open_as_shot with MV_ADDON_STILL_SCENE_LINEAR
 };
 
 mv_status MV_CALL t_still_open(void* host, const char* path, mv_addon_still_info* info, void** out) {
@@ -1298,9 +1299,54 @@ mv_status MV_CALL t_still_open(void* host, const char* path, mv_addon_still_info
 mv_status MV_CALL t_still_pixels(void*, void* still, uint8_t* out, uint64_t cap) {
   return guarded([&] {
     auto* box = static_cast<still_box*>(still);
-    if (!box || !out) return MV_ERR_INVALID_ARG;
+    if (!box || !out || !box->img16.rgb.empty()) return MV_ERR_INVALID_ARG;
     if (cap < box->img.rgb.size()) return MV_ERR_INVALID_ARG;
     std::memcpy(out, box->img.rgb.data(), box->img.rgb.size());
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_still_open_as_shot(void* host, const char* path, uint32_t flags, mv_addon_still_info* info,
+                                      void** out) {
+  return guarded([&] {
+    if (!path || !out || (flags & ~MV_ADDON_STILL_SCENE_LINEAR) != 0) return MV_ERR_INVALID_ARG;
+    if (info && info->struct_size < sizeof(mv_addon_still_info)) return MV_ERR_INVALID_ARG;
+    *out = nullptr;
+    auto box = std::make_unique<still_box>();
+    if (flags & MV_ADDON_STILL_SCENE_LINEAR) {
+      const auto& fn = self(host).services().still_scene_linear;
+      if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+      auto img = fn(path);
+      if (!img) return to_mv(img.error());
+      box->img16 = std::move(*img);
+      if (info) {
+        info->width = box->img16.width;
+        info->height = box->img16.height;
+        info->reserved = 16;
+      }
+    } else {
+      const auto& fn = self(host).services().still_as_shot;
+      if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+      auto img = fn(path);
+      if (!img) return to_mv(img.error());
+      box->img = std::move(*img);
+      if (info) {
+        info->width = box->img.width;
+        info->height = box->img.height;
+        info->reserved = 8;
+      }
+    }
+    *out = box.release();
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_still_pixels16(void*, void* still, uint16_t* out, uint64_t cap) {
+  return guarded([&] {
+    auto* box = static_cast<still_box*>(still);
+    if (!box || !out || box->img16.rgb.empty()) return MV_ERR_INVALID_ARG;
+    if (cap < box->img16.rgb.size()) return MV_ERR_INVALID_ARG;
+    std::memcpy(out, box->img16.rgb.data(), box->img16.rgb.size() * sizeof(std::uint16_t));
     return MV_OK;
   });
 }
@@ -1400,6 +1446,59 @@ mv_status MV_CALL t_face_hints(void* host, const char* path, mv_addon_face_hint*
     if (n > 0) std::memcpy(out, hints.data(), n * sizeof(mv_addon_face_hint));
     *out_count = static_cast<uint32_t>(n);
     return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_tag_values(void* host, const char* path, const char* const* keys, uint32_t count, char* out,
+                              uint32_t capacity, uint32_t* needed) {
+  return guarded([&] {
+    if (!path || !needed || (count > 0 && !keys) || count > 64 || (capacity > 0 && !out)) return MV_ERR_INVALID_ARG;
+    *needed = 0;
+    const auto& fn = self(host).services().tag_values;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    std::vector<std::string> wanted;
+    wanted.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!keys[i]) return MV_ERR_INVALID_ARG;
+      wanted.emplace_back(keys[i]);
+    }
+    auto json = fn(path, wanted);
+    if (!json) return to_mv(json.error());
+    *needed = static_cast<uint32_t>(json->size() + 1);
+    if (!out || capacity < *needed) return MV_ERR_INVALID_ARG;
+    std::memcpy(out, json->c_str(), json->size() + 1);
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_still_write_merged(void* host, const mv_addon_merge_out* m, char* out, uint32_t cap) {
+  return guarded([&] {
+    if (!m || m->struct_size < sizeof(mv_addon_merge_out) || !m->pixels || !m->sources_utf8 || !m->suffix_ascii ||
+        !m->kind_ascii || m->width == 0 || m->height == 0 || m->width > 65535 || m->height > 65535 ||
+        (m->channels != 3 && m->channels != 4) || m->stride < m->width * m->channels || m->source_count < 2 ||
+        m->source_count > 256) {
+      return MV_ERR_INVALID_ARG;
+    }
+    const auto& fn = self(host).services().write_merged;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    merged_still img;
+    img.width = m->width;
+    img.height = m->height;
+    img.channels = m->channels;
+    const std::size_t row = static_cast<std::size_t>(m->width) * m->channels;
+    img.pixels.resize(row * m->height);
+    for (uint32_t y = 0; y < m->height; ++y) {
+      std::memcpy(img.pixels.data() + y * row, m->pixels + static_cast<std::size_t>(y) * m->stride, row);
+    }
+    for (uint32_t i = 0; i < m->source_count; ++i) {
+      if (!m->sources_utf8[i]) return MV_ERR_INVALID_ARG;
+      img.sources.emplace_back(m->sources_utf8[i]);
+    }
+    img.suffix = m->suffix_ascii;
+    img.kind = m->kind_ascii;
+    auto r = fn(img);
+    if (!r) return to_mv(r.error());
+    return out ? copy_out(*r, out, cap) : MV_OK;
   });
 }
 
@@ -1688,6 +1787,14 @@ host_table::host_table(host_services services) : svc_(std::move(services)) {
   api_.ai_models_held = &t_ai_models_held;
   if (svc_.jpeg_face_crop) api_.jpeg_face_crop = &t_jpeg_face_crop;  // the phone's People covers
   if (svc_.face_hints) api_.face_hints = &t_face_hints;  // People: faces the camera marked
+  if (svc_.still_as_shot || svc_.still_scene_linear) {  // Enhance's merge tools
+    api_.still_open_as_shot = &t_still_open_as_shot;
+    api_.still_pixels16 = &t_still_pixels16;
+    api_.still_close = &t_still_close;
+    api_.still_pixels = &t_still_pixels;
+  }
+  if (svc_.tag_values) api_.tag_values = &t_tag_values;
+  if (svc_.write_merged) api_.still_write_merged = &t_still_write_merged;
 }
 
 void host_table::set_negotiated(std::uint32_t version) noexcept { api_.host_api = version; }

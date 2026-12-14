@@ -26,6 +26,26 @@ struct rgb_image {
   std::vector<std::uint8_t> rgb;
 };
 
+// Enhance's merge tools: a RAW's scene-linear develop, RGB, 16 bits a sample
+// (65535 the camera's white level), tightly packed (width * 3 samples a row).
+struct rgb16_image {
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::vector<std::uint16_t> rgb;
+};
+
+// One new photo made from several (mv_addon_merge_out): 8-bit sRGB, tightly
+// packed, 3 (RGB, a JPEG) or 4 (RGBA, a PNG) channels.
+struct merged_still {
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint32_t channels = 3;
+  std::vector<std::uint8_t> pixels;
+  std::vector<std::string> sources;  // the first carries its metadata; the new file goes beside it
+  std::string suffix;                // "hdr", "pano", "focus"
+  std::string kind;                  // "hdr" | "panorama" | "focus"
+};
+
 struct sampler_options {
   std::uint32_t min_gap_ms = 500;
   std::uint32_t max_gap_ms = 2000;

@@ -224,6 +224,22 @@ bool job_runner::supports(model_kind k, item_kind item) const {
 }
 
 std::string job_runner::check(const job_request& r) const {
+  if (r.merge) {
+    // Every frame held at once, as read, and the merge's own working copies
+    // (float pictures, pyramids): about this many bytes a source pixel.
+    const job_request::merge_part& m = *r.merge;
+    if (!port_.open_frame || !port_.write_merged) return "This version of Enhance cannot merge photos.";
+    const std::uint64_t px = std::uint64_t{m.width} * m.height;
+    if (px > 0 && port_.free_memory) {
+      const std::uint64_t per = m.k == merge::kind::hdr ? 36 : m.k == merge::kind::focus ? 28 : 24;
+      const std::uint64_t need = px * (per * m.paths.size() + 64);
+      if (const auto free = port_.free_memory(); free && *free < need) {
+        return "Merging these needs " + size_text(need) + " of free memory; " + size_text(*free) +
+               " is free. Merge fewer, or close something and try again.";
+      }
+    }
+    return {};
+  }
   if (const job_request::part* face = part_of(r, model_kind::face)) {
     if (port_.free_memory) {
       if (const auto free = port_.free_memory(); free && *free < face->spec->run_bytes) {
@@ -323,7 +339,9 @@ void job_runner::cancel() {
 }
 
 void job_runner::run(job_request r, job_events ev) {
-  if (part_of(r, model_kind::face)) {
+  if (r.merge) {
+    run_merge(std::move(r), std::move(ev));
+  } else if (part_of(r, model_kind::face)) {
     run_faces(std::move(r), std::move(ev));
   } else if (part_of(r, model_kind::remove)) {
     run_remove(std::move(r), std::move(ev));

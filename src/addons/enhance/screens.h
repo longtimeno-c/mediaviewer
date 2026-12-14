@@ -31,6 +31,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "addons/enhance/downloads.h"
@@ -166,6 +167,31 @@ struct sheet_view {
 //     cancel, result.discard ("Move to Bin"), run.dismiss
 inline constexpr const char* kCardsRoot = "cards";
 
+// The Merge card (docs/design/29 "Merge"): the photos the person marked, or
+// a group the add-on found around the photo on screen, merged into one.
+//
+//   card.merge
+//     merge.what     "5 photos taken together at −2 to +2 EV"
+//     merge.kind     choice: hdr | panorama | focus
+//     merge.look     choice (HDR): natural | vivid
+//     merge.deghost  toggle (HDR): Remove ghosts
+//     merge.canvas   toggle (panorama): Keep the full canvas
+//     eta.merge, note.merge
+//     go.merge       "Merge these 5 as HDR"
+struct merge_card {
+  std::size_t count = 0;
+  std::string kind = "hdr";  // merge::kind_name
+  std::string what;
+  std::string look = "natural";
+  bool deghost = true;
+  bool canvas = false;
+  std::string eta;
+  std::string note;  // why it cannot run
+  bool can_run = true;
+};
+// "Merge these 5 as HDR", "… as a panorama", "… as a focus stack".
+[[nodiscard]] std::string merge_button(std::size_t count, std::string_view kind);
+
 struct card_view {
   photo_target tool = photo_target::detail;
   // The tool's model as this Enhance ships it (its knobs show before it is
@@ -182,6 +208,7 @@ struct card_view {
   // note when it cannot run, can_run.
   sheet_view v;
   std::string eta;  // "About 2 min", "Estimating…", "About 2 seconds a face", or ""
+  merge_card merge;  // tool merge only
 };
 
 enum class run_state : std::uint8_t { idle, running, done, failed, cancelled };

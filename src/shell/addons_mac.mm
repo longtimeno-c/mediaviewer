@@ -688,6 +688,10 @@ mv::addon::host_services ai_services() {
   svc.jpeg_shrink = &mv::addon::media::jpeg_shrink;     // the phone's catalogue
   svc.jpeg_face_crop = &mv::addon::media::jpeg_face_crop;  // its People covers
   svc.face_hints = &mv::addon::media::face_hints;          // People: faces the camera marked
+  svc.still_as_shot = &mv::addon::media::as_shot_still;           // Enhance's merge tools
+  svc.still_scene_linear = &mv::addon::media::scene_linear_still;
+  svc.tag_values = &mv::addon::media::tag_values;
+  svc.write_merged = &mv::addon::media::write_merged;
   svc.thumbnail_make = &mv::addon::media::make_thumbnail_jpeg;
   // piece_dir is left empty: loaded_addon::load serves the family's own
   // verified pieces from the store.
@@ -2203,6 +2207,10 @@ mv::addon::host_services slot_services() {
   svc.still_mask = &mv::addon::media::still_mask;
   svc.still_faces = &mv::addon::ai_faces_json;  // edit-refresh S10: Restore faces
   svc.still_extend = &mv::addon::media::still_extend;
+  svc.still_as_shot = &mv::addon::media::as_shot_still;           // Enhance's merge tools
+  svc.still_scene_linear = &mv::addon::media::scene_linear_still;
+  svc.tag_values = &mv::addon::media::tag_values;
+  svc.write_merged = &mv::addon::media::write_merged;
   if (auto lib = mv::io::default_library_dir()) svc.default_library = *lib;
   return svc;
 }

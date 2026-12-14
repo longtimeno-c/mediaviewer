@@ -836,4 +836,12 @@ result<raster16> decode_raw_linear(std::span<const std::uint8_t> bytes, const jo
   return raw_detail::decode_raw_linear_with(bytes, ctx, raw_detail::default_options());
 }
 
+result<raster16> decode_raw_scene_linear(std::span<const std::uint8_t> bytes, const job_context* ctx) {
+  auto opt = raw_detail::default_options();
+  opt.auto_bright = false;               // the bracket's exposures stay apart
+  opt.quality = raw_detail::demosaic::ahd;  // an export-grade demosaic: the merge is kept
+  opt.thread_limit = raw_thread_ceiling();
+  return raw_detail::decode_raw_linear_with(bytes, ctx, opt);
+}
+
 }  // namespace mv::codec

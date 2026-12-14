@@ -143,6 +143,13 @@
     {
       "name": "ftxui",
       "platform": "windows | osx"
+    },
+    {
+      "$comment": "Enhance's merge tools (HDR, panorama, focus stack; docs/design/12 2026-12-14 'Merge runs on OpenCV, inside Enhance'). Apache-2.0. Only the modules merge needs: core, imgproc, features2d (SIFT), flann, calib3d, photo, video, stitching; no codecs, GUI, video I/O or DNN. Linked into the Enhance add-on only (cmake/enhance.cmake), never the app; static on Windows too (tools/vcpkg/triplets/x64-windows.cmake), so no OpenCV DLL lands beside the app.",
+      "name": "opencv4",
+      "default-features": false,
+      "features": ["calib3d", "intrinsics", "thread"],
+      "platform": "windows | osx"
     }
   ],
 
