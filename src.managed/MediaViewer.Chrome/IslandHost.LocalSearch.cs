@@ -155,6 +155,7 @@ public static partial class IslandHost
         {
             // An older core without 0.14 result listings.
             _pendingListGallery = null;
+            _pendingListSlideshow = false;
             System.Diagnostics.Debug.WriteLine(ex.Message);
             return;
         }
@@ -171,6 +172,12 @@ public static partial class IslandHost
         if (_pendingListGallery is not bool gallery || !_listOpen) return;
         _pendingListGallery = null;
         if (gallery != _galleryVisible) Send(gallery ? Command.ToggleGallery : Command.CloseGallery);
+        // A collection opened as a slideshow (IslandHost.Collections.cs) starts once it is listed.
+        if (_pendingListSlideshow)
+        {
+            _pendingListSlideshow = false;
+            Send(Command.SlideshowStart);
+        }
     }
 
     private static void HostSeekVideo(long ms, bool exact)

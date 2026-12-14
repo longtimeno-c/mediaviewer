@@ -373,6 +373,12 @@ constexpr binding kBindings[] = {
     row(C(']'), mod_ctrl, kViewing, edge, folder_forward),
     row(C('N'), mod_ctrl | mod_shift, kViewing, edge, new_folder),
     row(C('V'), mod_ctrl, kViewing, edge, paste_files),
+    // docs/plans/albums.md: the Collections view (also from the empty window), and
+    // adding the selection to an album. A folder as an album ships unbound (the
+    // File menu, the Collections view's button, Settings).
+    row(C('L'), mod_ctrl, kNotCrop, edge, open_collections),
+    row(C('L'), mod_ctrl | mod_shift, kViewing, edge, add_to_album),
+    row(key::none, mod_none, kViewing, edge, album_from_folder),
 };
 
 // The router's index stores row + 1 in a byte.
@@ -612,6 +618,9 @@ constexpr command_info kCommands[] = {
     {folder_forward, "Go forward"},
     {new_folder, "New folder"},
     {paste_files, "Paste files here"},
+    {open_collections, "Collections"},
+    {add_to_album, "Add to album…"},
+    {album_from_folder, "Album from folder…"},
 };
 
 const char* named_key(key k) noexcept {
