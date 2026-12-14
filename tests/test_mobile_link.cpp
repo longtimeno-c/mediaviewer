@@ -37,6 +37,7 @@
 #include "mobile/files.h"
 #include "mobile/link.h"
 #include "mobile/link_generation.h"
+#include "emulated_path.h"
 #include "mobile/link_payload.h"
 #include "mobile/link_thumbs.h"
 #include "mobile/mv_mobile_link.h"
@@ -574,6 +575,42 @@ TEST_CASE("link race: a dead local address loses to the named public route", "[m
   mob::route_report nothing;
   CHECK_FALSE(none.connect(nothing));
   CHECK_FALSE(nothing.failures.empty());
+}
+
+TEST_CASE("link race: at home the LAN address wins over a public name that answers as fast or faster",
+          "[mobile-link]") {
+  // The owner's report (2026-12-14): a router that loops its own public address back answers as
+  // fast as the server's LAN address, and a public winner sent every byte through the router.
+  rig r;
+  r.pair_now();
+  // The LAN path is the slower of the two here (25 ms round trips against none): before the
+  // public name waited for it, the public name won every time.
+  // The rig's service listens on the IPv6 loopback (its public name is "localhost").
+  mv::test::path_proxy lan({.address = "::1", .port = r.port}, 25, 0);
+  REQUIRE(lan.ok());
+  for (int i = 0; i < 3; ++i) {
+    mob::service_config c = r.config();
+    c.local = "127.0.0.1:" + std::to_string(lan.port());
+    c.public_name = "localhost:" + std::to_string(r.port);
+    mob::link_session s(c);
+    mob::route_report report;
+    REQUIRE(s.connect(report));
+    CHECK_FALSE(report.over_internet);
+    CHECK(report.address == c.local);
+  }
+
+  SECTION("a LAN address that refuses does not hold the public name back") {
+    mob::service_config c = r.config();
+    c.local = "127.0.0.1:1";  // refused at once
+    c.public_name = "localhost:" + std::to_string(r.port);
+    c.public_delay_ms = 4000;
+    mob::link_session s(c);
+    mob::route_report report;
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(s.connect(report, nullptr, 8000));
+    CHECK(report.over_internet);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(3000));
+  }
 }
 
 TEST_CASE("sync: copy, hash check, install, resume, signatures and generations", "[mobile-link]") {

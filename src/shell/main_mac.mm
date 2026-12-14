@@ -8155,7 +8155,7 @@ static void MvRemoteListParts(const mv::remote::listing& l, const std::string& w
   const std::string tile = [self herePlace].folder;  // the folder tile the keyboard is on
   const std::uint64_t open_seq = _remoteOpenSeq;
   MvLabApp* __weak weakSelf = self;
-  _jobs.submit_at(mv::background_generation, [weakSelf, lib, key, selected, tile, open_seq](const mv::job_context&) -> mv::status {
+  _jobs.submit_front(mv::background_generation, [weakSelf, lib, key, selected, tile, open_seq](const mv::job_context&) -> mv::status {
     auto listed = lib->list(key, /*person=*/true);
     auto out = std::make_shared<std::optional<mv::remote::listing>>();
     if (listed) *out = std::move(listed).value();
@@ -15948,7 +15948,10 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   const std::uint64_t my_generation = _openGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
   std::atomic<std::uint64_t>* open_generation = &_openGeneration;
   std::mutex* open_mutex = &_folderOpenMutex;
-  _jobs.submit_at(mv::background_generation,
+  // At the front of the background lane: the person is waiting on it, and that lane may hold a
+  // backlog of tiles from the folder being left (another computer's: each a whole original over
+  // the network, #836). Opening the list makes those stale, so they then end at once.
+  _jobs.submit_front(mv::background_generation,
                   [folder, jobs, title, entries = std::move(entries), subfolders = std::move(subfolders),
                    my_generation, open_generation, open_mutex](const mv::job_context&) mutable -> mv::status {
                     std::lock_guard<std::mutex> lock(*open_mutex);
@@ -16508,7 +16511,9 @@ class remote_clip_source final : public mv::player::byte_source {
   const std::uint64_t open_seq = ++_remoteOpenSeq;
   const std::uint64_t listing_seq = _listingGeneration;
   MvLabApp* __weak weakSelf = self;
-  _jobs.submit_at(mv::background_generation, [weakSelf, lib, key, server = k->server, opening, open_seq,
+  // At the front of the background lane: the person is waiting on it, and that lane may hold a
+  // backlog of tiles (each a whole original over the network) from the folder being left.
+  _jobs.submit_front(mv::background_generation, [weakSelf, lib, key, server = k->server, opening, open_seq,
                                               listing_seq, reveal](const mv::job_context&) -> mv::status {
     auto listed = lib->list(key, /*person=*/true);
     const auto srv = lib->server(server);
@@ -16603,6 +16608,20 @@ class remote_clip_source final : public mv::player::byte_source {
         tile = lib->cached_tile(key);
         local = lib->cached(key);
       }
+      if (tile) {
+        // The same picture for the photo's own filmstrip and gallery cell, which would otherwise
+        // wait for its turn behind every tile queued before it.
+        const std::string made = *tile;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          MvLabApp* s = weakSelf;
+          if (!s || !g_thumb_ready_callback) return;
+          for (std::size_t i = 0; i < s->_items.size(); ++i) {
+            if (s->_items[i].path_utf8 != key) continue;
+            g_thumb_ready_callback([s thumbKeyAtIndex:static_cast<NSInteger>(i)].c_str(), made.c_str());
+            break;
+          }
+        });
+      }
       if (!local && tile) {
         const std::string preview = *tile;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -16670,7 +16689,8 @@ class remote_clip_source final : public mv::player::byte_source {
   }
   if (near.empty()) return;
   MvLabApp* __weak weakSelf = self;
-  _jobs.submit_at(mv::background_generation, [weakSelf, lib, near, seq](const mv::job_context&) -> mv::status {
+  // Ahead of the tiles queued on the background lane, so an arrow lands on a fetched neighbour.
+  _jobs.submit_front(mv::background_generation, [weakSelf, lib, near, seq](const mv::job_context&) -> mv::status {
     auto got = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
     for (const auto& [k, sz] : near) {
       (void)sz;

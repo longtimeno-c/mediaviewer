@@ -91,6 +91,10 @@ struct service_config {
   // was relayed (link.cpp kRelayDelayMs, kRelayAgainMs; the tests set their own).
   int relay_delay_ms = 1500;
   int relay_again_ms = 300;
+  // When the public name starts after the LAN address (link.cpp kPublicDelayMs), or at once once
+  // every LAN attempt failed: at home the LAN wins even where the router loops its public
+  // address back as fast. 0: both at once, as before 2026-12-14.
+  int public_delay_ms = 400;
 };
 
 enum class route_problem : std::uint8_t {
