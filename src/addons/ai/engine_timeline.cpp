@@ -136,7 +136,6 @@ result<std::string> engine::moments_json(std::int32_t today, const std::string& 
     if (d.day && d.lat && d.lon) where.push_back(timeline::located{*d.day, *d.lat, *d.lon});
   }
   const timeline::buckets b = timeline::bucket_days(in);
-  const auto earlier = timeline::on_this_day(b.days, today);
   const timeline::trips_result tr = timeline::find_trips(where);
 
   // Names: up to 24 of each trip's located items, evenly, asked of Places in one batch. No
@@ -166,40 +165,41 @@ result<std::string> engine::moments_json(std::int32_t today, const std::string& 
     places = host_.place_labels({}).has_value();
   }
 
+  std::vector<std::string> names;
+  for (std::size_t t = 0; t < tr.trips.size(); ++t) {
+    std::vector<std::string> mine;
+    if (places) {
+      for (std::size_t i : asked[t]) mine.push_back(labels[i]);
+    }
+    names.push_back(timeline::trip_name(mine));
+  }
+  // The suggested collections albums takes (timeline::suggest): one id on every device.
+  const std::vector<timeline::suggested> all = timeline::suggest(b.days, today, tr.trips, names);
+
   json::writer w;
   w.begin_object();
   w.key("today").integer(today);
   w.key("places").boolean(places);
   w.key("on_this_day").begin_array();
-  for (const timeline::bucket& d : earlier) {
-    w.begin_object().key("day").integer(d.key).key("count").integer(d.count).key("cover").integer(d.cover).end_object();
+  for (const timeline::suggested& m : all) {
+    if (m.kind != timeline::collection_kind::on_this_day) continue;
+    w.begin_object().key("id").string(m.id).key("kind").string(timeline::kind_name(m.kind));
+    w.key("day").integer(m.first).key("count").integer(m.count).key("cover").integer(m.cover).end_object();
   }
   w.end_array();
   w.key("trips").begin_array();
-  for (std::size_t t = 0; t < tr.trips.size(); ++t) {
-    const timeline::trip& trip = tr.trips[t];
-    std::uint32_t count = 0, busiest = 0;
-    std::int64_t cover = 0;
-    // Every item of its days counts, located or not.
-    for (const timeline::bucket& d : b.days) {
-      if (d.key < trip.first || d.key > trip.last) continue;
-      count += d.count;
-      if (d.count > busiest) {
-        busiest = d.count;
-        cover = d.cover;
-      }
-    }
-    std::vector<std::string> mine;
-    if (places) {
-      for (std::size_t i : asked[t]) mine.push_back(labels[i]);
-    }
+  for (const timeline::suggested& m : all) {
+    if (m.kind != timeline::collection_kind::trip) continue;
     w.begin_object();
-    w.key("first").integer(trip.first);
-    w.key("last").integer(trip.last);
-    w.key("days").integer(timeline::days_between(trip.first, trip.last) + 1);
-    w.key("count").integer(count);
-    w.key("cover").integer(cover);
-    w.key("name").string(timeline::trip_name(mine));
+    w.key("id").string(m.id);
+    w.key("kind").string(timeline::kind_name(m.kind));
+    w.key("first").integer(m.first);
+    w.key("last").integer(m.last);
+    w.key("days").integer(timeline::days_between(m.first, m.last) + 1);
+    w.key("count").integer(m.count);
+    w.key("cover").integer(m.cover);
+    w.key("name").string(m.title);
+    if (m.place) w.key("lat").number(m.place->lat).key("lon").number(m.place->lon);
     w.end_object();
   }
   w.end_array();

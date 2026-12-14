@@ -855,6 +855,16 @@ that is not a leap year, 29 February is included.
   viewer on their days, then a Years / Months / Days switch. Days is the grid with a header per day,
   No date last, and a scrubber down the right edge that goes month by month; a month or year tile
   goes to its first day.
+- *Kept and dismissed.* Owner, 2026-12-14: trips and On this day are suggested collections of the
+  one collection type that albums owns (`docs/plans/albums.md` §8). Until that type lands they reach
+  it through one narrow seam: in the core `timeline::suggest` / `timeline::suggested` (a stable id,
+  kind, day range, title, place, cover, count), on the phone `LibraryStore.suggestions`
+  (`SuggestedCollections`: states, keep, dismiss), nil until a library has albums. The id is
+  `on-this-day:YYYYMMDD` or `trip:FIRST-LAST:LAT,LON` (the median floored to whole degrees), the
+  same on every device and every run, so a kept or dismissed suggestion stays so; `moments_json`
+  and `mv_mobile_moment.id` carry it. A card's menu has Keep as album and Don't suggest this; a kept
+  one wears an Album badge. The Days headers name the trip or On this day memory a day belongs to,
+  and a month or year tile holding a trip has an airplane beside its count.
 - *Not offered.* File mode has no catalogue and so no timeline.
 - *No format change.* The catalogue schema and the wire format are unchanged: the timeline reads
   the existing `taken_at`, `lat`, `lon` and `place` columns.

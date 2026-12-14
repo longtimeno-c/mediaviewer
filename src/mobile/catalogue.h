@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "addons/ai/timeline.h"
 #include "core/result.h"
 
 struct sqlite3;
@@ -93,15 +94,9 @@ struct listing {
   std::vector<day_span> days;
 };
 
-// #815: On this day and trips over the catalogue (timeline.h's rules, the desktop's).
-struct moment {
-  enum class kind : std::uint8_t { on_this_day = 1, trip = 2 };
-  kind what = kind::on_this_day;
-  std::int32_t first = 0, last = 0;  // yyyymmdd, inclusive
-  std::uint32_t count = 0;
-  std::int64_t cover = 0;
-  std::string name;  // a trip's, from the catalogue's place labels; "" none
-};
+// #815: On this day and trips over the catalogue (timeline.h's rules, the desktop's), as the
+// suggested collections the albums model takes (timeline::suggested, one id on every device).
+using moment = ai::timeline::suggested;
 
 struct person {
   std::string key, name;

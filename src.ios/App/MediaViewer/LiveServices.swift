@@ -172,6 +172,8 @@ struct ModeLibrary: LibraryStore {
     return try await catalogue.moments(today: today)
   }
 
+  var suggestions: SuggestedCollections? { catalogue.suggestions }
+
   func folders(under parent: Folder?) async throws -> [Folder] {
     let found = try await store(for: parent).folders(under: parent)
     return gone.isEmpty ? found : found.filter { !gone.contains($0.id) }

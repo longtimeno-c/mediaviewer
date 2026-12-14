@@ -260,6 +260,10 @@ public struct DayRange: Hashable, Sendable {
 }
 
 /// #815: a memory: the same day in an earlier year, or a trip away from home.
+/// #815: On this day or a trip, as a suggested collection of the albums model (owner, 2026-12-14:
+/// one collection type for albums, trips and On this day; docs/plans/albums.md §8). `id` is the
+/// core's stable id (timeline::suggestion_id), the same on every device and every run, so a kept
+/// or dismissed suggestion stays so.
 public struct Memory: Identifiable, Hashable, Sendable {
   public enum Kind: Hashable, Sendable { case onThisDay, trip }
   public let kind: Kind
@@ -270,7 +274,11 @@ public struct Memory: Identifiable, Hashable, Sendable {
   /// A trip's place ("Lisbon"); "" when the library has no place names (Places was not on the Mac).
   public let name: String
 
-  public init(kind: Kind, first: Int, last: Int, count: Int, cover: MediaItem?, name: String) {
+  /// The collection's stable id: "on-this-day:20241214", "trip:20250501-20250507:38,-10".
+  public let id: String
+
+  public init(kind: Kind, first: Int, last: Int, count: Int, cover: MediaItem?, name: String, id: String? = nil) {
+    self.id = id ?? (kind == .trip ? "trip:\(first)-\(last)" : "on-this-day:\(first)")
     self.kind = kind
     self.first = first
     self.last = last
@@ -279,7 +287,6 @@ public struct Memory: Identifiable, Hashable, Sendable {
     self.name = name
   }
 
-  public var id: String { "\(kind)-\(first)-\(last)" }
   /// LibraryStore.timeline(days:)'s words for it.
   public var days: String { first == last ? String(first) : "\(first)-\(last)" }
 }

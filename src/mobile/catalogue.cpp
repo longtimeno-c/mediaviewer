@@ -371,13 +371,9 @@ result<std::shared_ptr<const listing>> catalogue::on_days(std::string_view range
 result<std::vector<moment>> catalogue::moments(std::int32_t today) const {
   namespace tl = ai::timeline;
   if (!tl::valid(today)) return err(status::invalid_arg);
-  std::vector<moment> out;
   std::vector<tl::bucket> days;
   for (const day_span& d : timeline_->days) {
     if (d.key != 0) days.push_back(tl::bucket{d.key, d.count, d.cover, 0});
-  }
-  for (const tl::bucket& d : tl::on_this_day(days, today)) {
-    out.push_back(moment{moment::kind::on_this_day, d.key, d.key, d.count, d.cover, {}});
   }
   // Positions and place labels: the publisher wrote `place` from the Places add-on; a desktop
   // without it left them NULL and trips go by their dates.
@@ -393,25 +389,15 @@ result<std::vector<moment>> catalogue::moments(std::int32_t today) const {
     }
   }
   const tl::trips_result tr = tl::find_trips(where);
+  std::vector<std::string> names;
   for (const tl::trip& t : tr.trips) {
-    moment m{moment::kind::trip, t.first, t.last, 0, 0, {}};
-    std::uint32_t busiest = 0;
-    for (const tl::bucket& d : days) {
-      if (d.key < t.first || d.key > t.last) continue;
-      m.count += d.count;
-      if (d.count > busiest) {
-        busiest = d.count;
-        m.cover = d.cover;
-      }
-    }
     std::vector<std::string> mine;
     for (const auto& [day, label] : labels) {
       if (day >= t.first && day <= t.last) mine.push_back(label);
     }
-    m.name = tl::trip_name(mine);
-    out.push_back(std::move(m));
+    names.push_back(tl::trip_name(mine));
   }
-  return out;
+  return tl::suggest(days, today, tr.trips, names);
 }
 
 const row* catalogue::row_of(std::int64_t id) const noexcept {

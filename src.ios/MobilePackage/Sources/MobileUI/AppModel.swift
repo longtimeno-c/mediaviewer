@@ -787,8 +787,35 @@ public final class LibraryModel {
 
   /// #814: the library by the day each item was taken, No date last (LibraryStore.timeline).
   func timeline(days: String? = nil) async throws -> any MediaList { try await store.timeline(days: days) }
-  /// #815: On this day and trips, worked out on the phone (LibraryStore.moments).
-  func memories(today: Int) async throws -> [Memory] { try await store.moments(today: today) }
+  /// #815: On this day and trips, worked out on the phone (LibraryStore.moments), and their
+  /// state in the albums model; the shelf and the timeline's day markers both read them.
+  public internal(set) var memories: [Memory] = []
+  public internal(set) var memoryStates: [String: SuggestionState] = [:]
+  /// Whether Memories can be kept as albums or dismissed here (LibraryStore.suggestions).
+  var keepsMemories: Bool { store.suggestions != nil }
+  /// The memories still suggested or kept, in the core's order.
+  var shownMemories: [Memory] { memories.filter { memoryStates[$0.id] != .dismissed } }
+
+  func loadMemories(today: Int) async {
+    let found = (try? await store.moments(today: today)) ?? []
+    let states = await store.suggestions?.states() ?? [:]
+    memories = found
+    memoryStates = states
+  }
+
+  /// "Keep as album": handed to the albums model (LibraryStore.suggestions).
+  func keep(_ memory: Memory) async {
+    guard let s = store.suggestions else { return }
+    try? await s.keep(memory)
+    memoryStates = await s.states()
+  }
+
+  /// "Don't suggest this".
+  func dismiss(_ memory: Memory) async {
+    guard let s = store.suggestions else { return }
+    try? await s.dismiss(memory)
+    memoryStates = await s.states()
+  }
 
   init(store: LibraryStore, changes: FolderChanges = NoFolderChanges()) {
     self.store = store

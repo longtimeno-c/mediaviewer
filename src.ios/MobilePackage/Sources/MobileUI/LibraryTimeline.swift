@@ -43,10 +43,10 @@ struct LibraryTimeline<Header: View>: View {
           }
         case .months:
           CoverGrid(groups: TimelineGroups.group(days, by: \.month), title: TimelineDates.month, wide: false,
-                    pick: open) { header; picker }
+                    marked: TimelineMarks.months(model.library.shownMemories), pick: open) { header; picker }
         case .years:
           CoverGrid(groups: TimelineGroups.group(days, by: \.year), title: TimelineDates.year, wide: true,
-                    pick: open) { header; picker }
+                    marked: TimelineMarks.years(model.library.shownMemories), pick: open) { header; picker }
         }
       }
     }
@@ -77,9 +77,13 @@ struct LibraryTimeline<Header: View>: View {
     }
   }
 
+  /// A header per day; a day in a trip or an On this day memory says so (TimelineMarks).
   private var sections: [GridSection] {
-    days.map { day in
-      GridSection(id: String(day.key), title: "\(TimelineDates.day(day.key)) · \(day.range.count)", range: day.range)
+    let marks = TimelineMarks.days(model.library.shownMemories, states: model.library.memoryStates)
+    return days.map { day in
+      var title = "\(TimelineDates.day(day.key)) · \(day.range.count)"
+      if let mark = marks[day.key] { title += " · \(mark)" }
+      return GridSection(id: String(day.key), title: title, range: day.range)
     }
   }
 
@@ -87,6 +91,51 @@ struct LibraryTimeline<Header: View>: View {
     guard let got = try? await model.library.timeline() else { return }
     entries = GridSource(list: got)
     days = got.days
+  }
+}
+
+/// Where Memories sit on the timeline: the owner's ask (2026-12-14) that the timeline mark a kept
+/// or suggested collection's dates. Trips win over On this day on a day both cover.
+enum TimelineMarks {
+  static func days(_ memories: [Memory], states: [String: SuggestionState]) -> [Int: String] {
+    var out: [Int: String] = [:]
+    for m in memories where m.kind == .onThisDay { out[m.first] = "On this day" }
+    for m in memories where m.kind == .trip {
+      let name = m.name.isEmpty ? "Trip" : "Trip to \(m.name)"
+      let mark = states[m.id] == .kept ? "\(name) (album)" : name
+      var day = m.first
+      while day <= m.last, day != 0 {
+        out[day] = mark
+        day = next(day)
+      }
+    }
+    return out
+  }
+
+  /// Months (yyyymm) a trip touches.
+  static func months(_ memories: [Memory]) -> Set<Int> {
+    var out = Set<Int>()
+    for m in memories where m.kind == .trip {
+      var month = m.first / 100
+      while month <= m.last / 100 {
+        out.insert(month)
+        month = month % 100 == 12 ? (month / 100 + 1) * 100 + 1 : month + 1
+      }
+    }
+    return out
+  }
+
+  static func years(_ memories: [Memory]) -> Set<Int> {
+    Set(memories.filter { $0.kind == .trip }.flatMap { ($0.first / 10000)...($0.last / 10000) })
+  }
+
+  /// The day after a yyyymmdd key, on the proleptic Gregorian calendar.
+  static func next(_ key: Int) -> Int {
+    let (y, m, d) = (key / 10000, key / 100 % 100, key % 100)
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    let length = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][max(0, min(11, m - 1))]
+    if d < length { return key + 1 }
+    return m == 12 ? (y + 1) * 10000 + 101 : y * 10000 + (m + 1) * 100 + 1
   }
 }
 
@@ -131,6 +180,8 @@ private struct CoverGrid<Header: View>: View {
   let groups: [DayGroup]
   let title: (Int) -> String
   let wide: Bool
+  /// Groups holding a trip: an airplane beside the count.
+  let marked: Set<Int>
   let pick: (DayGroup) -> Void
   @ViewBuilder var header: Header
 
@@ -146,7 +197,13 @@ private struct CoverGrid<Header: View>: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
               Text(title(group.key)).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.title)
                 .lineLimit(1)
-              Text(group.count.formatted()).font(.footnote).foregroundStyle(Theme.body)
+              HStack(spacing: 4) {
+                Text(group.count.formatted())
+                if marked.contains(group.key) {
+                  Image(systemName: "airplane").accessibilityLabel("Trip")
+                }
+              }
+              .font(.footnote).foregroundStyle(Theme.body)
             }
             // The cover's own picture takes no touches: the whole tile does.
             .contentShape(Rectangle())
@@ -185,7 +242,8 @@ private struct Cover: View {
 struct MemoryShelf: View {
   @Environment(AppModel.self) private var model
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var memories: [Memory] = []
+
+  private var memories: [Memory] { model.library.shownMemories }
 
   var body: some View {
     // Always a view (of no height while there are no memories), so the task below runs: on an
@@ -202,9 +260,12 @@ struct MemoryShelf: View {
           ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 8) {
               ForEach(memories) { memory in
-                Button { Task { await open(memory) } } label: { MemoryCard(memory: memory) }
-                  .buttonStyle(.plain)
-                  .accessibilityIdentifier("memory:\(memory.id)")
+                Button { Task { await open(memory) } } label: {
+                  MemoryCard(memory: memory, kept: model.library.memoryStates[memory.id] == .kept)
+                }
+                .buttonStyle(.plain)
+                .contextMenu { if model.library.keepsMemories { actions(memory) } }
+                .accessibilityIdentifier("memory:\(memory.id)")
               }
             }
             .padding(.horizontal, Theme.inset)
@@ -216,7 +277,20 @@ struct MemoryShelf: View {
     }
     // Again for a new catalogue, and on a new day.
     .task(id: ShelfKey(catalogue: model.connection.catalogue, today: TimelineDates.today())) {
-      memories = (try? await model.library.memories(today: TimelineDates.today())) ?? []
+      await model.library.loadMemories(today: TimelineDates.today())
+    }
+  }
+
+  /// A suggested collection kept as an album, or never suggested again; the albums model holds
+  /// both (LibraryStore.suggestions), so they last.
+  @ViewBuilder private func actions(_ memory: Memory) -> some View {
+    if model.library.memoryStates[memory.id] != .kept {
+      Button { Task { await model.library.keep(memory) } } label: {
+        Label("Keep as album", systemImage: "rectangle.stack.badge.plus")
+      }
+    }
+    Button(role: .destructive) { Task { await model.library.dismiss(memory) } } label: {
+      Label("Don't suggest this", systemImage: "eye.slash")
     }
   }
 
@@ -234,6 +308,7 @@ private struct ShelfKey: Hashable {
 
 private struct MemoryCard: View {
   let memory: Memory
+  let kept: Bool
 
   var body: some View {
     // The words at the top: a clip's length is on the cover's bottom corner.
@@ -246,6 +321,15 @@ private struct MemoryCard: View {
       }
       .foregroundStyle(.white)
       .padding(8)
+    }
+    .overlay(alignment: .bottomLeading) {
+      if kept {
+        Label("Album", systemImage: "checkmark.circle.fill").font(.caption2.weight(.semibold))
+          .foregroundStyle(.white)
+          .padding(.horizontal, 6).padding(.vertical, 3)
+          .background(.black.opacity(0.55), in: Capsule())
+          .padding(6)
+      }
     }
     .frame(width: 150, height: 150)
     .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius))
@@ -265,7 +349,7 @@ private struct MemoryCard: View {
 
   private var detail: String {
     let span = memory.first == memory.last ? TimelineDates.day(memory.first)
-      : "\(TimelineDates.short(memory.first)) – \(TimelineDates.short(memory.last))"
+      : "\(TimelineDates.short(memory.first)) – \(TimelineDates.short(memory.last)) \(memory.last / 10000)"
     return "\(span) · \(memory.count)"
   }
 }

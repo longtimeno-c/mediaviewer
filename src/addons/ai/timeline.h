@@ -147,6 +147,41 @@ struct trips_result {
 // anything (the chrome then names the trip by its dates alone).
 [[nodiscard]] std::string trip_name(std::span<const std::string> labels);
 
+// ---- suggested collections ---------------------------------------------------------------
+
+// Owner, 2026-12-14: trips and On this day are suggested collections of the one collection type
+// that albums owns (docs/plans/albums.md §8). Until that type lands, they reach it through this
+// one narrow accessor, so the swap is mechanical. Items are the day range (timeline_items_json /
+// MV_MOBILE_SCOPE_DAYS); kept and dismissed state is the albums store's, not ours.
+enum class collection_kind : std::uint8_t { on_this_day = 1, trip = 2 };
+[[nodiscard]] std::string_view kind_name(collection_kind k) noexcept;  // "on-this-day", "trip"
+
+struct place_point {
+  double lat = 0, lon = 0;
+};
+
+// The suggestion's stable id, the same however often it is worked out again (never a row
+// number), so "Keep as album" and "don't suggest again" hold: "on-this-day:YYYYMMDD" (the
+// earlier day, not today) and "trip:FIRST-LAST:LAT,LON" with the trip's median floored to whole
+// degrees ("trip:20250501-20250507:38,-10"); a trip with no place has no cell part.
+[[nodiscard]] std::string suggestion_id(collection_kind k, day_key first, day_key last,
+                                        std::optional<place_point> place = std::nullopt);
+
+struct suggested {
+  std::string id;            // suggestion_id
+  collection_kind kind = collection_kind::on_this_day;
+  day_key first = 0, last = 0;  // inclusive
+  std::string title;         // a trip's place name; "" names it by its dates
+  std::optional<place_point> place;
+  std::int64_t cover = 0;
+  std::uint32_t count = 0;
+};
+
+// On this day (newest year first), then trips (newest first), as suggestions. `days` are the
+// library's day buckets, `trips` find_trips' result and `names` one title per trip ("" none).
+[[nodiscard]] std::vector<suggested> suggest(std::span<const bucket> days, day_key today,
+                                             std::span<const trip> trips, std::span<const std::string> names);
+
 // ---- requests --------------------------------------------------------------------------
 
 // Day ranges as the chromes and the phone write them: "20240601-20240630,20230614" (a single day

@@ -221,7 +221,8 @@ mv_mobile_status mv_mobile_library_moments(mv_mobile_library* l, int32_t today, 
     auto got = l->cat->moments(today);
     if (!got) return map_status(got.error());
     for (const auto& m : *got) {
-      const mv_mobile_moment row{static_cast<uint32_t>(m.what), m.first, m.last, m.count, m.cover, m.name.c_str()};
+      const mv_mobile_moment row{static_cast<uint32_t>(m.kind), m.first, m.last, m.count, m.cover, m.title.c_str(),
+                                 m.id.c_str()};
       visit(user, &row);
     }
     return MV_MOBILE_OK;

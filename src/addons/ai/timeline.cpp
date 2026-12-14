@@ -405,4 +405,57 @@ std::optional<day_ranges> parse_ranges(std::string_view text) {
   return out;
 }
 
+// ---- suggested collections ---------------------------------------------------------------
+
+std::string_view kind_name(collection_kind k) noexcept {
+  return k == collection_kind::trip ? "trip" : "on-this-day";
+}
+
+std::string suggestion_id(collection_kind k, day_key first, day_key last, std::optional<place_point> place) {
+  std::string id(kind_name(k));
+  id += ':';
+  id += std::to_string(first);
+  if (k == collection_kind::on_this_day) return id;
+  id += '-';
+  id += std::to_string(last);
+  if (place) {
+    id += ':';
+    id += std::to_string(static_cast<long long>(std::floor(place->lat)));
+    id += ',';
+    id += std::to_string(static_cast<long long>(std::floor(place->lon)));
+  }
+  return id;
+}
+
+std::vector<suggested> suggest(std::span<const bucket> days, day_key today, std::span<const trip> trips,
+                               std::span<const std::string> names) {
+  std::vector<suggested> out;
+  for (const bucket& d : on_this_day(days, today)) {
+    out.push_back(suggested{suggestion_id(collection_kind::on_this_day, d.key, d.key), collection_kind::on_this_day,
+                            d.key, d.key, {}, std::nullopt, d.cover, d.count});
+  }
+  for (std::size_t t = 0; t < trips.size(); ++t) {
+    const trip& tr = trips[t];
+    suggested s;
+    s.kind = collection_kind::trip;
+    s.first = tr.first;
+    s.last = tr.last;
+    s.place = place_point{tr.lat, tr.lon};
+    s.id = suggestion_id(s.kind, s.first, s.last, s.place);
+    if (t < names.size()) s.title = names[t];
+    // Every item of its days counts, located or not; the cover is the busiest day's.
+    std::uint32_t busiest = 0;
+    for (const bucket& d : days) {
+      if (d.key < tr.first || d.key > tr.last) continue;
+      s.count += d.count;
+      if (d.count > busiest) {
+        busiest = d.count;
+        s.cover = d.cover;
+      }
+    }
+    out.push_back(std::move(s));
+  }
+  return out;
+}
+
 }  // namespace mv::ai::timeline

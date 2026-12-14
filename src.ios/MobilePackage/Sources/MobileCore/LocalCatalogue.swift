@@ -254,19 +254,20 @@ private struct CoreLibrary: LibraryStore {
   func moments(today: Int) async throws -> [Memory] {
     let g = try await catalogue.generation()
     try Task.checkCancellation()
-    final class Found { var rows: [(mv_mobile_moment, String)] = [] }
+    final class Found { var rows: [(mv_mobile_moment, String, String)] = [] }
     let found = Found()
     let status = mv_mobile_library_moments(g.raw, Int32(clamping: today), { user, m in
       guard let user, let m else { return }
       let name = m.pointee.name.map { String(cString: $0) } ?? ""
-      Unmanaged<Found>.fromOpaque(user).takeUnretainedValue().rows.append((m.pointee, name))
+      let id = m.pointee.id.map { String(cString: $0) } ?? ""
+      Unmanaged<Found>.fromOpaque(user).takeUnretainedValue().rows.append((m.pointee, name, id))
     }, Unmanaged.passUnretained(found).toOpaque())
     guard status == MV_MOBILE_OK else { throw CatalogueOpenFailure.unreadable }
-    return found.rows.map { m, name in
+    return found.rows.map { m, name, id in
       var row = mv_mobile_row()
       let cover = mv_mobile_library_row(g.raw, m.cover_asset_id, &row) == MV_MOBILE_OK ? mediaItem(row, in: g) : nil
       return Memory(kind: m.kind == MV_MOBILE_MOMENT_TRIP ? .trip : .onThisDay, first: Int(m.first_day),
-                    last: Int(m.last_day), count: Int(m.count), cover: cover, name: name)
+                    last: Int(m.last_day), count: Int(m.count), cover: cover, name: name, id: id.isEmpty ? nil : id)
     }
   }
 

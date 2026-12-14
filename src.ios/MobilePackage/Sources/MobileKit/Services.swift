@@ -39,6 +39,23 @@ public protocol LibraryStore: Sendable {
   /// #815: the same day as `today` (yyyymmdd, the phone's calendar) in earlier years, then trips,
   /// newest first. Computed on the phone; nothing is sent anywhere.
   func moments(today: Int) async throws -> [Memory]
+  /// Keeping and dismissing Memories, which the albums model owns (docs/plans/albums.md §8); nil
+  /// where this library has no albums to keep them in, and the shelf offers neither.
+  var suggestions: SuggestedCollections? { get }
+}
+
+/// A suggested collection's state in the albums model.
+public enum SuggestionState: Sendable, Hashable { case suggested, kept, dismissed }
+
+/// The albums model's side of trips and On this day: the one narrow seam between the timeline and
+/// albums (owner, 2026-12-14), so a library with albums switches them on by giving one.
+public protocol SuggestedCollections: Sendable {
+  /// Kept and dismissed suggestions by id (Memory.id); a suggestion not listed is just suggested.
+  func states() async -> [String: SuggestionState]
+  /// "Keep as album": an album of the memory's days, named by it.
+  func keep(_ memory: Memory) async throws
+  /// "Don't suggest this": never shown again.
+  func dismiss(_ memory: Memory) async throws
 }
 
 /// A folder's items with the capture dates learnt since it was listed (LibraryStore.redated).
@@ -68,6 +85,7 @@ extension LibraryStore {
       Memory(kind: .onThisDay, first: $0.key, last: $0.key, count: $0.range.count, cover: $0.cover, name: "")
     }
   }
+  public var suggestions: SuggestedCollections? { nil }
   public func offlineFolders() async -> [Folder] { [] }
   public func otherFiles(in folder: Folder) async throws -> [OtherFile] { [] }
   public func download(_ file: OtherFile, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> URL {

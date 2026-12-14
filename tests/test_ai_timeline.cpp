@@ -348,6 +348,38 @@ TEST_CASE("trips: names from place labels", "[timeline][trips]") {
   CHECK(tl::trip_name(L{"Iceland"}) == "Iceland");
 }
 
+TEST_CASE("suggested collections: stable ids, On this day then trips", "[timeline][trips]") {
+  using tl::collection_kind;
+  CHECK(tl::suggestion_id(collection_kind::on_this_day, 20241214, 20241214) == "on-this-day:20241214");
+  CHECK(tl::suggestion_id(collection_kind::trip, 20250501, 20250507, tl::place_point{38.72, -9.14}) ==
+        "trip:20250501-20250507:38,-10");
+  CHECK(tl::suggestion_id(collection_kind::trip, 20250501, 20250507) == "trip:20250501-20250507");
+  // Small moves of the median inside its degree cell keep the id.
+  CHECK(tl::suggestion_id(collection_kind::trip, 20250501, 20250507, tl::place_point{38.1, -9.9}) ==
+        tl::suggestion_id(collection_kind::trip, 20250501, 20250507, tl::place_point{38.9, -9.01}));
+
+  const auto r = tl::find_trips(a_year());
+  REQUIRE(r.trips.size() == 2);
+  std::vector<tl::bucket> days = {{20231214, 4, 7, 0}, {20240603, 10, 11, 0}, {20240604, 30, 12, 0},
+                                  {20240914, 5, 13, 0}, {20241214, 1, 9, 0}};
+  const std::vector<std::string> names = {"Vienna", ""};
+  const auto got = tl::suggest(days, 20251214, r.trips, names);
+  REQUIRE(got.size() == 4);
+  CHECK(got[0].id == "on-this-day:20241214");  // newest year first
+  CHECK(got[1].id == "on-this-day:20231214");
+  CHECK(got[1].cover == 7);
+  CHECK(got[2].kind == collection_kind::trip);
+  CHECK(got[2].title == "Vienna");
+  CHECK(got[2].count == 5);
+  CHECK(got[3].title.empty());
+  CHECK(got[3].count == 40);
+  CHECK(got[3].cover == 12);  // the busiest day's
+  CHECK(got[3].id.rfind("trip:20240601-20240607:38,-10", 0) == 0);
+  // Worked out again: the same ids.
+  const auto again = tl::suggest(days, 20251214, tl::find_trips(a_year()).trips, names);
+  for (std::size_t i = 0; i < got.size(); ++i) CHECK(again[i].id == got[i].id);
+}
+
 TEST_CASE("timeline: day range requests", "[timeline]") {
   const auto r = tl::parse_ranges("20240601-20240630,20230614,none");
   REQUIRE(r);

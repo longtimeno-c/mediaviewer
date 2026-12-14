@@ -61,6 +61,7 @@ struct SampleChangesLibrary: LibraryStore {
   }
 
   func moments(today: Int) async throws -> [Memory] { try await base.moments(today: today) }
+  var suggestions: SuggestedCollections? { base.suggestions }
 
   /// The timeline as the core made it, or, once the phone deleted some of its items, those kept
   /// regrouped (days then go by the phone's calendar, as a fixture's).
