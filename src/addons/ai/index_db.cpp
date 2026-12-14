@@ -455,6 +455,13 @@ result<std::unique_ptr<index_db>> index_db::open(const std::string& path) {
       return err(status::corrupt);
     }
   }
+  // #832 S6: a clip's loudness, measured where the sound pass reads it whole
+  // (valid for its stamp). A table a phone never reads, so no schema step.
+  if (!d->exec("CREATE TABLE IF NOT EXISTS clip_sound(asset_id INTEGER PRIMARY KEY REFERENCES assets(id)"
+               " ON DELETE CASCADE, mtime INTEGER NOT NULL, size INTEGER NOT NULL, peak_db REAL NOT NULL,"
+               " rms_db REAL NOT NULL);")) {
+    return err(status::corrupt);
+  }
   // Once per index, not a schema step (a phone reads schema 12 as it is): the
   // tag read took a HEIC / AVIF longer than its 512 KB prefix for corrupt and
   // stored it with nothing, so an iPhone photo had no date, camera or place
@@ -1929,9 +1936,11 @@ std::vector<index_db::clearout_source> index_db::clearout_sources() {
       " COALESCE(a.label, '') <> '', COALESCE(a.width, 0), COALESCE(a.height, 0), COALESCE(a.audio, -1),"
       " COALESCE(a.software, ''), COALESCE(a.name, ''), a.photos_flags, COALESCE(a.motion, '') <> '', a.cloud,"
       " p.edge, p.mean, p.spread, p.sharp, p.dark, p.bright,"
-      " (SELECT substr(t.text, 1, 16384) FROM asset_text t WHERE t.rowid = a.id)"
+      " (SELECT substr(t.text, 1, 16384) FROM asset_text t WHERE t.rowid = a.id),"
+      " cs.peak_db"
       " FROM assets a JOIN roots r ON r.id = a.root_id"
       " LEFT JOIN pixel_stats p ON p.asset_id = a.id AND p.mtime = a.mtime AND p.size = a.size"
+      " LEFT JOIN clip_sound cs ON cs.asset_id = a.id AND cs.mtime = a.mtime AND cs.size = a.size"
       " WHERE r.enabled = 1 AND a.kind IN (1, 2) ORDER BY a.id");
   stmt s(db_, sql.c_str());
   while (s.step_row()) {
@@ -1971,6 +1980,7 @@ std::vector<index_db::clearout_source> index_db::clearout_sources() {
       c.pixels = p;
     }
     c.text = s.text(27);
+    if (!s.is_null(28)) c.peak_db = static_cast<float>(s.real(28));
     out.push_back(std::move(c));
   }
   return out;
@@ -2000,6 +2010,26 @@ expected index_db::commit_pixel_stats(std::span<const pixel_stats_row> rows) {
     exec("ROLLBACK");
     return err(status::io);
   }
+  return {};
+}
+
+std::unordered_set<std::int64_t> index_db::clips_read(const std::string& spec) {
+  std::lock_guard lock(m_);
+  std::unordered_set<std::int64_t> out;
+  stmt s(db_, "SELECT p.asset_id FROM progress p JOIN assets a ON a.id = p.asset_id"
+              " WHERE p.spec = ?1 AND p.state = 2 AND a.kind = 2");
+  s.bind(1, spec);
+  while (s.step_row()) out.insert(s.i64(0));
+  return out;
+}
+
+expected index_db::commit_clip_sound(std::int64_t asset, std::int64_t mtime, std::int64_t size, float peak_db,
+                                     float rms_db) {
+  std::lock_guard lock(m_);
+  stmt s(db_, "INSERT OR REPLACE INTO clip_sound(asset_id, mtime, size, peak_db, rms_db) VALUES(?1, ?2, ?3, ?4, ?5)");
+  s.bind(1, asset).bind(2, mtime).bind(3, size);
+  s.bind_real(4, static_cast<double>(peak_db)).bind_real(5, static_cast<double>(rms_db));
+  if (!s.run()) return err(status::io);
   return {};
 }
 

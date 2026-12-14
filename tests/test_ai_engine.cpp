@@ -365,7 +365,8 @@ class fake_sampler final : public mv::addon::video_sampler {
       return f;
     }
     last_ = t_;
-    const rgb c = t_ < 3000 ? rgb{220, 20, 20} : (t_ < 6000 ? rgb{20, 220, 20} : rgb{20, 20, 220});
+    rgb c = t_ < 3000 ? rgb{220, 20, 20} : (t_ < 6000 ? rgb{20, 220, 20} : rgb{20, 20, 220});
+    if (name_.find("still") != std::string::npos) c = rgb{120, 120, 120};  // #832 S6: nothing moves
     f.image = solid(c, 64, 36);
     if (name_.rfind("anna3s", 0) == 0 && t_ == 3000) f.image.rgb[2] = 11;  // fake_faces: Anna
     if (name_.find("sign") != std::string::npos) {
@@ -395,7 +396,8 @@ class fake_sampler final : public mv::addon::video_sampler {
 // while a dog barks (10-20 s), silence after (to 30 s).
 class fake_audio final : public mv::addon::audio_stream {
  public:
-  fake_audio(std::uint32_t rate, std::int64_t start_ms) : rate_(rate), t_ms_(start_ms) {}
+  fake_audio(std::uint32_t rate, std::int64_t start_ms, bool hush = false)
+      : rate_(rate), t_ms_(start_ms), hush_(hush) {}
   std::int64_t duration_ms() const noexcept override { return 30000; }
   mv::result<std::vector<float>> read(std::size_t max_samples, std::int64_t& start_ms) override {
     start_ms = t_ms_;
@@ -404,7 +406,7 @@ class fake_audio final : public mv::addon::audio_stream {
     while (out.size() < max_samples && t_ms_ < end_ms) {
       const std::int64_t ms = t_ms_ + static_cast<std::int64_t>((pos_ % rate_) * 1000 / rate_);
       if (ms >= end_ms) break;
-      out.push_back(ms < 10000 ? 0.1f : (ms < 20000 ? 0.3f : 0.0f));
+      out.push_back(hush_ ? 0.0f : (ms < 10000 ? 0.1f : (ms < 20000 ? 0.3f : 0.0f)));
       if (++pos_ % rate_ == 0) t_ms_ += 1000;
     }
     return out;
@@ -414,15 +416,19 @@ class fake_audio final : public mv::addon::audio_stream {
   std::uint32_t rate_;
   std::int64_t t_ms_;
   std::uint64_t pos_ = 0;
+  bool hush_ = false;
 };
 
-// A clip named "*talk_bark*" has the soundtrack above; any other has none.
+// A clip named "*talk_bark*" has the soundtrack above, "*hush*" one of digital
+// silence (#832 S6); any other has none.
 mv::result<std::unique_ptr<mv::addon::audio_stream>> open_fake_audio(const std::string& path, std::uint32_t rate,
                                                                     std::int64_t start_ms) {
-  if (utf8(fs::path(path).filename()).find("talk_bark") == std::string::npos) {
+  const std::string name = utf8(fs::path(path).filename());
+  const bool hush = name.find("hush") != std::string::npos;
+  if (name.find("talk_bark") == std::string::npos && !hush) {
     return mv::err(mv::status::unsupported_format);
   }
-  std::unique_ptr<mv::addon::audio_stream> s = std::make_unique<fake_audio>(rate, start_ms);
+  std::unique_ptr<mv::addon::audio_stream> s = std::make_unique<fake_audio>(rate, start_ms, hush);
   return s;
 }
 
@@ -10604,6 +10610,55 @@ TEST_CASE("clear-out moves the staged bins to the Trash and puts them back", "[a
 // #832 Clear-out (S1): the piles through the engine's one request, on a
 // made-up folder and library: what lands where, what is protected, and the
 // person's keep / bin / skip / undo / keep-all-like-this.
+TEST_CASE("clear-out: still, silent clips from the frames and the sound read", "[ai][engine][clearout]") {
+  // #832 S6, on made-up clips: nothing moves in "still*" (one grey frame a
+  // second for 9 s); "hush" has a track of digital silence, "talk_bark" a
+  // loud one, "mute" none. The picture pass keeps one moment of a still clip.
+  using namespace mv::ai;
+  rig r;
+  r.audio_available = true;
+  r.file("still_hush.mp4");       // still and silent: the pile
+  r.file("still_talk_bark.mp4");  // still, filmed for its sound: kept
+  r.file("moving_rgb_mute.mp4");  // silent but it moves: kept
+  r.start();
+  REQUIRE(r.eng->index_folder(utf8(r.photos()), false));
+  REQUIRE(r.idle());
+  const std::string when = std::to_string(static_cast<std::int64_t>(std::time(nullptr)) + 400 * 86400);
+  const auto ask = [&](const std::string& body) {
+    auto v = mv::json::parse(r.eng->clearout_json("{" + body + ",\"now\":" + when + "}"));
+    REQUIRE(v);
+    return *v;
+  };
+  std::set<std::string> keys;
+  std::set<std::string> why;
+  const mv::json::value pile = ask(R"("do":"pile","pile":"still_silent_clips","session":"s1")");
+  for (const mv::json::value& it : pile.find("items")->a) {
+    keys.insert(*it.str("key"));
+    for (const mv::json::value& w : it.find("reasons")->a) why.insert(w.s);
+  }
+  CHECK(keys == std::set<std::string>{utf8(r.photos() / "still_hush.mp4")});
+  CHECK(why.count("still") == 1);
+  CHECK(why.count("silent") == 1);
+  // The loudness is stored for the clip's stamp, from the sound pass's own read.
+  r.eng.reset();
+  auto d = index_db::open(utf8(r.dir / "data" / "index.db"));
+  REQUIRE(d);
+  int seen = 0;
+  for (const auto& c : (*d)->clearout_sources()) {
+    if (c.path.find("still_hush") != std::string::npos) {
+      ++seen;
+      REQUIRE(c.peak_db);
+      CHECK(*c.peak_db <= -100.0f);
+    }
+    if (c.path.find("still_talk_bark") != std::string::npos) {
+      ++seen;
+      REQUIRE(c.peak_db);
+      CHECK(*c.peak_db > -20.0f);
+    }
+  }
+  CHECK(seen == 2);
+}
+
 TEST_CASE("clear-out piles, protections and decisions through clearout_json", "[ai][engine][clearout]") {
   using namespace mv::ai;
   rig r;

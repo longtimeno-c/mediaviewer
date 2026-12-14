@@ -29,7 +29,7 @@ final class ClearOutTests: XCTestCase {
 
   func testEveryPileHasWordsAndAWhy() throws {
     let piles = try Self.packIDs("kPileIds = {")
-    XCTAssertEqual(piles.count, 11)
+    XCTAssertEqual(piles.count, 12)
     for id in piles {
       XCTAssertNotEqual(ClearOutText.pile(id), id, id)
       XCTAssertFalse(ClearOutText.why(id).isEmpty, id)

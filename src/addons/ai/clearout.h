@@ -38,6 +38,7 @@ enum class pile : std::uint8_t {
   memes_and_apps,      // looks like a meme, an app or a chat, with text on it
   rejected,            // marked reject (X) in MediaViewer
   old_documents,       // receipts, tickets, documents past the 7 years: opt-in, never pre-selected
+  still_silent_clips,  // #832 S6: nothing moves and nothing is heard
   count
 };
 inline constexpr std::size_t kPiles = static_cast<std::size_t>(pile::count);
@@ -97,6 +98,10 @@ enum reason : std::uint64_t {
   kRejected = 1ull << 24,        // marked reject in MediaViewer
   kDocument = 1ull << 25,        // a receipt, ticket or document (old_documents)
   kUuidName = 1ull << 26,        // a name like 3F2504E0-4F89-…: saved from an app
+  kStill = 1ull << 27,           // #832 S6: a clip whose moments all look the same
+  kSilent = 1ull << 28,          // no sound track, or nothing louder than -60 dBFS
+  kAccidental = 1ull << 29,      // short and silent: started by mistake
+  kLooksLikeScreen = 1ull << 30, // its moments look like an app or a screen
 };
 [[nodiscard]] std::string_view reason_id(std::uint64_t one_bit) noexcept;
 
@@ -149,7 +154,14 @@ struct facts {
   bool live = false;          // a Live Photo still (its motion is no clip)
   std::optional<pixel_measure> pixels;
   std::string_view text;      // words read off it (OCR), any case
-  std::optional<looks> look;
+  std::optional<looks> look;  // a clip's: over its moments (their mean)
+  // #832 S6: for a clip whose frames were read to the end, its kept moments
+  // (the picture pass keeps a frame only when it differs from the last kept)
+  // and the least alike of them to the first (cosine); its loudest sample
+  // (dBFS) when the sound was read whole.
+  std::size_t moments = 0;
+  std::optional<float> moments_alike;
+  std::optional<float> peak_db;
   bool named_person = false;
   std::uint32_t decided = 0;  // kKept / kLikeKept / kNotRead from the engine
   std::uint32_t kept_piles = 0;  // pile bits "keep all like this" covers in its place

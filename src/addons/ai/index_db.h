@@ -106,6 +106,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "core/result.h"
@@ -639,6 +640,11 @@ class index_db {
   // the measurement is dropped.
   [[nodiscard]] expected commit_pixel_stats(std::span<const pixel_stats_row> rows);
   [[nodiscard]] result<pixel_stats_row> pixel_stats_of(std::int64_t asset);
+  // #832 S6: the clips whose frames `spec` read to the end (progress done).
+  [[nodiscard]] std::unordered_set<std::int64_t> clips_read(const std::string& spec);
+  // #832 S6: a clip's loudness (dBFS, -120 for digital silence), read whole by the sound pass.
+  [[nodiscard]] expected commit_clip_sound(std::int64_t asset, std::int64_t mtime, std::int64_t size, float peak_db,
+                                           float rms_db);
 
   // #832 Clear-out (S1): what the pile rules read of every photo and clip in
   // an enabled root, in id order, in one statement (no decode, no file read).
@@ -662,6 +668,7 @@ class index_db {
     bool cloud = false;     // only in iCloud / online-only
     std::optional<pixel_stats_row> pixels;  // for its current stamp
     std::string text;       // the words read off it (at most 16 KB)
+    std::optional<float> peak_db;  // #832 S6: a clip's loudest sample, dBFS, for its stamp
   };
   [[nodiscard]] std::vector<clearout_source> clearout_sources();
   // Every asset with tags read (any level), for the engine's memory at start.

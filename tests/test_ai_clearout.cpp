@@ -121,6 +121,23 @@ std::vector<planted> every_pile() {
          f.taken_at = f.mtime;
          return f;
        }},
+      {"still, silent clip", pile::still_silent_clips,
+       [] {
+         facts f;
+         f.kind = asset_kind::video;
+         f.name = "IMG_2002.MOV";
+         f.width = 1920;
+         f.height = 1080;
+         f.duration_ms = 45'000;
+         f.camera = true;
+         f.audio = 1;
+         f.peak_db = -90.0f;
+         f.moments = 1;
+         f.moments_alike = 1.0f;
+         f.mtime = kNow - 90 * kDay;
+         f.taken_at = f.mtime;
+         return f;
+       }},
       {"black frame", pile::black_shots,
        [] {
          facts f = camera_photo();
@@ -290,6 +307,102 @@ TEST_CASE("clear-out: likely junk takes a strong sign and a high score", "[ai][c
   const verdict bv = judge(blur, p);
   CHECK((bv.reasons & kBlurry) != 0);
   CHECK(bv.piles == 0);
+}
+
+TEST_CASE("clear-out: clips that are still, silent or started by mistake", "[ai][clearout]") {
+  const policy p = now_policy();
+  const auto clip = [] {
+    facts f;
+    f.kind = asset_kind::video;
+    f.name = "IMG_3000.MOV";
+    f.width = 1920;
+    f.height = 1080;
+    f.duration_ms = 30'000;
+    f.camera = true;
+    f.audio = 1;
+    f.peak_db = -12.0f;
+    f.moments = 14;
+    f.moments_alike = 0.6f;
+    f.mtime = kNow - 90 * kDay;
+    f.taken_at = f.mtime;
+    return f;
+  };
+  SECTION("an ordinary clip is in no pile") {
+    const verdict v = judge(clip(), p);
+    CHECK(v.piles == 0);
+    CHECK((v.reasons & (kStill | kSilent | kAccidental)) == 0);
+  }
+  SECTION("a still scene filmed for its sound is kept") {
+    facts f = clip();
+    f.moments = 1;
+    f.moments_alike = 1.0f;
+    const verdict v = judge(f, p);
+    CHECK((v.reasons & kStill) != 0);
+    CHECK_FALSE(v.in(pile::still_silent_clips));
+    CHECK(v.piles == 0);
+  }
+  SECTION("a silent clip that moves is kept") {
+    facts f = clip();
+    f.audio = 0;
+    const verdict v = judge(f, p);
+    CHECK((v.reasons & kSilent) != 0);
+    CHECK(v.piles == 0);
+  }
+  SECTION("still and silent: its pile, and Likely junk") {
+    facts f = clip();
+    f.audio = 0;
+    f.moments = 2;
+    f.moments_alike = 0.95f;
+    const verdict v = judge(f, p);
+    CHECK(v.in(pile::still_silent_clips));
+    CHECK(v.in(pile::likely_junk));
+  }
+  SECTION("stillness is never guessed: frames not read to the end, or too short to tell") {
+    facts f = clip();
+    f.audio = 0;
+    f.moments = 1;
+    f.moments_alike.reset();  // not read to the end
+    CHECK_FALSE(judge(f, p).in(pile::still_silent_clips));
+    f.moments_alike = 1.0f;
+    f.duration_ms = 3'000;
+    CHECK((judge(f, p).reasons & kStill) == 0);
+  }
+  SECTION("short and silent is accidental") {
+    facts f = clip();
+    f.duration_ms = 2'000;
+    const verdict plain = judge(f, p);
+    CHECK(plain.in(pile::short_clips));
+    CHECK((plain.reasons & kAccidental) == 0);
+    f.peak_db = -80.0f;
+    const verdict v = judge(f, p);
+    CHECK((v.reasons & kAccidental) != 0);
+    CHECK(v.score > plain.score);
+  }
+  SECTION("a Live Photo's motion is never a clip pile") {
+    facts f = clip();
+    f.live = true;
+    f.audio = 0;
+    f.moments = 1;
+    f.moments_alike = 1.0f;
+    f.duration_ms = 2'000;
+    CHECK(judge(f, p).piles == 0);
+  }
+  SECTION("moments that look like an app, at a screen's size, with no camera: a screen recording") {
+    facts f = clip();
+    f.name = "clip.mov";
+    f.camera = false;
+    f.width = 1170;
+    f.height = 2532;
+    looks l{};
+    l[static_cast<std::size_t>(look::app)] = 0.8f;
+    f.look = l;
+    const verdict v = judge(f, p);
+    CHECK((v.reasons & kLooksLikeScreen) != 0);
+    CHECK(v.in(pile::screen_recordings));
+    f.look = looks{};  // a camera's look: no
+    f.software = "Lavf60.1";  // and an app's re-encode is a download, never a recording
+    CHECK_FALSE(judge(f, p).in(pile::screen_recordings));
+  }
 }
 
 TEST_CASE("clear-out: keep all like this for a pile in its place", "[ai][clearout]") {

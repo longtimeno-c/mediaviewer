@@ -12,6 +12,7 @@ namespace {
 constexpr std::array<std::string_view, kPiles> kPileIds = {
     "likely_junk", "old_screenshots", "recent_screenshots", "screen_recordings", "downloaded_clips", "short_clips",
     "black_shots", "saved_from_apps", "memes_and_apps",     "rejected",          "old_documents",
+    "still_silent_clips",
 };
 
 std::string lower_ascii(std::string_view s) {
@@ -257,6 +258,10 @@ std::string_view reason_id(std::uint64_t b) noexcept {
     case kRejected: return "rejected";
     case kDocument: return "document";
     case kUuidName: return "app_name";
+    case kStill: return "still";
+    case kSilent: return "silent";
+    case kAccidental: return "accidental";
+    case kLooksLikeScreen: return "looks_screen";
     default: return {};
   }
 }
@@ -442,6 +447,7 @@ verdict judge(const facts& f, const policy& p) {
   if (f.rating < 0) r |= kRejected;
 
   bool screenshot = false, recording = false, downloaded = false, short_clip = false, black = false;
+  bool still_silent = false;
   bool saved = false, meme = false;
   bool strong = false;  // one sign that can carry "Likely junk"
   if (still) {
@@ -491,7 +497,11 @@ verdict judge(const facts& f, const policy& p) {
     if (named) r |= kRecordingName;
     const bool reencoded = lower_ascii(f.software).rfind("lavf", 0) == 0;
     if (reencoded) r |= kReencoded;
-    recording = flag || named || (screen && !screen->weak && no_camera && !reencoded);
+    // S6: its moments look like an app or a screen, over the clip's length.
+    const bool ui_moments = f.look && ui >= 0.6f;
+    if (ui_moments) r |= kLooksLikeScreen;
+    recording = flag || named || (screen && !screen->weak && no_camera && !reencoded) ||
+                (ui_moments && screen && no_camera && !reencoded);
     if (flag) s += 0.6f;
     if (named) s += 0.5f;
     if (recording && screen && !screen->weak) s += 0.2f;
@@ -513,11 +523,29 @@ verdict judge(const facts& f, const policy& p) {
       if (no_camera) s += 0.1f;
       strong = strong || dl_name || (reencoded && vertical && no_camera);
     }
+    // S6: still (all moments alike) and silent (no track, or digital silence).
+    // Every moment the picture pass kept still looks like the first, over at
+    // least 4 s (sampled once a second or so): nothing changed in it.
+    const bool still_clip = f.moments_alike && *f.moments_alike >= 0.93f && f.moments <= 3 && f.duration_ms >= 4000;
+    const bool silent = f.audio == 0 || (f.peak_db && *f.peak_db < -60.0f);
+    if (still_clip) r |= kStill;
+    if (silent) r |= kSilent;
     if (f.duration_ms > 0 && f.duration_ms < p.short_clip_ms && !f.live) {
       r |= kShortClip;
       short_clip = true;
       s += f.duration_ms < 1000 ? 0.5f : 0.3f;
       strong = strong || f.duration_ms < 1000;
+      if (still_clip || silent) {
+        r |= kAccidental;
+        s += 0.15f;
+        strong = true;
+      }
+    }
+    // A still scene filmed for its sound keeps it: only still *and* silent.
+    still_silent = still_clip && silent && !recording && !f.live;
+    if (still_silent) {
+      s += 0.8f;  // nothing to see and nothing to hear: as sure as a black frame
+      strong = true;
     }
   }
   if ((still || clip) && !screenshot && !recording) {
@@ -542,7 +570,8 @@ verdict judge(const facts& f, const policy& p) {
     s += 0.5f;
     strong = true;
   }
-  const bool any = screenshot || recording || downloaded || short_clip || black || saved || meme || f.rating < 0;
+  const bool any =
+      screenshot || recording || downloaded || short_clip || still_silent || black || saved || meme || f.rating < 0;
   if (any && age_days >= 365) s += 0.1f;
   v.score = std::clamp(s, 0.0f, 1.0f);
   v.screen = screen ? screen->name : std::string_view();
@@ -565,6 +594,7 @@ verdict judge(const facts& f, const policy& p) {
   if (recording) piles |= bit(pile::screen_recordings);
   if (downloaded) piles |= bit(pile::downloaded_clips);
   if (short_clip) piles |= bit(pile::short_clips);
+  if (still_silent) piles |= bit(pile::still_silent_clips);
   if (black) piles |= bit(pile::black_shots);
   if (saved) piles |= bit(pile::saved_from_apps);
   if (meme) piles |= bit(pile::memes_and_apps);
