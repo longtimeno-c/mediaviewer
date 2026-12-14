@@ -529,6 +529,8 @@ add_library(mv_image STATIC
   src/image/linear.h
   src/image/half.h
   src/image/pipeline.cpp
+  src/image/histogram64.cpp
+  src/image/histogram64.h
   src/image/upload.cpp
   src/image/tiles.cpp
   src/image/thumb.cpp

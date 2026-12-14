@@ -163,6 +163,8 @@ Arrow keys or `A`/`D` browse, `Space` advances, `Insert` marks, `F7`/`F8` copy o
 **Pick the keeper from a burst.** `|` puts the previous frame beside the current one under one linked
 camera (pan and zoom move both), and `P` pins a reference, so every frame you walk to is judged against that
 one pick. `Esc` unpins, then closes the compare.
+In fullscreen, where the toolbar is hidden, every rating, label or reject flashes on the photo
+for a moment, and `O` adds a live RGB histogram with the share of clipped highlights and crushed shadows.
 
 ## Video that lives with your photos
 

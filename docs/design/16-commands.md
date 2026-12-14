@@ -180,7 +180,7 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | *(unbound)* | Viewing | **Wider / Narrower side pane** (`pane_wider` / `pane_narrower`): right column ±40, 280–720 ([20](20-edit-workspace.md) "The right column") |
 | `S` | browse, video, island | Sticky zoom on advance |
 | `C` | Viewing | Clipping blinkies |
-| `O` | Viewing | On-canvas info overlay (filename, index, exposure triangle) |
+| `O` | Viewing | On-canvas info overlay (filename, index, exposure triangle), an RGB + luma histogram with the clipped / crushed share (top-right), and the cull HUD (below) |
 | `Shift+O` | Viewing | AF-point quads from maker notes already read |
 | `Shift+Z` | browse | Zoom to the AF point: 100 % on the in-focus point (`shell/af_focus.h`); "No AF point recorded" when none |
 | `I` | Viewing | Metadata pane, focused: `←` `→` tabs, `↓` tag search; `Esc` to canvas, again closes |
@@ -196,6 +196,16 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 **Two-up compare** (`shell/compare.h`): current still right, the previous still's resident
 texture left, one present, no decode; pan/zoom/`0`–`4` move both at the same fit-relative scale;
 walking keeps the split. Stills only (one-up on a clip, in crop, under blackout).
+**Cull HUD** (issue #582, `shell/cull_hud.h`, drawn by `cull_hud_draw.h` in both labs): a
+pill at the bottom centre of the canvas with the rating as five stars, the colour label's
+swatch and word, or a red cross and "Rejected". It is up with `O` once the item's record (or a
+key's write) is known, and in fullscreen or a slideshow, where the chrome's notice is hidden, it
+flashes for 2 s after any rate, label, reject or clear key, the last 0.4 s fading. The host
+publishes the values in `meta_overlay` (`rating`, `label`, `cull_known`; a queued write counts)
+and the deadline as `cull_flash_until_ms`; the render thread presents during the flash and once
+more to clear, as the canvas tools' size label does, and idles with `O` up. Toggling either
+reads no file.
+
 **Pinned reference** (issue #578): `P` pins the still on screen, so walking a burst (`D`, `→`)
 compares every frame with one fixed pick under the same linked camera; the label reads
 "| pinned". The pin is one more reference to the resident texture (`share_gpu_image` on

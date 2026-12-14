@@ -114,6 +114,7 @@
 #include "shell/folder_model_mac.h"
 #include "meta/meta.h"
 #include "meta/tables.h"
+#include "shell/cull_hud.h"
 #include "shell/key_router.h"
 #include "shell/keymap.h"
 #include "shell/print_layout.h"
@@ -998,6 +999,8 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 // PR 12
 - (int32_t)metaRating;
 - (std::string)metaComment;
+- (std::string)metaLabel;
+- (void)cullHudPublish:(BOOL)flash;
 - (BOOL)metaCanEdit;
 - (BOOL)metaCanRevert;
 - (void)metaSetRating:(int32_t)stars;
@@ -15140,6 +15143,7 @@ static double mv_wall_seconds() {
   if (_metaRecord) _metaRecord.reset();
   ++_metaGeneration;
   _snap.meta = mv::shell::meta_overlay{};
+  _snap.cull_flash_until_ms = 0;  // issue #582: a flash belongs to the item left
   if (_items.empty() || ![self metadataWanted]) return;
   _metaDebounce = [NSTimer scheduledTimerWithTimeInterval:0.09
                                                    target:self
@@ -15204,6 +15208,12 @@ static double mv_wall_seconds() {
     o.af[i][3] = af[i].h;
     o.af[i][4] = af[i].in_focus ? 1.0f : 0.0f;
     o.af_count = static_cast<std::uint8_t>(i + 1);
+  }
+  // Issue #582: the cull HUD's values; a write still queued counts.
+  if ([self currentEntry]) {
+    o.rating = static_cast<std::int8_t>([self metaRating]);
+    o.label = mv::shell::cull_label_of([self metaLabel]);
+    o.cull_known = true;
   }
   _snap.meta = o;
   [self pokeSnapshot];
@@ -15360,6 +15370,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   // The keystroke shows at once; the file catches up a moment later.
   [self noticeShow:stars == 0 ? std::string("Rating cleared") : mv::meta::format_rating(stars)];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15372,6 +15383,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   _metaWriter.submit(entry->path_utf8, mv::shell::rating_fields(next));
   [self noticeShow:next == 0 ? std::string("Rating cleared") : mv::meta::format_rating(next)];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15387,11 +15399,13 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   const std::string next = mv::shell::label_toggled(pressed, now);
   if (next.empty() && now.empty()) {
     [self noticeShow:"No label"];
+    [self cullHudPublish:YES];
     return YES;
   }
   _metaWriter.submit(entry->path_utf8, mv::shell::label_fields(next));
   [self noticeShow:next.empty() ? std::string("Label cleared") : "Label: " + next];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15411,6 +15425,30 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   if (!entry) return 0;
   if (const auto pending = _metaWriter.pending_rating(entry->path_utf8)) return *pending;
   return _metaRecord ? _metaRecord->s.rating : 0;
+}
+
+// Issue #582: the label the file has now (a queued one counts).
+- (std::string)metaLabel {
+  const mv::io::dir_entry* entry = [self currentEntry];
+  if (!entry) return {};
+  if (auto pending = _metaWriter.pending_label(entry->path_utf8)) return std::move(*pending);
+  return _metaRecord ? _metaRecord->s.label : std::string{};
+}
+
+// Issue #582: the cull HUD's values for the item on screen. In fullscreen or a
+// slideshow the chrome that shows the notice is hidden, so the canvas flashes
+// the line for shell::kCullFlashMs.
+- (void)cullHudPublish:(BOOL)flash {
+  if (![self currentEntry]) return;
+  _snap.meta.rating = static_cast<std::int8_t>([self metaRating]);
+  _snap.meta.label = mv::shell::cull_label_of([self metaLabel]);
+  _snap.meta.cull_known = true;
+  const bool fullscreen = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+  if (flash && (fullscreen || _slideshowActive)) {
+    _snap.cull_flash_until_ms = mv::shell::steady_ms() + mv::shell::kCullFlashMs;
+  }
+  ++_snap.meta_seq;
+  [self pokeSnapshot];
 }
 
 - (std::string)metaComment {

@@ -9,6 +9,7 @@
 #include "shell/error_screen.h"
 #include "shell/af_focus.h"
 #include "shell/compare.h"
+#include "shell/cull_hud_draw.h"
 #include "shell/home_ground.h"
 #include "shell/loupe.h"
 #include "shell/welcome_screen.h"
@@ -1311,6 +1312,15 @@ void present_lab::render_thread_main() noexcept {
         tool_hud_drawn_ = false;
       }
     }
+    // Issue #582: the cull HUD's flash, as the tool HUD above: draw until its
+    // deadline (the last kCullFadeMs fading), then once more to clear.
+    if (snapshot.cull_flash_until_ms > steady_ms()) {
+      redraw = true;
+      cull_hud_drawn_ = true;
+    } else if (cull_hud_drawn_) {
+      redraw = true;
+      cull_hud_drawn_ = false;
+    }
     if (redraw) last_input_time_ = elapsed;
     const bool pan_tail = current_image_ && last_input_time_ >= 0.0 &&
                           (elapsed - last_input_time_) < 0.5;
@@ -2366,6 +2376,21 @@ void present_lab::draw_view_overlays(const input_snapshot& snapshot) noexcept {
       y -= fs * 1.35f;
       label(view.x + pad, y, extra);
     }
+  }
+
+  // Issue #582: the histogram (measured at upload, carried on the texture: no
+  // file read, no reduction here) top-right under the marks line, and the
+  // cull HUD bottom-centre: up with O, flashed after a cull key.
+  const bool still_up = current_image_ && !current_video_.texture && !anim_frame_;
+  if (snapshot.info_overlay && still_up) {
+    draw_histogram(fg, font, current_image_->histogram, view.x + view.w - pad,
+                   view.y + pad + fs * 1.6f, snapshot.dpi_scale);
+  }
+  const float flash = cull_flash_alpha(steady_ms(), snapshot.cull_flash_until_ms);
+  if (snapshot.meta.cull_known && (current_image_ || current_video_.texture) &&
+      ((snapshot.info_overlay && still_up) || flash > 0.0f)) {
+    draw_cull_hud(fg, font, cull_hud_of(snapshot.meta.rating, snapshot.meta.label), view.x + view.w * 0.5f,
+                  view.y + view.h - pad, snapshot.dpi_scale, snapshot.info_overlay ? 1.0f : flash);
   }
 }
 

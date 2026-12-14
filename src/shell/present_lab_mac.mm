@@ -7,6 +7,7 @@
 #include "shell/edit_view.h"
 #include "shell/af_focus.h"
 #include "shell/compare.h"
+#include "shell/cull_hud_draw.h"
 #include "shell/compare_overlay.h"
 #include "shell/loupe.h"
 #include "shell/dino_draw.h"
@@ -2108,6 +2109,15 @@ void present_lab_mac::render_thread_main() noexcept {
             tool_hud_drawn_ = false;
           }
         }
+        // Issue #582: the cull HUD's flash, as the tool HUD above: draw until
+        // its deadline (the last kCullFadeMs fading), then once more to clear.
+        if (snapshot.cull_flash_until_ms > steady_ms()) {
+          redraw = true;
+          cull_hud_drawn_ = true;
+        } else if (cull_hud_drawn_) {
+          redraw = true;
+          cull_hud_drawn_ = false;
+        }
         if (redraw) last_input_time_ = elapsed;
         if (fade_from_ && !fade_.active(elapsed)) {
           fade_from_.reset();
@@ -2435,6 +2445,24 @@ void present_lab_mac::render_thread_main() noexcept {
           }
           if (before.valid && !snapshot.before_whole) {
             draw_compare_divider(fg, before, scale, snapshot.home.accent, snapshot.before_hot);
+          }
+          // Issue #582: the histogram (measured at upload, carried on the
+          // texture: no file read, no reduction here) top-right under the
+          // marks line, and the cull HUD bottom-centre: up with O, flashed
+          // after a cull key.
+          const bool still_shown = still_up && !anim_frame_;
+          const float pad = 12.0f * scale;
+          const float fs = 16.0f * scale;
+          if (snapshot.info_overlay && still_shown) {
+            draw_histogram(fg, ImGui::GetFont(), current_image_->histogram, view_x + view_w - pad,
+                           view_y + pad + fs * 1.6f, scale);
+          }
+          const float flash = cull_flash_alpha(steady_ms(), snapshot.cull_flash_until_ms);
+          if (snapshot.meta.cull_known && (current_image_ || video_frame_) &&
+              ((snapshot.info_overlay && still_shown) || flash > 0.0f)) {
+            draw_cull_hud(fg, ImGui::GetFont(), cull_hud_of(snapshot.meta.rating, snapshot.meta.label),
+                          view_x + view_w * 0.5f, view_y + view_h - pad, scale,
+                          snapshot.info_overlay ? 1.0f : flash);
           }
         }
 

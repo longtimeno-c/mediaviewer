@@ -282,6 +282,8 @@ add_library(mv_image STATIC
   src/image/half.h
   src/image/pipeline.cpp
   src/image/pipeline_mac.cpp
+  src/image/histogram64.cpp
+  src/image/histogram64.h
   src/image/upload_mac.mm
   src/image/thumb.cpp
   src/image/thumb_pixels.cpp

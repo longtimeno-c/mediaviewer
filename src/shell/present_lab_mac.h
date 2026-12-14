@@ -434,6 +434,7 @@ class present_lab_mac {
   // docs/plans/edit-refresh.md S3: a tool's label or pulse was drawn while live;
   // one more frame clears it once its deadline passes.
   bool tool_hud_drawn_ = false;
+  bool cull_hud_drawn_ = false;  // issue #582: the cull flash was on the last frame
   std::atomic<std::uint64_t> shown_item_{0};
   std::atomic<std::uint32_t> shown_w_{0};
   std::atomic<std::uint32_t> shown_h_{0};

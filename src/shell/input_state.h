@@ -40,6 +40,13 @@ struct meta_overlay {
   // applied by the host): x, y, w, h, in_focus (1 / 0).
   std::uint8_t af_count = 0;
   float af[kMaxAf][5] = {};
+  // Issue #582: the cull HUD's values (shell/cull_hud.h). `rating` -1 is
+  // rejected, 0 none, 1..5 stars; `label` is shell::colour_label (0 none).
+  // `cull_known` false until the host has the item's record or a key wrote
+  // one: an unknown rating draws nothing rather than a wrong "No rating".
+  std::int8_t rating = 0;
+  std::uint8_t label = 0;
+  bool cull_known = false;
 };
 
 // Text in images (Live Text, docs/design/16): the selected text's highlight,
@@ -300,6 +307,10 @@ struct input_snapshot {
   std::uint64_t before_token = 0;
   float before_rect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   bool info_overlay = false;    // O
+  // Issue #582: after a rate, label, reject or clear key in fullscreen or a
+  // slideshow (chrome hidden), the cull HUD shows until this steady_ms, the
+  // last shell::kCullFadeMs fading. 0 none. With `O` it is up regardless.
+  std::uint64_t cull_flash_until_ms = 0;
   bool af_points = false;       // Shift+O: quads from `meta`, no file read
   bool eyedropper = false;      // Shift+I: one-pixel readout at the cursor
   meta_overlay meta;
