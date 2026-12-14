@@ -94,6 +94,9 @@ class source {
   // selection, is not deleted). Their copies go to the destination's trash, as the phone's
   // backup does (owner, 2026-12-01). None by default.
   [[nodiscard]] virtual std::vector<std::string> deleted() { return {}; }
+  // [worker] #832 S4: the ids Clear out deleted on purpose (its journal). Their copies go to
+  // the trash however many there are; kMaxDeletedAtOnce counts only the others. None by default.
+  [[nodiscard]] virtual std::vector<std::string> deliberate() { return {}; }
   // [worker] The ids the run finished with (trashed, never backed up, or in Photos again).
   virtual void deleted_handled(const std::vector<std::string>& ids) { (void)ids; }
   [[nodiscard]] virtual expected fetch(const asset_file& file, const std::string& tmp_utf8,

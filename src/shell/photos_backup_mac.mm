@@ -59,6 +59,7 @@ class photokit_source final : public source {
   }
 
   std::vector<std::string> deleted() override { return photos::pending_deletions(); }
+  std::vector<std::string> deliberate() override { return photos::deliberate_deletions(); }
   void deleted_handled(const std::vector<std::string>& ids) override { photos::deletions_handled(ids); }
 
   result<std::string> local_file(const asset_file& file) override {

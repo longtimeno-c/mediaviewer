@@ -674,6 +674,8 @@ std::string engine::in_dest(const std::string& rel) const {
 
 void engine::set_items(std::vector<item> items) { items_ = std::move(items); }
 
+void engine::set_deliberate(std::vector<std::string> keys) { deliberate_ = std::set<std::string>(keys.begin(), keys.end()); }
+
 void engine::set_deleted(std::vector<std::string> keys) { deleted_ = std::move(keys); }
 
 std::vector<std::string> engine::deleted_done() const {
@@ -699,7 +701,9 @@ void engine::trash_deleted(const cancel_flag* cancel) {
   // Many at once is not someone deleting photos: iCloud Photos turned off with "Remove from
   // iPhone", signing out of iCloud, a library reset. Their backups are exactly what a backup is
   // for, so they stay where they are and the keys are done with (never mirrored later either).
-  const bool bulk = going.size() > kMaxDeletedAtOnce;
+  const bool bulk = static_cast<std::size_t>(std::count_if(going.begin(), going.end(), [&](const std::string& k) {
+                      return deliberate_.count(k) == 0;
+                    })) > kMaxDeletedAtOnce;
   // A file another photo still in the ledger relies on (the same picture twice in Photos is sent
   // once and recorded for both): it stays for that one; only this photo's row goes.
   std::set<std::string> relied_on;
@@ -711,7 +715,7 @@ void engine::trash_deleted(const cancel_flag* cancel) {
   for (const auto& key : deleted_) {
     if (cancel && cancel->stopped()) break;
     bool finished = true;
-    if (going.count(key) && !bulk) {
+    if (going.count(key) && (!bulk || deliberate_.count(key))) {
       for (const auto& r : rows[key]) {
         if (!relied_on.count(r.rel)) {
           auto moved = t_.trash(d_.root, r.rel);

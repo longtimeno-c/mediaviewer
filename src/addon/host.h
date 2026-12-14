@@ -77,6 +77,9 @@ struct host_services {
   };
   std::function<result<trashed>(const std::string& key)> trash_item;
   std::function<result<bool>(const std::string& key, const std::string& at)> put_back_item;
+  // #832 S4: the clear-out journal (Photos keys deleted on purpose). Empty:
+  // the table's note_deleted_photos stays NULL.
+  std::function<void(const std::vector<std::string>& keys)> note_deleted_photos;
   // The verified folder of an installed piece of the add-on's family.
   // loaded_addon::load fills it from the store when left empty.
   std::function<result<std::string>(const std::string& piece_id)> piece_dir;

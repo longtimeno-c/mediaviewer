@@ -166,6 +166,13 @@ struct library_file {
 // outside a limited selection, is not deleted. Limited access starts the history again.
 [[nodiscard]] std::vector<std::string> pending_deletions();
 void deletions_handled(const std::vector<std::string>& keys);
+// #832 S4, the clear-out journal: keys Clear out deletes on purpose, noted
+// before PhotoKit is asked (so a backup that reads the history in between
+// already knows), and kept 60 days or until the backup finished with them.
+// The backup moves their copies to its trash however many there are; the
+// 100-at-once guard still holds for everything else.
+void note_deliberate(const std::vector<std::string>& keys);
+[[nodiscard]] std::vector<std::string> deliberate_deletions();
 // Writes the original's bytes to `dest_utf8`, from this Mac or from iCloud
 // (network allowed: the user asked for a copy). A cancel leaves nothing.
 [[nodiscard]] expected fetch_file(std::string_view key, int kind, std::string_view dest_utf8,

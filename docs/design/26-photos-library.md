@@ -310,7 +310,13 @@ copies move to `<destination>/.mediaviewer-trash/YYYY-MM-DD/<place>` (a server's
 trash), where the server's trash also puts them; a copy another photo still uses stays, a photo
 back in Photos (Recently Deleted) keeps its copy, a found file (the person's own, elsewhere) is
 never moved, and more than `kMaxDeletedAtOnce` (100) at once is not a person deleting photos
-(iCloud Photos turned off, a library reset): those copies all stay.
+(iCloud Photos turned off, a library reset): those copies all stay. **Clear out's journal**
+(#832 S4): what Clear out deletes on purpose is noted before PhotoKit is asked
+(`photos::note_deliberate`, the AI pack's `photos_journal` through the host's
+`note_deleted_photos`; kept 60 days or until handled), and those copies move however many
+there are; the limit counts only the others. The phone's backup does the same
+(`mobile::backup::engine::set_deliberate`); a photo recovered from Recently Deleted is in
+Photos again, and the next run sends it again as for any photo missing from the destination.
 
 **Automatic (owner, 2026-12-01, as the phone's backup):** with a folder chosen and *Back up by itself
 when Photos changes* on (the default), a run starts when Photos has changed and been quiet a minute

@@ -67,6 +67,7 @@
 #include "image/thumb.h"
 #include "io/file.h"
 #include "io/file_port.h"
+#include "shell/photos_items_mac.h"
 #include "io/paths.h"
 #include "meta/location.h"
 #include "meta/meta.h"
@@ -756,6 +757,8 @@ mv::addon::host_services ai_services() {
       return *renamed == mv::io::rename_outcome::renamed;
     }
   };
+  // #832 S4: the clear-out journal the Photos backup reads (photos_items_mac.h).
+  svc.note_deleted_photos = [](const std::vector<std::string>& keys) { mv::shell::photos::note_deliberate(keys); };
   // piece_dir is left empty: loaded_addon::load serves the family's own
   // verified pieces from the store.
   return svc;

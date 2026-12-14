@@ -631,6 +631,9 @@ final class ClearOutModel: ObservableObject {
         outcome = "Moved \(countText(UInt64(moved))) of \(countText(UInt64(items.count)))…"
       }
       if !photoKeys.isEmpty {
+        // The backups' clear-out journal first (S4): a backup that reads Photos' history while
+        // the system asks already knows these were deleted on purpose.
+        _ = await call("photos_journal", ["keys": photoKeys])
         let deleted = await PhotosLibrary.deleteForClearOut(photoKeys)
         if !deleted.isEmpty, run > 0 {
           // Deleted already: recorded for the backups' journal (S4), tried again if the pack is busy.
