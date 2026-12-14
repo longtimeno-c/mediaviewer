@@ -532,6 +532,7 @@ add_library(mv_image STATIC
   src/image/upload.cpp
   src/image/tiles.cpp
   src/image/thumb.cpp
+  src/image/sensitive_blur.cpp
   src/image/thumb_store.cpp
   src/image/page_thumbs.cpp
   src/image/page_thumbs.h
@@ -1367,6 +1368,7 @@ if(MV_BUILD_TESTS)
     tests/test_os_integration.cpp
     tests/test_thumb_pixels.cpp
     tests/test_thumb_store.cpp
+    tests/test_sensitive_set.cpp
     # #612: Settings -> Storage.
     tests/test_storage.cpp
     tests/test_thumb_request.cpp
@@ -1593,6 +1595,7 @@ if(MV_BUILD_TESTS)
     tests/test_ai_infer.cpp
     tests/test_ai_audio.cpp
     tests/test_ai_query.cpp
+    tests/test_ai_sensitive.cpp
     tests/test_ai_documents.cpp
     tests/test_ai_docs.cpp
     tests/test_ai_tiers.cpp

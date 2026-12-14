@@ -8762,7 +8762,11 @@ void slideshow_tick(app_state* app) noexcept {
     return;
   }
   app->show.set_count(count, selected);
-  const auto next = app->show.next(selected, app->settings.wrap);  // docs/design/16 wrap setting
+  // docs/design/16 wrap setting; #833: never onto a sensitive picture.
+  const auto next = app->show.next_shown(selected, app->settings.wrap, [app](std::uint32_t i) {
+    mv_folder_item rec{};
+    return mv_folder_item_at(app->session, i, &rec) == MV_OK && (rec.flags & (8u | 16u)) != 0;
+  });
   app->show_last_advance = now;
   if (!next) {
     stop_slideshow(app);

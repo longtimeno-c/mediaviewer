@@ -49,6 +49,8 @@
 #include "gfx/device.h"
 #include "image/page_thumbs.h"
 #include "image/pipeline.h"
+#include "addon/sensitive_set.h"
+#include "image/sensitive_blur.h"
 #include "image/thumb.h"
 #include "image/tiles.h"
 #include "canvas/refinement.h"
@@ -230,6 +232,9 @@ struct mv_session {
     std::string name;
     std::string path;
     std::string thumb_path;
+    // #833: the blurred stand-in for thumb_path, made once the item is in the
+    // sensitive set; what the chrome gets in its place while it is blurred.
+    std::string blur_path;
     std::string secondary_path;
     std::uint64_t size = 0;
     std::int64_t mtime_unix = 0;
@@ -315,6 +320,7 @@ struct mv_session {
   std::string folder_select_path;
   std::uint32_t folder_selected = 0;
   std::atomic<std::uint32_t> folder_generation{1};
+  std::atomic<std::uint64_t> sensitive_seen{0};  // #833: the set's generation the listing was flagged by
   mv::io::directory_watcher watcher;
   mv::image::thumb_store thumbs;
 
@@ -792,6 +798,22 @@ bool lru_publish(mv_session* session, const std::string& path) {
   return true;
 }
 
+// #833 sensitive content: ABI 0.48 flag bits of a folder item.
+constexpr uint32_t kItemSensitive = 8u;   // blurred now: its tile is blur_path
+constexpr uint32_t kItemRevealed = 16u;   // in the set, shown this run ("Show")
+
+uint32_t sensitive_bits(const std::string& path) {
+  if (!mv::addon::in_sensitive_set(path)) return 0;
+  return mv::addon::is_revealed(path) ? kItemRevealed : kItemSensitive;
+}
+
+// The tile the chrome may show: never the picture while it is blurred (""
+// until its blurred copy is made, so the chrome draws its placeholder).
+const std::string& shown_thumb(const mv_session::folder_item& it, uint32_t bits) {
+  if (bits & kItemSensitive) return it.blur_path;
+  return it.thumb_path;
+}
+
 status copy_utf8(const std::string& s, char* buf, uint32_t cap, uint32_t* out_bytes) {
   const auto need = static_cast<uint32_t>(s.size() + 1);
   if (out_bytes) *out_bytes = need;
@@ -810,7 +832,8 @@ void submit_thumb_at(mv_session* session, uint32_t index, bool front = false) {
   {
     std::lock_guard lock(session->folder_mutex);
     if (index >= session->folder_items.size()) return;
-    if (!session->folder_items[index].thumb_path.empty()) return;
+    const auto& have = session->folder_items[index];
+    if (!have.thumb_path.empty() && (!have.blur_path.empty() || !mv::addon::is_sensitive(have.path))) return;
     item = session->folder_items[index];
     folder_gen = session->folder_generation.load(std::memory_order_relaxed);
   }
@@ -828,12 +851,21 @@ void submit_thumb_at(mv_session* session, uint32_t index, bool front = false) {
     // Sets the tile's thumbnail, unless a watcher refresh relisted the
     // folder meanwhile: the file is in the cache either way (keyed by
     // path, mtime and size), so the refresh's own job for it is a hit.
+    // #833: a picture in the sensitive set gets its blurred copy too (from
+    // the tile, on this job thread), cached beside it under its own key.
     auto land = [&](std::string thumb) {
+      std::string blur;
+      if (mv::addon::is_sensitive(item.path)) {
+        auto b = mv::image::blurred_thumb_file(session->thumbs, item.path, item.mtime_unix, item.size,
+                                               item.moment_ms, thumb);
+        if (b) blur = std::move(b).value();
+      }
       std::lock_guard lock(session->folder_mutex);
       if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) return;
       if (index < session->folder_items.size() &&
           session->folder_items[index].path == item.path) {
         session->folder_items[index].thumb_path = std::move(thumb);
+        if (!blur.empty()) session->folder_items[index].blur_path = std::move(blur);
       }
     };
     // Already there: a visible tile's job ran ahead of this one (the
@@ -842,7 +874,8 @@ void submit_thumb_at(mv_session* session, uint32_t index, bool front = false) {
       std::lock_guard lock(session->folder_mutex);
       if (index < session->folder_items.size() &&
           session->folder_items[index].path == item.path &&
-          !session->folder_items[index].thumb_path.empty()) {
+          !session->folder_items[index].thumb_path.empty() &&
+          (!session->folder_items[index].blur_path.empty() || !mv::addon::is_sensitive(item.path))) {
         return status::cancelled;
       }
     }
@@ -1476,6 +1509,9 @@ void submit_folder_summary(mv_session* session, uint32_t index) {
         std::vector<std::string> thumbs;
         for (std::size_t i = 0; i < value.covers.size(); ++i) {
           const auto& cover = value.covers[i];
+          // #833: a picture in the sensitive set is never a folder's cover,
+          // shown this run or not.
+          if (mv::addon::in_sensitive_set(cover.path_utf8)) continue;
           auto thumb = cached_thumb_path(session, cover.path_utf8, cover.mtime_unix, cover.size, ctx,
                                          folder_gen);
           if (!thumb && thumb.error() == status::cancelled) break;
@@ -2488,7 +2524,8 @@ mv_status MV_CALL mv_folder_entries(mv_session_t session, mv_folder_entry* entri
     const auto& items = session->folder_items;
     std::uint64_t bytes = 0;
     for (const auto& it : items) {
-      bytes += it.name.size() + it.path.size() + it.thumb_path.size() + it.secondary_path.size() + 4;
+      bytes += it.name.size() + it.path.size() + std::max(it.thumb_path.size(), it.blur_path.size()) +
+               it.secondary_path.size() + 4;
     }
     MV_REQUIRE(bytes <= UINT32_MAX && items.size() <= UINT32_MAX, "listing too large");
     *out_count = static_cast<uint32_t>(items.size());
@@ -2506,15 +2543,16 @@ mv_status MV_CALL mv_folder_entries(mv_session_t session, mv_folder_entry* entri
       const auto& it = items[i];
       mv_folder_entry e{};
       e.item.index = static_cast<uint32_t>(i);
+      const uint32_t bits = sensitive_bits(it.path);
       e.item.flags = (i == session->folder_selected ? 1u : 0u) | (it.primary_raw ? 2u : 0u) |
-                     (it.clip ? 4u : 0u);
+                     (it.clip ? 4u : 0u) | bits;
       e.item.size_bytes = it.size;
       e.item.mtime_unix = it.mtime_unix;
       e.item.pair_kind = static_cast<uint32_t>(it.pair);
       e.moment_ms = it.moment_ms;
       e.name_offset = put(it.name);
       e.path_offset = put(it.path);
-      e.thumb_offset = put(it.thumb_path);
+      e.thumb_offset = put(shown_thumb(it, bits));
       e.pair_offset = put(it.secondary_path);
       entries[i] = e;
     }
@@ -2774,7 +2812,10 @@ mv_status MV_CALL mv_thumb_cache_clear(mv_session_t session) {
     // The open folder's tiles name files that are gone: forgotten, so the
     // chrome's next request regenerates them rather than loading nothing.
     std::lock_guard lock(session->folder_mutex);
-    for (auto& item : session->folder_items) item.thumb_path.clear();
+    for (auto& item : session->folder_items) {
+      item.thumb_path.clear();
+      item.blur_path.clear();
+    }
     for (auto& card : session->folder_subdirs) card.cover_thumbs.clear();
     return status::ok;
   }));
@@ -2867,7 +2908,7 @@ mv_status MV_CALL mv_folder_item_at(mv_session_t session, uint32_t index, mv_fol
     mv_folder_item item{};
     item.index = index;
     item.flags = (index == session->folder_selected ? 1u : 0u) | (it.primary_raw ? 2u : 0u) |
-                 (it.clip ? 4u : 0u);
+                 (it.clip ? 4u : 0u) | sensitive_bits(it.path);
     item.size_bytes = it.size;
     item.mtime_unix = it.mtime_unix;
     item.pair_kind = static_cast<uint32_t>(it.pair);
@@ -2902,7 +2943,79 @@ mv_status MV_CALL mv_folder_item_thumb_path(mv_session_t session, uint32_t index
     MV_REQUIRE(valid(session), "session must not be null");
     std::lock_guard lock(session->folder_mutex);
     MV_REQUIRE(index < session->folder_items.size(), "index out of range");
-    return copy_utf8(session->folder_items[index].thumb_path, utf8, cap, out_bytes);
+    const auto& it = session->folder_items[index];
+    return copy_utf8(shown_thumb(it, sensitive_bits(it.path)), utf8, cap, out_bytes);
+  }));
+}
+
+// ---- #833 sensitive content ------------------------------------------------------
+
+mv_status MV_CALL mv_folder_item_reveal(mv_session_t session, uint32_t index, int32_t reveal) {
+  return static_cast<mv_status>(guard("mv_folder_item_reveal", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    std::string path;
+    {
+      std::lock_guard lock(session->folder_mutex);
+      MV_REQUIRE(index < session->folder_items.size(), "index out of range");
+      path = session->folder_items[index].path;
+    }
+    mv::addon::reveal_sensitive(path, reveal != 0);
+    session->sensitive_seen.store(mv::addon::sensitive_generation());
+    // Hiding again needs the blurred copy, which a reveal never removed; a
+    // tile that never had one gets it from its job.
+    if (reveal == 0) submit_thumb_at(session, index, true);
+    mv_completion c{};
+    c.kind = MV_COMPLETION_THUMB_READY;
+    c.status = MV_OK;
+    c.correlation_id = mv::abi::current_correlation_id();
+    c.generation = session->folder_generation.load(std::memory_order_relaxed);
+    c.payload = static_cast<int64_t>(index);
+    session->push_completion(c);
+    return status::ok;
+  }));
+}
+
+mv_status MV_CALL mv_sensitive_refresh(mv_session_t session) {
+  return static_cast<mv_status>(guard("mv_sensitive_refresh", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    const std::uint64_t now = mv::addon::sensitive_generation();
+    if (session->sensitive_seen.exchange(now) == now) return status::ok;
+    std::vector<uint32_t> need;
+    uint32_t count = 0;
+    {
+      std::lock_guard lock(session->folder_mutex);
+      count = static_cast<uint32_t>(session->folder_items.size());
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto& it = session->folder_items[i];
+        if (it.blur_path.empty() && mv::addon::is_sensitive(it.path)) need.push_back(i);
+      }
+    }
+    for (const uint32_t i : need) submit_thumb_at(session, i, true);
+    mv_completion c{};
+    c.kind = MV_COMPLETION_FOLDER_CHANGED;
+    c.status = MV_OK;
+    c.correlation_id = mv::abi::current_correlation_id();
+    c.generation = session->folder_generation.load(std::memory_order_relaxed);
+    c.payload = static_cast<int64_t>(count);
+    session->push_completion(c);
+    return status::ok;
+  }));
+}
+
+mv_status MV_CALL mv_path_sensitive(const char* utf8_path, int32_t* out_state) {
+  return static_cast<mv_status>(guard("mv_path_sensitive", [&]() -> status {
+    MV_REQUIRE(utf8_path != nullptr, "utf8_path must not be null");
+    MV_REQUIRE(out_state != nullptr, "out_state must not be null");
+    *out_state = !mv::addon::in_sensitive_set(utf8_path) ? 0 : (mv::addon::is_revealed(utf8_path) ? 2 : 1);
+    return status::ok;
+  }));
+}
+
+mv_status MV_CALL mv_path_reveal(const char* utf8_path, int32_t reveal) {
+  return static_cast<mv_status>(guard("mv_path_reveal", [&]() -> status {
+    MV_REQUIRE(utf8_path != nullptr && utf8_path[0] != '\0', "utf8_path must not be empty");
+    mv::addon::reveal_sensitive(utf8_path, reveal != 0);
+    return status::ok;
   }));
 }
 

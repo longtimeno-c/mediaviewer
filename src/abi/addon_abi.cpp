@@ -27,6 +27,7 @@
 #include "addon/catalogue_port.h"
 #include "addon/host.h"
 #include "addon/index_locations.h"
+#include "addon/sensitive_set.h"
 #include "addon/manifest.h"
 #include "addon/open_json.h"
 #include "abi/addon_media.h"
@@ -746,6 +747,7 @@ MV_API mv_status MV_CALL mv_addon_unload(const char* id) {
     if (std::string_view(id) == "ai") {
       mv::addon::catalogue::set_provider({});  // nothing calls into the pack's phone entries from here
       mv::addon::retract_index_locations();
+      mv::addon::retract_sensitive();  // #833: returns once no call is inside the pack
       mv::addon::wait_index_locations_idle();
     }
     gone.addon.reset();  // shutdown, then unload; outside the lock
@@ -764,6 +766,7 @@ MV_API mv_status MV_CALL mv_addon_quit(void) {
     // #398: no index walk starts now; one in flight stops at its next row.
     // Not waited on: the pack is abandoned, never unmapped.
     mv::addon::retract_index_locations();
+    mv::addon::retract_sensitive();
     // Phone access's link no longer calls the pack (host table catalogue_*).
     mv::addon::catalogue::set_provider({});
     for (auto& [id, entry] : all) {
@@ -919,6 +922,7 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
     if (std::string_view(id) == "ai") {
       const auto* ai = static_cast<const mv_ai_api*>(it->second.addon->query(MV_AI_INTERFACE));
       mv::addon::publish_index_locations(mv::addon::ai_index_locations(ai));
+      mv::addon::publish_sensitive(mv::addon::ai_sensitive(ai));  // #833: what the tiles blur
       mv::addon::publish_ai_eyes(mv::addon::ai_eyes(ai));  // edit-adjust slice 6
       mv::addon::publish_ai_faces(mv::addon::ai_faces(ai));  // edit-refresh S10: Restore faces
       mv::addon::publish_ai_person_faces(mv::addon::ai_person_faces(ai));  // Faces donors (2026-11-07)

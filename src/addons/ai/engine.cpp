@@ -397,6 +397,126 @@ int match_fields(const std::string& folded, const std::vector<std::string>& word
 }
 }  // namespace
 
+// ---- sensitive content (#833) ------------------------------------------------------
+
+std::shared_ptr<sensitive_head> engine::head_for(const clip_meta& m) {
+  std::lock_guard lock(sensitive_m_);
+  if (auto it = heads_.find(m.spec_key); it != heads_.end()) return it->second;
+  std::shared_ptr<sensitive_head> h;
+  if (!m.sensitive_file.empty()) {
+    if (auto opened = sensitive_head::open(m.sensitive_file); opened && opened->dim() == m.dim) {
+      h = std::make_shared<sensitive_head>(std::move(*opened));
+    }
+  }
+  heads_[m.spec_key] = h;  // a missing or unreadable head is not retried every turn
+  return h;
+}
+
+bool engine::score_sensitive() {
+  if (sensitive_refresh_.exchange(false)) refresh_sensitive();
+  {
+    std::lock_guard lock(settings_m_);
+    if (!settings_.sensitive) return false;
+  }
+  // The tower indexing now: its rows are the ones that will answer.
+  clip_meta m;
+  {
+    std::lock_guard lock(models_m_);
+    m = build_.meta.spec_key.empty() ? answer_.meta : build_.meta;
+  }
+  if (m.spec_key.empty()) return false;
+  const std::shared_ptr<sensitive_head> head = head_for(m);
+  if (!head) return false;
+  const std::uint64_t version = db_->frames_version();
+  if (version == sensitive_seen_) return false;  // nothing committed since all was scored
+  const auto started = std::chrono::steady_clock::now();
+  bool wrote = false, more = false;
+  std::vector<float> v(m.dim);
+  std::vector<moment_score> moments;
+  while (!stopping_ && std::chrono::steady_clock::now() - started < std::chrono::seconds(2)) {
+    const std::vector<index_db::sensitive_todo> todo = db_->sensitive_pending(m.spec_key, 128);
+    if (todo.empty()) {
+      sensitive_seen_ = version;
+      break;
+    }
+    std::vector<index_db::sensitive_score_in> rows;
+    rows.reserve(todo.size());
+    bool yielded = false;
+    for (const index_db::sensitive_todo& t : todo) {
+      if (stopping_) return true;
+      // The viewer first, as the tag backfill does: what is scored is kept.
+      if (host_.should_yield()) {
+        yielded = true;
+        break;
+      }
+      moments.clear();
+      (void)db_->each_frame_of(t.asset, m.spec_key, [&](const frame_out& f) {
+        if (f.emb.size() != m.dim) return;
+        for (std::size_t i = 0; i < v.size(); ++i) v[i] = static_cast<float>(f.emb[i]) * f.scale;
+        moments.push_back({f.pts_ms, head->score(v)});
+      });
+      const asset_score a = combine_moments(moments);
+      rows.push_back({t.asset, a.score, a.pts_ms, t.frames});
+    }
+    if (!rows.empty() && db_->put_sensitive(m.spec_key, rows)) wrote = true;
+    if (yielded) {
+      more = true;
+      break;
+    }
+  }
+  if (!more && std::chrono::steady_clock::now() - started >= std::chrono::seconds(2)) more = true;
+  if (wrote) refresh_sensitive();
+  return more;
+}
+
+void engine::refresh_sensitive() {
+  bool on = false;
+  std::uint32_t level = 1;
+  {
+    std::lock_guard lock(settings_m_);
+    on = settings_.sensitive;
+    level = settings_.sensitive_level;
+  }
+  const bool was_on = sensitive_on_.exchange(on);
+  std::vector<std::string> paths;
+  if (on && db_) {
+    // The tower answering searches: its scores and its thresholds. One that
+    // has no head (an older pack) blurs only what a person marked.
+    clip_meta m;
+    {
+      std::lock_guard lock(models_m_);
+      m = answer_.meta.spec_key.empty() ? build_.meta : answer_.meta;
+    }
+    const float threshold = m.sensitive_file.empty()
+                                ? 2.0f
+                                : m.sensitive_levels[std::min<std::uint32_t>(level, kSensitivityLevels - 1)];
+    for (index_db::sensitive_row& r : db_->sensitive_rows(m.spec_key)) {
+      const float score = r.score < 0 ? 0.0f : r.score;
+      const auto mark = r.mark < 0 ? sensitive_mark::none
+                                   : (r.mark > 0 ? sensitive_mark::blur : sensitive_mark::not_sensitive);
+      if (is_flagged(r.score < 0 ? -1.0f : score, threshold, mark)) paths.push_back(std::move(r.path));
+    }
+    std::sort(paths.begin(), paths.end());
+  }
+  bool changed = false;
+  {
+    std::lock_guard lock(sensitive_m_);
+    if (paths != sensitive_paths_) {
+      sensitive_paths_ = std::move(paths);
+      changed = true;
+    }
+  }
+  if (changed) sensitive_gen_.fetch_add(1);
+  // Turning it on or off with nothing flagged still changes what the app offers.
+  if (changed || on != was_on) post(MV_ADDON_EVENT_AI_SENSITIVE);
+}
+
+std::vector<std::string> engine::sensitive_paths(std::uint64_t* generation) const {
+  std::lock_guard lock(sensitive_m_);
+  if (generation) *generation = sensitive_generation();
+  return sensitive_paths_;
+}
+
 void engine::adopt_tags(const asset_tags& t) {
   std::lock_guard lock(assets_m_);
   auto it = assets_.find(t.id);
@@ -670,6 +790,9 @@ void engine::load_settings() {
   settings_.doc_index = static_cast<std::uint32_t>(std::clamp<std::int64_t>(doc->integer("doc_index").value_or(1), 0, 2));
   doc_index_ = settings_.doc_index;
   if (const std::string* tier = doc->str("tier"); tier && tier->size() < 32) settings_.tier = *tier;
+  settings_.sensitive = doc->boolean("sensitive").value_or(false);
+  settings_.sensitive_level = static_cast<std::uint32_t>(
+      std::clamp<std::int64_t>(doc->integer("sensitive_level").value_or(1), 0, kSensitivityLevels - 1));
 }
 
 void engine::save_settings() const {
@@ -691,6 +814,8 @@ void engine::save_settings() const {
     w.key("document_files").boolean(settings_.document_files);
     w.key("doc_index").integer(settings_.doc_index);
     w.key("tier").string(settings_.tier);
+    w.key("sensitive").boolean(settings_.sensitive);
+    w.key("sensitive_level").integer(settings_.sensitive_level);
     w.end_object();
   }
   const std::string tmp = join(data_dir_, "settings.json.tmp");
@@ -728,6 +853,14 @@ std::string engine::settings_json() const {
   w.key("audio_files").boolean(s.audio_files);
   w.key("document_files").boolean(s.document_files);
   w.key("doc_index").integer(s.doc_index);
+  // #833: on, the Sensitivity, and whether a loaded tower can score at all
+  // (an older pack's towers carry no head: the chromes say so). No counts.
+  w.key("sensitive").boolean(s.sensitive);
+  w.key("sensitive_level").integer(s.sensitive_level);
+  {
+    std::lock_guard ml(models_m_);
+    w.key("sensitive_available").boolean(!answer_.meta.sensitive_file.empty() || !build_.meta.sensitive_file.empty());
+  }
   // #354: PDFium loaded (false until the control thread has looked).
   w.key("pdf_available").boolean(pdf_ready_.load());
   // Whether the OS can read text here (Settings says why the switch does
@@ -809,6 +942,24 @@ expected engine::set_setting(const std::string& key, const std::string& value_js
     // the value is unused.
     request_models();
     post(MV_ADDON_EVENT_AI_STATUS);
+    return {};
+  }
+  if (key == "sensitive_mark") {
+    // #833 "This isn't sensitive" / "Blur this one" / forget: {"path", "state": 0 | 1 | -1}.
+    const auto m = json::parse(value_json, 2);
+    const std::string* path = m ? m->str("path") : nullptr;
+    const auto state = m ? m->integer("state") : std::nullopt;
+    if (!path || !state || *state < -1 || *state > 1) return err(status::invalid_arg);
+    MV_TRY_VOID(db_->set_sensitive_mark(*path, static_cast<std::int32_t>(*state)));
+    sensitive_refresh_ = true;
+    control_cv_.notify_all();
+    return {};
+  }
+  if (key == "sensitive_forget") {
+    // "Forget my choices": every mark goes; the model's scores stay.
+    MV_TRY_VOID(db_->clear_sensitive_marks());
+    sensitive_refresh_ = true;
+    control_cv_.notify_all();
     return {};
   }
   const auto v = json::parse(value_json, 2);
@@ -901,6 +1052,18 @@ expected engine::set_setting(const std::string& key, const std::string& value_js
       if (level < 2 && settings_.doc_index == 2) drop_pages_ = true;
       settings_.doc_index = level;
       doc_index_ = level;
+    } else if (key == "sensitive") {
+      // #833: on scores what the index holds (from its vectors, no decode);
+      // off empties the set at once and scores nothing more. Scores already
+      // made stay, so turning it on again is immediate.
+      settings_.sensitive = x != 0;
+      sensitive_refresh_ = true;
+      control_cv_.notify_all();
+    } else if (key == "sensitive_level") {
+      settings_.sensitive_level = static_cast<std::uint32_t>(
+          std::clamp(std::round(x), 0.0, static_cast<double>(kSensitivityLevels - 1)));
+      sensitive_refresh_ = true;
+      control_cv_.notify_all();
     } else if (key == "precision") {
       // Read by each search as it starts: no reload, no re-index (docs/design/17
       // "Precision scale"). Out of range clamps to the nearest end.
@@ -1679,6 +1842,8 @@ void engine::load_models() {
     old_speech = std::move(speech_);
     build_ = std::move(build);
     answer_ = std::move(answer);
+    sensitive_refresh_ = true;  // #833: the answering tower's scores and thresholds
+    sensitive_seen_ = 0;
     build_compute_ = s.compute;
     faces_model_ = std::move(people.model);
     faces_ = std::move(people.db);
@@ -2398,6 +2563,7 @@ void engine::maybe_finish_migration() {
     answer_ = build_;
     dim = build_.meta.dim;
   }
+  sensitive_refresh_ = true;  // #833: the new tower's scores answer now
   (void)db_->set_meta("active_spec", build_spec);
   load_vectors(build_spec, dim);
   end_answer_swap();
@@ -2658,6 +2824,7 @@ void engine::control_loop() {
     // its tags, a few seconds' worth per turn; the wait below is skipped
     // while more remain.
     const bool more_tags = backfill_tags();
+    const bool more_sensitive = score_sensitive();
     if (walked || t - last_resume_write >= kResumeWriteSeconds) {
       // What a quit or a kill now would leave unfinished (issue #299): kept
       // current so the next launch can ask without loading the pack.
@@ -2722,10 +2889,10 @@ void engine::control_loop() {
     if (people_changed_.exchange(false)) post(MV_ADDON_EVENT_AI_PEOPLE);
     phone_tick(walked || backstop);
     std::unique_lock lock(control_m_);
-    control_cv_.wait_for(lock, std::chrono::milliseconds(more_tags ? 0 : 1000), [this] {
+    control_cv_.wait_for(lock, std::chrono::milliseconds(more_tags || more_sensitive ? 0 : 1000), [this] {
       if (stopping_.load() || reload_models_.load() || reload_pieces_.load() || rescan_all_ ||
           !rescan_roots_.empty() || drop_audio_.load() || drop_documents_.load() ||
-          drop_pages_.load()) {
+          drop_pages_.load() || sensitive_refresh_.load()) {
         return true;
       }
       std::lock_guard tl(transfer_m_);  // control_m_ -> transfer_m_ (a leaf)

@@ -359,6 +359,8 @@ clip_meta meta_of(const infer::clip_spec& s) {
   m.result_margin = s.result_margin;
   m.similar_min = s.similar_min;
   m.generic_prompts = s.generic_prompts;
+  m.sensitive_file = s.sensitive_file;
+  m.sensitive_levels = s.sensitive_levels;
   return m;
 }
 

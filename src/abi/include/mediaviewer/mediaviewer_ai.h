@@ -817,6 +817,23 @@ typedef struct mv_ai_api {
    * [no-block] */
   mv_status(MV_CALL* phone_link)(void* ctx, const char* request_json);
   mv_status(MV_CALL* phone_link_json)(void* ctx, char* out, uint32_t cap, uint32_t* needed);
+  /* ---- sensitive content (#833) ----------------------------------------------------- */
+  /* The pictures to blur now (Settings "sensitive" on; the answering tower's
+   * scores under "sensitive_level"; a person's marks over both): each index
+   * path once, sorted, then MV_OK. Nothing while the setting is off. Copies
+   * a set the pack keeps in memory: no file, no SQL, no lock held while
+   * `visit` runs. `visit` returning 0 stops it: MV_ERR_CANCELLED.
+   * `*out_generation` (optional) is the set's generation, which
+   * sensitive_generation also gives: it moves whenever the set may have
+   * changed, and the pack posts MV_ADDON_EVENT_AI_SENSITIVE then. It is 0
+   * while the setting is off (the app offers no sensitive commands then). The set
+   * never leaves the machine and is never counted on screen. Marks go
+   * through set_setting: "sensitive_mark" {"path", "state": 1 blur, 0 not
+   * sensitive, -1 forget} and "sensitive_forget" (every mark). Appended:
+   * read each only when `struct_size` covers it and it is non-NULL.
+   * [any-thread][no-block] */
+  mv_status(MV_CALL* each_sensitive)(void* ctx, mv_addon_path_fn visit, void* user, uint64_t* out_generation);
+  uint64_t(MV_CALL* sensitive_generation)(void* ctx);
 } mv_ai_api;
 
 #ifdef __cplusplus

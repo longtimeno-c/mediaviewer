@@ -56,6 +56,7 @@
 #include "addon/ai_resume.h"
 #include "addon/host.h"
 #include "addon/index_locations.h"
+#include "addon/sensitive_set.h"
 #include "addon/manifest.h"
 #include "addon/open_json.h"
 #include "addon/script_host.h"
@@ -716,6 +717,7 @@ void unload_ai() {
   // pack runs on addon_queue(), ahead of the retire queued there: never on
   // the main thread.
   mv::addon::retract_index_locations();
+  mv::addon::retract_sensitive();  // #833: a copy of the set in flight finishes first (no file, no SQL)
   if (!g_quitting.load(std::memory_order_relaxed)) {
     dispatch_async(addon_queue(), ^{
       mv::addon::wait_index_locations_idle();
@@ -777,6 +779,7 @@ bool attach_ai(std::unique_ptr<mv::addon::loaded_addon>& loaded) {
   // both read index.db), its index's coordinates serve every add-on's
   // locations_of_index (Places' place: over the whole index).
   mv::addon::publish_index_locations(mv::addon::ai_index_locations(static_cast<const mv_ai_api*>(table)));
+  mv::addon::publish_sensitive(mv::addon::ai_sensitive(static_cast<const mv_ai_api*>(table)));  // #833
   mv::addon::publish_ai_eyes(mv::addon::ai_eyes(static_cast<const mv_ai_api*>(table)));  // edit-adjust slice 6
   mv::addon::publish_ai_faces(mv::addon::ai_faces(static_cast<const mv_ai_api*>(table)));  // edit-refresh S10
   mv::addon::publish_ai_person_faces(mv::addon::ai_person_faces(static_cast<const mv_ai_api*>(table)));  // Faces donors
@@ -1322,6 +1325,7 @@ void MvAddonsQuit() {
   s.ai.loading = false;
   // #398: no index walk starts now (not waited on: quit does not wait on a pack).
   mv::addon::retract_index_locations();
+  mv::addon::retract_sensitive();
   if (idle) {
     mv::addon::stop_for_exit(std::move(s.ai.addon));
   } else {
@@ -2357,6 +2361,19 @@ extern "C" bool mv_chrome_slot_addon_reload(const char* id) {
     note_slot_addons_changed();
   });
   return true;
+}
+
+// [main-thread] #833: "This isn't sensitive" / "Blur this one".
+bool MvAddonsSensitiveMark(const std::string& path, int mark) {
+  const auto* api = static_cast<const mv_ai_api*>(state().ai.table);
+  if (!api || !api->set_setting || path.empty()) return false;
+  mv::json::writer w;
+  w.begin_object();
+  w.key("path").string(path);
+  w.key("state").integer(mark);
+  w.end_object();
+  const std::string body = w.take();
+  return api->set_setting(api->ctx, "sensitive_mark", body.c_str()) == MV_OK;
 }
 
 std::string MvAddonsThumbnailPath(const std::string& path) {
