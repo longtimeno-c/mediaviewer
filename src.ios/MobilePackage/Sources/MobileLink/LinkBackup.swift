@@ -13,6 +13,7 @@
 import AVFoundation
 import BackgroundTasks
 import CMobileLink
+import CoreLocation
 import Foundation
 import ImageIO
 import MobileKit
@@ -809,6 +810,16 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     }
     if mv_backup_cancelled(cancel) != 0 { return Int32(MV_LINK_CANCELLED.rawValue) }
     if failed || stopped { return Int32(MV_LINK_INTERNAL.rawValue) }
+    // Issue #817 (owner, 2026-12-14): a JPEG without its own date or place gets the ones Photos
+    // shows, in its own tags, losslessly, before it is hashed and sent (as the Mac's backup does).
+    // Only this scratch copy: Photos is never written. Anything else goes as it came.
+    if resources[index].kind == "photo" {
+      let place = asset.location.map {
+        JpegCompletion.Place(latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude,
+                             altitude: $0.verticalAccuracy >= 0 ? $0.altitude : nil)
+      }
+      _ = JpegCompletion.complete(fileAt: url, taken: asset.creationDate, place: place)
+    }
     if let ymd, let date = Self.captureDate(of: url, kind: resources[index].kind) {
       ymd[0] = Int32(date.0); ymd[1] = Int32(date.1); ymd[2] = Int32(date.2)
     }

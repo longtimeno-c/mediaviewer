@@ -1073,6 +1073,60 @@ TEST_CASE("a backup to a server sends every original there and keeps its manifes
   CHECK(fs::exists(far.root() / fs::path(day2) / "IMG_0002.MOV"));
 }
 
+// Issue #817 (owner, 2026-12-14): a JPEG sent to a server gets the date Photos shows and the place
+// it knows, in its own tags, as a copy into a folder does; the library's own file is never written.
+TEST_CASE("a JPEG sent to a server carries Photos' date and place; the library's file is untouched",
+          "[shell][photos_backup]") {
+  scratch_dir lib{"pb_server_tags_lib"}, far{"pb_server_tags_far"}, here{"pb_server_tags_here"};
+  auto server = std::make_shared<fake_server>();
+  server->root = far.root();
+  const auto source = [&] {
+    auto s = std::make_unique<fake_library>();
+    s->files.push_back(located(lib, "A", "shared.jpg", plain_jpeg(false)));
+    s->files.push_back(located(lib, "B", "camera.jpg", plain_jpeg(true)));
+    return s;
+  };
+  const auto read_all = [](const fs::path& f) {
+    std::ifstream in(f, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  (void)source();  // writes the library's files
+  const std::string shared_before = read_all(lib.root() / "A-shared.jpg");
+  const std::string camera_before = read_all(lib.root() / "B-camera.jpg");
+  const auto run = [&] {
+    bk::options o = opts_for(here.root(), here, bk::layout::year_day);
+    o.server = server;
+    o.complete = &bk::complete_from_library;
+    bk::engine e;
+    REQUIRE(e.start(source(), std::move(o)));
+    return run_to_end(e);
+  };
+  bk::progress p = run();
+  CHECK(p.state == bk::run_state::done);
+  CHECK(p.done == 2);
+  const fs::path day = far.root() / fs::path(local(kDay1, "%Y") + "/" + local(kDay1, "%Y-%m-%d"));
+  const auto shared = mv::meta::read(utf8(day / "shared.jpg"));
+  const auto camera = mv::meta::read(utf8(day / "camera.jpg"));
+  REQUIRE(shared);
+  REQUIRE(camera);
+  CHECK(shared->s.date_taken == local(kDay1, "%Y-%m-%d %H:%M:%S"));
+  REQUIRE(shared->s.where);
+  CHECK(std::abs(shared->s.where->lat - 51.7539) < 1e-4);
+  CHECK(camera->s.date_taken == "2022-03-04 05:06:07");  // its own date is never replaced
+  // Photos' files are as they were, and nothing is left in the scratch folder.
+  CHECK(read_all(lib.root() / "A-shared.jpg") == shared_before);
+  CHECK(read_all(lib.root() / "B-camera.jpg") == camera_before);
+  CHECK((!fs::exists(here.root() / "tmp") || files_under(here.root() / "tmp").empty()));
+  CHECK_FALSE(fs::exists(day / "shared.xmp"));
+
+  // The next run sends nothing.
+  server->puts = 0;
+  p = run();
+  CHECK(p.done == 0);
+  CHECK(p.skipped == 2);
+  CHECK(server->puts == 0);
+}
+
 TEST_CASE("a server that cannot say is never taken for a deletion, and one that drops away stops the run",
           "[shell][photos_backup]") {
   scratch_dir lib{"photos_backup_server_drop_lib"}, far{"photos_backup_server_drop_far"},

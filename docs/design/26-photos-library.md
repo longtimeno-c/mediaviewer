@@ -293,6 +293,11 @@ person's folder is backed up afresh.
 - **Dated when taken (issue #817):** each send carries the asset's creation date, and the server
   sets the copy's file time to it, as for the phone's. Before 2026-12-14 the Mac sent none, so
   its copies on a server were dated the day they were uploaded.
+- **Date and place in the file (issue #817, owner 2026-12-14):** a plain JPEG without its own date
+  or place gets Photos' in its tags before it is sent, as a copy into a folder does
+  (`complete_from_library`), on a copy in the scratch folder: a file Photos keeps on this Mac is
+  copied there first, so the library is never written. The iPhone does the same with ImageIO
+  (docs/plans/mobile.md §10b.1).
 - A later run asks the server once per recorded file whether it is still there. Gone: sent
   again, as a file deleted from a folder is copied back. "Not there" is believed only from a folder that answers at that
   moment: a refused stat is never a deletion, and a server that drops away (or whose drive is

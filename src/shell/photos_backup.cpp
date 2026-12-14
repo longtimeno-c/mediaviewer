@@ -5,6 +5,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -389,6 +390,15 @@ void write_report(const std::string& dir, const progress& p, const std::vector<s
 
 // Where a fetched original waits for its copy: one name per file, so a file
 // fetched ahead and one fetched by the run never share a part file.
+// A name the metadata writer may change in place (options::complete decides on the bytes).
+bool is_plain_jpeg_name(std::string_view name) {
+  const auto dot = name.rfind('.');
+  if (dot == std::string_view::npos) return false;
+  std::string ext(name.substr(dot + 1));
+  for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext == "jpg" || ext == "jpeg" || ext == "jpe";
+}
+
 std::string scratch_file(const std::string& scratch, const asset_file& f) {
   return io::join_path(scratch, sanitize(f.id) + "-" + std::to_string(static_cast<int>(f.kind)) + "-" +
                                     sanitize(f.filename));
@@ -1328,6 +1338,32 @@ void engine::run() {
 
     const std::string sub = layout_subdir(f.created_unix, options_.folders);
     if (far) {
+      const bool fetched = !tmp.empty();
+      // A plain JPEG without the date or place Photos knows gets them in its own tags before it
+      // is sent (issue #817; owner 2026-12-14: Photos' date, as Photos shows it), as a copy into a
+      // folder does after it lands. Only ever a copy of ours: a file Photos keeps on this Mac is
+      // copied to the scratch folder first, and the library is never written. Not completed (a
+      // HEIC, a clip, a JPEG with its own date, a writer that refused): sent as it is.
+      if (options_.complete && is_plain_jpeg_name(f.filename)) {
+        std::string work = tmp;
+        if (work.empty()) {
+          work = scratch_file(options_.scratch, f);
+          (void)io::remove_file(work);
+          io::copy_options once;
+          const std::string targets[] = {work};
+          if (!io::verified_copy(src, targets, once)) {
+            (void)io::remove_file(work);
+            work.clear();
+          }
+        }
+        if (!work.empty()) {
+          std::uint64_t bytes = 0;
+          io::content_hash ignored;
+          (void)complete_copy(work, f, bytes, ignored);  // hashed below, as it is now
+          src = work;
+          tmp = work;
+        }
+      }
       // To the server: hashed here for the manifest (the service checks the bytes it got
       // against the same hash before the file takes its name), then sent.
       const auto st = io::stat_path(src);
@@ -1350,7 +1386,7 @@ void engine::run() {
       log.record(f, sub.empty() ? name->name : sub + "/" + name->name, st->size, h->hex());
       set([&](progress& p) {
         ++p.done;
-        if (!tmp.empty()) ++p.fetched;
+        if (fetched) ++p.fetched;
         if (!name->stamped) ++p.unstamped;
       });
       continue;
