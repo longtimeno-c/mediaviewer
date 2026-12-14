@@ -7,6 +7,7 @@ public struct RootView: View {
   @State private var model: AppModel
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @AppStorage(Preferences.appearance) private var appearance = "dark"
+  @Environment(\.scenePhase) private var phase
 
   public init(model: AppModel) { _model = State(initialValue: model) }
 
@@ -53,6 +54,8 @@ public struct RootView: View {
       }
     }
     .background(LockCover(lock: model.lock) { model.forgetLibrary() })
+    // #833: Show lasts until the app leaves the screen.
+    .onChange(of: phase) { _, new in if new == .background { model.services.sensitive?.blurAgain() } }
     .task { await model.run() }
   }
 }

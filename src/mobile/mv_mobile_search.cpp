@@ -296,6 +296,10 @@ mv_mobile_status mv_mobile_library_tile(const mv_mobile_library* l, int64_t id, 
   });
 }
 
+int32_t mv_mobile_library_sensitive(const mv_mobile_library* l, int64_t id) {
+  return l && l->cat && l->cat->sensitive(id) ? 1 : 0;
+}
+
 mv_mobile_status mv_mobile_search_start(mv_mobile_library* l) {
   return guard([&]() -> mv_mobile_status {
     if (!l) return MV_MOBILE_ERR_INVALID_ARG;

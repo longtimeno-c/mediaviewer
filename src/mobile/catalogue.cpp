@@ -272,6 +272,12 @@ expected catalogue::read_rows() {
       ++folders_[static_cast<std::size_t>(f)].items;
     }
   }
+  // #833: what the desktop blurs (a missing table, an older desktop: none).
+  stmt flagged(db_, "SELECT asset_id FROM sensitive WHERE score > 0");
+  if (flagged.ok()) {
+    while (flagged.next()) sensitive_.push_back(flagged.i64(0));
+    std::sort(sensitive_.begin(), sensitive_.end());
+  }
   // Documents and audio: their folders, and a count, never rows (the phone opens them from the
   // server's folder, with the files Local search does not index).
   stmt others(db_, "SELECT path FROM assets WHERE kind IN (3, 4)");

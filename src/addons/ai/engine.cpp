@@ -6669,9 +6669,13 @@ void engine::run_phone_publish(const std::string& destination, bool automatic) {
     w.key("tier").string(settings_.tier);
     people = settings_.faces;
     w.key("faces").boolean(people);
+    // #833: the phone blurs what this Mac blurs (the set below), and only
+    // while the setting is on here.
+    w.key("sensitive").boolean(settings_.sensitive);
     w.end_object();
     b.settings_json = w.take();
   }
+  b.sensitive_paths = sensitive_paths();
   b.roots = roots;
   b.thumbs = thumbs.get();
   if (people) b.faces_db = join(data_dir_, "faces.db");

@@ -372,6 +372,19 @@ expected make_database(const build_options& o, const std::string& file, build_co
       if (!a.bind(1, o.index_db).run()) return err(status::io);
     }
     MV_TRY_VOID(copy_tables(db, o, n, c));
+    // #833: the flagged set, by the catalogue's own asset ids (index.db's).
+    if (!exec(db, "DELETE FROM main.sensitive; DELETE FROM main.sensitive_mark;")) return err(status::io);
+    if (!o.sensitive_paths.empty()) {
+      if (!exec(db, "BEGIN")) return err(status::io);
+      stmt put(db, "INSERT OR IGNORE INTO main.sensitive(asset_id, spec, score, pts_ms, frames)"
+                   " SELECT s.id, '', 1, -1, 0 FROM src.assets s WHERE s.path = ?1"
+                   " AND s.id IN (SELECT id FROM main.assets)");
+      for (const std::string& p : o.sensitive_paths) {
+        put.reset();
+        if (!put.bind(1, p).run()) return err(status::io);
+      }
+      if (!exec(db, "COMMIT")) return err(status::io);
+    }
     if (!exec(db, "DETACH src")) return err(status::io);
     stmt q(db, "PRAGMA quick_check(1)");
     if (!q.next() || q.text(0) != "ok") return err(status::corrupt);

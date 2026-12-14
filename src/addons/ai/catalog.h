@@ -72,6 +72,11 @@ struct build_options {
   std::string model_spec;              // active_spec's text tower ...
   std::vector<std::string> model_files;  // ... its files, here
   std::vector<std::string> preview_packs;  // finished previews/p-*.pack, here
+  // #833: the index paths this Mac blurs now (engine::sensitive_paths; empty
+  // while the setting is off). The catalogue's `sensitive` table holds their
+  // asset ids, score 1: a phone blurs those, and nothing else is copied (no
+  // score, no mark, nothing of the model's judgement on the rest).
+  std::vector<std::string> sensitive_paths;
   std::function<void()> after_thumb_snapshot;  // tests: the index moves on mid-build
 };
 

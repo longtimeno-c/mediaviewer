@@ -5,6 +5,8 @@
 // reads kept in one flat array so a large library is not copied into Swift values (§9's budget).
 #pragma once
 
+#include <algorithm>
+
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -151,6 +153,11 @@ class catalogue {
   [[nodiscard]] std::optional<std::int64_t> id_at(const std::string& path) const;
 
   [[nodiscard]] bool has_tiny() const noexcept { return tiny_ != nullptr; }
+  // #833: the desktop blurs this asset (the catalogue's `sensitive` table,
+  // which an older desktop's catalogue does not have: nothing blurred).
+  [[nodiscard]] bool sensitive(std::int64_t id) const noexcept {
+    return std::binary_search(sensitive_.begin(), sensitive_.end(), id);
+  }
   [[nodiscard]] std::optional<std::span<const std::uint8_t>> tile(std::int64_t id) const;
   void fill_aspects();
   [[nodiscard]] std::pair<std::uint16_t, std::uint16_t> aspect(const row& r) const noexcept;
@@ -165,6 +172,7 @@ class catalogue {
   std::string dir_;
   manifest manifest_;
   sqlite3* db_ = nullptr;
+  std::vector<std::int64_t> sensitive_;  // sorted asset ids
   sqlite3* faces_ = nullptr;
   bool covers_ = false;  // faces.db has the covers table
   std::vector<row> rows_;

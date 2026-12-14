@@ -220,6 +220,10 @@ public struct Services: Sendable {
   /// Changing the files in the server's folders (file mode, a device that may): none by default.
   public var changes: FolderChanges = NoFolderChanges()
 
+  /// #833: what the desktop blurs, and Show (`SensitiveImages`, wrapped into `images`). nil: nothing
+  /// is blurred.
+  public var sensitive: (any SensitiveGate)?
+
   /// The VPN through your server (docs/plans/phone-vpn.md). `NoVPN` until the tunnel extension ships.
   public private(set) var vpn: VPNService = NoVPN()
 

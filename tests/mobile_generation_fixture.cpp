@@ -258,6 +258,8 @@ extern "C" int mv_mobile_test_make_generation(const char* root_utf8, int variant
       return out;
     };
     o.roots = {cat::root_map{7, p, "aaaaaaaa-0000-4000-8000-000000000001", "Photos", ""}};
+    // #833: the desktop blurs b.jpg; a path the share does not hold is left out.
+    o.sensitive_paths = {p + "/trip/b.jpg", "/elsewhere/x.jpg"};
     o.thumbs = store->get();
     o.model_spec = spec;
     o.model_files = {(pack / "models/clip-l14/model.json").string(), (pack / "models/clip-l14/text.onnx").string(),

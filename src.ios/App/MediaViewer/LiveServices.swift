@@ -21,7 +21,9 @@ enum LiveServices {
     // a catalogue that knows of it opens.
     let gone = CatalogueGone.paired()
     let connection = OpenedConnection(link: link.connection, catalogue: catalogue, gone: gone)
-    let images = LayeredImages(local: catalogue.images, remote: link.images)
+    // #833: what the desktop blurs, blurred here too, until Show.
+    let images = SensitiveImages(base: LayeredImages(local: catalogue.images, remote: link.images),
+                                 flagged: { [catalogue] id in catalogue.isSensitive(id) })
     let library = ModeLibrary(catalogue: catalogue.library, files: link.files.library, linkFiles: link.files, gone: gone) {
       connection.current
     }
@@ -32,6 +34,7 @@ enum LiveServices {
     // Changing files: a folder listed live from the server (file mode), and a catalogue's folders,
     // each found on the server first; what left a catalogue folder is hidden there (`gone`).
     services.changes = FileModeChanges(files: link.files, gone: gone)
+    services.sensitive = images
     // The sample library (a static copy, no server): its folders changeable on this phone, as a demo.
     return SampleChanges.wrap(services, isSample: { connection.current.isSample },
                               stamp: { connection.current.catalogue.map { "\($0.epoch)" } ?? "" })

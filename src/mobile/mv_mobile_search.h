@@ -185,6 +185,10 @@ mv_mobile_status mv_mobile_library_filter_options(mv_mobile_library* library, mv
 mv_mobile_status mv_mobile_library_tile(const mv_mobile_library* library, int64_t asset_id, const uint8_t** out_bytes,
                                         uint32_t* out_length);
 
+/* #833: 1 when the desktop blurs this asset (Settings -> Local search -> Sensitive content on
+ * there when the catalogue was made), else 0. The phone blurs its tile and asks before showing. */
+int32_t mv_mobile_library_sensitive(const mv_mobile_library* library, int64_t asset_id);
+
 /* ---- search ---------------------------------------------------------------------------- */
 
 #define MV_MOBILE_SEARCH_OFF 0u           /* not started */

@@ -174,6 +174,18 @@ TEST_CASE("a generation opens as the phone's grid: newest first, folders, tiles"
   mv_mobile_library_close(lib);
 }
 
+TEST_CASE("a phone blurs what the desktop blurred, and only that", "[mobile][sensitive]") {
+  generation_fixture f("sensitive");
+  mv_mobile_library* lib = f.open();
+  REQUIRE(lib);
+  CHECK(mv_mobile_library_sensitive(lib, 2) == 1);  // trip/b.jpg
+  CHECK(mv_mobile_library_sensitive(lib, 1) == 0);
+  CHECK(mv_mobile_library_sensitive(lib, 3) == 0);
+  CHECK(mv_mobile_library_sensitive(lib, 999) == 0);
+  CHECK(mv_mobile_library_sensitive(nullptr, 2) == 0);
+  mv_mobile_library_close(lib);
+}
+
 TEST_CASE("a generation's text tower is laid out as pack.cpp reads it", "[mobile]") {
   generation_fixture g("layout");
   mv_mobile_library* lib = g.open();
