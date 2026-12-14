@@ -286,10 +286,21 @@ TEST_CASE("mobile albums: the outbox sends an edit once, and the server's answer
   auto list = call(s.file, R"({"do":"list"})");
   REQUIRE(list.status == MV_ALBUMS_OK);
   CHECK(list.json->find("albums")->a.size() == 2);
-  // Sent: nothing waits now, and the next sync asks from revision 7.
+  // This phone's album was sent; the PC's, newer than the mark, goes back once (a merge of what the
+  // server has changes nothing there), and then nothing waits. The next sync asks from revision 7.
   auto after = call(s.file, R"({"do":"outbox"})");
-  CHECK(after.json->find("pieces")->a.empty());
+  REQUIRE(after.json->find("pieces")->a.size() == 1);
+  CHECK(after.json->find("pieces")->a[0].s.find("From the PC") != std::string::npos);
   CHECK(after.json->integer("rev") == 7);
+  {
+    mv::json::writer m;
+    const mv::json::value* up = after.json->find("upto");
+    m.begin_object().key("do").string("merge_server").key("state").string(album::encode(server)).key("rev").integer(7);
+    m.key("upto").begin_object().key("ms").integer(*up->integer("ms")).key("n").integer(*up->integer("n"));
+    m.key("dev").string(*up->str("dev")).end_object().end_object();
+    REQUIRE(call(s.file, m.take()).status == MV_ALBUMS_OK);
+  }
+  CHECK(call(s.file, R"({"do":"outbox"})").json->find("pieces")->a.empty());
   // An edit made after is sent next time; a bad answer is refused.
   REQUIRE(call(s.file, R"({"do":"rename","id":")" + id + R"(","name":"Lisbon"})").status == MV_ALBUMS_OK);
   CHECK(call(s.file, R"({"do":"outbox"})").json->find("pieces")->a.size() == 1);

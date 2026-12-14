@@ -148,8 +148,9 @@ void sync_now(const std::shared_ptr<server_albums>& sa) {
   if (!lib) return;
   album::state delta;
   album::stamp upto;
+  const album::stamp sent = sa->st->sent();  // not under read(): the store's lock is not re-entrant
   sa->st->read([&](const album::state& s) {
-    delta = album::changed_since(s, sa->st->sent());
+    delta = album::changed_since(s, sent);
     upto = album::newest(s);
   });
   std::int64_t rev = sa->rev.load();

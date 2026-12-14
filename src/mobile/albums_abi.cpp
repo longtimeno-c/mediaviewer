@@ -252,8 +252,9 @@ int32_t sync_verb(album::store& st, const std::string& verb, const mv::json::val
   if (verb == "outbox") {
     album::state delta;
     album::stamp upto;
+    const album::stamp sent = st.sent();  // not under read(): the store's lock is not re-entrant
     st.read([&](const album::state& s) {
-      delta = album::changed_since(s, st.sent());
+      delta = album::changed_since(s, sent);
       upto = album::newest(s);
     });
     mv::json::writer w;
