@@ -13,6 +13,8 @@ enum CollectionCopy {
   static let newAlbum = "New Album"
   static let empty = "No albums yet. Make one here, or add a photo to an album from the viewer."
   static let readOnly = "These albums can't be changed. The file that keeps them on this iPhone could not be read, so it is left as it is."
+  /// Posted after a sheet outside the Collections screens changes an album, so the open screens reload.
+  static let changed = Notification.Name("MediaViewer.collectionsChanged")
   static let sampleDemo = "These albums are a demo. In the sample library, albums and their changes stay on this iPhone."
   static let deletedFooter = "Deleted albums are kept for 30 days, then removed for good."
   static let albumEmpty = "This album has no items yet. Add photos with Add, or from a photo's Add to Album."
@@ -107,6 +109,7 @@ struct CollectionsScreen: View {
     .task(id: model.connection.libraryID) { await reload() }
     .onChange(of: model.connection.catalogue) { Task { await reload() } }
     .onChange(of: model.tab) { _, tab in if tab == .collections { Task { await reload() } } }
+    .onReceive(NotificationCenter.default.publisher(for: CollectionCopy.changed)) { _ in Task { await reload() } }
   }
 
   @ViewBuilder
@@ -418,6 +421,7 @@ struct CollectionScreen: View {
       .environment(model)
     }
     .task { await reload() }
+    .onReceive(NotificationCenter.default.publisher(for: CollectionCopy.changed)) { _ in Task { await reload() } }
   }
 
   @ViewBuilder
@@ -522,6 +526,7 @@ struct AddToCollectionSheet: View {
             Task {
               do {
                 try await collections.add(items, to: summary.id)
+                NotificationCenter.default.post(name: CollectionCopy.changed, object: nil)
                 dismiss()
               } catch {
                 failure = CollectionCopy.failure(error)
@@ -552,6 +557,7 @@ struct AddToCollectionSheet: View {
           Task {
             do {
               _ = try await collections.create(named: name, with: items)
+              NotificationCenter.default.post(name: CollectionCopy.changed, object: nil)
               dismiss()
             } catch {
               failure = CollectionCopy.failure(error)
