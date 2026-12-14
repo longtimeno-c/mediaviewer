@@ -48,6 +48,7 @@
     <Compile Include="..\Shared\ScreenTreePatch.cs" Link="Shared\ScreenTreePatch.cs" />
     <!-- docs/plans/remote-admin.md: the server admin sheet's answers, lists, words and verbs. -->
     <Compile Include="..\Shared\ServerAdminWords.cs" Link="Shared\ServerAdminWords.cs" />
+    <Compile Include="..\Shared\ByteSize.cs" Link="Shared\ByteSize.cs" />
   </ItemGroup>
 
 </Project>

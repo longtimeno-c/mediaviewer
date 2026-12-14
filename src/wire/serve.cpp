@@ -31,6 +31,7 @@
 #include "wire/keys.h"
 #include "wire/owner_pass.h"
 #include "wire/serve_backup.h"
+#include "wire/serve_trash.h"
 #include "wire/share_users.h"
 #include "wire/udp_hub.h"
 #include "core/json.h"
@@ -387,6 +388,16 @@ struct server::state {
   std::mutex watch_m;
   std::condition_variable watch_cv;
   std::thread acceptor, watcher;
+
+  // The trash's automatic emptying (#834, config::trash_days): at start, then once a UTC day.
+  std::mutex trash_m;
+  std::condition_variable trash_cv;
+  bool trash_poke = false;  // under trash_m: the setting changed
+  std::thread trasher;
+  std::chrono::milliseconds trash_check{trash::kAutoCheckMs};
+  void trash_loop();
+  // Each folder's trash days `days` old or more, deleted now. The files gone.
+  std::uint64_t empty_old_trash(std::int64_t days);
 
   std::atomic<std::uint64_t> n_evicted{0};
   std::atomic<std::uint64_t> n_accepted{0}, n_over{0}, n_hello{0}, n_key{0}, n_replay{0}, n_unpaired{0}, n_sessions{0};
@@ -1372,7 +1383,7 @@ class session_state {
       for (const auto& h : held) book->drop(h);
     }
   };
-  static constexpr const char* kChangeClaim = "\x01";
+  static constexpr const char* kChangeClaim = trash::kChangeClaim;  // a restore holds names as this does
   // Names a move's copy and a write's unfinished copy have: never carried, never walked into.
   static bool working_name(std::string_view name) {
     return name.ends_with(".mvpart") || name.ends_with(".mvmove");
@@ -2626,7 +2637,7 @@ std::string server::state::owner_fields() {
   const auto s = owner::load(*store, v);
   json::writer w;
   w.begin_object().key("features").begin_array().string(kFeaturePassphrase).string(kFeatureRelay).string(kFeatureBackup).string(kFeatureUsers);
-  w.string(kFeatureAddresses).string(kFeaturePhoneLock);
+  w.string(kFeatureAddresses).string(kFeaturePhoneLock).string(kFeatureTrash);
   if (vpn_offered) w.string(kFeatureVpn);
   w.end_array();
   w.key("relay").string(cfg()->relay);  // the address only: the key never leaves the store
@@ -3095,7 +3106,9 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
   // What adds access, or changes what is served, needs an unlocked session
   // once there is a passphrase (§3.4). Revoking and reading never do.
   if (*what == "add_device" || *what == "pair_code" || *what == "add_root" || *what == "remove_root" ||
-      *what == "set_relay" || *what == "set_backup" || *what == "set_vpn") {
+      *what == "set_relay" || *what == "set_backup" || *what == "set_vpn" ||
+      // A folder's trash (#834): putting a file back changes what is served, emptying deletes for good.
+      *what == "trash_restore" || *what == "trash_empty" || *what == "set_trash_days") {
     // (grant and guest_code check for themselves.)
     if (auto refused = needs_unlock(c)) return *refused;
   }
@@ -3479,10 +3492,59 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
         w.key("used").integer(static_cast<std::int64_t>(space.used)).key("room").integer(static_cast<std::int64_t>(space.room));
         w.end_object();
       }
+      // What its trash holds (#834): still on that disk, and in a backup folder's count, until emptied.
+      if (const auto t = trash::size_of(r); t.files != 0 || t.bytes != 0) {
+        w.key("trash").begin_object().key("bytes").integer(static_cast<std::int64_t>(t.bytes));
+        w.key("files").integer(static_cast<std::int64_t>(t.files)).end_object();
+      }
       w.end_object();
     }
-    w.end_array().end_object();
+    w.end_array();
+    w.key("trash_days").integer(cfg()->trash_days);  // the trash's automatic emptying (#834)
+    w.end_object();
     return {end_code::ok, w.take()};
+  }
+  if (*what == "set_trash_days") {
+    // {"days": 0 | 30 | 90 | 365}: every folder's trash empties itself of days that old (0: never).
+    const auto days = doc->integer("days");
+    if (!days || !trash::valid_auto_days(*days)) return {end_code::bad_request, {}};
+    {
+      std::lock_guard lock(claim_m);  // one change of serve.json at a time
+      config next = *cfg();
+      next.trash_days = *days;
+      if (!publish_config(std::move(next))) return {end_code::error, {}};
+    }
+    {
+      std::lock_guard lock(trash_m);
+      trash_poke = true;  // applied now, not at the next day
+    }
+    trash_cv.notify_all();
+    return {end_code::ok, "{}"};
+  }
+  // ---- a named folder's trash (#834, serve_trash.h): its owner sees, restores and empties it ----
+  if (*what == "trash_list" || *what == "trash_restore" || *what == "trash_empty") {
+    const auto all = cfg();
+    const std::string id = text("root");
+    const auto it = std::find_if(all->roots.begin(), all->roots.end(), [&](const root_config& r) { return r.id == id; });
+    if (it == all->roots.end()) return {end_code::not_found, {}};
+    // A drive that is gone reads as offline, never as an empty trash (nor a place to restore to).
+    const auto st = io::stat_beneath(it->path, "");
+    if ((root_present && !root_present(*it)) || !st || !st->is_directory) {
+      return {end_code::not_found, "{\"why\":\"offline\"}"};
+    }
+    if (*what == "trash_list") {
+      const auto offset = doc->integer("offset").value_or(0);
+      const auto limit = doc->integer("limit").value_or(0);
+      if (offset < 0 || limit < 0) return {end_code::bad_request, {}};
+      return trash::list(*it, static_cast<std::size_t>(offset), static_cast<std::size_t>(limit));
+    }
+    if (*what == "trash_restore") return trash::restore(*it, text("day"), text("rel"), &book);
+    std::optional<std::int64_t> older;
+    if (doc->find("older_than_days")) {
+      older = doc->integer("older_than_days");
+      if (!older || *older < 0) return {end_code::bad_request, {}};
+    }
+    return trash::empty(*it, older, now(), &book);
   }
   // A backup folder's storage limit and reserve, both bytes ({"limit","reserve"}).
   const auto backup_sizes = [&](const json::value& b, std::uint64_t& limit, std::uint64_t& reserve) {
@@ -3807,6 +3869,39 @@ void server::state::cut_unpaired() {
   }
 }
 
+void server::state::trash_loop() {
+  std::int64_t last_day = std::numeric_limits<std::int64_t>::min(), last_days = 0;
+  std::unique_lock lock(trash_m);
+  while (!stopping.load()) {
+    const std::int64_t days = cfg()->trash_days;
+    const std::int64_t today = now() / 86400 - (now() % 86400 < 0 ? 1 : 0);
+    if (days != 0 && (today != last_day || days != last_days)) {
+      lock.unlock();
+      (void)empty_old_trash(days);
+      lock.lock();
+      last_day = today;
+    }
+    last_days = days;
+    trash_cv.wait_for(lock, trash_check, [&] { return stopping.load() || trash_poke; });
+    trash_poke = false;
+  }
+}
+
+std::uint64_t server::state::empty_old_trash(std::int64_t days) {
+  std::uint64_t files = 0;
+  const auto all = cfg();
+  for (const auto& r : all->roots) {
+    if (stopping.load()) break;
+    // A folder whose drive is gone is left alone: its trash is not there to empty.
+    if (root_present && !root_present(r)) continue;
+    const auto st = io::stat_beneath(r.path, "");
+    if (!st || !st->is_directory) continue;
+    const auto done = trash::empty(r, days, now(), &book);
+    if (const auto doc = json::parse(done.second, 2)) files += static_cast<std::uint64_t>(doc->integer("count").value_or(0));
+  }
+  return files;
+}
+
 void server::state::watch_loop() {
   std::unique_lock lock(watch_m);
   while (!stopping.load()) {
@@ -3839,6 +3934,7 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   st.now_unix = o.now_unix;
   st.now_steady = o.now_steady;
   st.min_answer_gap = std::chrono::milliseconds(std::max(0, o.min_answer_gap_ms));
+  if (o.trash_check_ms > 0) st.trash_check = std::chrono::milliseconds(o.trash_check_ms);
   st.store = o.store;
   st.loopback_only = o.loopback_only;
   st.max_sessions = o.max_sessions;
@@ -3911,6 +4007,7 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   }
   st.acceptor = std::thread([&st] { st.accept_loop(); });
   st.watcher = std::thread([&st] { st.watch_loop(); });
+  st.trasher = std::thread([&st] { st.trash_loop(); });  // at start, then once a day
   if (!o.lan_only) st.relayer = std::thread([&st] { st.relay_loop(); });  // the nearby one never waits at a relay
   if (st.vpn_offered && o.cfg.vpn_port != 0) {
     std::lock_guard vl(st.vpn_m);
@@ -4368,6 +4465,11 @@ void server::stop() noexcept {
   if (st_->udp) st_->udp->on_open(nullptr);  // no new stream; the ones running end below
   if (st_->acceptor.joinable()) st_->acceptor.join();
   if (st_->watcher.joinable()) st_->watcher.join();
+  {
+    std::lock_guard lock(st_->trash_m);  // no lost wakeup for the trash's thread
+  }
+  st_->trash_cv.notify_all();
+  if (st_->trasher.joinable()) st_->trasher.join();
   {
     std::lock_guard lock(st_->relay_m);  // no lost wakeup for the relay thread or a waiter
   }

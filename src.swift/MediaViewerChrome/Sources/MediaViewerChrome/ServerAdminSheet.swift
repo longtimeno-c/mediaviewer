@@ -333,13 +333,9 @@ struct ServerAdminSheet: View {
     Task { await admin.unlock(typed) }
   }
 
-  /// A short list sits at its own height; only a long one scrolls in a fixed box.
-  @ViewBuilder private var manageView: some View {
-    if admin.devices.count + admin.people.count > 6 {
-      ScrollView { manageList }.frame(minHeight: 260, maxHeight: 460)
-    } else {
-      manageList
-    }
+  /// In a box that scrolls: the Trash section (#834) can open long lists of files.
+  private var manageView: some View {
+    ScrollView { manageList }.frame(minHeight: 260, maxHeight: 520)
   }
 
   private var manageList: some View {
@@ -369,6 +365,10 @@ struct ServerAdminSheet: View {
           .font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
       }
       ForEach(admin.people) { personRow($0) }
+
+      // A shared folder's trash (#834): ServerAdminTrash.swift.
+      Spacer().frame(height: MVTheme.space(10))
+      ServerTrashSection(serverKey: admin.serverKey) { [weak admin] in admin?.unlocked = false }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }
