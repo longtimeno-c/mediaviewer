@@ -68,7 +68,7 @@ public static partial class IslandHost
     // The path bar's search icon was clicked while the pack was still starting:
     // the panel opens when it attaches.
     private static bool _searchOpenPending;
-    // Ctrl+Shift+T while it was starting (#814): the Timeline opens when it attaches.
+    // Ctrl+Shift+T while it was starting (#814): All photos opens when it attaches.
     private static bool _timelineOpenPending;
 
     // Installed, verified and being loaded, not yet attached.
@@ -148,10 +148,10 @@ public static partial class IslandHost
         }
     }
 
-    private static void HostOpenList(string title, IReadOnlyList<string> paths, IReadOnlyList<long>? momentsMs,
+    private static bool HostOpenList(string title, IReadOnlyList<string> paths, IReadOnlyList<long>? momentsMs,
                                      int selectIndex, bool gallery)
     {
-        if (_folderSession is null || paths.Count == 0) return;
+        if (_folderSession is null || paths.Count == 0) return false;
         try
         {
             _pendingListGallery = gallery;
@@ -162,13 +162,14 @@ public static partial class IslandHost
             // An older core without 0.14 result listings.
             _pendingListGallery = null;
             System.Diagnostics.Debug.WriteLine(ex.Message);
-            return;
+            return false;
         }
         // A list opened from Settings or People (a person's photos) is what
         // the person asked to see: Settings steps aside (owner report,
         // 2026-09-27). open_settings toggles.
         if (_settingsVisible) Send(Command.OpenSettings);
         ActivateMainWindow();
+        return true;
     }
 
     // FolderReady for a result list (ReloadItems): the view the panel asked for.

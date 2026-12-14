@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "core/result.h"
 #include "meta/meta.h"
@@ -373,7 +374,7 @@ enum class gallery_search_action : std::int32_t {
   open = 0,    // Ctrl+F without the Local search command: see gallery_search_answer
   escape = 1,  // Esc while a text control has focus: clear the field, then close it
   step = 2,    // Left / Right (arg -1 / +1): walk the name filter's matches
-  timeline = 3,  // #814: Ctrl+Shift+T without the pack loaded: it loads, the Timeline opens on attach
+  timeline = 3,  // #814: Ctrl+Shift+T without the pack loaded: it loads, All photos opens on attach
 };
 enum class gallery_search_answer : std::int32_t {
   took = 0,           // done: the field has the keyboard, or Local search's panel opens
@@ -978,6 +979,29 @@ struct chrome_browse_args {
 
 static_assert(sizeof(chrome_browse_args) == 32, "keep in sync with ChromeBrowseArgs");
 
+// #814 (docs/design/16 "Gallery"): the grid the arrow keys walk while the gallery
+// draws date groups. Native owns both buffers (`capacity` int32 slots each); the
+// island fills each shown position's listing index (file search narrows what is
+// shown) and io::section_starts of the shown photos, and the columns it lays out.
+// Mirrored by ChromeGalleryGridArgs (IslandHost.GalleryGroups.cs, entry GalleryGrid).
+struct chrome_gallery_grid_args {
+  std::int32_t capacity;     // in
+  std::int32_t count;        // out: shown photos
+  std::int32_t start_count;  // out: groups
+  std::int32_t columns;      // out: tiles per row
+  std::uint64_t items;       // int32_t*: listing index at each shown position
+  std::uint64_t starts;      // int32_t*: where each group starts, in shown positions
+};
+
+static_assert(sizeof(chrome_gallery_grid_args) == 32, "keep in sync with ChromeGalleryGridArgs");
+
+// What chrome_host::gallery_grid hands back: the shown photos and their groups.
+struct gallery_grid_model {
+  std::vector<std::int32_t> items;   // listing index at each shown position
+  std::vector<std::size_t> starts;   // io::section_starts over those positions
+  std::int32_t columns = 0;          // 0: the reported gallery_columns
+};
+
 using chrome_entry_fn = int (*)(void* arg, std::int32_t arg_size_in_bytes);
 
 // DIP height of the command-bar strip. Physical pixels = this * dpi / 96.
@@ -1368,6 +1392,10 @@ class chrome_host {
   [[nodiscard]] gallery_search_answer gallery_search(gallery_search_action action,
                                                      std::int32_t arg = 0) noexcept;
   void scale_gallery(std::int32_t direction, std::int32_t index) noexcept;
+  // #814: the date-grouped grid on screen, for the arrow keys (io::step_row). False
+  // when no groups are drawn, or with a chrome without the entry: the keys keep the
+  // uniform grid's arithmetic. `capacity` bounds both buffers (the listing's count).
+  [[nodiscard]] bool gallery_grid(gallery_grid_model& out, std::uint32_t capacity) noexcept;
   // `moves`: bit 0 Up, bit 1 Back, bit 2 Forward.
   void apply_browse(std::int32_t folder_cursor, std::int32_t moves, const std::string& crumbs,
                     bool finding = false, const std::string& query = {}) noexcept;
@@ -1481,6 +1509,7 @@ class chrome_host {
   bool editor_attached_ = false;
   chrome_entry_fn navigate_gallery_ = nullptr;
   chrome_entry_fn gallery_search_ = nullptr;  // optional: file search
+  chrome_entry_fn gallery_grid_ = nullptr;    // optional: #814 date groups
   chrome_entry_fn scale_gallery_ = nullptr;
   chrome_entry_fn apply_browse_ = nullptr;
   chrome_entry_fn update_restart_ = nullptr;

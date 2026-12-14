@@ -802,7 +802,7 @@ internal sealed class SearchWindow : Window, IDisposable
         });
     }
 
-    /// <summary>Another panel (the Timeline) takes this one's place.</summary>
+    /// <summary>All photos (Ctrl+Shift+T) opens in the gallery: the panel steps aside.</summary>
     internal void StepAside() => Hide();
 
     public void Dispose()

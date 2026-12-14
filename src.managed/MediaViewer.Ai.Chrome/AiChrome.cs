@@ -24,7 +24,6 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
     private AiApi? _api;
     private Look? _look;
     private SearchWindow? _window;
-    private TimelineWindow? _timeline;
     private ManagePanel? _panel;
     private ModelPicker? _picker;
     // #482: the picker opens by itself once a process, when no tier is chosen.
@@ -154,8 +153,6 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
         _picker = null;
         _window?.Dispose();
         _window = null;
-        _timeline?.Dispose();
-        _timeline = null;
         _panel?.Detach();
         _panel = null;
         if (_host is not null)
@@ -205,10 +202,10 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
             case SearchCommand.PrevMatch:
                 return WalkMatch(-1);
             case SearchCommand.Timeline:
-                // Ctrl+Shift+T (#814): a pack from before the timeline says no, and
-                // the host says so instead of opening an empty window.
+                // Ctrl+Shift+T (#814): All photos in the gallery, by date, with Memories.
+                // A pack from before the timeline says no, and the host says so.
                 if (!_api.HasTimeline) return false;
-                ShowTimeline();
+                OpenAllPhotos();
                 return true;
             case SearchCommand.IndexAnyway:
                 // The command-bar pill's menu, while indexing waits on battery.
@@ -340,18 +337,59 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
             _window = new SearchWindow(this);
             _window.Hidden += () => ReadStatus();
         }
-        _timeline?.StepAside();
         _window.Present(similar);
         ReadStatus();
     }
 
-    // One floating panel at a time: the timeline takes the search panel's place.
-    private void ShowTimeline()
+    // Ctrl+Shift+T (#814): every indexed photo and clip as All photos in the gallery
+    // (AllPhotos.cs reads the pack on a worker); no search owns the list.
+    private int _allPhotosSeq;
+
+    private void OpenAllPhotos()
     {
         if (_api is null || _host is null) return;
         _window?.StepAside();
-        _timeline ??= new TimelineWindow(this);
-        _timeline.Present();
+        int seq = ++_allPhotosSeq;
+        AiApi api = _api;
+        int today = AllPhotos.TodayKey();
+        _ = Task.Run(() =>
+        {
+            AllPhotos.Listing? list = AllPhotos.Read(api, today);
+            _queue?.TryEnqueue(() =>
+            {
+                if (seq != _allPhotosSeq || _host is null || list is null || list.Paths.Count == 0) return;
+                SetActiveSearch(0, Array.Empty<string>());
+                _host.SetScrubMarkers(Array.Empty<long>(), -1);
+                if (!OpenDated(_host, list))
+                {
+                    var moments = Enumerable.Repeat(-1L, list.Paths.Count).ToList();
+                    _host.OpenList(AllPhotos.Title, list.Paths, moments, 0, gallery: true);
+                }
+            });
+        });
+    }
+
+    // Its own method so that on a host whose Interop has no IAddonDatedList, only
+    // this call fails to load (caught here), and the list opens as a plain one.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static bool OpenDated(IAddonHost2 host, AllPhotos.Listing list)
+    {
+        try
+        {
+            return OpenDatedOn(host, list);
+        }
+        catch (TypeLoadException)
+        {
+            return false;
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static bool OpenDatedOn(IAddonHost2 host, AllPhotos.Listing list)
+    {
+        if (host is not IAddonDatedList dated) return false;
+        dated.OpenDatedList(AllPhotos.Title, list.Paths, list.Days, AllPhotos.Months, list.MemoriesJson);
+        return true;
     }
 
     /// <summary>
@@ -585,6 +623,5 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
     {
         _look?.Refresh();
         _window?.OnThemeChanged();
-        _timeline?.OnThemeChanged();
     }
 }
