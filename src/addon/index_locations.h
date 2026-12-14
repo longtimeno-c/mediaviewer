@@ -121,4 +121,11 @@ void publish_ai_same_size(same_size_source source);
 [[nodiscard]] result<std::string> ai_same_size_json(std::uint64_t size);
 [[nodiscard]] same_size_source ai_same_size(const mv_ai_api* api);
 
+// Suggested albums (docs/plans/albums.md §8): the pack's album_suggestions_json row.
+using suggestions_source = std::function<result<std::string>()>;
+void publish_ai_suggestions(suggestions_source source);
+// status::not_found when no pack is loaded or it predates the row.
+[[nodiscard]] result<std::string> ai_suggestions_json();
+[[nodiscard]] suggestions_source ai_suggestions(const mv_ai_api* api);
+
 }  // namespace mv::addon

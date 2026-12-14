@@ -878,6 +878,15 @@ MV_API mv_status MV_CALL mv_video_get_stats(mv_session_t session, mv_video_stats
  * {"kind":"trip|on-this-day|person|place|event|highlights","first":yyyymmdd,"last":yyyymmdd,
  *  "place":"..","people":[keys],"name":"..","items":[openable paths],"cover":index}; its stable
  * id comes from kind, first, last, place and people only (album.h suggestion_id).
+ *   suggestions                  {"state":"ready|computing|unavailable","suggestions":[{"id",
+ *                                 "kind","first","last","place","people","name","reason",
+ *                                 "items":[paths],"count","cover":index,"cover_path"}]}
+ *                                 what Local search suggests now (people, places, events, recent
+ *                                 highlights), the answered ones left out. Computed in the
+ *                                 background: "computing" until the first pass is done, then call
+ *                                 again; "unavailable" without Local search. Pass an object back
+ *                                 as keep's or dismiss's `suggestion`, edited if wanted (name,
+ *                                 items, cover): its id does not change.
  *   pending suggestions:[...]    {"ids":[id per suggestion],"pending":[indexes not answered]}
  *   keep    suggestion           {"id"}               a kept collection; never offered again
  *   dismiss suggestion           {}                   never offered again (items not needed)

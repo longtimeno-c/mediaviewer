@@ -406,6 +406,53 @@ MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out
       w.end_array().end_object();
       return write_out(w.str(), out_utf8, cap, needed);
     }
+    if (*verb == "suggestions") {
+      // The suggestions Local search offers now, less the answered ones, each with its stable id.
+      // Each object goes back unchanged (or edited: name, items, cover) to keep or dismiss.
+      auto text = mv::addon::ai_suggestions_json();
+      if (!text) {
+        return write_out("{\"state\":\"unavailable\",\"suggestions\":[]}", out_utf8, cap, needed);
+      }
+      const auto doc = mv::json::parse(*text, 8);
+      const mv::json::value* list = doc ? doc->find("suggestions") : nullptr;
+      const std::string* state = doc ? doc->str("state") : nullptr;
+      mv::json::writer w;
+      w.begin_object().key("state").string(state ? *state : std::string("ready"));
+      w.key("suggestions").begin_array();
+      if (list && list->k == mv::json::kind::array) {
+        st->read([&](const album::state& s) {
+          for (const auto& v : list->a) {
+            auto sg = suggestion_of(&v, false);
+            if (!sg) continue;
+            const std::string sid = album::suggestion_id(*sg);
+            if (album::find(s, sid)) continue;  // kept or dismissed: never offered again
+            const std::vector<std::string> paths = strings_of(v.find("items"));
+            const auto ci = static_cast<std::size_t>(std::max<std::int64_t>(0, v.integer("cover").value_or(0)));
+            w.begin_object()
+                .key("id").string(sid)
+                .key("kind").string(std::string(album::kind_name(sg->kind)))
+                .key("first").integer(sg->first)
+                .key("last").integer(sg->last)
+                .key("place").string(sg->place);
+            w.key("people").begin_array();
+            for (const auto& p : sg->people) w.string(p);
+            w.end_array();
+            w.key("name").string(sg->name);
+            const std::string* reason = v.str("reason");
+            w.key("reason").string(reason ? *reason : std::string());
+            w.key("items").begin_array();
+            for (const auto& p : paths) w.string(p);
+            w.end_array();
+            w.key("count").integer(static_cast<std::int64_t>(paths.size()));
+            w.key("cover").integer(static_cast<std::int64_t>(ci < paths.size() ? ci : 0));
+            w.key("cover_path").string(ci < paths.size() ? paths[ci] : std::string());
+            w.end_object();
+          }
+        });
+      }
+      w.end_array().end_object();
+      return write_out(w.str(), out_utf8, cap, needed);
+    }
     if (*verb == "containing") {
       const std::string* path = req->str("path");
       if (!path) return status::invalid_arg;

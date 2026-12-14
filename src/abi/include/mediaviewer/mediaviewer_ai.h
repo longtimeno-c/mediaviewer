@@ -823,6 +823,13 @@ typedef struct mv_ai_api {
    * exactly `size` bytes, so an album finds a file again after a rename or a move:
    * {"files":[{"path":"...","taken":wall_seconds or 0}]}, at most 4096. [worker-thread] */
   mv_status(MV_CALL* assets_of_size_json)(void* ctx, uint64_t size, char* out, uint32_t cap, uint32_t* needed);
+  /* Appended, as above. Suggested albums (docs/plans/albums.md §8): the people, places, events and
+   * recent highlights the index suggests, computed in the background (never on the caller's
+   * thread; the first call starts it and answers "computing"). Every one is offered, answered or
+   * not; mv_albums_call filters out the answered ones.
+   * {"state":"ready|computing","suggestions":[{"kind","first","last","place","people":[..],
+   *  "name","reason","items":[openable paths],"cover":index}]}. [worker-thread][no-block] */
+  mv_status(MV_CALL* album_suggestions_json)(void* ctx, char* out, uint32_t cap, uint32_t* needed);
 } mv_ai_api;
 
 #ifdef __cplusplus
