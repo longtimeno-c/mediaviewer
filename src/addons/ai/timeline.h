@@ -160,10 +160,18 @@ struct place_point {
   double lat = 0, lon = 0;
 };
 
+// A trip's place as the collection keys it: its median floored to whole degrees, "38,-10".
+[[nodiscard]] std::string place_cell(place_point p);
+
 // The suggestion's stable id, the same however often it is worked out again (never a row
-// number), so "Keep as album" and "don't suggest again" hold: "on-this-day:YYYYMMDD" (the
-// earlier day, not today) and "trip:FIRST-LAST:LAT,LON" with the trip's median floored to whole
-// degrees ("trip:20250501-20250507:38,-10"); a trip with no place has no cell part.
+// number), so "Keep as album" and "don't suggest again" hold. It is albums' own id,
+// mv::album::suggestion_id (src/album/album.h, #819), computed here by the formula that header
+// documents until that code is on main: two FNV-1a 64-bit hashes (offset bases
+// 0xcbf29ce484222325 and 0x84222325cbf29ce4, prime 0x100000001b3) of
+//   "mv.collection.v1|<kind>|<first>|<last>|<place>|"   (no people)
+// as 32 lowercase hex. On this day: first = last = the earlier day, place "". A trip: its days
+// and place_cell ("" with no place). The trip's name is not part of it, so a renamed place never
+// brings a dismissed trip back.
 [[nodiscard]] std::string suggestion_id(collection_kind k, day_key first, day_key last,
                                         std::optional<place_point> place = std::nullopt);
 
@@ -171,7 +179,7 @@ struct suggested {
   std::string id;            // suggestion_id
   collection_kind kind = collection_kind::on_this_day;
   day_key first = 0, last = 0;  // inclusive
-  std::string title;         // a trip's place name; "" names it by its dates
+  std::string name;          // a trip's place name; "" names it by its dates
   std::optional<place_point> place;
   std::int64_t cover = 0;
   std::uint32_t count = 0;

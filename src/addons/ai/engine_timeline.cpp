@@ -198,8 +198,11 @@ result<std::string> engine::moments_json(std::int32_t today, const std::string& 
     w.key("days").integer(timeline::days_between(m.first, m.last) + 1);
     w.key("count").integer(m.count);
     w.key("cover").integer(m.cover);
-    w.key("name").string(m.title);
-    if (m.place) w.key("lat").number(m.place->lat).key("lon").number(m.place->lon);
+    w.key("name").string(m.name);
+    if (m.place) {
+      w.key("lat").number(m.place->lat).key("lon").number(m.place->lon);
+      w.key("place").string(timeline::place_cell(*m.place));  // what the id keys on
+    }
     w.end_object();
   }
   w.end_array();

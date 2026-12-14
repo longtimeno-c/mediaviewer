@@ -858,10 +858,14 @@ that is not a leap year, 29 February is included.
 - *Kept and dismissed.* Owner, 2026-12-14: trips and On this day are suggested collections of the
   one collection type that albums owns (`docs/plans/albums.md` §8). Until that type lands they reach
   it through one narrow seam: in the core `timeline::suggest` / `timeline::suggested` (a stable id,
-  kind, day range, title, place, cover, count), on the phone `LibraryStore.suggestions`
-  (`SuggestedCollections`: states, keep, dismiss), nil until a library has albums. The id is
-  `on-this-day:YYYYMMDD` or `trip:FIRST-LAST:LAT,LON` (the median floored to whole degrees), the
-  same on every device and every run, so a kept or dismissed suggestion stays so; `moments_json`
+  kind, day range, name, place, cover, count), on the phone `LibraryStore.suggestions`
+  (`SuggestedCollections`: states, keep, dismiss), nil until a library has albums. The id is albums'
+  own `mv::album::suggestion_id` (`src/album/album.h`, #819), worked out here by the formula that
+  header documents until that code is on main: 32 hex of two FNV-1a hashes of
+  `mv.collection.v1|kind|first|last|place|` with no people. On this day has first = last = the
+  earlier day and no place; a trip's place is its median floored to whole degrees (`38,-10`), not
+  its name, so a renamed place never brings a dismissed trip back. It is the same on every device
+  and every run; `moments_json` (with `place`)
   and `mv_mobile_moment.id` carry it. A card's menu has Keep as album and Don't suggest this; a kept
   one wears an Album badge. The Days headers name the trip or On this day memory a day belongs to,
   and a month or year tile holding a trip has an airplane beside its count.

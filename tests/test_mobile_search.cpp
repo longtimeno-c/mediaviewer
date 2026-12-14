@@ -248,7 +248,7 @@ TEST_CASE("the timeline groups by the day taken, with No date last", "[mobile][t
   CHECK(got[0].kind == MV_MOBILE_MOMENT_ON_THIS_DAY);
   CHECK(got[0].first == 19700112);
   CHECK(got[0].cover == 1);
-  CHECK(got[0].id == "on-this-day:19700112");  // the albums model's stable id
+  CHECK(got[0].id == "0204d06bfedab366926928d2f292afcb");  // albums' suggestion_id
   CHECK(mv_mobile_library_moments(lib, 19900230, [](void*, const mv_mobile_moment*) {}, nullptr) ==
         MV_MOBILE_ERR_INVALID_ARG);
   mv_mobile_library_close(lib);

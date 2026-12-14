@@ -204,6 +204,8 @@ struct MediaGrid<Header: View>: View {
         } else {
           proxy.scrollTo(target, anchor: .top)
         }
+        // Done: the same position asked again (scrubbed back after a scroll by hand) moves it again.
+        scrollTarget?.wrappedValue = nil
       }
       .onChange(of: model.viewerFocus) { _, focus in
         guard let focus, focus.hasPrefix(context + "/") else { return }

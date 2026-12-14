@@ -225,7 +225,7 @@ struct FixtureStore: LibraryStore {
   func moments(today: Int) async throws -> [Memory] {
     let days = try await timeline(days: nil).days.filter { $0.key != 0 }
     let (y, md) = (today / 10000, today % 10000)
-    var out = days.filter { $0.key % 10000 == md && $0.key / 10000 < y }.map {
+    var out = days.filter { Memory.onThisDay($0.key, today: today) }.map {
       Memory(kind: .onThisDay, first: $0.key, last: $0.key, count: $0.range.count, cover: $0.cover, name: "")
     }
     let before = (y * 10000 + md) - 5000  // about half a year

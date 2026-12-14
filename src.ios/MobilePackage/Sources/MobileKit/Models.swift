@@ -274,17 +274,41 @@ public struct Memory: Identifiable, Hashable, Sendable {
   /// A trip's place ("Lisbon"); "" when the library has no place names (Places was not on the Mac).
   public let name: String
 
-  /// The collection's stable id: "on-this-day:20241214", "trip:20250501-20250507:38,-10".
+  /// The collection's stable id: albums' suggestion_id (src/album/album.h), 32 hex. The core
+  /// gives it; `collectionID` works it out the same way where the core is not asked.
   public let id: String
 
   public init(kind: Kind, first: Int, last: Int, count: Int, cover: MediaItem?, name: String, id: String? = nil) {
-    self.id = id ?? (kind == .trip ? "trip:\(first)-\(last)" : "on-this-day:\(first)")
+    self.id = id ?? Memory.collectionID(kind: kind, first: first, last: last, place: "")
     self.kind = kind
     self.first = first
     self.last = last
     self.count = count
     self.cover = cover
     self.name = name
+  }
+
+  /// albums' suggestion_id: two FNV-1a 64-bit hashes of "mv.collection.v1|kind|first|last|place|"
+  /// (no people), as 32 lowercase hex. `place` is a trip's whole-degree cell ("38,-10"), "" none.
+  public static func collectionID(kind: Kind, first: Int, last: Int, place: String) -> String {
+    let name = kind == .trip ? "trip" : "on-this-day"
+    let text = Array("mv.collection.v1|\(name)|\(first)|\(last)|\(kind == .trip ? place : "")|".utf8)
+    func fnv(_ basis: UInt64) -> UInt64 {
+      text.reduce(basis) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
+    }
+    let hex = { (v: UInt64) in String(repeating: "0", count: 16 - String(v, radix: 16).count) + String(v, radix: 16) }
+    return hex(fnv(0xcbf29ce484222325)) + hex(fnv(0x84222325cbf29ce4))
+  }
+
+  /// Whether `day` is On this day for `today` (yyyymmdd), timeline::on_this_day's rule: the same
+  /// month and day in an earlier year, and on 28 February of a year without a 29th, the 29ths of
+  /// earlier leap years too.
+  public static func onThisDay(_ day: Int, today: Int) -> Bool {
+    let (y, md) = (today / 10000, today % 10000)
+    guard day != 0, day / 10000 < y else { return false }
+    if day % 10000 == md { return true }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    return md == 228 && !leap && day % 10000 == 229
   }
 
   /// LibraryStore.timeline(days:)'s words for it.
@@ -298,6 +322,12 @@ public struct ArrayMediaList: MediaList {
   public private(set) var days: [DayRange] = []
 
   /// `items` are newest first. Splits them in one pass, so call this off the main thread.
+  /// A timeline listing: `days` as the core gave them, in position order.
+  public init(_ items: [MediaItem], days: [DayRange]) {
+    self.init(items)
+    self.days = days
+  }
+
   public init(_ items: [MediaItem]) {
     self.items = items
     let calendar = Calendar.current
@@ -345,6 +375,30 @@ extension ArrayMediaList {
     }
     list.days = days
     return list
+  }
+
+  /// A timeline without some items, keeping the days the core gave (No date included): never
+  /// worked out again from capture dates, which for a catalogue row fall back to the file's time.
+  /// A day left empty goes; a day whose cover went takes its middle item.
+  public static func timeline(_ list: any MediaList, without gone: (MediaItem) -> Bool) -> ArrayMediaList {
+    var items: [MediaItem] = []
+    var days: [DayRange] = []
+    for day in list.days {
+      let start = items.count
+      var cover: MediaItem?
+      for i in day.range {
+        let item = list.item(at: i)
+        guard !gone(item) else { continue }
+        items.append(item)
+        if item.id == day.cover?.id { cover = item }
+      }
+      guard items.count > start else { continue }
+      let range = start..<items.count
+      days.append(DayRange(key: day.key, range: range, cover: cover ?? items[start + range.count / 2]))
+    }
+    var out = ArrayMediaList(items)
+    out.days = days
+    return out
   }
 }
 

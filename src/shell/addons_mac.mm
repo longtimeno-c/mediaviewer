@@ -849,6 +849,8 @@ bool start_ai_load(bool hold_models = false) {
       } on_settled;
       const bool asked = sm.ai.open_when_attached;
       sm.ai.open_when_attached = false;
+      // ⌘F falls back to file search; ⌘⇧T (Timeline) has no such stand-in.
+      const bool asked_search = asked && std::string_view(sm.ai.open_command) == "search_open";
       sm.ai.tried_at = std::chrono::steady_clock::now();
       sm.ai.empty = false;
       sm.ai.absent = false;
@@ -856,7 +858,7 @@ bool start_ai_load(bool hold_models = false) {
         if (reader && st == mv::status::invalid_arg) {
           // Not installed: ⌘F is what it is without Local search, silently.
           sm.ai.absent = true;
-          if (asked) mv_chrome_file_search();
+          if (asked_search) mv_chrome_file_search();
           return;
         }
         sm.ai.error = mv::status_name(st);
@@ -865,7 +867,7 @@ bool start_ai_load(bool hold_models = false) {
           sm.ai.empty = true;
           sm.ai.reason = kReaderEmptyText;
           if (asked) {
-            mv_chrome_file_search();  // as without Local search, and why
+            if (asked_search) mv_chrome_file_search();  // as without Local search, and why
             raise_alert("ai", kReaderEmptyTitle, kReaderEmptyText, false, true);
           }
           return;

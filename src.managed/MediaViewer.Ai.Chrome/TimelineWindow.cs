@@ -811,14 +811,33 @@ internal sealed class TimelineWindow : Window, IDisposable
         {
             case VirtualKey.Left: next = _sel - 1; break;
             case VirtualKey.Right: next = _sel + 1; break;
-            case VirtualKey.Up: next = _sel - cols; break;
-            case VirtualKey.Down: next = _sel + cols; break;
+            case VirtualKey.Up: next = Row(_sel, -1, cols, _memories, _cells.Count); break;
+            case VirtualKey.Down: next = Row(_sel, 1, cols, _memories, _cells.Count); break;
             case VirtualKey.Home: next = 0; break;
             case VirtualKey.End: next = _cells.Count - 1; break;
             default: return;
         }
         e.Handled = true;
         Select(Math.Clamp(next, 0, _cells.Count - 1), bringIntoView: true);
+    }
+
+    // Up (-1) or Down (1) a row. Memories and the tiles below are two grids, each starting its own
+    // rows: crossing between them keeps the column. (The Mac panel's TimelineModel.row.)
+    internal static int Row(int sel, int dir, int cols, int split, int count)
+    {
+        cols = Math.Max(cols, 1);
+        int start = sel < split ? 0 : split, end = sel < split ? split : count;
+        int local = sel - start, col = local % cols, target = local + dir * cols;
+        if (target >= 0 && target < end - start) return start + target;
+        int lastRow = (end - start - 1) / cols;
+        if (dir > 0 && local / cols < lastRow) return end - 1;  // a shorter last row below
+        if (dir > 0 && end < count) return end + Math.Min(col, count - end - 1);  // into the tiles below
+        if (dir < 0 && start > 0)  // into the memories' last row
+        {
+            int rowStart = (start - 1) / cols * cols;
+            return Math.Min(rowStart + col, start - 1);
+        }
+        return sel;
     }
 
     // ---- tiles ------------------------------------------------------------------------------------

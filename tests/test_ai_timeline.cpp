@@ -350,10 +350,13 @@ TEST_CASE("trips: names from place labels", "[timeline][trips]") {
 
 TEST_CASE("suggested collections: stable ids, On this day then trips", "[timeline][trips]") {
   using tl::collection_kind;
-  CHECK(tl::suggestion_id(collection_kind::on_this_day, 20241214, 20241214) == "on-this-day:20241214");
+  // Albums' id (src/album/album.h's formula; values worked out from it independently).
+  CHECK(tl::suggestion_id(collection_kind::on_this_day, 20241214, 20241214) == "bb07479a467b4e2cef67c305dfae7069");
+  CHECK(tl::place_cell(tl::place_point{38.72, -9.14}) == "38,-10");
   CHECK(tl::suggestion_id(collection_kind::trip, 20250501, 20250507, tl::place_point{38.72, -9.14}) ==
-        "trip:20250501-20250507:38,-10");
-  CHECK(tl::suggestion_id(collection_kind::trip, 20250501, 20250507) == "trip:20250501-20250507");
+        "310faff3b8e126955344275390713216");
+  CHECK(tl::suggestion_id(collection_kind::trip, 20250501, 20250507) !=
+        tl::suggestion_id(collection_kind::trip, 20250501, 20250507, tl::place_point{38.72, -9.14}));
   // Small moves of the median inside its degree cell keep the id.
   CHECK(tl::suggestion_id(collection_kind::trip, 20250501, 20250507, tl::place_point{38.1, -9.9}) ==
         tl::suggestion_id(collection_kind::trip, 20250501, 20250507, tl::place_point{38.9, -9.01}));
@@ -365,16 +368,17 @@ TEST_CASE("suggested collections: stable ids, On this day then trips", "[timelin
   const std::vector<std::string> names = {"Vienna", ""};
   const auto got = tl::suggest(days, 20251214, r.trips, names);
   REQUIRE(got.size() == 4);
-  CHECK(got[0].id == "on-this-day:20241214");  // newest year first
-  CHECK(got[1].id == "on-this-day:20231214");
+  CHECK(got[0].id == tl::suggestion_id(collection_kind::on_this_day, 20241214, 20241214));  // newest first
+  CHECK(got[1].id == tl::suggestion_id(collection_kind::on_this_day, 20231214, 20231214));
   CHECK(got[1].cover == 7);
   CHECK(got[2].kind == collection_kind::trip);
-  CHECK(got[2].title == "Vienna");
+  CHECK(got[2].name == "Vienna");
   CHECK(got[2].count == 5);
-  CHECK(got[3].title.empty());
+  CHECK(got[3].name.empty());
   CHECK(got[3].count == 40);
   CHECK(got[3].cover == 12);  // the busiest day's
-  CHECK(got[3].id.rfind("trip:20240601-20240607:38,-10", 0) == 0);
+  REQUIRE(got[3].place);
+  CHECK(got[3].id == tl::suggestion_id(collection_kind::trip, 20240601, 20240607, got[3].place));
   // Worked out again: the same ids.
   const auto again = tl::suggest(days, 20251214, tl::find_trips(a_year()).trips, names);
   for (std::size_t i = 0; i < got.size(); ++i) CHECK(again[i].id == got[i].id);

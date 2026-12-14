@@ -260,6 +260,28 @@ final class TimelineModel: ObservableObject {
     selected = min(max(selected + delta, 0), cells.count - 1)
   }
 
+  /// Up (-1) or Down (1) a row. Memories and the tiles below are two grids, each starting its own
+  /// rows: crossing between them keeps the column.
+  func moveRow(_ dir: Int, columns: Int) {
+    guard !cells.isEmpty else { return }
+    selected = TimelineModel.row(from: selected, dir: dir, columns: max(columns, 1), split: memories, count: cells.count)
+  }
+
+  static func row(from sel: Int, dir: Int, columns cols: Int, split: Int, count: Int) -> Int {
+    let (start, end) = sel < split ? (0, split) : (split, count)
+    let local = sel - start, col = local % cols
+    let target = local + dir * cols
+    if target >= 0 && target < end - start { return start + target }
+    let lastRow = (end - start - 1) / cols
+    if dir > 0 && local / cols < lastRow { return end - 1 }  // a shorter last row below
+    if dir > 0 && end < count { return end + min(col, count - end - 1) }  // into the tiles below
+    if dir < 0 && start > 0 {  // into the memories' last row
+      let rowStart = ((start - 1) / cols) * cols
+      return min(rowStart + col, start - 1)
+    }
+    return sel
+  }
+
   private func open(ranges: String, title: String, select: Int) {
     let t = table
     Task.detached(priority: .userInitiated) {
@@ -430,8 +452,8 @@ final class TimelinePanelController: NSObject {
       return mods.isEmpty && model.activate()
     case 123: model.move(by: -1)  // Left
     case 124: model.move(by: 1)   // Right
-    case 125: model.move(by: columns)   // Down
-    case 126: model.move(by: -columns)  // Up
+    case 125: model.moveRow(1, columns: columns)   // Down
+    case 126: model.moveRow(-1, columns: columns)  // Up
     case 115: model.selected = 0  // Home
     case 119: model.selected = max(model.cells.count - 1, 0)  // End
     default: return false

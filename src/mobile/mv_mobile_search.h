@@ -214,9 +214,9 @@ typedef struct mv_mobile_moment {
   const char* name;        /* a trip's place ("Lisbon"), "" when the catalogue has no place labels
                               (Places was not installed on the desktop): name it by its dates.
                               Valid only during the call. */
-  const char* id;          /* the suggested collection's stable id (timeline::suggestion_id), the
-                              same on every device and every run: "on-this-day:20241214",
-                              "trip:20250501-20250507:38,-10". Valid only during the call. */
+  const char* id;          /* the suggested collection's stable id, albums' own
+                              (mv::album::suggestion_id; timeline::suggestion_id): 32 hex, the
+                              same on every device and every run. Valid only during the call. */
 } mv_mobile_moment;
 typedef void (*mv_mobile_moment_fn)(void* user, const mv_mobile_moment* moment);
 /* The same day as `today` (the phone's local calendar day, yyyymmdd) in earlier years, newest
