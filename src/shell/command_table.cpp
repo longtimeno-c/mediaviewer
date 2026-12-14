@@ -373,6 +373,8 @@ constexpr binding kBindings[] = {
     row(C(']'), mod_ctrl, kViewing, edge, folder_forward),
     row(C('N'), mod_ctrl | mod_shift, kViewing, edge, new_folder),
     row(C('V'), mod_ctrl, kViewing, edge, paste_files),
+    // #813: Geotag from a GPX track (L for location).
+    row(C('L'), mod_ctrl | mod_shift, kViewing, edge, geotag_gpx),
 };
 
 // The router's index stores row + 1 in a byte.
@@ -612,6 +614,7 @@ constexpr command_info kCommands[] = {
     {folder_forward, "Go forward"},
     {new_folder, "New folder"},
     {paste_files, "Paste files here"},
+    {geotag_gpx, "Geotag from GPX track…"},
 };
 
 const char* named_key(key k) noexcept {

@@ -145,6 +145,8 @@ set(MV_FUZZ_HARNESSES
   meta_location
   # #606: a clip's telemetry packets (GoPro GPMF, DJI subtitle text); pure.
   meta_gpmf
+  # #813: a GPX track log for geotagging, and matching times to it; pure.
+  meta_gpx
   # #345: the AI badge's provenance probe, every container it seeks through.
   meta_probe
   # #291: the folder tag pass's bounded read and the search text it builds (mv_meta).

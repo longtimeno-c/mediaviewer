@@ -57,6 +57,8 @@ enum MvMenuCmd : int32_t {
   kMenuHome,
   // docs/design/16 "Folder navigation" / "Drag and drop into folders".
   kMenuBack, kMenuForward, kMenuEnclosing, kMenuNewFolder, kMenuPasteFiles,
+  // #813: File > Geotag from GPX Track… (Cmd+Shift+L).
+  kMenuGeotag,
 };
 typedef enum MvMenuCmd MvMenuCmd;
 
@@ -515,6 +517,21 @@ int32_t mv_chrome_meta_location_text(char* buf, int32_t size);
 // GPS row -- the pane confirms that first. Refused with a beep and a notice
 // when the text does not read or the row cannot remove (MV_META_FACT_LOCATION_*).
 void mv_chrome_meta_set_location(const char* utf8);
+
+// #813 (docs/design/06 "Geotagging from a GPX track"): the geotag sheet
+// (GeotagSheet.swift) over the core's session (src/abi/geotag_session.h).
+// run: op 0 preview, 1 offset from a photo, 2 write, 3 undo, on a JSON request;
+// keeps the JSON answer for the calling thread and returns its size in bytes
+// (no NUL), which answer copies into `buf` (size must exceed it; returns the
+// bytes copied, or -1). Each run reads or writes files: never on the main
+// thread. After a write or an undo the host refreshes what it shows of the
+// files it changed (on the main thread, by itself). cancel and progress: any
+// thread. can_undo: the last write can be taken back.
+int32_t mv_chrome_geotag_run(int32_t op, const char* request_utf8);
+int32_t mv_chrome_geotag_answer(char* buf, int32_t size);
+void mv_chrome_geotag_cancel(void);
+void mv_chrome_geotag_progress(int32_t* done, int32_t* total);
+bool mv_chrome_geotag_can_undo(void);
 
 // One line for the command bar: what a key or a click just did ("★★★★☆  saved",
 // "Could not save the rating"). The generation moves when the text changes; the

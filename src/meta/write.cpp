@@ -1468,6 +1468,13 @@ result<write_outcome> revert(std::string_view utf8_path, std::string_view snapsh
   return apply(utf8_path, s.state.file, s.state.sidecar, snapshot_dir, /*take_snapshot=*/false);
 }
 
+bool snapshotted_this_session(std::string_view utf8_path, std::string_view snapshot_dir) {
+  if (snapshot_dir.empty()) return false;
+  const std::string snap_file = snapshot_file(snapshot_dir, utf8_path);
+  std::lock_guard<std::mutex> lock(g_snapshot_mutex);
+  return g_snapshotted.count(snap_file) != 0;
+}
+
 void reset_snapshot_session() {
   std::lock_guard<std::mutex> lock(g_snapshot_mutex);
   g_snapshotted.clear();

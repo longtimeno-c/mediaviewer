@@ -622,6 +622,8 @@ add_library(mv_meta_parse STATIC
   src/meta/generators.cpp
   src/meta/probe.cpp
   src/meta/gpmf.cpp
+  src/meta/gpx.cpp
+  src/meta/gpx.h
   src/meta/telemetry.h
   src/meta/probe.h
   src/meta/parse.h
@@ -653,6 +655,8 @@ add_library(mv_meta STATIC
   src/meta/af.cpp
   src/meta/format.cpp
   src/meta/location_edit.cpp
+  src/meta/geotag.cpp
+  src/meta/geotag.h
   src/meta/tables.cpp
   src/meta/fields.cpp
   src/meta/sidecar.cpp
@@ -884,6 +888,10 @@ add_library(mediaviewer_core SHARED
   src/abi/script_abi.cpp
   src/abi/crash_export.cpp
   src/abi/meta_abi.cpp
+  # #813: GPX geotagging (the Mac host compiles geotag_session.cpp into mv_shell).
+  src/abi/geotag_abi.cpp
+  src/abi/geotag_session.cpp
+  src/abi/geotag_session.h
   # The server's menu while `driftwire host` runs (docs/plans/self-hosted.md "Tray"):
   # the base app's own kept entry; its model is src/addons/phone/host_tray.* (mv_phone).
   src/abi/host_tray_glue.cpp
@@ -1271,6 +1279,8 @@ if(MV_BUILD_TESTS)
     # PR 12: the metadata writer, and the host-shared write queue.
     tests/test_meta_write.cpp
     tests/test_meta_location_edit.cpp
+    # #813: GPX geotagging (the Mac's mv_tests also runs test_geotag_session.cpp).
+    tests/test_meta_gpx.cpp
     tests/test_meta_writer_queue.cpp
     src/shell/meta_store.cpp
     src/shell/meta_writer.cpp

@@ -1115,6 +1115,7 @@ void trim_item_opened(app_state* app) noexcept;
 void set_jobs_pane(app_state* app, bool on, bool focus = true) noexcept;
 void focus_canvas(app_state* app) noexcept;
 void commit_rename(app_state* app) noexcept;  // issue #210
+void geotag_changed(app_state* app) noexcept;  // issue #813
 void reveal_current_in_explorer(app_state* app) noexcept;
 void begin_file_drag(app_state* app, HWND hwnd, const std::string& utf8) noexcept;
 void open_dropped_wide_list(app_state* app, std::wstring_view blob) noexcept;
@@ -8307,6 +8308,9 @@ bool chrome_edit_command(app_state* app, int command, float arg) {
       commit_rename(app);
       if (app->window) focus_canvas(app);
       return true;
+    case mv::shell::chrome_cmd_geotag_changed:
+      geotag_changed(app);
+      return true;
     default:
       return false;
   }
@@ -9585,6 +9589,38 @@ bool begin_rename(app_state* app) noexcept {
 
 // The popup's Enter: the new name (no extension), checked here as well as in
 // the job, then one job on the file worker (never the UI thread, rule 1).
+// Issue #813: the geotag sheet wrote or undid locations in these files (one
+// per line, parked). The same cache drops a pane write gets
+// (on_meta_write_done), with no stat here: the folder watcher relists the new
+// stamps.
+void geotag_changed(app_state* app) noexcept {
+  try {
+    std::string parked;
+    if (!app->chrome.take_parked_text(parked)) return;
+    const std::string current = current_item_path(app);
+    bool current_changed = false;
+    std::size_t start = 0;
+    while (start < parked.size()) {
+      std::size_t end = parked.find('\n', start);
+      if (end == std::string::npos) end = parked.size();
+      std::string path = parked.substr(start, end - start);
+      start = end + 1;
+      if (path.empty()) continue;
+      app->meta.invalidate(path);
+      (void)mv_folder_forget_tags(app->session, path.c_str());
+      (void)mv_folder_note_metadata_written(app->session, path.c_str());
+      app->meta_written.insert(path);
+      if (path == current) current_changed = true;
+    }
+    if (current_changed) {
+      app->meta_record.reset();
+      if (metadata_wanted(app)) request_metadata_now(app);
+      push_meta_pane(app);
+    }
+  } catch (...) {
+  }
+}
+
 void commit_rename(app_state* app) noexcept {
   try {
     std::string stem;
@@ -11632,6 +11668,38 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
       // worker; posting never blocks, and its answer comes back as a notice.
       if (row->script) return mv_script_run_command(row->addon.c_str(), row->id.c_str(), w.str().c_str()) == MV_OK;
       return app->chrome.run_addon_command(row->addon, row->id, w.str());
+    }
+    case geotag_gpx: {
+      // Issue #813: the marked set (or the gallery's range), else the whole
+      // folder; pair halves ride along so a RAW's sidecar gets the location
+      // too. The sheet does the reading and writing on its own workers.
+      if (app->show.active() || app->editor.open || app->edits.crop_active()) return false;
+      const bool marked = gallery_range_live(app) || !app->marks.empty();
+      std::vector<std::string> picked;
+      if (marked) {
+        picked = selection_targets(app);
+      } else {
+        const std::uint32_t count = folder_count(app);
+        picked.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) picked.push_back(item_path_at(app, i));
+      }
+      std::size_t files = 0;
+      mv::json::writer w;
+      w.begin_object();
+      w.key("files").begin_array();
+      for (const std::string& t : expand_pair_targets(app, std::move(picked))) {
+        if (t.empty() || mv::remote::is_key(t)) continue;
+        w.string(t);
+        ++files;
+      }
+      w.end_array();
+      w.key("scope").string(std::to_string(files) + (marked ? " marked" : " in this folder"));
+      w.end_object();
+      if (files == 0) {
+        notice_show(app, "There are no files to geotag");
+        return true;
+      }
+      return app->chrome.show_geotag(w.str());
     }
     case open_import: {
       if (!mv::shell::addon_commands_available()) return false;

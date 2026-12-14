@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<gpx version="1.0" xmlns:g="http://www.topografix.com/GPX/1/0">
+<g:trk><g:trkseg>
+<g:trkpt lon='179.9' lat='-17.5'><g:time>2024-01-01T00:00:10+12:00</g:time></g:trkpt>
+<g:trkpt lat="-17.5" lon="-179.9"><g:time><![CDATA[2024-01-01T00:00:00+12:00]]></g:time><!-- c --></g:trkpt>
+</g:trkseg></g:trk>
+<wpt lat="1" lon="2"><time>2024-01-01T00:00:00Z</time><name>a &amp; b</name></wpt>
+</gpx>

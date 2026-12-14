@@ -312,6 +312,7 @@ Shift-click range, while it stands, takes precedence.
 | `F8` / `Shift+F8` | Viewing | Move, same rule |
 | `Delete` | browse, video, gallery | Recycle Bin / Trash, with confirm: range, else marks, else current |
 | `F2` | Viewing | Rename the current file (gallery: selected cell); also File ▸ Rename… on the Mac |
+| `Ctrl+Shift+L` | Viewing | Geotag the marked files (else the folder) from a GPX track ([06](06-metadata.md#geotagging-from-a-gpx-track-813)); File ▸ Geotag from GPX Track… on the Mac |
 | `Ctrl+Shift+C` | Viewing | Copy path(s) as text |
 | `Ctrl+Alt+C` | browse | Copy the current still with edits baked, as PNG (worker) |
 | `Ctrl+Shift+S` | Viewing | Share menu |

@@ -171,6 +171,11 @@ struct write_outcome {
 [[nodiscard]] result<write_outcome> revert(std::string_view utf8_path,
                                            std::string_view snapshot_dir);
 [[nodiscard]] bool has_snapshot(std::string_view utf8_path, std::string_view snapshot_dir);
+// Issue #813: true once this session has snapshotted `utf8_path` into
+// `snapshot_dir` (its first write here). Before that, the next write takes the
+// snapshot, so `revert` right after it undoes exactly that write, byte for
+// byte -- what the GPX geotag's one-step undo relies on (meta/geotag.h).
+[[nodiscard]] bool snapshotted_this_session(std::string_view utf8_path, std::string_view snapshot_dir);
 
 // Tests only: forget which files have already been snapshotted this session.
 void reset_snapshot_session();
