@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="seed" xmlns="http://www.topografix.com/GPX/1/1">
+ <metadata><time>2024-05-01T11:00:00Z</time></metadata>
+ <trk><name>Walk</name><trkseg>
+  <trkpt lat="38.7979" lon="-9.3907"><ele>207.5</ele><time>2024-05-01T12:00:00Z</time></trkpt>
+  <trkpt lat="38.7981" lon="-9.3911"><ele>209.1</ele><time>2024-05-01T12:00:05.500Z</time></trkpt>
+ </trkseg><trkseg>
+  <trkpt lat="38.7990" lon="-9.3920"><time>2024-05-01T12:10:00Z</time></trkpt>
+ </trkseg></trk>
+</gpx>

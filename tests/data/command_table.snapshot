@@ -129,6 +129,7 @@ Ctrl+[	Go back	228	1
 Ctrl+]	Go forward	229	1
 Ctrl+Shift+N	New folder	230	1
 Ctrl+V	Paste files here	231	1
+Ctrl+Shift+L	Geotag from GPX track…	232	1
 
 [video]
 Left	Previous	9	1
@@ -251,6 +252,7 @@ Ctrl+[	Go back	228	1
 Ctrl+]	Go forward	229	1
 Ctrl+Shift+N	New folder	230	1
 Ctrl+V	Paste files here	231	1
+Ctrl+Shift+L	Geotag from GPX track…	232	1
 
 [slideshow]
 Left	Previous	9	1
@@ -362,6 +364,7 @@ Ctrl+[	Go back	228	1
 Ctrl+]	Go forward	229	1
 Ctrl+Shift+N	New folder	230	1
 Ctrl+V	Paste files here	231	1
+Ctrl+Shift+L	Geotag from GPX track…	232	1
 
 [loupe]
 A	Previous	9	1
@@ -471,6 +474,7 @@ Ctrl+[	Go back	228	1
 Ctrl+]	Go forward	229	1
 Ctrl+Shift+N	New folder	230	1
 Ctrl+V	Paste files here	231	1
+Ctrl+Shift+L	Geotag from GPX track…	232	1
 
 [runner]
 A	Previous	9	1

@@ -85,6 +85,7 @@
 #include "shell/ai_badge.h"
 #include "abi/addon_media.h"
 #include "abi/clip_session.h"
+#include "abi/geotag_session.h"
 #include "addon/index_locations.h"
 #include "shell/trim_state.h"
 #include "shell/transport_autohide.h"
@@ -391,6 +392,15 @@ void browse_json_string(FILE* f, const std::string& s) {
 // a 1.5 s settle (must be 0). The p99 against a base --pan-soak run is the
 // reader's. The width is never saved.
 enum class mac_pane_drag_phase { wait_media, dwell, drag, settle, measure, finish };
+// #813: a file a geotag write or undo changed, with the stamp the sheet's
+// worker read after it (geotagChanged:).
+struct geotag_stamp {
+  std::string path;
+  bool known = false;
+  std::uint64_t size = 0;
+  std::int64_t mtime = 0;
+};
+
 struct mac_pane_drag_run {
   bool enabled = false;
   std::string json_path;
@@ -894,6 +904,9 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (std::string)listingSnapshot;
 - (BOOL)isIndexMarked:(NSInteger)index;
 - (NSInteger)markedCount;
+// #813: the geotag sheet, and what a geotag write or undo changed.
+- (BOOL)openGeotag;
+- (void)geotagChanged:(const std::vector<geotag_stamp>&)stamps;
 
 // PR 20 updates (docs/design/13): an update Sparkle has downloaded and staged waits
 // for the user. The command bar shows "Checking for updates…" /
@@ -1903,6 +1916,66 @@ extern "C" void mv_chrome_meta_set_location(const char* utf8) {
   (void)mv::shell::crash::note_native_call();
   if (g_chrome_app) [g_chrome_app metaSetLocation:utf8 ? utf8 : ""];
 }
+// #813: the geotag sheet's calls into the shared session (src/abi/geotag_session.h).
+namespace {
+thread_local std::string t_geotag_answer;
+}  // namespace
+extern "C" int32_t mv_chrome_geotag_run(int32_t op, const char* request_utf8) {
+  (void)mv::shell::crash::note_native_call();
+  const std::string_view req = request_utf8 ? std::string_view(request_utf8) : std::string_view();
+  switch (op) {
+    case 0: t_geotag_answer = mv::abi::geotag::preview(req); break;
+    case 1: t_geotag_answer = mv::abi::geotag::offset_from(req); break;
+    case 2: t_geotag_answer = mv::abi::geotag::write(req); break;
+    case 3: t_geotag_answer = mv::abi::geotag::undo(); break;
+    default: t_geotag_answer = "{\"error\":\"Bad request\"}"; break;
+  }
+  if (op == 2 || op == 3) {
+    std::vector<std::string> paths;
+    if (const auto v = mv::json::parse(t_geotag_answer, 8)) {
+      if (const mv::json::value* p = v->find("paths"); p && p->k == mv::json::kind::array) {
+        for (const auto& s : p->a) {
+          if (s.k == mv::json::kind::string) paths.push_back(s.s);
+        }
+      }
+    }
+    if (!paths.empty()) {
+      // The new stamps are read here, on the sheet's worker: the main thread
+      // does no I/O.
+      std::vector<geotag_stamp> stamps;
+      stamps.reserve(paths.size());
+      for (std::string& path : paths) {
+        geotag_stamp st;
+        struct stat sb{};
+        if (::stat(path.c_str(), &sb) == 0) {
+          st.known = true;
+          st.size = static_cast<std::uint64_t>(sb.st_size);
+          st.mtime = static_cast<std::int64_t>(sb.st_mtimespec.tv_sec);
+        }
+        st.path = std::move(path);
+        stamps.push_back(std::move(st));
+      }
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_chrome_app) [g_chrome_app geotagChanged:stamps];
+      });
+    }
+  }
+  return static_cast<int32_t>(t_geotag_answer.size());
+}
+extern "C" int32_t mv_chrome_geotag_answer(char* buf, int32_t size) {
+  if (!buf || size <= 0 || static_cast<std::size_t>(size) <= t_geotag_answer.size()) return -1;
+  std::memcpy(buf, t_geotag_answer.c_str(), t_geotag_answer.size() + 1);
+  return static_cast<int32_t>(t_geotag_answer.size());
+}
+extern "C" void mv_chrome_geotag_cancel(void) { mv::abi::geotag::cancel(); }
+extern "C" void mv_chrome_geotag_progress(int32_t* done, int32_t* total) {
+  std::uint32_t d = 0, t = 0;
+  mv::abi::geotag::progress(d, t);
+  if (done) *done = static_cast<int32_t>(d);
+  if (total) *total = static_cast<int32_t>(t);
+}
+extern "C" bool mv_chrome_geotag_can_undo(void) { return mv::abi::geotag::can_undo(); }
+
 extern "C" void mv_chrome_meta_set_date(const char* value) {
   (void)mv::shell::crash::note_native_call();
   if (g_chrome_app) [g_chrome_app metaSetDate:value];
@@ -8371,6 +8444,7 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuEnclosing: return folder_up;
     case kMenuNewFolder: return new_folder;
     case kMenuPasteFiles: return paste_files;
+    case kMenuGeotag: return geotag_gpx;
     default: return none;
   }
 }
@@ -8558,6 +8632,7 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuEnclosing: if (![self navigateUp]) NSBeep(); break;
     case kMenuNewFolder: if (![self newFolderHere]) NSBeep(); break;
     case kMenuPasteFiles: if (![self pasteFilesHere]) NSBeep(); break;
+    case kMenuGeotag: if (![self openGeotag]) NSBeep(); break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
     case kMenuMetadata: [self runCommand:mv::shell::command_id::metadata_pane back:mv::shell::back_target::none]; break;
@@ -8698,6 +8773,8 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
       }
       return e != nullptr && !_listOpen && !_slideshowActive && !_edits.crop_active();
     }
+    case kMenuGeotag:
+      return !_items.empty() && !_slideshowActive && !_editorOpen && !_edits.crop_active();
     case kMenuNewFolder:
     case kMenuPasteFiles: {
       const std::string here = [self changeFolder];
@@ -8860,6 +8937,8 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [self addMenuItem:@"Move Marked To…" cmd:kMenuMoveTo key:@"" mods:0 toMenu:file];
   // No key equivalent: F2 is a row in the remappable table.
   [self addMenuItem:@"Rename…" cmd:kMenuRename key:@"" mods:0 toMenu:file];
+  // #813: its chord is a table row (Cmd+Shift+L).
+  [self addMenuItem:@"Geotag from GPX Track…" cmd:kMenuGeotag key:@"" mods:0 toMenu:file];
   [self addMenuItem:@"Move to Trash"
                 cmd:kMenuTrash
                 key:[NSString stringWithFormat:@"%C", static_cast<unichar>(NSBackspaceCharacter)]
@@ -9931,6 +10010,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case kind_filter_next:
       return [self setKindFilter:mv::io::next_kind_filter(_kindFilter, !_marks.empty())];
     case rename_file: return [self renameCurrentItem];
+    case geotag_gpx: return [self openGeotag];
     case always_on_top:
       self.window.level = self.window.level == NSFloatingWindowLevel ? NSNormalWindowLevel
                                                                       : NSFloatingWindowLevel;
@@ -15481,6 +15561,70 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   }
   _metaWriter.submit(entry->path_utf8, f);
   [self scheduleMetaWrite:0.05];
+}
+
+// #813 (docs/design/06 "Geotagging from a GPX track"): Cmd+Shift+L and File >
+// Geotag from GPX Track…. The marked files (or the gallery range), else every
+// file of the listing; files on another computer and Photos library items are
+// left out (they are never written). The sheet (GeotagSheet.swift) does the
+// rest through mv_chrome_geotag_*, off the main thread.
+- (BOOL)openGeotag {
+  if (_items.empty() || _slideshowActive || _editorOpen || _edits.crop_active()) return NO;
+  const bool marked = !_galleryRange.empty() || !_marks.empty();
+  const std::vector<mv::io::dir_entry> pick = marked ? [self selectionEntries] : _items;
+  NSMutableArray<NSString*>* files = [NSMutableArray arrayWithCapacity:pick.size()];
+  std::size_t left_out = 0;
+  for (const auto& e : pick) {
+    if (mv::remote::is_key(e.path_utf8) || mv::shell::write_protected(e.path_utf8)) {
+      ++left_out;
+      continue;
+    }
+    NSString* s = [NSString stringWithUTF8String:e.path_utf8.c_str()];
+    if (s) [files addObject:s];
+  }
+  if (files.count == 0) {
+    NSBeep();
+    [self noticeShow:left_out > 0 ? std::string("These files cannot be changed from here")
+                                  : std::string("There are no files to geotag")];
+    return YES;
+  }
+  NSString* scope = marked ? [NSString stringWithFormat:@"%lu marked", static_cast<unsigned long>(files.count)]
+                           : [NSString stringWithFormat:@"%lu in this folder", static_cast<unsigned long>(files.count)];
+  [MVChromeHost presentGeotagWithFiles:files scope:scope in:self.window];
+  return YES;
+}
+
+// What a geotag write or undo changed: the same refresh a pane write gets
+// (metaWriteFinished), for many files at once.
+- (void)geotagChanged:(const std::vector<geotag_stamp>&)stamps {
+  const mv::io::dir_entry* current = [self currentEntry];
+  bool current_changed = false;
+  for (const geotag_stamp& stamp : stamps) {
+    const std::string& path = stamp.path;
+    _meta.invalidate(path);
+    if (_tags) _tags->invalidate(path);
+    if (stamp.known) {
+      const std::uint64_t new_size = stamp.size;
+      const std::int64_t new_mtime = stamp.mtime;
+      for (auto& entry : _items) {
+        if (entry.path_utf8 != path) continue;
+        const std::uint64_t old_size = entry.size;
+        const std::int64_t old_mtime = entry.mtime_unix;
+        entry.size = new_size;
+        entry.mtime_unix = new_mtime;
+        _edits.metadata_rewritten(path, old_size, old_mtime, new_size, new_mtime);
+      }
+    }
+    _metaWritten.insert(path);  // Revert in the pane: the session's snapshot
+    if (current && current->path_utf8 == path) current_changed = true;
+  }
+  ++_thumbGeneration;
+  if (_tags) [self armTagScan];
+  if (current_changed) {
+    _metaRecord.reset();
+    ++_metaGeneration;
+    if ([self metadataWanted]) [self requestMetadataNow];
+  }
 }
 
 - (void)metaRevert {

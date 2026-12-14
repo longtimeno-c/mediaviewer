@@ -238,6 +238,7 @@ constexpr slug_row kSlugs[] = {
     {folder_forward, "folder_forward"},
     {new_folder, "new_folder"},
     {paste_files, "paste_files"},
+    {geotag_gpx, "geotag_gpx"},
 };
 
 struct claim {

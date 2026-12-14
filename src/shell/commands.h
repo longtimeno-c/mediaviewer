@@ -454,6 +454,9 @@ enum class command_id : std::uint16_t {
   folder_forward,  // Ctrl/Cmd+]
   new_folder,      // Ctrl/Cmd+Shift+N: a new folder in the one on screen
   paste_files,     // Ctrl/Cmd+V: copy the files on the clipboard into the folder on screen
+  // #813 (docs/design/06 "Geotagging from a GPX track"): Ctrl/Cmd+Shift+L opens
+  // the geotag sheet for the marked files, or the folder's. Appended.
+  geotag_gpx,
   count
 };
 inline constexpr int kAddonCommandSlots = 8;

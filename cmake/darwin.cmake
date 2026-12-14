@@ -368,6 +368,8 @@ add_library(mv_meta_parse STATIC
   src/meta/generators.cpp
   src/meta/probe.cpp
   src/meta/gpmf.cpp
+  src/meta/gpx.cpp
+  src/meta/gpx.h
   src/meta/telemetry.h
   src/meta/probe.h
   src/meta/parse.h
@@ -398,6 +400,8 @@ add_library(mv_meta STATIC
   src/meta/af.cpp
   src/meta/format.cpp
   src/meta/location_edit.cpp
+  src/meta/geotag.cpp
+  src/meta/geotag.h
   src/meta/tables.cpp
   src/meta/fields.cpp
   src/meta/sidecar.cpp
@@ -658,6 +662,9 @@ add_library(mv_shell STATIC
   src/shell/trim_state.h
   src/abi/clip_session.cpp
   src/abi/clip_session.h
+  # #813: GPX geotagging, the session both chromes drive (Windows through geotag_abi.cpp).
+  src/abi/geotag_session.cpp
+  src/abi/geotag_session.h
   # PR 15: recent folders (Dock menu), copy-path text, shared with Windows.
   src/shell/os_integration.cpp
   src/shell/os_integration.h
@@ -1026,6 +1033,9 @@ if(MV_BUILD_TESTS)
     # PR 12: the metadata writer, and the host-shared write queue.
     tests/test_meta_write.cpp
     tests/test_meta_location_edit.cpp
+    # #813: GPX geotagging (the parser, matching, the write and undo; the session).
+    tests/test_meta_gpx.cpp
+    tests/test_geotag_session.cpp
     tests/test_meta_writer_queue.cpp
     # PR 10: edit stack, lossless JPEG, export, the edit session.
     tests/test_edit.cpp
