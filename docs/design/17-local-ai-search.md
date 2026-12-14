@@ -376,9 +376,27 @@ return to the summary (Done also leaves the list for the folder). A list closed 
 rename, paste and new folder, so nothing leaves its place or changes key before the summary.
 
 **Final summary:** every staged item per place, unticking one forgets its bin; items gone,
-changed since or protected now (`staged`'s `"protected"`) are dimmed and will be refused. The
-**Move N items to the Trash** button is disabled until S3 moves anything; nothing leaves its
-place in S2.
+changed since or protected now (`staged`'s `"protected"`) are dimmed and will be refused.
+
+### Clear-out: Move to the Trash and Put back (#832, S3)
+
+**Move N items to the Trash** (the Recycle Bin on Windows) asks once, saying what happens in each
+place, then sends the ticked items to `clearout_json` `commit` in chunks of 25 (one `run`). The
+pack judges each again exactly as `staged` does, and only a bin still staged, there, unchanged
+(the index's mtime and size are the decision's) and not protected now goes; the rest are answered
+with a `why` (`not_staged`, `gone`, `changed`, `protected`). Each place's own bin, never a
+permanent delete:
+
+| Place | How | Put back |
+|---|---|---|
+| A file | the host's `trash_item` (`mv_host_api`, appended): `trashItemAtURL` on the Mac, keeping the resulting URL; `io::recycle_file` on Windows, keeping the `$R…` file the shell reports (`PostDeleteItem`). A volume with none is `no_trash`: nothing removed. | `put_back_item`: a rename back on that volume (`rename_no_replace`), the folders made again, and on Windows the `$I…` record removed. A file of that name there now is `taken`: both kept. Finder's Put Back and the Recycle Bin's Restore work too. |
+| A paired server's file | the Driftwire `delete` op, into `<root>/.mediaviewer-trash/YYYY-MM-DD/<rel>`. | The new `restore` op (`kRestoreOp`, apart from `kChangeOps` so older services still change files): a rename back, never replacing. |
+| A Mac's Photos library | answered back (`"photos": true`); the Mac chrome deletes them with one `PHAssetChangeRequest deleteAssets` (PhotoKit asks the person itself) into Recently Deleted, then tells the pack (`photos_binned`). `write_guard` is unchanged: no other path writes to the library. Limited access deletes only what the app may see. | Photos → Recently Deleted → Recover (PhotoKit has none): the window offers **Open Photos**. |
+
+`clearout.db`'s `binned` table keeps every run's items with where each went, forgetting the
+decision in the same transaction; the Photos ids in it are the clear-out journal the backups
+read (S4). **Put back last clear-out** (`last_run`, `put_back`) returns the last run's files; a
+run of Photos items alone holds nothing open.
 
 ## Cloud files in indexed folders
 

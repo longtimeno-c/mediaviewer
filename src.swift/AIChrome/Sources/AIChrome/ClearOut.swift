@@ -7,10 +7,12 @@
 // leave; all rebindable). The keys come back here as runCommand names. A small
 // panel over the canvas shows the reasons as chips and the progress.
 //
-// Nothing here moves, bins or writes a file: a bin is staged in the pack's
-// clearout.db, and the final summary lists what is staged. Moving it to the
-// Trash is S3. Every clearout_json call runs off the main thread (a summary
-// judges the whole index).
+// A bin is only staged in the pack's clearout.db until the final summary's
+// "Move to the Trash" (S3), after a confirmation: files go to the Trash, a
+// paired server's to its folder's trash (the pack, through the host), Photos
+// items to Recently Deleted through PhotoKit, which asks again itself. "Put
+// back" returns the last move's files. Every clearout_json call runs off the
+// main thread (a summary judges the whole index).
 import AppKit
 import AVFoundation
 import CAiApi
@@ -167,7 +169,23 @@ enum ClearOutText {
     if PhotosLibrary.isKey(place) || place == PhotosLibrary.rootKey {
       return "Photos: moved to Recently Deleted after the system asks. Recoverable there for 30 days."
     }
-    return "\(place): moved to the Trash. Finder's Put Back returns them."
+    if place.hasPrefix("remote:") {
+      return "On a paired computer: moved to that folder's trash there. Put back returns them."
+    }
+    return "\(place): moved to the Trash. Put back here, or Finder's Put Back, returns them."
+  }
+
+  /// Why an item stayed where it was after Move to the Trash.
+  static func kept(_ why: String) -> String {
+    switch why {
+    case "no_trash": return "on a drive with no Trash (never deleted outright)"
+    case "changed": return "changed since you reviewed it"
+    case "protected": return "protected now"
+    case "gone": return "already gone"
+    case "not_staged": return "no longer staged"
+    case "photos_declined": return "Photos did not delete them"
+    default: return "could not be moved"
+    }
   }
 }
 
@@ -200,6 +218,11 @@ final class ClearOutModel: ObservableObject {
   @Published private(set) var decided = 0
   @Published private(set) var binnedBytes: Int64 = 0
   @Published private(set) var busy = false
+  // The final summary's move, and the last move's Put back (S3).
+  @Published private(set) var committing = false
+  @Published private(set) var outcome: String?
+  @Published private(set) var lastRunFiles = 0
+  @Published private(set) var lastRunPhotos = 0
 
   /// One review window, one session: "skip" asks again only in a later one.
   private(set) var session = UUID().uuidString
@@ -248,6 +271,7 @@ final class ClearOutModel: ObservableObject {
   }
 
   func opened() {
+    loadLastRun()
     session = UUID().uuidString
     steps.removeAll()
     skippedPiles.removeAll()
@@ -545,8 +569,116 @@ final class ClearOutModel: ObservableObject {
     }
   }
 
-  /// What S3 will move: neither gone, changed since, nor protected now.
+  /// What Move to the Trash takes: neither gone, changed since, nor protected now.
   var movable: [ClearOutStaged] { staged.filter { !$0.gone && !$0.changed && $0.protectedBy.isEmpty } }
+
+  // MARK: Move to the Trash, and Put back (S3)
+
+  func commit() {
+    guard !busy, !committing else { return }
+    let items = movable
+    guard !items.isEmpty else { return }
+    let photos = items.filter { PhotosLibrary.isKey($0.key) }.count
+    let server = items.filter { $0.key.hasPrefix("remote:") }.count
+    let files = items.count - photos - server
+    let bytes = items.reduce(Int64(0)) { $0 + $1.bytes }
+    let alert = NSAlert()
+    alert.messageText = "Move \(countText(UInt64(items.count))) items (\(bytesText(UInt64(bytes)))) to the Trash?"
+    var lines: [String] = []
+    if files > 0 { lines.append("\(countText(UInt64(files))) files go to the Trash. Put back returns them.") }
+    if server > 0 {
+      lines.append("\(countText(UInt64(server))) on a paired computer go to that folder's trash there.")
+    }
+    if photos > 0 {
+      lines.append("\(countText(UInt64(photos))) from Photos go to Recently Deleted for 30 days, on every device "
+                   + "with iCloud Photos. Photos asks you first.")
+    }
+    alert.informativeText = lines.joined(separator: "\n")
+    alert.addButton(withTitle: "Move to the Trash")
+    alert.addButton(withTitle: "Cancel")
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    committing = true
+    outcome = nil
+    let size = Dictionary(items.map { ($0.key, $0.bytes) }, uniquingKeysWith: { a, _ in a })
+    Task {
+      var run: Int64 = 0
+      var moved = 0
+      var movedBytes: Int64 = 0
+      var kept: [String: Int] = [:]
+      var photoKeys: [String] = []
+      // In chunks, so a long move shows its progress and a slow server holds no summary up.
+      let keys = items.map(\.key)
+      for start in stride(from: 0, to: keys.count, by: 25) {
+        let chunk = Array(keys[start..<min(start + 25, keys.count)])
+        var extra: [String: Any] = ["keys": chunk]
+        if run > 0 { extra["run"] = run }
+        guard let j = await call("commit", extra) else {
+          kept["failed", default: 0] += chunk.count
+          continue
+        }
+        run = int64(j["run"])
+        for it in j["items"] as? [[String: Any]] ?? [] {
+          let key = it["key"] as? String ?? ""
+          if it["photos"] as? Bool == true {
+            photoKeys.append(key)
+          } else if it["ok"] as? Bool == true {
+            moved += 1
+            movedBytes += size[key] ?? 0
+          } else {
+            kept[it["why"] as? String ?? "failed", default: 0] += 1
+          }
+        }
+        outcome = "Moved \(countText(UInt64(moved))) of \(countText(UInt64(items.count)))…"
+      }
+      if !photoKeys.isEmpty {
+        let deleted = await PhotosLibrary.deleteForClearOut(photoKeys)
+        if !deleted.isEmpty, run > 0 {
+          _ = await call("photos_binned", ["run": run, "keys": deleted])
+          moved += deleted.count
+          movedBytes += deleted.reduce(Int64(0)) { $0 + (size[$1] ?? 0) }
+        }
+        if deleted.count < photoKeys.count { kept["photos_declined", default: 0] += photoKeys.count - deleted.count }
+      }
+      committing = false
+      var text = "Moved \(countText(UInt64(moved))) items, \(bytesText(UInt64(movedBytes))) freed when emptied."
+      for (why, n) in kept.sorted(by: { $0.key < $1.key }) {
+        text += " \(countText(UInt64(n))) stayed: \(ClearOutText.kept(why))."
+      }
+      outcome = text
+      openStaged()
+      loadLastRun()
+    }
+  }
+
+  func loadLastRun() {
+    Task {
+      let j = await call("last_run")
+      let items = j?["items"] as? [[String: Any]] ?? []
+      lastRunFiles = items.filter { ($0["place"] as? String) != "photos" && ($0["put_back"] as? Bool) != true }.count
+      lastRunPhotos = items.filter { ($0["place"] as? String) == "photos" }.count
+    }
+  }
+
+  /// The last move's files back where they were, never over a file there now.
+  func putBack() {
+    guard !committing, lastRunFiles > 0 else { return }
+    committing = true
+    Task {
+      let j = await call("put_back")
+      committing = false
+      let items = j?["items"] as? [[String: Any]] ?? []
+      let back = items.filter { $0["ok"] as? Bool == true }.count
+      let taken = items.filter { $0["why"] as? String == "taken" }.count
+      let gone = items.filter { $0["why"] as? String == "gone" }.count
+      var text = "Put back \(countText(UInt64(back))) items."
+      if taken > 0 { text += " \(countText(UInt64(taken))) stayed in the Trash: a file of that name is there now." }
+      if gone > 0 { text += " \(countText(UInt64(gone))) were no longer in the Trash." }
+      if j == nil { text = "Clear out could not put them back." }
+      outcome = text
+      loadLastRun()
+      refresh()
+    }
+  }
 }
 
 // MARK: the summary window
@@ -657,6 +789,7 @@ struct ClearOutSummaryView: View {
            : "Nothing staged yet")
         .font(.callout).foregroundStyle(AITheme.body)
       Spacer()
+      ClearOutAfterMove(model: model)
       Button("Final summary…") { model.openStaged() }
         .disabled(model.summary.staged == 0)
         .keyboardShortcut(.defaultAction)
@@ -763,12 +896,14 @@ struct ClearOutStagedView: View {
       }
       Divider()
       HStack {
-        Text("Moving items arrives in the next update. Until then nothing leaves its place.")
-          .font(.callout).foregroundStyle(AITheme.body)
+        Text(model.outcome ?? "Nothing leaves its place until you move it.")
+          .font(.callout).foregroundStyle(AITheme.body).lineLimit(3)
         Spacer()
-        Button("Move \(countText(UInt64(model.movable.count))) items to the Trash") {}
-          .disabled(true)
-          .help("Comes with Clear out's next step (#832 S3)")
+        ClearOutAfterMove(model: model)
+        if model.committing { ProgressView().controlSize(.small) }
+        Button("Move \(countText(UInt64(model.movable.count))) items to the Trash") { model.commit() }
+          .disabled(model.movable.isEmpty || model.committing || model.busy)
+          .keyboardShortcut(.defaultAction)
       }
       .padding(.horizontal, 20).padding(.vertical, 12)
     }
@@ -777,6 +912,24 @@ struct ClearOutStagedView: View {
   private var places: [String] {
     var seen = Set<String>()
     return model.staged.map(\.place).filter { seen.insert($0).inserted }
+  }
+}
+
+/// After a move: Put back the last one's files; Photos' are in Recently Deleted.
+struct ClearOutAfterMove: View {
+  @ObservedObject var model: ClearOutModel
+
+  var body: some View {
+    HStack(spacing: 8) {
+      if model.lastRunPhotos > 0 {
+        Button("Open Photos") { PhotosLibrary.openPhotos() }
+          .help("Items from Photos are in Recently Deleted for 30 days: Recover them there.")
+      }
+      if model.lastRunFiles > 0 {
+        Button("Put back last clear-out (\(countText(UInt64(model.lastRunFiles))))") { model.putBack() }
+          .disabled(model.committing)
+      }
+    }
   }
 }
 
