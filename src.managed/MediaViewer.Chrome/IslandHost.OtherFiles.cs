@@ -27,25 +27,32 @@ public static partial class IslandHost
 
     private static void ReloadOtherFiles()
     {
-        OtherFiles.Clear();
+        var fresh = new List<OtherFileVm>();
         MediaViewerSession? session = _folderSession;
-        if (session is null) return;
-        try
+        if (session is not null)
         {
-            uint count = session.FolderFileCount;
-            for (uint i = 0; i < count; ++i)
+            try
             {
-                MvFolderFile file = session.FolderFileAt(i);
-                OtherFiles.Add(new OtherFileVm(session.FolderFileName(i), session.FolderFilePath(i),
-                                               file.Size, file.MtimeUnix));
+                uint count = session.FolderFileCount;
+                for (uint i = 0; i < count; ++i)
+                {
+                    MvFolderFile file = session.FolderFileAt(i);
+                    fresh.Add(new OtherFileVm(session.FolderFileName(i), session.FolderFilePath(i),
+                                              file.Size, file.MtimeUnix));
+                }
+            }
+            catch (MediaViewerException ex)
+            {
+                // The listing moved under us (a relist cleared it): the next
+                // FOLDER_READY reloads it.
+                Debug.WriteLine(ex);
             }
         }
-        catch (MediaViewerException ex)
-        {
-            // The listing moved under us (a relist cleared it): the next
-            // FOLDER_READY reloads it.
-            Debug.WriteLine(ex);
-        }
+        // A relist that changed no file (a photo landed beside them) keeps the
+        // rows, and the keyboard's place on one.
+        if (fresh.SequenceEqual(OtherFiles)) return;
+        OtherFiles.Clear();
+        foreach (OtherFileVm vm in fresh) OtherFiles.Add(vm);
     }
 
     /// <summary>The header and rows, added under the photos by BuildGallery.</summary>
@@ -81,7 +88,10 @@ public static partial class IslandHost
         }
         if (_fileRepeater is not null)
         {
-            if (show) RealiseSource(_fileRepeater, OtherFiles, _galleryRoot);
+            // Bound once; the collection's own changes reach the rows. No
+            // forced layout pass: this runs on every gallery update.
+            if (show && !ReferenceEquals(_fileRepeater.ItemsSource, OtherFiles))
+                _fileRepeater.ItemsSource = OtherFiles;
             _fileRepeater.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         }
         return show;
@@ -192,11 +202,8 @@ public static partial class IslandHost
     }
 }
 
-internal sealed class OtherFileVm(string name, string path, ulong size, long mtimeUnix)
+internal sealed record OtherFileVm(string Name, string Path, ulong Size, long MtimeUnix)
 {
-    public string Name { get; } = name;
-    public string Path { get; } = path;
-    public ulong Size { get; } = size;
-    public string ModifiedText { get; } = mtimeUnix <= 0 ? ""
-        : DateTimeOffset.FromUnixTimeSeconds(mtimeUnix).LocalDateTime.ToString("g", System.Globalization.CultureInfo.CurrentCulture);
+    public string ModifiedText => MtimeUnix <= 0 ? ""
+        : DateTimeOffset.FromUnixTimeSeconds(MtimeUnix).LocalDateTime.ToString("g", System.Globalization.CultureInfo.CurrentCulture);
 }
