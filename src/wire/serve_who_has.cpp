@@ -149,6 +149,10 @@ std::vector<asset_claim> who_has::claim(const root_config& root, const device_ke
         out.back().by = c.label;
         continue;
       }
+      // Asking again does not make a claim last longer: only its bytes arriving do (alive). A
+      // device whose runs keep ending before it sends (a phone left after a minute) holds a file
+      // for kClaimSeconds from its first question at most, never for good.
+      if (c.device == device && c.until > t) continue;
       c.device = device;
       c.label = std::string(label);
       c.until = t + std::chrono::seconds(kClaimSeconds);
@@ -262,6 +266,12 @@ void who_has::delivered(const root_config& root, const asset_ref& ref, const std
     d->second.created = st ? st->created_unix : 0;
     d->second.id = id;
     return;
+  }
+  // Another photo's record at this place no longer vouches for what is there by its time alone
+  // (a file system may give the new file the old one's number, and both were dated the same):
+  // the next question about it hashes.
+  for (auto& [other, d] : f.done) {
+    if (other != key && d.rel == rel) d.mtime_ns = 0;
   }
   entry e;
   e.rel = rel;

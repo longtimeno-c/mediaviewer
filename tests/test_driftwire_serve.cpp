@@ -1665,11 +1665,15 @@ TEST_CASE("serve backup: who has which photo, claimed, delivered, gone and dated
   // Claims are not kept across a restart (only deliveries are): the phone asks for the clip again.
   b = who->claim(root, phone, "iPhone", {clip}, {}, nullptr);
   CHECK(b[0].k == serve::asset_claim::kind::mine);
-  // A claim with no sign of life ends: after kClaimSeconds the clip is the Mac's to take.
+  // A claim with no sign of life ends: after kClaimSeconds the clip is the Mac's to take. Asking
+  // again meanwhile (a phone whose runs keep being cut short) does not make it last longer.
   a = who->claim(root, mac, "MacBook", {clip}, {}, nullptr);
   CHECK(a[0].k == serve::asset_claim::kind::busy);
   CHECK(a[0].by == "iPhone");
-  t += std::chrono::seconds(serve::backup::kClaimSeconds + 1);
+  t += std::chrono::seconds(serve::backup::kClaimSeconds / 2);
+  b = who->claim(root, phone, "iPhone", {clip}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);
+  t += std::chrono::seconds(serve::backup::kClaimSeconds / 2 + 1);
   a = who->claim(root, mac, "MacBook", {clip}, {}, nullptr);
   CHECK(a[0].k == serve::asset_claim::kind::mine);
 
@@ -1681,6 +1685,9 @@ TEST_CASE("serve backup: who has which photo, claimed, delivered, gone and dated
   { std::ofstream(dir.root() / "2026" / "01" / "IMG_0001.HEIC", std::ios::binary) << bytes; }
   who->delivered(root, photo, "2026/01/IMG_0001.HEIC", bytes.size(), hash_of(bytes), phone, "iPhone");
   { std::ofstream(dir.root() / "2026" / "01" / "IMG_0001.HEIC", std::ios::binary) << "PHOTO BYTES"; }
+  // An edit changes the file's time; two writes this close can share one tick (NTFS), so it is set.
+  fs::last_write_time(dir.root() / "2026" / "01" / "IMG_0001.HEIC",
+                      fs::last_write_time(dir.root() / "2026" / "01" / "IMG_0001.HEIC") + std::chrono::seconds(5));
   t += std::chrono::seconds(serve::backup::kClaimSeconds + 1);
   a = who->claim(root, mac, "MacBook", {photo}, {}, nullptr);
   CHECK(a[0].k == serve::asset_claim::kind::mine);
