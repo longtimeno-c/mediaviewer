@@ -173,6 +173,10 @@ carries no signatures.
   goes to its store and is pushed at once; the copy is pulled again when listed after 120 s, or on
   `{"do":"sync"}`. A create with `"server"` makes the album there. A server album holds only that
   server's items (O2).
+- The phone (`src/mobile/albums_abi.cpp`, `LinkCollections.swift`): `mv_link_albums` carries the op;
+  the store's `outbox` verb gives the puts not yet sent and `merge_server` takes the answer and the
+  revision (`albums-<library>.rev`). An edit syncs at once, the list pulls every 120 s; the sample keeps
+  its albums on the phone.
 - Not built yet: §3.4 below (the catalogue copy), `pair-code --albums` on the command line (the
   admin `guest_code` verb takes `albums` already).
 
