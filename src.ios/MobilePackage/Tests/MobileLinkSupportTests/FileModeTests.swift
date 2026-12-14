@@ -180,6 +180,36 @@ final class FileTagsTests: XCTestCase {
     XCTAssertNil(FileTags.readDated(head: Data("not a picture at all".utf8)))
   }
 
+  /// A TIFF with IFD0 -> the EXIF directory -> `tag` holding `stamp`, as a DNG or a camera RAW
+  /// starts, followed by `padding` bytes of what ImageIO would need the rest of the file to read.
+  private func rawHead(_ stamp: String, tag: UInt16 = 0x9003, little: Bool = true) -> Data {
+    func u16(_ v: UInt16) -> [UInt8] { little ? [UInt8(v & 0xFF), UInt8(v >> 8)] : [UInt8(v >> 8), UInt8(v & 0xFF)] }
+    func u32(_ v: UInt32) -> [UInt8] { little ? u16(UInt16(v & 0xFFFF)) + u16(UInt16(v >> 16)) : u16(UInt16(v >> 16)) + u16(UInt16(v & 0xFFFF)) }
+    var out: [UInt8] = (little ? [0x49, 0x49] : [0x4D, 0x4D]) + u16(42) + u32(8)
+    out += u16(1) + u16(0x8769) + u16(4) + u32(1) + u32(26) + u32(0)  // IFD0 at 8, EXIF at 26
+    out += u16(1) + u16(tag) + u16(2) + u32(20) + u32(44) + u32(0)  // its text at 44
+    out += Array(stamp.utf8) + [0]
+    return Data(out + [UInt8](repeating: 0xEE, count: 4096))
+  }
+
+  func testARawCutOffAtTheHeadStillSaysWhenItWasTaken() throws {
+    let utc = TimeZone(identifier: "UTC")!
+    let taken = FileTags.exifDate("2024:04:15 18:09:44", timeZone: utc)
+    for little in [true, false] {
+      let head = rawHead("2024:04:15 18:09:44", little: little)
+      XCTAssertEqual(FileTags.tiffTakenAt(head: head, timeZone: utc), taken)
+      XCTAssertEqual(try XCTUnwrap(FileTags.readDated(head: head, timeZone: utc)).takenAt, taken, "ImageIO cannot open it")
+    }
+    XCTAssertEqual(FileTags.tiffTakenAt(head: rawHead("2024:04:15 18:09:44", tag: 0x9004), timeZone: utc), taken, "digitized")
+    XCTAssertNil(FileTags.tiffTakenAt(head: rawHead("0000:00:00 00:00:00"), timeZone: utc), "a clock never set")
+    XCTAssertNil(FileTags.tiffTakenAt(head: rawHead("2024:04:15 18:09:44", tag: 0x0132), timeZone: utc), "no capture date in it")
+    XCTAssertNil(FileTags.tiffTakenAt(head: rawHead("2024:04:15 18:09:44").prefix(40), timeZone: utc), "cut before the date")
+    XCTAssertNil(FileTags.tiffTakenAt(head: try iPhoneJPEG(), timeZone: utc), "not a TIFF")
+    var loop = [UInt8](rawHead("2024:04:15 18:09:44"))
+    loop[10] = 0xFF; loop[11] = 0xFF  // a directory that claims 65535 entries
+    XCTAssertNil(FileTags.tiffTakenAt(head: Data(loop), timeZone: utc))
+  }
+
   func testTheWallClockFormatsTheSameInAnyZone() throws {
     let zone = TimeZone(identifier: "America/New_York")!
     let date = try XCTUnwrap(FileTags.exifDate("2020:12:25 08:30:00", timeZone: zone))
