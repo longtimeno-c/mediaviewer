@@ -832,16 +832,21 @@ that is not a leap year, 29 February is included.
 - *Without Places.* A trip with no labels is shown by its dates alone (`"places": false`). People is
   not used.
 
-**Desktop.**
+**Desktop.** No view of its own (owner, 2026-12-14: one place to browse); the timeline is the
+gallery's date groups (docs/design/16 "Gallery").
 
-- *Opening it.* ⌘⇧T / Ctrl+Shift+T (`timeline_open`; it loads the pack on demand like search).
-- *Mac.* `TimelinePanel.swift` in AI.bundle, a panel beside the search panel: Memories and Years,
-  then a year's months, then a month's days.
-- *Keys.* The arrows move between tiles, Return opens, ⌘Return opens everything under the tile,
-  Esc / Backspace goes up a level.
-- *Opening a day.* The gallery gets the whole month (`timeline_items_json`), placed at that day's
-  first item. No date opens its own list.
-- *Windows.* `TimelineWindow.cs` in `MediaViewer.Ai.Chrome` does the same over `Ai.cs`'s wrappers.
+- *Opening it.* ⌘⇧T / Ctrl+Shift+T (`timeline_open`; it loads the pack on demand like search) opens
+  **All photos** in the gallery: every indexed photo and clip (`timeline_items_json`, all of time
+  and No date, with each item's day), newest first, No date last, grouped by month. Mac:
+  `AllPhotos.swift` in AI.bundle; Windows: `AllPhotos.cs` in `MediaViewer.Ai.Chrome`.
+- *Memories.* `moments_json` (On this day, then trips) becomes a row of cards above the groups,
+  each a run of All photos' positions (first, count, cover); a card opens the viewer at its first
+  item.
+- *Groups.* The gallery's Group control (None / Days / Months / Years) works on any date-ordered
+  listing: All photos, or a folder sorted by date taken (choosing a group sorts a folder so). A
+  folder's days come from the tag pass through the same accessor (`calendar::capture_day`); while
+  grouped, the sort puts No date last (`sort_order.undated_last`). Each group starts a row and has
+  a header ("December 2024 · 291"); the arrow keys move by those rows (`io/gallery_groups.h`).
 
 **Phone.**
 

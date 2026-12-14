@@ -952,6 +952,11 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
 
 // {"title": String, "paths": [String], "moments": [Number] (ms, -1 none),
 //  "select": Number, "gallery": Bool}. Enter / Cmd+Enter in the search panel.
+// #814, all optional, for a date-ordered list (All photos, ⌘⇧T): "dated": Bool,
+// "days": [Number] (yyyymmdd, 0 No date; aligned with "paths"), "group": Number
+// (1-3: the Group setting when it is None), "memories": String (a JSON array of
+// {"title","detail","first","count","cover"}, positions in "paths");
+// mv_chrome_set_list_days.
 - (NSNumber*)openList:(NSDictionary*)request {
   NSArray* paths = [request[@"paths"] isKindOfClass:[NSArray class]] ? request[@"paths"] : nil;
   if (paths.count == 0) return @NO;
@@ -988,7 +993,21 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
   // (Places' "portugal"), on their workers; their rows show under the result
   // list's title when they arrive (CommandBarView ListTitleBar). A query with
   // place terms asks nobody: the pack intersected them already (#441).
-  if (ok) (void)mv::addon::default_slots().search(MV_SLOT_SCOPE_LOCAL, title.UTF8String ?: "", "");
+  const bool dated = [request[@"dated"] respondsToSelector:@selector(boolValue)] && [request[@"dated"] boolValue];
+  if (ok && dated) {
+    NSArray* days = [request[@"days"] isKindOfClass:[NSArray class]] ? request[@"days"] : nil;
+    std::vector<int32_t> day;
+    if (days.count == paths.count) {
+      day.reserve(days.count);
+      for (id d in days) day.push_back([d isKindOfClass:[NSNumber class]] ? [(NSNumber*)d intValue] : 0);
+    }
+    const int32_t group = [request[@"group"] respondsToSelector:@selector(intValue)] ? [request[@"group"] intValue] : 0;
+    NSString* memories = [request[@"memories"] isKindOfClass:[NSString class]] ? request[@"memories"] : @"";
+    (void)mv_chrome_set_list_days(ptrs.data(), day.empty() ? nullptr : day.data(), static_cast<int32_t>(ptrs.size()),
+                                  true, group, memories.UTF8String ?: "");
+  }
+  // A dated list is the library, not a query: nobody else is asked.
+  if (ok && !dated) (void)mv::addon::default_slots().search(MV_SLOT_SCOPE_LOCAL, title.UTF8String ?: "", "");
   return ok ? @YES : @NO;
 }
 

@@ -211,6 +211,16 @@ click selects a tile, a double-click or `Enter` opens it, `/` finds one. Opening
 a clip; closing resumes it. Folder path sits in the command bar left of `?`, with Back, Forward, Up
 and Root.
 
+**Date groups (#814).** A Group control (None / Days / Months / Years; Mac `mv.galleryGroup`,
+Windows `gallery-group.txt`) puts a header over each run of photos sharing a day, month or year
+("December 2024 · 291", "No date · 12"), with each group starting a row. It applies to a
+date-ordered listing only: a folder sorted by date taken (picking a group in another folder sorts
+it so, newest first) or a list opened dated (All photos, ⌘⇧T / Ctrl+Shift+T, with Memories above;
+docs/design/17 "Timeline"). Days come from `calendar::capture_day`, the one accessor the index and
+the phone use; while grouped, No date sorts last. The arrow keys step by the drawn rows
+(`io/gallery_groups.h`: `section_starts`, `step_row`) over the photos shown after a file-search
+filter; folder tiles keep their block above.
+
 #### Folder navigation
 
 Finder's and Explorer's model on both hosts (`shell/browse_history.h`, beside `browse_path.h`):

@@ -60,6 +60,11 @@ public static partial class IslandHost
             {
                 if (_galleryGroupChosen) return;
                 _galleryGroup = saved;
+                // A sort saved before the group was: No date last while grouped.
+                if (_folderSession is not null && SortForGroups(_sortPacked) != _sortPacked)
+                {
+                    Send(Command.SetSort, SortForGroups(_sortPacked));
+                }
                 ReadItemDays();
                 RefreshGalleryGroups();
             });
@@ -93,7 +98,11 @@ public static partial class IslandHost
         }
         if (sortFolder && group != 0 && !_listOpen && (_sortPacked & 7) != SortDateTaken)
         {
-            Send(Command.SetSort, SortDateTaken | SortDescending);
+            Send(Command.SetSort, SortDateTaken | SortDescending | SortUndatedLast);
+        }
+        else if (SortForGroups(_sortPacked) != _sortPacked)
+        {
+            Send(Command.SetSort, SortForGroups(_sortPacked));
         }
         ReadItemDays();
         RefreshGalleryGroups();
@@ -101,6 +110,12 @@ public static partial class IslandHost
 
     private const int SortDateTaken = 4;   // mv_folder_set_sort's key bits
     private const int SortDescending = 8;
+    private const int SortUndatedLast = 16;  // #814: No date after the dated, either direction
+
+    /// <summary>While grouped and sorted by date taken, No date is one group at the end
+    /// (io::sort_order.undated_last); otherwise the plain order.</summary>
+    private static int SortForGroups(int packed) =>
+        _galleryGroup != 0 && (packed & 7) == SortDateTaken ? packed | SortUndatedLast : packed & ~SortUndatedLast;
 
     // ---- each item's day ---------------------------------------------------------------
 
@@ -124,6 +139,10 @@ public static partial class IslandHost
         public string CoverPath = "";
         public int First = -1;
         public int Cover = -1;
+        // Its days (yyyymmdd): with its first item not listed (a kind filter, gone), the card
+        // opens at the first listed item in this range instead.
+        public int DayLo;
+        public int DayHi;
     }
 
     private static DatedList? _datedPending;  // asked for; becomes _datedList when it lands
@@ -146,13 +165,19 @@ public static partial class IslandHost
         if (_folderSession is null || paths.Length == 0) return;
         var byPath = new Dictionary<string, int>(paths.Length, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < paths.Length; ++i) byPath.TryAdd(paths[i], i < days.Length ? Math.Max(0, days[i]) : 0);
-        _datedPending = new DatedList(title, byPath, ParseMemories(memoriesJson, paths));
+        _datedPending = new DatedList(title, byPath, ParseMemories(memoriesJson, paths, days));
         // All photos opens grouped: Months unless a group was already chosen.
-        if (_galleryGroup == 0 && group is >= 1 and <= 3) SetGalleryGroup(group, sortFolder: false);
+        // Saved directly: the folder being left is not re-sorted or re-read for it.
+        if (_galleryGroup == 0 && group is >= 1 and <= 3)
+        {
+            _galleryGroup = group;
+            _galleryGroupChosen = true;
+            SaveGalleryGroup(group);
+        }
         if (!HostOpenList(title, paths, null, 0, gallery: true)) _datedPending = null;
     }
 
-    private static List<MemoryCard> ParseMemories(string json, string[] paths)
+    private static List<MemoryCard> ParseMemories(string json, string[] paths, int[] days)
     {
         var list = new List<MemoryCard>();
         if (string.IsNullOrWhiteSpace(json)) return list;
@@ -167,8 +192,12 @@ public static partial class IslandHost
                 int cover = (int)JNum(m, "cover", first);
                 if ((uint)first >= (uint)paths.Length) continue;
                 if ((uint)cover >= (uint)paths.Length) cover = first;
+                int last = Math.Min(paths.Length - 1, first + Math.Max(1, (int)JNum(m, "count", 1)) - 1);
+                int hi = first < days.Length ? days[first] : 0, lo = last < days.Length ? days[last] : 0;
                 list.Add(new MemoryCard
                 {
+                    DayLo = Math.Min(lo, hi),
+                    DayHi = Math.Max(lo, hi),
                     Title = JStr(m, "title"),
                     Detail = JStr(m, "detail"),
                     FirstPath = paths[first],
@@ -211,6 +240,17 @@ public static partial class IslandHost
             foreach (MemoryCard card in dated.Memories)
             {
                 card.First = at.TryGetValue(card.FirstPath, out int f) ? f : -1;
+                if (card.First < 0 && card.DayLo > 0)
+                {
+                    for (int i = 0; i < Items.Count; ++i)
+                    {
+                        if (dated.Days.TryGetValue(Items[i].Path, out int d) && d >= card.DayLo && d <= card.DayHi)
+                        {
+                            card.First = i;
+                            break;
+                        }
+                    }
+                }
                 card.Cover = at.TryGetValue(card.CoverPath, out int c) ? c : card.First;
             }
         }
@@ -268,7 +308,6 @@ public static partial class IslandHost
     private static object? _groupShownSource;
     private static GroupGridLayout? _groupLayout;
     private static UniformGridLayout? _galleryUniform;
-    private static Microsoft.UI.Dispatching.DispatcherQueueTimer? _groupTagWatch;
 
     /// <summary>
     /// Recomputes the groups over what the grid shows (file search's filter included),
@@ -315,7 +354,6 @@ public static partial class IslandHost
         _groupShownSource = shown;
         ApplyGroupLayout();
         UpdateGroupControl();
-        WatchTagPassForGroups();
     }
 
     // The grid's layout follows: the uniform one with no groups (exactly as before),
@@ -348,40 +386,20 @@ public static partial class IslandHost
     private static bool GroupsDrawn => _groupStarts.Length > 0 && _galleryRepeater is not null &&
                                        ReferenceEquals(_galleryRepeater.Layout, _groupLayout);
 
-    // While a folder's tag pass is still learning dates, its groups follow it (the Mac's
-    // item_days_generation). Once a second, only while grouped tiles are on screen.
-    private static void WatchTagPassForGroups()
-    {
-        bool want = _galleryVisible && GroupsActive && !_listOpen && Items.Count > 0;
-        if (!want)
-        {
-            _groupTagWatch?.Stop();
-            return;
-        }
-        if (_groupTagWatch is null)
-        {
-            if (_dispatcher is null) return;
-            _groupTagWatch = _dispatcher.DispatcherQueue.CreateTimer();
-            _groupTagWatch.Interval = TimeSpan.FromSeconds(1);
-            _groupTagWatch.IsRepeating = true;
-            _groupTagWatch.Tick += (_, _) => Guarded(() =>
-            {
-                if (_folderSession is null || !_galleryVisible || !GroupsActive || _listOpen)
-                {
-                    _groupTagWatch?.Stop();
-                    return;
-                }
-                if (_folderSession.FolderTagGeneration == _itemDaysTag) return;
-                ReadItemDays();
-                RefreshGalleryGroups();
-            });
-        }
-        if (!_groupTagWatch.IsRunning) _groupTagWatch.Start();
-    }
+    // A folder's tag pass re-sorts the listing once, when it ends (abi.cpp's scan callback), and
+    // that relist reads the days again (OnGroupsListing): no re-grouping per tick over an order
+    // not yet sorted by the dates arriving (the Mac's item_days_generation follows the listing).
 
     /// <summary>The settings push (sort order) may have made the listing dated or not.</summary>
     private static void OnSortForGroups(int sortBefore)
     {
+        // A sort chosen elsewhere (menu, Settings, a saved one) keeps No date last while grouped.
+        int wanted = SortForGroups(_sortPacked);
+        if (wanted != _sortPacked && !_listOpen)
+        {
+            Send(Command.SetSort, wanted);
+            return;  // its push comes back here
+        }
         if ((sortBefore & 7) == (_sortPacked & 7)) return;
         ReadItemDays();
         RefreshGalleryGroups();
@@ -498,7 +516,6 @@ public static partial class IslandHost
         _memoriesRow = null;
         _memoriesCards = null;
         UnbindMemoryCards();
-        _groupTagWatch?.Stop();
     }
 
     // ---- the Group control -------------------------------------------------------------
