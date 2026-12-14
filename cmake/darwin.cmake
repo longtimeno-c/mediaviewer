@@ -368,6 +368,8 @@ add_library(mv_meta_parse STATIC
   src/meta/generators.cpp
   src/meta/probe.cpp
   src/meta/gpmf.cpp
+  src/meta/strip.cpp
+  src/meta/strip.h
   src/meta/telemetry.h
   src/meta/probe.h
   src/meta/parse.h
@@ -405,6 +407,8 @@ add_library(mv_meta STATIC
   src/meta/search.cpp
   src/meta/meta_cache.cpp
   src/meta/tag_index.cpp
+  src/meta/privacy.cpp
+  src/meta/privacy.h
   src/meta/write.h
   src/meta/search.h
   src/meta/meta_cache.h
@@ -608,6 +612,8 @@ add_library(mv_shell STATIC
   src/shell/meta_store.h
   # PR 12: the write queue behind the rating keys and the comment field.
   src/shell/meta_writer.cpp
+  src/shell/meta_trust.cpp
+  src/shell/meta_trust.h
   src/shell/meta_writer.h
   # Issue #72: files the viewer shows but must never change (a Photos library).
   src/shell/write_guard.cpp
@@ -1013,6 +1019,8 @@ if(MV_BUILD_TESTS)
     # PR 9: the metadata read model. Fixtures are built in the test.
     tests/test_meta.cpp
     tests/test_meta_provenance.cpp
+    # #604: What this file reveals (findings, Remove, the shareable copy).
+    tests/test_meta_privacy.cpp
     tests/test_meta_bench.cpp
     tests/test_meta_location.cpp
     # #606: GoPro GPMF and DJI subtitle telemetry, a clip's route.
