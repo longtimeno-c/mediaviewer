@@ -194,6 +194,7 @@ struct MediaGrid<Header: View>: View {
         }
       }
       .dropsHold()
+      .barHidesOnScroll()
       .onChange(of: scrollTarget?.wrappedValue) { _, target in
         guard let target, entries.indices.contains(target) else { return }
         // A section starting there: its header, so the day's name is on screen too.

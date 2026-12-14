@@ -56,6 +56,8 @@ struct FolderScreen: View {
       // Its title, and Add, Select and the bar under what is chosen where this phone may change files.
       .modifier(FolderEditing(page: page))
       .environment(\.shownPage, page)
+      // Owner, 2026-12-14: the bar steps aside while the photos scroll; Select mode keeps it.
+      .environment(\.barHidesOnScroll, !page.selecting)
       .toolbar {
         if let chip = model.routeChip, !page.selecting {
           // Under the folder's name, in the bar's middle: beside Add and Select on the trailing

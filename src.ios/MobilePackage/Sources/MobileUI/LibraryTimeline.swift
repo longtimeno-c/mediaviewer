@@ -215,6 +215,7 @@ private struct CoverGrid<Header: View>: View {
       }
       .padding(Theme.inset)
     }
+    .barHidesOnScroll()
   }
 }
 
