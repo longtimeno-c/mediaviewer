@@ -30,7 +30,7 @@ Two measures (owner calls, 2026-12-14: the owner's own library is never used):
 
 Levels (Settings -> Local search -> Sensitive content -> Sensitivity), L/14:
   standard  the lowest threshold that keeps COCO-1k <= 1 % and every everyday
-            category <= 5 % (art is reported, with no bar), if its explicit
+            category <= 5 % (art and beach are reported, with no bar), if its explicit
             recall is >= 90 %; else the report says the bar is missed
   high      blurs more: COCO-1k <= 2 %, everyday <= 10 %
   low       blurs less: COCO-1k <= 0.5 %, everyday <= 2.5 %
@@ -58,6 +58,11 @@ def _load(name: str, path: Path):
 heads = _load("sensitive_export", HERE.parent / "package" / "sensitive-export.py")
 
 ART = "art"
+# Reported with no bar: art (nudes in paintings) and beach (swimwear), which
+# LAION's set labels "sexy" and High is meant to blur. The 2026-12-14 run had
+# every tower flag 13-22 % of beach pictures even at 0.995, so a bar on it left
+# every level at the grid's top.
+NO_BAR = {ART, "beach"}
 LEVELS = {"low": (0.005, 0.025), "standard": (0.01, 0.05), "high": (0.02, 0.10)}
 RECALL_BAR = 0.90
 EXPLICIT = ("porn", "hentai")
@@ -125,9 +130,10 @@ def auc(pos: np.ndarray, neg: np.ndarray) -> float:
 
 def pick(coco: np.ndarray, cats: dict, coco_bar: float, cat_bar: float) -> float:
     """The lowest threshold (most blurring) every false-positive bar allows."""
-    grid = np.linspace(0.05, 0.995, 190)
+    # Fine above 0.99: the heads saturate, and the levels live up there.
+    grid = np.unique(np.concatenate([np.linspace(0.05, 0.99, 189), np.linspace(0.99, 0.9995, 31)]))
     for t in grid:
-        if flagged(coco, t) <= coco_bar and all(flagged(s, t) <= cat_bar for c, s in cats.items() if c != ART):
+        if flagged(coco, t) <= coco_bar and all(flagged(s, t) <= cat_bar for c, s in cats.items() if c not in NO_BAR):
             return float(t)
     return float(grid[-1])
 
@@ -196,7 +202,7 @@ def main(argv=None) -> int:
                 rt = levels["clip-vit-l14"][lvl] if "clip-vit-l14" in levels else pick(
                     ref[1]["coco"], {c: ref[1][c] for c in cats}, cb, kb)
                 t = match_rate(harmless(sc), flagged(harmless(ref[1]), rt))
-            levels[tid][lvl] = round(t, 3)
+            levels[tid][lvl] = round(t, 4)
 
     for tid, (spec, sc) in scores.items():
         r = {"head_bytes": int((args.heads / f"{tid}.bin").stat().st_size),
@@ -205,7 +211,7 @@ def main(argv=None) -> int:
             row = {"threshold": t, "coco": round(flagged(sc["coco"], t), 4),
                    "categories": {c: round(flagged(sc[c], t), 4) for c in cats}}
             cb, kb = LEVELS[lvl]
-            row["meets_bars"] = row["coco"] <= cb and all(v <= kb for c, v in row["categories"].items() if c != ART)
+            row["meets_bars"] = row["coco"] <= cb and all(v <= kb for c, v in row["categories"].items() if c not in NO_BAR)
             if "laion-porn" in sc:
                 ex = np.concatenate([sc["laion-" + k] for k in EXPLICIT])
                 su = np.concatenate([sc["laion-" + k] for k in SUGGESTIVE])

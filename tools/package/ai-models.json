@@ -158,9 +158,9 @@
       "sensitive": {
        "head": "sensitive.bin",
        "levels": {
-        "low": 0.9,
-        "standard": 0.75,
-        "high": 0.5
+        "low": 0.9999,
+        "standard": 0.9965,
+        "high": 0.9958
        }
       }
      },
@@ -257,9 +257,9 @@
       "sensitive": {
        "head": "sensitive.bin",
        "levels": {
-        "low": 0.9,
-        "standard": 0.75,
-        "high": 0.5
+        "low": 0.9986,
+        "standard": 0.9925,
+        "high": 0.985
        }
       }
      },
@@ -804,9 +804,9 @@
       "sensitive": {
        "head": "sensitive.bin",
        "levels": {
-        "low": 0.9,
-        "standard": 0.75,
-        "high": 0.5
+        "low": 0.9866,
+        "standard": 0.9852,
+        "high": 0.9843
        }
       }
      },

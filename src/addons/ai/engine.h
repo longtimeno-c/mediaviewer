@@ -70,7 +70,7 @@ struct clip_meta {
   float similar_min = 0.62f;
   std::vector<std::string> generic_prompts;
   std::string sensitive_file;  // #833: this tower's head file, or ""
-  std::array<float, 3> sensitive_levels{0.9f, 0.75f, 0.5f};
+  std::array<float, 3> sensitive_levels{0.9986f, 0.9925f, 0.985f};  // L/14's, docs/perf/sensitive-eval.md
 };
 
 struct loaded_clip {

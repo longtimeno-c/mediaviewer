@@ -63,7 +63,7 @@ struct clip_spec {
   // the tower has none) scores this tower's vectors; a score at or over a
   // level's threshold blurs (tools/ai-eval/sensitive-eval.py sets them).
   std::string sensitive_file;
-  std::array<float, 3> sensitive_levels{0.9f, 0.75f, 0.5f};
+  std::array<float, 3> sensitive_levels{0.9986f, 0.9925f, 0.985f};  // L/14's, docs/perf/sensitive-eval.md
   // The index key: a change of model, precision or preprocessing re-queues.
   [[nodiscard]] std::string spec_key() const { return id + "/" + precision + "/pre1"; }
 };
