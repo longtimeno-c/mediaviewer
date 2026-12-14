@@ -11586,12 +11586,50 @@ bool run_edit_command_area(app_state* app, mv::shell::command_id command) noexce
   }
 }
 
+// docs/plans/albums.md (#819): the folder on screen when it is one on this computer (a folder
+// album follows only those, §1.1); "" for a result list or another computer's folder.
+std::string album_folder(const app_state* app) {
+  if (!app || !app->list_title.empty() || app->current_dir.empty()) return {};
+  if (mv::remote::is_key(app->current_dir)) return {};
+  return app->current_dir;
+}
+
+// Opens the Collections sheet for open_collections, add_to_album (the selection: a gallery
+// range, the marks, else the item on screen, pairs expanded) or album_from_folder. False when
+// there is nothing to add, no folder here, or no sheet in this chrome.
+bool show_collections(app_state* app, mv::shell::command_id command) noexcept {
+  using enum mv::shell::command_id;
+  try {
+    const std::string folder = album_folder(app);
+    std::vector<std::string> paths;
+    if (command == add_to_album) {
+      paths = expand_pair_targets(app, selection_targets(app));
+      if (paths.empty()) return false;
+    }
+    if (command == album_from_folder && folder.empty()) return false;
+    mv::json::writer w;
+    w.begin_object().key("paths").begin_array();
+    for (const std::string& p : paths) w.string(p);
+    w.end_array().key("folder").string(folder).end_object();
+    const std::int32_t kind = command == add_to_album ? 1 : command == album_from_folder ? 2 : 0;
+    return app->chrome.show_collections(kind, w.str());
+  } catch (...) {
+    return false;  // out of memory: the command does nothing
+  }
+}
+
 bool run_session_command(app_state* app, mv::shell::command_id command) noexcept {
   using enum mv::shell::command_id;
   switch (command) {
     case open_settings:
       set_settings_open(app, !app->settings_open);
       return true;
+    // docs/plans/albums.md (#819): the Collections sheet does the work (IslandHost.Collections.cs):
+    // the view, the selection into an album, or the folder on screen as one.
+    case open_collections:
+    case add_to_album:
+    case album_from_folder:
+      return show_collections(app, command);
     // Milestone G: Import's commands exist only while it is installed; with
     // it absent the key falls through as if unbound (docs/design/18).
     // docs/design/25: a row an add-on's manifest contributed. The payload it asked
