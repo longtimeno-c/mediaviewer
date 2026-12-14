@@ -10,6 +10,8 @@
 #include "shell/af_focus.h"
 #include "shell/compare.h"
 #include "shell/cull_hud_draw.h"
+#include "shell/survey.h"
+#include "shell/survey_draw.h"
 #include "shell/home_ground.h"
 #include "shell/loupe.h"
 #include "shell/welcome_screen.h"
@@ -350,6 +352,7 @@ expected present_lab::rebuild_device() noexcept {
   current_image_.reset();
   previous_image_.reset();  // hold-previous's texture belongs to the same device
   pinned_image_.reset();    // so does compare's pin (issue #578)
+  for (auto& c : survey_cells_) c.reset();  // and survey's cells (issue #579)
   result_fade_.cancel();
   side_image_.reset();      // docs/design/20 "Compare": so does the split's before
   fade_from_.reset();
@@ -841,6 +844,26 @@ void present_lab::render_thread_main() noexcept {
         side_image_.reset(side);
         side_token_ = side_token;
         if (snapshot.before_after == 2) redraw = true;
+      }
+    }
+    // Issue #579: survey's cells. A new request (or survey off) drops the
+    // ones held; each cell that lands is one frame. A thumbnail never
+    // replaces a full picture already in its cell.
+    if (snapshot.survey_token != survey_token_ || (!snapshot.survey && survey_cells_[0])) {
+      for (auto& c : survey_cells_) c.reset();
+      survey_token_ = snapshot.survey_token;
+      redraw = true;
+    }
+    if (session_) {
+      std::uint64_t cell_token = 0;
+      std::uint32_t slot = 0;
+      while (image::gpu_image* cell = mv::abi::take_survey_cell(session_, &cell_token, &slot)) {
+        mv::abi::gpu_image_ptr landed(cell);
+        if (!snapshot.survey || cell_token != survey_token_ || slot >= survey_cells_.size()) continue;
+        auto& held = survey_cells_[slot];
+        if (held && held->quality >= landed->quality) continue;
+        held = std::move(landed);
+        redraw = true;
       }
     }
     if (before_changed(snapshot)) redraw = true;
@@ -1461,7 +1484,7 @@ void present_lab::render_thread_main() noexcept {
     // pacer scored (PR 7 no-pop instrument).
     refine_fade_tick(elapsed);
     draw_frame(snapshot, elapsed);
-    draw_text_overlay(snapshot);
+    if (!snapshot.survey) draw_text_overlay(snapshot);  // #579: words belong to the one-up
     draw_view_overlays(snapshot);
     draw_crop_overlay(snapshot);
     if (overlay_visible_) draw_overlay(snapshot);
@@ -1507,13 +1530,17 @@ void present_lab::render_thread_main() noexcept {
                                previous_image_ && previous_image_->srv && current_image_;
     // Two-up compare: the previous still in the left half, a second draw of a
     // texture already in VRAM, in this same present (shell/compare.h).
-    if (compare_split_.valid && !snapshot.blackout) draw_compare_left(snapshot, elapsed, theme_rgb);
+    // Issue #579: survey replaces the one-up (and compare) with its grid.
+    const bool survey_up = snapshot.survey && snapshot.survey_count > 0 && current_image_ &&
+                           !current_video_.texture && !anim_frame_ && !snapshot.blackout;
+    if (compare_split_.valid && !snapshot.blackout && !survey_up) draw_compare_left(snapshot, elapsed, theme_rgb);
     // The animation's current frame stands in for the still (same size), so the
     // loupe, blinkies, grid and background all draw it.
     const image::gpu_image* shown =
         show_previous ? previous_image_.get()
                       : (anim_frame_ && anim_frame_->srv ? anim_frame_.get() : current_image_.get());
-    if (shown && shown->srv && !snapshot.blackout) {
+    if (survey_up) draw_survey(snapshot, elapsed, theme_rgb);
+    if (shown && shown->srv && !snapshot.blackout && !survey_up) {
       const auto view = usable_canvas(snapshot);
       D3D11_VIEWPORT vp{};
       vp.TopLeftX = view.x;
@@ -1788,6 +1815,7 @@ void present_lab::render_thread_main() noexcept {
   current_image_.reset();
   previous_image_.reset();  // hold-previous's texture belongs to the same device
   pinned_image_.reset();    // so does compare's pin (issue #578)
+  for (auto& c : survey_cells_) c.reset();  // and survey's cells (issue #579)
   result_fade_.cancel();
   side_image_.reset();      // docs/design/20 "Compare": so does the split's before
   fade_from_.reset();
@@ -2055,6 +2083,55 @@ void present_lab::draw_compare_left(const input_snapshot& snapshot, double elaps
   blitter_.draw(device_.context(), prev->srv.Get(), bp);
 }
 
+// Issue #579: cell i's picture. The focused cell is the item the host keeps
+// current, so until its own texture lands the one on screen stands in.
+const image::gpu_image* present_lab::survey_cell_image(const input_snapshot& snapshot, int i) const noexcept {
+  if (i < 0 || i >= static_cast<int>(survey_cells_.size())) return nullptr;
+  const auto& c = survey_cells_[static_cast<std::size_t>(i)];
+  if (c && c->srv) return c.get();
+  if (i == snapshot.survey_focus && current_image_ && current_image_->srv) return current_image_.get();
+  return nullptr;
+}
+
+void present_lab::draw_survey(const input_snapshot& snapshot, double elapsed, const float theme_rgb[3]) noexcept {
+  const canvas_view view = usable_canvas(snapshot);
+  const survey_grid g = survey_layout(snapshot.survey_count, view.x, view.y, view.w, view.h, snapshot.dpi_scale);
+  for (int i = 0; i < g.count; ++i) {
+    const image::gpu_image* img = survey_cell_image(snapshot, i);
+    if (!img) continue;
+    const survey_rect& cell = g.cells[static_cast<std::size_t>(i)];
+    const D3D11_VIEWPORT vp{cell.x, cell.y, cell.w, cell.h, 0.0f, 1.0f};
+    device_.context()->RSSetViewports(1, &vp);
+    // The file as it is: survey compares frames, not the edits on one.
+    const edit::placement pl = place_through(nullptr, img->width, img->height);
+    const auto pw = static_cast<float>(pl.cropped.w);
+    const auto ph = static_cast<float>(pl.cropped.h);
+    gfx::blit_params bp{};
+    for (int k = 0; k < 6; ++k) bp.uv_map[k] = pl.map.m[k];
+    const edit::affine inverse = edit::invert(pl.map);
+    for (int k = 0; k < 6; ++k) bp.uv_inverse[k] = inverse.m[k];
+    bp.source_w = static_cast<float>(img->width);
+    bp.source_h = static_cast<float>(img->height);
+    bp.zoom = std::min(cell.w / pw, cell.h / ph);
+    bp.pan_x = pw * 0.5f;
+    bp.pan_y = ph * 0.5f;
+    bp.window_w = cell.w;
+    bp.window_h = cell.h;
+    bp.origin_x = cell.x;
+    bp.origin_y = cell.y;
+    bp.image_w = pw;
+    bp.image_h = ph;
+    // A tiled still's overview (a share of the current one): never its tiles.
+    bp.texture_w = static_cast<float>(img->texture_width);
+    bp.texture_h = static_cast<float>(img->texture_height);
+    for (int k = 0; k < 3; ++k) bp.theme_background[k] = theme_rgb[k];
+    bp.clipping = snapshot.clipping;
+    bp.view_mode = snapshot.view_mode;
+    bp.time_seconds = static_cast<float>(elapsed);
+    blitter_.draw(device_.context(), img->srv.Get(), bp);
+  }
+}
+
 bool present_lab::before_changed(const input_snapshot& s) noexcept {
   before_seen now;
   now.mode = s.before_after;
@@ -2205,6 +2282,27 @@ void present_lab::draw_view_overlays(const input_snapshot& snapshot) noexcept {
     fg->AddText(font, fs, ImVec2(x + scale, y + scale), shadow, s);
     fg->AddText(font, fs, ImVec2(x, y), text, s);
   };
+
+  // Issue #579: survey's ring and cell marks stand in for the one-up's
+  // overlays (marks line, info, histogram, cull HUD), which frame one picture.
+  if (snapshot.survey && snapshot.survey_count > 0 && current_image_ && !current_video_.texture && !anim_frame_) {
+    const canvas_view sv = usable_canvas(snapshot);
+    const survey_grid g = survey_layout(snapshot.survey_count, sv.x, sv.y, sv.w, sv.h, snapshot.dpi_scale);
+    std::array<survey_rect, kSurveyMaxCells> pics{};
+    for (int i = 0; i < g.count; ++i) {
+      if (const image::gpu_image* img = survey_cell_image(snapshot, i)) {
+        pics[static_cast<std::size_t>(i)] = survey_fit(static_cast<float>(img->width), static_cast<float>(img->height),
+                                                       g.cells[static_cast<std::size_t>(i)]);
+      }
+    }
+    draw_survey_overlay(fg, font, g, snapshot.survey_focus, snapshot.survey_marks, pics, snapshot.home.accent,
+                        snapshot.dpi_scale);
+    char aids[64];
+    gfx::view_aids_line(static_cast<gfx::clipping_mode>(snapshot.clipping),
+                        static_cast<gfx::view_mode>(snapshot.view_mode), aids, sizeof(aids));
+    draw_view_aids_label(fg, font, aids, view.x + view.w * 0.5f, view.y + pad, snapshot.dpi_scale);
+    return;
+  }
 
   const bool show_previous =
       snapshot.hold_previous && !compare_split_.valid && previous_image_ && current_image_;

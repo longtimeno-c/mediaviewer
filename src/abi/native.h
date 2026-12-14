@@ -98,6 +98,21 @@ MV_API void request_side_still(mv_session_t session, const char* utf8_path, std:
 // answers. Null when none is ready. image_ready_wait_handle is signalled.
 [[nodiscard]] MV_API image::gpu_image* take_side_still(mv_session_t session, std::uint64_t* token) noexcept;
 
+// Issue #579, survey (Shift+G): up to nine stills side by side. [any thread]
+// [no-block] Asks for a texture per path, slot = its index: a viewer LRU hit
+// is shared at once (held for survey's life, whatever the LRU evicts); any
+// other first posts its cached JPEG-512, then a decode at `cell_edge` px on
+// its long edge, both on background jobs (a focus move's navigation does not
+// cancel them) and neither put in the LRU. `token` names the request; a newer
+// one, or count 0 (survey off), drops the older one's cells and stops its jobs.
+MV_API void request_survey(mv_session_t session, const char* const* utf8_paths, std::uint32_t count,
+                           std::uint32_t cell_edge, std::uint64_t token) noexcept;
+// [render thread][wait-free-ish: one short lock] The next cell posted, caller
+// owns it (release_gpu_image); `token` and `slot` say what it is for. Null
+// when none. image_ready_wait_handle is signalled on each post.
+[[nodiscard]] MV_API image::gpu_image* take_survey_cell(mv_session_t session, std::uint64_t* token,
+                                                        std::uint32_t* slot) noexcept;
+
 // Auto-reset event signalled when a new GPU image is published. The render
 // thread waits on this alongside its own wake event so an idle still appears
 // without polling. Null if the session is null.

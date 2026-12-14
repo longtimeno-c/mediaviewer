@@ -377,6 +377,14 @@ constexpr binding kBindings[] = {
     // preview only (kTrim); in browse it pins compare's reference.
     row(C('P'), mod_none, kBrowse, edge, compare_pin),
     row(C('P'), mod_shift, kViewing, edge, view_mode_cycle),  // #581
+    // Issue #579: survey. Shift+G in and out; the arrows and Enter are its
+    // own; everything else falls through to browse (key_router.cpp).
+    row(C('G'), mod_shift, kBrowse | kSurvey, edge, survey_toggle),
+    row(key::left, mod_none, kSurvey, repeat, survey_left),
+    row(key::right, mod_none, kSurvey, repeat, survey_right),
+    row(key::up, mod_none, kSurvey, repeat, survey_up),
+    row(key::down, mod_none, kSurvey, repeat, survey_down),
+    row(key::enter, mod_none, kSurvey, edge, survey_open),
 };
 
 // The router's index stores row + 1 in a byte.
@@ -618,6 +626,12 @@ constexpr command_info kCommands[] = {
     {paste_files, "Paste files here"},
     {compare_pin, "Pin compare reference"},
     {view_mode_cycle, "View aids"},
+    {survey_toggle, "Survey"},
+    {survey_left, "Survey: focus left"},
+    {survey_right, "Survey: focus right"},
+    {survey_up, "Survey: focus up"},
+    {survey_down, "Survey: focus down"},
+    {survey_open, "Survey: open focused"},
 };
 
 const char* named_key(key k) noexcept {

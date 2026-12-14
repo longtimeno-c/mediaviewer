@@ -19,6 +19,7 @@
 #include "shell/cull_hud.h"
 #include "shell/compare.h"
 #include "shell/key_router.h"
+#include "shell/survey.h"
 
 using namespace mv::shell;
 
@@ -340,4 +341,139 @@ TEST_CASE("view aids: Shift+P cycles the view mode; C stays clipping", "[culling
   CHECK(r.on_key(down(char_key('P'), mod_shift), still()).command == command_id::view_mode_cycle);
   CHECK(r.on_key(down(char_key('P')), still()).command == command_id::compare_pin);
   CHECK(r.on_key(down(char_key('C')), still()).command == command_id::clipping);
+}
+
+// ---- Issue #579: survey ---------------------------------------------------------
+
+TEST_CASE("survey: grids for 1..9 cells, whole pixels, inside the canvas, no overlap", "[culling][survey]") {
+  CHECK(survey_cols(1) == 1);
+  CHECK(survey_cols(2) == 2);
+  CHECK(survey_cols(4) == 2);
+  CHECK(survey_cols(5) == 3);
+  CHECK(survey_cols(9) == 3);
+  CHECK(survey_rows(2) == 1);
+  CHECK(survey_rows(3) == 2);
+  CHECK(survey_rows(7) == 3);
+  for (int n = 1; n <= 9; ++n) {
+    for (float dpi : {1.0f, 2.0f}) {
+      const float x = 10.3f, y = 40.0f, w = 1900.0f, h = 1000.0f;
+      const survey_grid g = survey_layout(n, x, y, w, h, dpi);
+      REQUIRE(g.count == n);
+      for (int i = 0; i < n; ++i) {
+        const survey_rect& a = g.cells[static_cast<std::size_t>(i)];
+        CHECK(a.x == std::round(a.x));
+        CHECK(a.y == std::round(a.y));
+        CHECK(a.w == std::floor(a.w));
+        CHECK(a.x >= std::round(x));
+        CHECK(a.y >= y);
+        CHECK(a.x + a.w <= std::round(x) + w);
+        CHECK(a.y + a.h <= y + h);
+        for (int j = i + 1; j < n; ++j) {
+          const survey_rect& b = g.cells[static_cast<std::size_t>(j)];
+          const bool apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+          CHECK(apart);
+        }
+      }
+    }
+  }
+  // A short last row is centred: five cells, the second row's two straddle the middle.
+  const survey_grid g5 = survey_layout(5, 0, 0, 1200, 800, 1.0f);
+  const float mid = (g5.cells[3].x + g5.cells[4].x + g5.cells[4].w) * 0.5f;
+  CHECK(std::fabs(mid - 600.0f) <= 1.0f);
+  // Too small a canvas lays out nothing (the host then draws one-up).
+  CHECK(survey_layout(9, 0, 0, 100, 100, 1.0f).count == 0);
+  CHECK(survey_layout(0, 0, 0, 1000, 1000, 1.0f).count == 0);
+}
+
+TEST_CASE("survey: a picture fits its cell, centred", "[culling][survey]") {
+  const survey_rect cell{100, 50, 600, 400};
+  const survey_rect wide = survey_fit(6000, 2000, cell);
+  CHECK(wide.w == 600);
+  CHECK(wide.h == 200);
+  CHECK(wide.y == 150);
+  const survey_rect tall = survey_fit(2000, 4000, cell);
+  CHECK(tall.h == 400);
+  CHECK(tall.w == 200);
+  CHECK(tall.x == 300);
+  CHECK(survey_hit(survey_layout(4, 0, 0, 1000, 1000, 1.0f), 900, 900) == 3);
+  CHECK(survey_hit(survey_layout(4, 0, 0, 1000, 1000, 1.0f), 2, 2) == -1);  // the gap
+}
+
+TEST_CASE("survey: marks pick the window holding the current still", "[culling][survey]") {
+  const std::vector<std::uint32_t> marks{2, 5, 9, 14};
+  auto p = survey_pick(marks, 9);
+  CHECK(p.items == marks);
+  CHECK(p.focus == 2);
+  // Current not marked: the marks from the next one on, focus on the first.
+  p = survey_pick(marks, 6);
+  CHECK(p.items == marks);
+  CHECK(p.focus == 0);
+  // More than nine marks: nine, centred on current as far as the ends allow.
+  std::vector<std::uint32_t> many;
+  for (std::uint32_t i = 0; i < 20; ++i) many.push_back(i * 3);
+  p = survey_pick(many, 30);  // index 10 of the marks
+  REQUIRE(p.items.size() == 9);
+  CHECK(p.items.front() == 18);
+  CHECK(p.items[static_cast<std::size_t>(p.focus)] == 30);
+  CHECK(p.focus == 4);
+  p = survey_pick(many, 0);
+  CHECK(p.items.front() == 0);
+  CHECK(p.focus == 0);
+  p = survey_pick(many, 57);
+  CHECK(p.items.back() == 57);
+  CHECK(p.focus == 8);
+  // Past the last mark: the last nine.
+  p = survey_pick(many, 1000);
+  CHECK(p.items.back() == 57);
+  CHECK(survey_pick({}, 3).items.empty());
+}
+
+TEST_CASE("survey: the arrows move the ring and stop at the edges", "[culling][survey]") {
+  // 3x3 with seven cells: rows 0..2, 3..5, 6.
+  CHECK(survey_move(0, survey_dir::left, 3, 7) == 0);
+  CHECK(survey_move(2, survey_dir::right, 3, 7) == 3);  // reading order wraps
+  CHECK(survey_move(6, survey_dir::right, 3, 7) == 6);
+  CHECK(survey_move(1, survey_dir::up, 3, 7) == 1);
+  CHECK(survey_move(1, survey_dir::down, 3, 7) == 4);
+  CHECK(survey_move(4, survey_dir::down, 3, 7) == 4);  // no cell under it
+  CHECK(survey_move(3, survey_dir::down, 3, 7) == 6);
+  CHECK(survey_move(8, survey_dir::left, 3, 7) == 5);  // clamped first
+  CHECK(survey_move(0, survey_dir::down, 2, 2) == 0);
+}
+
+TEST_CASE("survey: Shift+G, arrows, Enter and Esc; cull keys reach the focused still", "[culling][survey][router]") {
+  key_router r;
+  view_state s = still();
+  CHECK(r.on_key(down(char_key('G'), mod_shift), s).command == command_id::survey_toggle);
+  s.survey = true;
+  CHECK(r.on_key(down(char_key('G'), mod_shift), s).command == command_id::survey_toggle);
+  CHECK(r.on_key(down(key::left), s).command == command_id::survey_left);
+  CHECK(r.on_key(down(key::right), s).command == command_id::survey_right);
+  CHECK(r.on_key(down(key::up), s).command == command_id::survey_up);
+  CHECK(r.on_key(down(key::down), s).command == command_id::survey_down);
+  // A / D walk the folder in every mode: survey refuses them rather than leave the grid.
+  CHECK(r.on_key(down(char_key('D')), s).blocked);
+  CHECK(r.on_key(down(key::enter), s).command == command_id::survey_open);
+  // The cull keys fall through to browse: they act on the current (focused) still.
+  CHECK(r.on_key(down(char_key('X')), s).command == command_id::reject);
+  CHECK(r.on_key(down(char_key('U')), s).command == r.on_key(down(char_key('U')), still()).command);
+  CHECK(r.on_key(down(char_key('3')), s).command == r.on_key(down(char_key('3')), still()).command);
+  // Walking off the grid, turning or binning the photo is refused, and says why.
+  const route home = r.on_key(down(key::home), s);
+  CHECK(home.command == command_id::none);
+  CHECK(home.blocked);
+  const route del = r.on_key(down(key::del), s);
+  CHECK(del.command == command_id::none);
+  CHECK(del.blocked);
+  // Esc leaves survey before compare, slideshow or fullscreen.
+  s.compare = true;
+  s.fullscreen = true;
+  CHECK(resolve_back(s) == back_target::survey);
+  s.gallery_open = true;
+  CHECK(resolve_back(s) == back_target::gallery);
+  // On a clip survey is not a mode.
+  view_state clip = s;
+  clip.gallery_open = false;
+  clip.item = item_kind::clip;
+  CHECK(resolve_mode(clip) != mode::survey);
 }

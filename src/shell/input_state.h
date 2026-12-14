@@ -292,6 +292,21 @@ struct input_snapshot {
   // clear drops the pin.
   bool compare_pinned = false;
   std::uint32_t compare_pin_seq = 0;
+  // Issue #579 (shell/survey.h): survey's grid. `survey_token` names the
+  // host's request for its textures (mv::abi::request_survey on Windows,
+  // present_lab_mac::load_survey); a new one drops the cells held. The focused
+  // cell is the item the host keeps current. `survey_marks` are each cell's
+  // rating / label for the overlay (the focused one follows `meta`).
+  struct survey_mark {
+    std::int8_t rating = 0;  // -1 rejected
+    std::uint8_t label = 0;  // cull_label_of
+    bool known = false;
+  };
+  bool survey = false;
+  std::uint8_t survey_count = 0;
+  std::uint8_t survey_focus = 0;
+  std::uint64_t survey_token = 0;
+  std::array<survey_mark, 9> survey_marks{};
   // docs/design/20 "Compare" (shell/compare_source.h): the before/after split
   // of the still on screen. `before_after` 0 off; 1 the before is this item
   // with no edit (its own texture, an identity placement, no colour); 2 the

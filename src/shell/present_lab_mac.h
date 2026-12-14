@@ -4,6 +4,7 @@
 // the Win32 lab is. No SwiftUI. docs/design/10, docs/design/15.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -245,6 +246,14 @@ class present_lab_mac {
   // thread. Returns the token input_snapshot::before_token names it by; a
   // later call replaces it.
   std::uint64_t load_side_still(std::string path_utf8) noexcept;
+  // [any-thread] Issue #579, survey (Shift+G): a texture per path, slot = its
+  // index. The still cache's entry at once when it holds the file (shared, so
+  // it stays for survey's life whatever the cache evicts); any other posts its
+  // cached JPEG-512 and then a decode at `cell_edge` px, both on background
+  // jobs (a focus move's navigation does not cancel them) and neither put in
+  // the cache. Returns the token input_snapshot::survey_token names; empty
+  // `paths` ends survey and drops what an older request had in flight.
+  std::uint64_t load_survey(std::vector<std::string> paths, std::uint32_t cell_edge) noexcept;
   // [any-thread] Where the split was last drawn (shell/compare_source.h), for
   // the host's divider hit-test and drag; !valid while none is drawn.
   [[nodiscard]] compare_frame compare_frame_now() const {
@@ -418,6 +427,24 @@ class present_lab_mac {
   std::atomic<std::uint64_t> side_counter_{0};
   std::unique_ptr<side_still_mac> side_;
   bool take_side_still() noexcept;  // render thread: true when it changed
+  // Issue #579: survey's cells, posted by load_survey's jobs and drained by
+  // the render thread into `survey_cells_` (render thread only).
+  struct survey_post {
+    std::unique_ptr<image::gpu_image_mac> image;
+    std::uint64_t token = 0;
+    std::uint32_t slot = 0;
+    bool full = false;
+  };
+  void post_survey(survey_post p) noexcept;
+  bool take_survey(const input_snapshot& snapshot) noexcept;  // render thread: true when a cell changed
+  [[nodiscard]] const image::gpu_image_mac* survey_cell_image(const input_snapshot& snapshot, int i) const noexcept;
+  std::mutex survey_mutex_;
+  std::vector<survey_post> survey_ready_;
+  std::atomic<std::uint64_t> survey_counter_{0};
+  std::atomic<std::uint64_t> survey_live_{0};
+  std::array<std::unique_ptr<image::gpu_image_mac>, 9> survey_cells_;
+  std::array<bool, 9> survey_full_{};
+  std::uint64_t survey_token_ = 0;
   struct before_seen {
     std::uint8_t mode = 0, layout = 0;
     bool whole = false, hot = false;

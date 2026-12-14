@@ -105,6 +105,10 @@ enum class mode : std::uint8_t {
   // brush, red-eye). Layers over browse: a key with no kTool row falls back to
   // the browse row unless key_router's blocked_in_tool refuses it.
   tool = 10,
+  // Issue #579: survey (Shift+G) over a still. Layers over browse: the arrows
+  // and Enter move and open the focus ring; the cull keys fall through to
+  // browse and act on the focused cell (the still the host keeps current).
+  survey = 11,
   count
 };
 
@@ -123,8 +127,9 @@ inline constexpr mode_mask kCrop = 1 << 7;
 inline constexpr mode_mask kTrim = 1 << 8;
 inline constexpr mode_mask kSkim = 1 << 9;
 inline constexpr mode_mask kTool = 1 << 10;
-inline constexpr mode_mask kAllModes =
-    kBrowse | kVideo | kSlideshow | kIsland | kLoupe | kGallery | kRunner | kCrop | kTrim | kSkim | kTool;
+inline constexpr mode_mask kSurvey = 1 << 11;  // issue #579
+inline constexpr mode_mask kAllModes = kBrowse | kVideo | kSlideshow | kIsland | kLoupe | kGallery |
+                                       kRunner | kCrop | kTrim | kSkim | kTool | kSurvey;
 
 [[nodiscard]] constexpr mode_mask mask_of(mode m) noexcept {
   return static_cast<mode_mask>(1u << static_cast<unsigned>(m));
@@ -461,6 +466,15 @@ enum class command_id : std::uint16_t {
   // Issue #581 (docs/design/16 "View"): Shift+P cycles the view mode: focus
   // peaking, then red / green / blue / luma isolation, then back to normal.
   view_mode_cycle,
+  // Issue #579 (docs/design/16 "Survey"): Shift+G lays the marked stills (or
+  // the still on screen and its neighbours) side by side; the arrows move the
+  // focus ring, Enter opens the focused cell one-up at fit.
+  survey_toggle,
+  survey_left,
+  survey_right,
+  survey_up,
+  survey_down,
+  survey_open,
   count
 };
 inline constexpr int kAddonCommandSlots = 8;
