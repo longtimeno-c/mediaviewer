@@ -301,13 +301,15 @@ TEST_CASE("visible gallery owns row navigation and Enter before focus moves", "[
   // PR 10: Enter also commits a crop, in crop mode only. PR 13: and saves a
   // keyframe trim, in trim mode only. PR 29: and opens the Edit workspace in
   // browse and video. S3 (docs/plans/edit-refresh.md): and applies a canvas tool.
+  // Issue #579: and opens survey's focused cell, in survey only.
   for (const auto& b : default_bindings()) {
     if (b.k != key::enter || b.mods != mod_none) continue;
     REQUIRE((b.command == command_id::gallery_open_selected ||
              (b.command == command_id::crop_commit && b.modes == kCrop) ||
              (b.command == command_id::trim_keyframe && b.modes == kTrim) ||
              (b.command == command_id::edit_workspace && b.modes == (kBrowse | kVideo)) ||
-             (b.command == command_id::tool_apply && b.modes == kTool)));
+             (b.command == command_id::tool_apply && b.modes == kTool) ||
+             (b.command == command_id::survey_open && b.modes == kSurvey)));
   }
 }
 

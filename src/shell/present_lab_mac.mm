@@ -8,6 +8,9 @@
 #include "shell/af_focus.h"
 #include "shell/compare.h"
 #include "shell/cull_hud_draw.h"
+#include "shell/survey.h"
+#include "image/thumb.h"
+#include "shell/survey_draw.h"
 #include "shell/compare_overlay.h"
 #include "shell/loupe.h"
 #include "shell/dino_draw.h"
@@ -423,6 +426,120 @@ std::uint64_t present_lab_mac::load_side_still(std::string path_utf8) noexcept {
     return status::ok;
   });
   return token;
+}
+
+std::uint64_t present_lab_mac::load_survey(std::vector<std::string> paths, std::uint32_t cell_edge) noexcept {
+  const std::uint64_t token = survey_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
+  survey_live_.store(token, std::memory_order_release);
+  {
+    std::lock_guard lock(survey_mutex_);
+    survey_ready_.clear();
+  }
+  if (paths.empty() || !options_.jobs) return token;
+  cell_edge = std::clamp<std::uint32_t>(cell_edge, image::kThumbLongEdge, 4096);
+  void* mtl_device = device_.native_device();
+  for (std::uint32_t slot = 0; slot < paths.size() && slot < 9; ++slot) {
+    std::string path = std::move(paths[slot]);
+    if (path.empty()) continue;
+    try {
+      (void)options_.jobs->submit_front(
+          background_generation,
+          [this, path = std::move(path), token, slot, cell_edge, mtl_device](const job_context& ctx) -> status {
+            const auto live = [&] { return survey_live_.load(std::memory_order_acquire) == token; };
+            if (!live()) return status::cancelled;
+            std::int64_t mtime = 0;
+            std::uint64_t size = 0;
+            if (!stat_stamp(path, &mtime, &size)) return status::io;
+            // Resident in the still cache: that texture, shared, and done.
+            {
+              std::lock_guard lock(still_cache_mutex_);
+              for (const cached_still& c : still_cache_) {
+                if (c.path != path || c.mtime != mtime || c.size != size) continue;
+                post_survey({std::make_unique<image::gpu_image_mac>(c.image.share()), token, slot, true});
+                return status::ok;
+              }
+            }
+            // Its JPEG-512 from the gallery's cache first: a cell is never blank long.
+            if (options_.clip_thumb) {
+              const std::string jpeg = options_.clip_thumb(path, mtime, size, -1);
+              if (!jpeg.empty()) {
+                if (auto bytes = io::read_all(jpeg)) {
+                  if (auto decoded = image::decode_bytes_mac(bytes.value(), &ctx, 1)) {
+                    if (auto up = image::upload(mtl_device, decoded.value(), &ctx); up && live()) {
+                      post_survey({std::make_unique<image::gpu_image_mac>(std::move(up).value()), token, slot, false});
+                    }
+                  }
+                }
+              }
+            }
+            if (!live()) return status::cancelled;
+            // Then the cell's own size: a RAW's embedded preview, a JPEG at the
+            // coarsest DCT scale that still covers the cell.
+            auto bytes = io::read_all(path);
+            if (!bytes) return bytes.error();
+            if (!live()) return status::cancelled;
+            auto px = image::make_thumb_rgba(bytes.value(), cell_edge, &ctx);
+            if (!px) return px.error();
+            if (!live()) return status::cancelled;
+            image::display_image cpu;
+            cpu.width = px.value().width;
+            cpu.height = px.value().height;
+            cpu.rgba = std::move(px.value().rgba);
+            auto up = image::upload(mtl_device, cpu, &ctx);
+            if (!up) return up.error();
+            post_survey({std::make_unique<image::gpu_image_mac>(std::move(up).value()), token, slot, true});
+            return status::ok;
+          });
+    } catch (...) {
+      // No memory for the job: the cell stays empty.
+    }
+  }
+  return token;
+}
+
+void present_lab_mac::post_survey(survey_post p) noexcept {
+  if (!p.image || survey_live_.load(std::memory_order_acquire) != p.token) return;
+  try {
+    std::lock_guard lock(survey_mutex_);
+    survey_ready_.push_back(std::move(p));
+  } catch (...) {
+    return;
+  }
+  wake();
+}
+
+bool present_lab_mac::take_survey(const input_snapshot& snapshot) noexcept {
+  bool changed = false;
+  if (snapshot.survey_token != survey_token_ || (!snapshot.survey && survey_cells_[0])) {
+    for (auto& c : survey_cells_) c.reset();
+    survey_full_.fill(false);
+    survey_token_ = snapshot.survey_token;
+    changed = true;
+  }
+  std::vector<survey_post> landed;
+  {
+    std::lock_guard lock(survey_mutex_);
+    landed.swap(survey_ready_);
+  }
+  for (survey_post& p : landed) {
+    if (!snapshot.survey || p.token != survey_token_ || p.slot >= survey_cells_.size()) continue;
+    // A thumbnail never replaces a full picture already in its cell.
+    if (survey_cells_[p.slot] && survey_full_[p.slot] && !p.full) continue;
+    survey_cells_[p.slot] = std::move(p.image);
+    survey_full_[p.slot] = p.full;
+    changed = true;
+  }
+  return changed;
+}
+
+// The focused cell is the item the host keeps current, so until its own
+// texture lands the one on screen stands in.
+const image::gpu_image_mac* present_lab_mac::survey_cell_image(const input_snapshot& snapshot, int i) const noexcept {
+  if (i < 0 || i >= static_cast<int>(survey_cells_.size())) return nullptr;
+  const auto& c = survey_cells_[static_cast<std::size_t>(i)];
+  if (c && c->texture) return c.get();
+  if (i == snapshot.survey_focus && current_image_ && current_image_->texture) return current_image_.get();
+  return nullptr;
 }
 
 bool present_lab_mac::take_side_still() noexcept {
@@ -1829,6 +1946,8 @@ void present_lab_mac::render_thread_main() noexcept {
         // docs/design/20 "Compare": the side still landing, or the split
         // changing (a toggle, a drag of the divider, Y), is one frame each.
         if (take_side_still() && snapshot.before_after == 2) redraw = true;
+        // Issue #579: a survey cell landing (or survey's cells dropped) is one frame.
+        if (take_survey(snapshot)) redraw = true;
         if (before_changed(snapshot)) redraw = true;
         // PR 10: the edit geometry of the still on screen changed (a turn, a
         // committed crop, crop mode's draft). A new picture size refits, as a
@@ -2413,7 +2532,30 @@ void present_lab_mac::render_thread_main() noexcept {
           std::lock_guard<std::mutex> lock(eye_mutex_);
           compare_frame_ = before;
         }
-        if (!snapshot.blackout) {
+        // Issue #579: survey replaces the one-up (and compare) with its grid,
+        // and its ring and cell marks stand in for the one-up's overlays.
+        const bool survey_up = snapshot.survey && snapshot.survey_count > 0 && still_up && !anim_frame_;
+        const survey_grid survey_g = survey_up ? survey_layout(snapshot.survey_count, view_x, view_y, view_w,
+                                                               view_h, snapshot.dpi_scale)
+                                               : survey_grid{};
+        if (survey_up) {
+          std::array<survey_rect, kSurveyMaxCells> pics{};
+          for (int i = 0; i < survey_g.count; ++i) {
+            if (const image::gpu_image_mac* img = survey_cell_image(snapshot, i)) {
+              pics[static_cast<std::size_t>(i)] =
+                  survey_fit(static_cast<float>(img->width), static_cast<float>(img->height),
+                             survey_g.cells[static_cast<std::size_t>(i)]);
+            }
+          }
+          const float scale = snapshot.dpi_scale > 0.0f ? snapshot.dpi_scale : 1.0f;
+          ImDrawList* fg = ImGui::GetForegroundDrawList();
+          draw_survey_overlay(fg, ImGui::GetFont(), survey_g, snapshot.survey_focus, snapshot.survey_marks, pics,
+                              snapshot.home.accent, scale);
+          char aids[64];
+          gfx::view_aids_line(static_cast<gfx::clipping_mode>(snapshot.clipping),
+                              static_cast<gfx::view_mode>(snapshot.view_mode), aids, sizeof(aids));
+          draw_view_aids_label(fg, ImGui::GetFont(), aids, view_x + view_w * 0.5f, view_y + 12.0f * scale, scale);
+        } else if (!snapshot.blackout) {
           draw_text_overlay(snapshot);
           draw_photo_overlays(snapshot);
           draw_crop_overlay(snapshot);
@@ -2508,6 +2650,44 @@ void present_lab_mac::render_thread_main() noexcept {
           vp.texture_h = static_cast<float>(luma_tex.height);
           video_blitter_.draw((__bridge void*)enc, video_frame_->luma, video_frame_->chroma,
                               video_frame_->colour, vp);
+        } else if (survey_up) {
+          // Issue #579: each cell its picture at fit, scissored to the cell, in
+          // this one present. The file as it is: survey compares frames.
+          for (int i = 0; i < survey_g.count; ++i) {
+            const image::gpu_image_mac* img = survey_cell_image(snapshot, i);
+            if (!img) continue;
+            const survey_rect& cell = survey_g.cells[static_cast<std::size_t>(i)];
+            const edit::placement pl = place_through(nullptr, img->width, img->height);
+            gfx::blit_params_mac cp;
+            cp.image_w = static_cast<float>(pl.cropped.w);
+            cp.image_h = static_cast<float>(pl.cropped.h);
+            cp.texture_w = static_cast<float>(img->texture_width ? img->texture_width : img->width);
+            cp.texture_h = static_cast<float>(img->texture_height ? img->texture_height : img->height);
+            for (int k = 0; k < 6; ++k) cp.uv_map[k] = pl.map.m[k];
+            apply_adjust(nullptr, cp);
+            cp.zoom = std::min(cell.w / cp.image_w, cell.h / cp.image_h);
+            cp.pan_x = cp.image_w * 0.5f;
+            cp.pan_y = cp.image_h * 0.5f;
+            cp.window_w = cell.w;
+            cp.window_h = cell.h;
+            cp.origin_x = cell.x;
+            cp.origin_y = cell.y;
+            for (int k = 0; k < 3; ++k) cp.theme_background[k] = theme_rgb[k];
+            cp.time_seconds = static_cast<float>(elapsed);
+            cp.clipping = snapshot.clipping;
+            cp.view_mode = snapshot.view_mode;
+            const auto tw = static_cast<float>(drawable.texture.width);
+            const auto th = static_cast<float>(drawable.texture.height);
+            const float x0 = std::clamp(cell.x, 0.0f, tw);
+            const float y0 = std::clamp(cell.y, 0.0f, th);
+            const float x1 = std::clamp(cell.x + cell.w, x0, tw);
+            const float y1 = std::clamp(cell.y + cell.h, y0, th);
+            if (x1 - x0 < 1.0f || y1 - y0 < 1.0f) continue;
+            [enc setScissorRect:MTLScissorRect{static_cast<NSUInteger>(x0), static_cast<NSUInteger>(y0),
+                                               static_cast<NSUInteger>(x1 - x0), static_cast<NSUInteger>(y1 - y0)}];
+            blitter_.draw((__bridge void*)enc, img->texture, cp);
+          }
+          [enc setScissorRect:MTLScissorRect{0, 0, drawable.texture.width, drawable.texture.height}];
         } else if (current_image_) {
           // Two-up compare: the blitter's triangle covers the drawable, so each
           // half is scissored to its own rect (the loupe does the same).
@@ -2795,6 +2975,7 @@ void present_lab_mac::render_thread_main() noexcept {
     current_image_.reset();
     previous_image_.reset();
     pinned_image_.reset();
+    for (auto& c : survey_cells_) c.reset();  // issue #579
     fade_from_.reset();
     fade_.cancel();
     result_fade_.cancel();

@@ -60,6 +60,7 @@ struct view_state {
   // is a pinned reference. Esc unpins first, then leaves compare.
   bool compare = false;
   bool compare_pinned = false;
+  bool survey = false;  // issue #579: survey is up over a still
 };
 
 [[nodiscard]] mode resolve_mode(const view_state& s) noexcept;
@@ -89,6 +90,7 @@ enum class back_target : std::uint8_t {
   // after the gallery (which covers the canvas), before slideshow / fullscreen.
   compare_unpin,
   compare,
+  survey,  // issue #579: leave survey (the focused still stays current)
 };
 
 // docs/plans/edit-refresh.md S3: what tool mode refuses of the browse rows it

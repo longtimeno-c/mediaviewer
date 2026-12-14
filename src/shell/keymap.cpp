@@ -240,6 +240,12 @@ constexpr slug_row kSlugs[] = {
     {paste_files, "paste_files"},
     {compare_pin, "compare_pin"},  // #578
     {view_mode_cycle, "view_mode_cycle"},  // #581
+    {survey_toggle, "survey_toggle"},  // #579
+    {survey_left, "survey_left"},
+    {survey_right, "survey_right"},
+    {survey_up, "survey_up"},
+    {survey_down, "survey_down"},
+    {survey_open, "survey_open"},
 };
 
 struct claim {
