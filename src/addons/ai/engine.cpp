@@ -10022,8 +10022,11 @@ std::string engine::clearout_answer_locked(const json::value& req) {
       } else if (!*back) {
         why = "taken";
       }
-      // Put back, or no longer in the bin: either way this run has no more of it.
-      if (!why || std::string_view(why) == "gone") (void)cdb->put_back(r.run, r.key);
+      // Put back, no longer in the bin, or never known where: this run has no
+      // more of it. "taken" and "failed" stay, to be tried again.
+      if (!why || std::string_view(why) == "gone" || std::string_view(why) == "unknown") {
+        (void)cdb->put_back(r.run, r.key);
+      }
       w.begin_object().key("key").string(r.key).key("ok").boolean(!why);
       if (why) w.key("why").string(why);
       w.end_object();
@@ -10286,6 +10289,17 @@ std::string engine::clearout_answer_locked(const json::value& req) {
         why = "protected";
       } else if (is_photos_key(key)) {
         photos_item = true;
+      } else if (auto now_on_disk = key.starts_with("remote:") ? result<host::stat_result>(host::stat_result{
+                                                                     static_cast<std::uint64_t>(b->second.size),
+                                                                     b->second.mtime, false})
+                                                               : host_.stat(key);
+                 !now_on_disk) {
+        // The file as it is now, not as last indexed: an edit the index has not
+        // seen yet is not binned. (A server's file is as its listing says.)
+        why = now_on_disk.error() == status::not_found ? "gone" : "failed";
+      } else if (static_cast<std::int64_t>(now_on_disk->size) != b->second.size ||
+                 now_on_disk->mtime != b->second.mtime) {
+        why = "changed";
       } else {
         auto t = host_.trash_item(key);
         if (!t) {

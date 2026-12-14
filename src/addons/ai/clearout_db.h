@@ -83,8 +83,8 @@ class clearout_db {
   };
   [[nodiscard]] result<std::int64_t> begin_run();
   [[nodiscard]] expected binned(const binned_row& row);
-  // The last run that still has a file not put back (Photos items, which only
-  // Photos recovers, never hold a run open), every item of it; empty: none.
+  // Every item of the last run (never an earlier one: Put back is for the
+  // last move only); empty: none yet.
   [[nodiscard]] std::vector<binned_row> last_run();
   [[nodiscard]] expected put_back(std::int64_t run, const std::string& key);
 

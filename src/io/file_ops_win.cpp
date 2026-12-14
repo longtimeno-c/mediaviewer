@@ -311,6 +311,11 @@ result<bool> put_back_recycled(std::string_view recycled_at_utf8, std::string_vi
     const std::wstring name = from.filename().wstring();
     // Only a file the Recycle Bin holds: `$R…` in a `$Recycle.Bin` folder.
     if (name.size() < 3 || name.compare(0, 2, L"$R") != 0) return err(status::invalid_arg);
+    bool in_bin = false;
+    for (const std::filesystem::path& part : from.parent_path()) {
+      in_bin = in_bin || ::_wcsicmp(part.c_str(), L"$Recycle.Bin") == 0;
+    }
+    if (!in_bin) return err(status::invalid_arg);
     std::error_code ec;
     if (!std::filesystem::exists(from, ec)) return err(status::not_found);
     std::filesystem::create_directories(to.parent_path(), ec);

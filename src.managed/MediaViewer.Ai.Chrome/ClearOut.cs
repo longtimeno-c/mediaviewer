@@ -556,6 +556,8 @@ internal sealed class ClearOutModel
             string text = $"Put back {ClearOutText.Count(back)} items.";
             if (taken > 0) text += $" {ClearOutText.Count(taken)} stayed in the Recycle Bin: a file of that name is there now.";
             if (gone > 0) text += $" {ClearOutText.Count(gone)} were no longer in the Recycle Bin.";
+            int failed = items.Count - back - taken - gone;
+            if (failed > 0) text += $" {ClearOutText.Count(failed)} could not be put back: use the Recycle Bin's Restore.";
             Outcome = j is null ? "Clear out could not put them back." : text;
             LoadLastRun();
             Refresh();

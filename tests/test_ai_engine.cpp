@@ -10535,6 +10535,14 @@ TEST_CASE("clear-out moves the staged bins to the Trash and puts them back", "[a
     sqlite3_close(db);
   }
 
+  // Edited after the last index pass: the file as it is now is compared, not the index.
+  REQUIRE(ask(std::string(R"("do":"decide","session":"s","pile":"old_screenshots","decision":"bin","key":")") +
+              jkey("Screenshot red unticked.png") + "\"")
+              .boolean("ok") == true);
+  { std::ofstream(r.photos() / "Screenshot red unticked.png", std::ios::app) << "edited"; }
+  CHECK(*ask(R"("do":"commit","keys":[")" + jkey("Screenshot red unticked.png") + "\"]")
+             .find("items")->a[0].str("why") == "changed");
+  CHECK(fs::exists(r.photos() / "Screenshot red unticked.png"));
   const std::string ticked = "[\"" + jkey("Screenshot red one.png") + "\",\"" + jkey("Screenshot red two.png") +
                              "\",\"" + jkey("Screenshot red notrash.png") + "\",\"" +
                              jkey("Screenshot red changed.png") + "\",\"photos:red-shot\"]";
@@ -10573,7 +10581,12 @@ TEST_CASE("clear-out moves the staged bins to the Trash and puts them back", "[a
   REQUIRE(back.find("items")->a.size() == 1);
   CHECK(back.find("items")->a[0].boolean("ok") == true);
   CHECK(fs::exists(r.photos() / "Screenshot red one.png"));
-  CHECK(ask(R"("do":"last_run")").find("items")->a.empty());
+  // The run stays the last one (never an earlier run), with nothing left to put back.
+  last = ask(R"("do":"last_run")");
+  CHECK(*last.integer("run") == run);
+  for (const mv::json::value& it : last.find("items")->a) {
+    if (*it.str("place") != "photos") CHECK(it.boolean("put_back") == true);  // Photos recovers its own
+  }
 
   // A file of the name came back meanwhile: refused, both kept, still offered.
   REQUIRE(ask(std::string(R"("do":"decide","session":"t","pile":"old_screenshots","decision":"bin","key":")") +

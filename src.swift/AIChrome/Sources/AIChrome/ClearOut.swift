@@ -633,7 +633,10 @@ final class ClearOutModel: ObservableObject {
       if !photoKeys.isEmpty {
         let deleted = await PhotosLibrary.deleteForClearOut(photoKeys)
         if !deleted.isEmpty, run > 0 {
-          _ = await call("photos_binned", ["run": run, "keys": deleted])
+          // Deleted already: recorded for the backups' journal (S4), tried again if the pack is busy.
+          for _ in 0..<3 where await call("photos_binned", ["run": run, "keys": deleted]) == nil {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+          }
           moved += deleted.count
           movedBytes += deleted.reduce(Int64(0)) { $0 + (size[$1] ?? 0) }
         }
@@ -673,6 +676,8 @@ final class ClearOutModel: ObservableObject {
       var text = "Put back \(countText(UInt64(back))) items."
       if taken > 0 { text += " \(countText(UInt64(taken))) stayed in the Trash: a file of that name is there now." }
       if gone > 0 { text += " \(countText(UInt64(gone))) were no longer in the Trash." }
+      let failed = items.count - back - taken - gone
+      if failed > 0 { text += " \(countText(UInt64(failed))) could not be put back: use Finder's Put Back." }
       if j == nil { text = "Clear out could not put them back." }
       outcome = text
       loadLastRun()

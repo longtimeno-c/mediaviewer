@@ -266,7 +266,7 @@ std::vector<clearout_db::binned_row> clearout_db::last_run() {
   std::vector<binned_row> out;
   stmt s(db_,
          "SELECT run, key, place, at, size, pile, \"when\", put_back FROM binned WHERE run ="
-         " (SELECT MAX(run) FROM binned WHERE put_back = 0 AND place != 'photos') ORDER BY key");
+         " (SELECT MAX(run) FROM binned) ORDER BY key");
   while (s.step_row()) {
     binned_row r;
     r.run = s.i64(0);

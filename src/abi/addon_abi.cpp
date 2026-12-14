@@ -902,7 +902,6 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
     if (std::string_view(id) == "ai" && door == load_door::host) {
       svc.ai_hold_models = g_ai_hold_models.exchange(0, std::memory_order_acq_rel) != 0;
     }
-    // Find duplicates (PR 54): the Recycle Bin, refused where there is none.
     // #832 S3, Clear-out: the Recycle Bin, refused where there is none, and a
     // paired server's file into its folder's trash; each one put back.
     svc.trash_item = [](const std::string& key) -> mv::result<mv::addon::host_services::trashed> {
@@ -914,6 +913,10 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
         if (!r) return mv::err(r.error());
         out.at = *r;
         return out;
+      }
+      // Gone already: said so, not "could not be moved".
+      if (auto st = mv::io::stat_path(key); !st && st.error() == mv::status::not_found) {
+        return mv::err(mv::status::not_found);
       }
       auto r = mv::io::recycle_file(key, &out.at);
       if (!r) return mv::err(r.error());
@@ -928,6 +931,7 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
       }
       return mv::io::put_back_recycled(at, key);
     };
+    // Find duplicates (PR 54): the Recycle Bin, refused where there is none.
     svc.recycle = [](const std::string& path) -> mv::result<bool> {
       auto r = mv::io::recycle_file(path);
       if (!r) return mv::err(r.error());

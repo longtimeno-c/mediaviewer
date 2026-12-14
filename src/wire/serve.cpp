@@ -1737,6 +1737,8 @@ class session_state {
     const std::string in_trash = std::string(kTrashFolder) + "/" + r.rel;
     auto src = io::stat_beneath(root.path, in_trash);
     if (!src) return missing(root, src.error());
+    // A file only: a whole day, or a folder deleted whole, is its owner's to sort out on the host.
+    if (src->is_directory) return refused_why(kWhyPath);
     const std::string src_path = path_of(root, in_trash);
     const std::string dst_path = path_of(root, r.to_rel);
     claims held{book_, {}};

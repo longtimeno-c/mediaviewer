@@ -739,6 +739,11 @@ mv::addon::host_services ai_services() {
       NSString* from = [NSString stringWithUTF8String:at.c_str()];
       NSString* to = [NSString stringWithUTF8String:key.c_str()];
       if (!from || !to || ![from hasPrefix:@"/"] || ![to hasPrefix:@"/"]) return mv::err(mv::status::invalid_arg);
+      // Only out of a Trash: the home one, or a volume's .Trashes/<uid>.
+      NSArray<NSString*>* parts = from.pathComponents;
+      if (![parts containsObject:@".Trash"] && ![parts containsObject:@".Trashes"]) {
+        return mv::err(mv::status::invalid_arg);
+      }
       NSFileManager* fm = [[NSFileManager alloc] init];
       if (![fm fileExistsAtPath:from]) return mv::err(mv::status::not_found);
       if (![fm createDirectoryAtPath:to.stringByDeletingLastPathComponent withIntermediateDirectories:YES
