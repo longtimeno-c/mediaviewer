@@ -17,6 +17,7 @@
 #include "album/album.h"
 #include "album/store.h"
 #include "core/json.h"
+#include "io/media_extensions.h"
 #include "io/paths.h"
 
 namespace {
@@ -105,6 +106,55 @@ std::string openable(const album::item_ref& r) {
     case album::source::file: break;
   }
   return r.path;
+}
+
+std::string utf8_of(const fs::path& p) {
+  const std::u8string u = p.u8string();
+  return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+}
+
+// A folder's media files as the viewer lists them (io/media_extensions.h), in name order,
+// subfolders' after their parent's when asked; hidden files and folders skipped. nullopt when
+// `dir` is not a folder on this computer. Reads the folder: [worker-thread].
+std::optional<std::vector<std::string>> folder_files(const std::string& dir, bool subfolders) {
+  std::error_code ec;
+  const fs::path root = fs_path(dir);
+  if (dir.empty() || dir.rfind(kRemote, 0) == 0 || dir.rfind(kPhotos, 0) == 0 || !fs::is_directory(root, ec)) {
+    return std::nullopt;
+  }
+  std::vector<std::string> out;
+  std::vector<fs::path> todo{root};
+  while (!todo.empty() && out.size() < album::kMaxEntries) {
+    const fs::path at = todo.front();
+    todo.erase(todo.begin());
+    std::vector<fs::path> files, dirs;
+    for (fs::directory_iterator it(at, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      const std::string name = utf8_of(it->path().filename());
+      if (name.empty() || name[0] == '.') continue;
+      std::error_code e2;
+      if (it->is_directory(e2)) {
+        if (subfolders && !it->is_symlink(e2)) dirs.push_back(it->path());
+      } else if (mv::io::is_listed_extension(mv::io::extension_of(name))) {
+        files.push_back(it->path());
+      }
+    }
+    auto by_name = [](const fs::path& x, const fs::path& y) {
+      std::string a = utf8_of(x.filename()), b = utf8_of(y.filename());
+      for (auto* t : {&a, &b}) {
+        for (char& ch : *t) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      return a != b ? a < b : x < y;
+    };
+    std::sort(files.begin(), files.end(), by_name);
+    std::sort(dirs.begin(), dirs.end(), by_name);
+    for (const auto& f : files) {
+      if (out.size() >= album::kMaxEntries) break;
+      out.push_back(utf8_of(f));
+    }
+    todo.insert(todo.begin(), dirs.begin(), dirs.end());  // depth first: a subfolder after its parent
+  }
+  return out;
 }
 
 std::string display_name(const std::string& path) {
@@ -199,11 +249,22 @@ std::string list_json(const album::state& s, bool read_only) {
   w.begin_object().key("albums").begin_array();
   for (const album::collection* a : album::live(s)) {
     const album::entry* c = album::cover_of(*a);
+    std::int64_t count = static_cast<std::int64_t>(album::ordered(*a).size());
+    std::string cover = c ? openable(c->ref) : std::string();
+    if (a->follows_folder()) {
+      // Live: what is in the folder now (the stored entries are only a fallback).
+      if (auto files = folder_files(a->folder.v, a->subfolders.v)) {
+        count = static_cast<std::int64_t>(files->size());
+        cover = files->empty() ? std::string() : files->front();
+      }
+    }
     w.begin_object()
         .key("id").string(a->id)
         .key("name").string(a->name.v)
-        .key("count").integer(static_cast<std::int64_t>(album::ordered(*a).size()))
-        .key("cover").string(c ? openable(c->ref) : std::string())
+        .key("count").integer(count)
+        .key("cover").string(cover)
+        .key("folder").string(a->folder.v)
+        .key("subfolders").boolean(a->subfolders.v)
         .key("kind").string(album::kind_name(a->kind))
         .key("origin").string(a->origin == album::origin::app ? "app" : "owner")
         .key("first").integer(a->first)
@@ -237,16 +298,32 @@ const char* presence_name(album::presence p) {
 status items(album::store& st, const std::string& id, char* out, uint32_t cap, uint32_t* needed) {
   // Snapshot under the lock, resolve (file reads) outside it, then repoint what moved.
   std::vector<album::entry> list;
-  std::string name;
-  bool found = false;
+  std::string name, folder;
+  bool found = false, subfolders = false;
   st.read([&](const album::state& s) {
     if (const album::collection* a = album::find(s, id)) {
       found = true;
       name = a->name.v;
+      folder = a->folder.v;
+      subfolders = a->subfolders.v;
       for (const album::entry* e : album::ordered(*a)) list.push_back(*e);
     }
   });
   if (!found) return status::invalid_arg;
+  if (!folder.empty()) {
+    if (auto files = folder_files(folder, subfolders)) {
+      mv::json::writer w;
+      w.begin_object().key("id").string(id).key("name").string(name).key("folder").string(folder);
+      w.key("items").begin_array();
+      for (const auto& f : *files) {
+        w.begin_object().key("entry").string("").key("path").string(f).key("name").string(display_name(f));
+        w.key("state").string("here").end_object();
+      }
+      w.end_array().key("missing").integer(0).end_object();
+      return write_out(w.str(), out, cap, needed);
+    }
+    // The folder is gone (unplugged drive, renamed): show what was kept, and say so below.
+  }
   const album::resolver r = file_resolver();
   std::vector<std::pair<std::string, std::string>> moved;  // entry, new path
   mv::json::writer w;
@@ -267,7 +344,9 @@ status items(album::store& st, const std::string& id, char* out, uint32_t cap, u
         .key("state").string(presence_name(where.where))
         .end_object();
   }
-  w.end_array().key("missing").integer(missing).end_object();
+  w.end_array().key("missing").integer(missing);
+  if (!folder.empty()) w.key("folder").string(folder).key("folder_missing").boolean(true);
+  w.end_object();
   if (!moved.empty()) {
     (void)st.touch([&](album::state& s) {
       auto it = s.collections.find(id);
@@ -368,7 +447,57 @@ MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out
     std::string made;
     std::vector<std::string> entries;
     mv::expected r;
-    if (*verb == "create") {
+    if (*verb == "from_folder" || *verb == "follow") {
+      // A folder as an album (owner, 2026-12-14): a snapshot of its files now, or kept in step.
+      const std::string* dir = req->str("path");
+      const bool sub = req->boolean("subfolders").value_or(false);
+      const bool follow = req->boolean("follow").value_or(*verb == "follow");
+      std::string folder = dir ? *dir : std::string();
+      if (*verb == "follow" && !follow) {
+        // Stop following: snapshot what the folder holds now into the entries.
+        st->read([&](const album::state& s) {
+          if (const album::collection* a = album::find(s, id)) {
+            folder = a->folder.v;
+          }
+        });
+      }
+      auto files = folder_files(folder, *verb == "follow" && !follow ? [&] {
+        bool b = false;
+        st->read([&](const album::state& s) {
+          if (const album::collection* a = album::find(s, id)) b = a->subfolders.v;
+        });
+        return b;
+      }() : sub);
+      if (follow && !files) return status::invalid_arg;  // following needs a folder here
+      std::vector<album::item_ref> snap;
+      if (!follow && files) {
+        for (const auto& f : *files) {
+          if (auto r = ref_of(f)) snap.push_back(std::move(*r));
+        }
+      }
+      std::string title = name;
+      if (title.empty() && !folder.empty()) {
+        title = display_name(utf8_of(fs_path(folder).lexically_normal()));
+        if (title.empty()) title = display_name(utf8_of(fs_path(folder).lexically_normal().parent_path()));
+      }
+      if (*verb == "from_folder") {
+        if (!files) return status::invalid_arg;
+        r = st->edit(now_ms(), [&](album::editor& e) {
+          made = e.create(title);
+          if (made.empty()) return false;
+          if (follow) return e.follow_folder(made, folder, sub);
+          if (!snap.empty()) entries = e.add(made, snap);
+          return snap.empty() || !entries.empty();
+        });
+      } else {
+        r = st->edit(now_ms(), [&](album::editor& e) {
+          if (follow) return e.follow_folder(id, folder, sub);
+          // Unlink first (add refuses while linked), then keep the folder's files as they are now.
+          if (!e.follow_folder(id, "", false)) return false;
+          return snap.empty() || !e.add(id, snap).empty();
+        });
+      }
+    } else if (*verb == "create") {
       r = st->edit(now_ms(), [&](album::editor& e) {
         made = e.create(name);
         if (made.empty()) return false;

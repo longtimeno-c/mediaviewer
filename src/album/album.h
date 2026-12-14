@@ -163,7 +163,14 @@ struct collection {
   reg<std::string> state;  // decision_name(): "kept" or "dismissed" once stored
   reg<bool> pinned;        // pinned to the top of the Collections view
   reg<std::string> rank;   // order key among collections in that view (between()); "" by name
+  // Kept in step with a folder (owner, 2026-12-14): while `folder` is set the collection shows
+  // what is in that folder now (and in its subfolders with `subfolders`), read when it is opened,
+  // and its own entries are kept but not shown; items cannot be added, removed or reordered.
+  // Clearing it (follow_folder(.., "")) snapshots the folder into the entries first.
+  reg<std::string> folder;  // the folder's openable path; "" not linked
+  reg<bool> subfolders;
   std::map<std::string, entry> entries;
+  [[nodiscard]] bool follows_folder() const noexcept { return !folder.v.empty(); }
   [[nodiscard]] enum decision answer() const noexcept;
 };
 
@@ -233,6 +240,9 @@ struct editor {
   bool move(std::string_view album, std::string_view entry, std::string_view before);
   bool set_cover(std::string_view album, std::string_view entry);
   bool set_pinned(std::string_view album, bool pinned);
+  // Keeps the collection in step with `folder` ("" : stops, after the caller has snapshotted the
+  // folder with add()). False for an unknown or unanswered collection.
+  bool follow_folder(std::string_view album, std::string_view folder, bool subfolders);
   // Moves a collection to just before `before` in the Collections view ("" : to the end).
   bool move_collection(std::string_view album, std::string_view before);
 

@@ -199,6 +199,60 @@ TEST_CASE("mv_albums_call: create, add, list, items, rename, remove, delete and 
   CHECK(list.find("albums")->a[0].boolean("pinned") == true);
   CHECK(call("{\"do\":\"order\",\"id\":\"" + id2 + "\",\"before\":\"" + id + "\"}") == "{}");
 
+  // ---- a folder as an album (owner, 2026-12-14) ----
+  const fs::path hol = dir / "Holiday";
+  fs::create_directories(hol / "Day 2");
+  fs::create_directories(hol / ".hidden");
+  write_file(hol / "b.jpg", '1');
+  write_file(hol / "A.jpg", '2');
+  write_file(hol / "notes.txt", '3');  // not media: left out
+  write_file(hol / ".hidden" / "x.jpg", '4');
+  write_file(hol / "Day 2" / "c.jpg", '5');
+  const auto hol_bytes = bytes_of((hol / "b.jpg").string());
+  // Snapshot: the folder's media files now, name order, named after the folder.
+  const auto snap = parsed(call("{\"do\":\"from_folder\",\"path\":" + quoted(hol.string()) + "}"));
+  const std::string snap_id = *snap.str("id");
+  items = parsed(call("{\"do\":\"items\",\"id\":\"" + snap_id + "\"}"));
+  CHECK(*items.str("name") == "Holiday");
+  REQUIRE(items.find("items")->a.size() == 2);
+  CHECK(*items.find("items")->a[0].str("name") == "A.jpg");
+  CHECK(*items.find("items")->a[1].str("name") == "b.jpg");
+  // Live, with subfolders: follows the folder.
+  const auto live = parsed(call("{\"do\":\"from_folder\",\"path\":" + quoted(hol.string()) +
+                                ",\"name\":\"Holiday (live)\",\"follow\":true,\"subfolders\":true}"));
+  const std::string live_id = *live.str("id");
+  items = parsed(call("{\"do\":\"items\",\"id\":\"" + live_id + "\"}"));
+  CHECK(items.find("items")->a.size() == 3);
+  write_file(hol / "d.jpg", '6');  // a new file arrives
+  items = parsed(call("{\"do\":\"items\",\"id\":\"" + live_id + "\"}"));
+  CHECK(items.find("items")->a.size() == 4);
+  CHECK(parsed(call("{\"do\":\"items\",\"id\":\"" + snap_id + "\"}")).find("items")->a.size() == 2);  // snapshot unchanged
+  list = parsed(call("{\"do\":\"list\"}"));
+  for (const auto& c : list.find("albums")->a) {
+    if (*c.str("id") == live_id) {
+      CHECK(c.integer("count") == 4);
+      CHECK(*c.str("folder") == hol.string());
+      CHECK(c.boolean("subfolders") == true);
+    }
+  }
+  (void)call("{\"do\":\"add\",\"id\":\"" + live_id + "\",\"items\":[" + quoted(t1) + "]}", &st);
+  CHECK(st == MV_ERR_INVALID_ARG);  // a followed folder's items come from the folder
+  // Stop following: what the folder holds now becomes the album's items.
+  CHECK(call("{\"do\":\"follow\",\"id\":\"" + live_id + "\",\"follow\":false}") == "{}");
+  fs::remove(hol / "d.jpg");
+  items = parsed(call("{\"do\":\"items\",\"id\":\"" + live_id + "\"}"));
+  CHECK(items.find("items")->a.size() == 4);
+  CHECK(items.integer("missing") == 1);  // d.jpg, gone after the snapshot: shown as missing
+  // Follow again, then lose the folder: the kept items show, flagged.
+  CHECK(call("{\"do\":\"follow\",\"id\":\"" + live_id + "\",\"path\":" + quoted(hol.string()) + ",\"follow\":true}") == "{}");
+  CHECK(bytes_of((hol / "b.jpg").string()) == hol_bytes);  // never written
+  fs::rename(hol, dir / "Holiday moved");
+  items = parsed(call("{\"do\":\"items\",\"id\":\"" + live_id + "\"}"));
+  CHECK(items.boolean("folder_missing") == true);
+  CHECK(items.find("items")->a.size() == 4);
+  (void)call("{\"do\":\"from_folder\",\"path\":" + quoted((dir / "nope").string()) + "}", &st);
+  CHECK(st == MV_ERR_INVALID_ARG);
+
   CHECK(fs::exists(dir / "store" / "albums.json"));
   fs::remove_all(dir);
 }

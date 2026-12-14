@@ -251,6 +251,8 @@ std::string editor::create(std::string_view name) {
   a.state = {decision_name(decision::kept), a.created};
   a.pinned = {false, a.created};
   a.rank = {std::string(), a.created};
+  a.folder = {std::string(), a.created};
+  a.subfolders = {false, a.created};
   const std::string id = a.id;
   s.collections.emplace(id, std::move(a));
   return id;
@@ -279,7 +281,7 @@ bool editor::restore_album(std::string_view id) {
 
 std::vector<std::string> editor::add(std::string_view id, const std::vector<item_ref>& items) {
   collection* a = find_mut(s, id);
-  if (!a || !random_hex) return {};
+  if (!a || !random_hex || a->follows_folder()) return {};
   // Every entry by identity, present ones first, so a re-add finds the one on show.
   std::map<std::string, entry*> present, removed;
   for (auto& [eid, e] : a->entries) {
@@ -325,7 +327,7 @@ std::vector<std::string> editor::add(std::string_view id, const std::vector<item
 
 bool editor::remove(std::string_view id, const std::vector<std::string>& ids) {
   collection* a = find_mut(s, id);
-  if (!a) return false;
+  if (!a || a->follows_folder()) return false;
   for (const std::string& eid : ids) {
     if (!a->entries.count(eid)) return false;
   }
@@ -338,7 +340,7 @@ bool editor::remove(std::string_view id, const std::vector<std::string>& ids) {
 
 bool editor::move(std::string_view id, std::string_view eid, std::string_view before) {
   collection* a = find_mut(s, id);
-  if (!a) return false;
+  if (!a || a->follows_folder()) return false;
   const auto it = a->entries.find(std::string(eid));
   if (it == a->entries.end() || !it->second.present.v) return false;
   const auto list = ordered(*a);
@@ -385,6 +387,15 @@ bool editor::set_pinned(std::string_view id, bool pinned) {
   collection* a = find_mut(s, id);
   if (!a || a->answer() != decision::kept) return false;
   a->pinned = {pinned, c.tick(now_ms)};
+  return true;
+}
+
+bool editor::follow_folder(std::string_view id, std::string_view folder, bool subfolders) {
+  collection* a = find_mut(s, id);
+  if (!a || a->answer() != decision::kept) return false;
+  const stamp st = c.tick(now_ms);
+  a->folder = {std::string(folder), st};
+  a->subfolders = {!folder.empty() && subfolders, st};
   return true;
 }
 
@@ -442,6 +453,8 @@ collection answered(const suggestion& sg, const stamp& st, decision answer) {
   a.state = {decision_name(answer), st};
   a.pinned = {false, st};
   a.rank = {std::string(), st};
+  a.folder = {std::string(), st};
+  a.subfolders = {false, st};
   return a;
 }
 
@@ -610,6 +623,8 @@ merge_report merge(state& into, const state& from) {
     changed |= ours.state.merge(theirs.state);
     changed |= ours.pinned.merge(theirs.pinned);
     changed |= ours.rank.merge(theirs.rank);
+    changed |= ours.folder.merge(theirs.folder);
+    changed |= ours.subfolders.merge(theirs.subfolders);
     for (const auto& [eid, te] : theirs.entries) {
       auto et = ours.entries.find(eid);
       if (et == ours.entries.end()) {
@@ -642,6 +657,8 @@ stamp newest_in(const collection& a) {
   newer(best, a.state.at);
   newer(best, a.pinned.at);
   newer(best, a.rank.at);
+  newer(best, a.folder.at);
+  newer(best, a.subfolders.at);
   for (const auto& [eid, e] : a.entries) {
     newer(best, e.added);
     newer(best, e.present.at);
@@ -743,6 +760,8 @@ std::string encode(const state& s) {
     write_reg(w, "state", a.state);
     write_reg(w, "pinned", a.pinned);
     write_reg(w, "rank", a.rank);
+    write_reg(w, "folder", a.folder);
+    write_reg(w, "subfolders", a.subfolders);
     w.key("entries").begin_array();
     for (const auto& [eid, e] : a.entries) {
       w.begin_object().key("id").string(e.id);
@@ -779,7 +798,8 @@ std::optional<state> decode(std::string_view text) {
     a.id = *id;
     if (!read_stamp(av.find("created"), a.created) || !read_reg(av, "name", a.name) ||
         !read_reg(av, "cover", a.cover) || !read_reg(av, "deleted", a.deleted) ||
-        !read_reg(av, "state", a.state) || !read_reg(av, "pinned", a.pinned) || !read_reg(av, "rank", a.rank)) {
+        !read_reg(av, "state", a.state) || !read_reg(av, "pinned", a.pinned) || !read_reg(av, "rank", a.rank) ||
+        !read_reg(av, "folder", a.folder) || !read_reg(av, "subfolders", a.subfolders)) {
       return std::nullopt;
     }
     const std::string* k = av.str("kind");

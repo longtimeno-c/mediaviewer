@@ -860,6 +860,18 @@ MV_API mv_status MV_CALL mv_video_get_stats(mv_session_t session, mv_video_stats
  *                                 resolves each file (a moved one is found by its fingerprint
  *                                 among the index's files of its size) and repoints moved ones.
  *   containing path              {"albums":[id,...]}  the live albums the item is in
+ *   from_folder path [name] [subfolders] [follow]
+ *                                {"id"}               a folder on this computer as an album:
+ *                                 follow false (default), its media files now, in name order,
+ *                                 as an ordinary album; follow true, kept in step with the folder
+ *                                 (items read from it whenever listed or opened; no add, remove
+ *                                 or reorder). name defaults to the folder's.
+ *   follow  id [path] follow [subfolders]
+ *                                {}                   start following `path`, or stop: the
+ *                                 folder's files at that moment become the album's items.
+ *                                 list gives "folder" and "subfolders"; items gives "folder" and,
+ *                                 when the folder cannot be read, "folder_missing":true with
+ *                                 the items kept from before.
  *   pin     id pinned            {}                   pinned to the top of the Collections view
  *   order   id [before]          {}                   its place among the collections
  * Suggestions (a producer's offers; nothing is stored until the owner answers): a suggestion is

@@ -90,6 +90,25 @@ whole file). Finding a file again (`album::resolve`):
 Without Local search installed step 2 has no candidates, so a move shows as missing until the file is
 back or re-added. A Photos item is checked by PhotoKit on the Mac; a server item by the server.
 
+### 1.1 A folder as an album (owner, 2026-12-14)
+
+Any existing folder can become an album, without touching a file. The owner chose to offer both:
+
+- **Make album from folder**: a one-time snapshot. The album gets the folder's media files as they
+  are now, in name order (with subfolders when asked), named after the folder. From then on it is an
+  ordinary album: reorder, remove, add, cover. Files added to the folder later do not appear.
+- **Keep in step with folder**: the album follows the folder. Its items are read from the folder
+  each time it is listed or opened, so new files appear and deleted ones go. While it follows, items
+  cannot be added, removed or reordered (the folder decides). It can still be renamed, pinned,
+  ordered among collections and shown as a slideshow. Its cover is the folder's first file.
+- **Stop following** turns it into a snapshot of what the folder holds at that moment.
+- **A followed folder that is gone** (an unplugged drive, a renamed folder) shows the items kept
+  from before, flagged "folder missing"; nothing is dropped.
+
+Followed folders are this computer's folders for now. A paired server's folder (`remote:`) and
+Photos albums can be snapshotted later through the same verb; following them is slice 2 work.
+The link is the collection's `folder` and `subfolders` registers, synced like every other field.
+
 ## 2. Where albums are kept
 
 - **This computer's albums** (files and Photos items): `albums.json` in the app's data folder (beside

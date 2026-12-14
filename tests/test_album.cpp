@@ -590,3 +590,25 @@ TEST_CASE("collections: compact keeps the records that stop a suggestion coming 
   CHECK(album::find(*back, kept)->kind == album::kind::event);
   CHECK(album::find(*back, kept)->people == std::vector<std::string>{"p1", "p2"});
 }
+
+TEST_CASE("collections: a folder-following album refuses item edits and syncs its link", "[album][collection]") {
+  device mac("mac", 'a'), pc("pc", 'b');
+  const std::string id = mac.ed().create("Holiday folder");
+  const auto e = mac.ed().add(id, {file("/h/1.jpg", print_of('1'))});
+  REQUIRE(mac.ed().follow_folder(id, "/Users/me/Pictures/Holiday", true));
+  const album::collection* c = album::find(mac.s, id);
+  CHECK(c->follows_folder());
+  CHECK(c->subfolders.v);
+  CHECK(mac.ed().add(id, {file("/h/2.jpg", print_of('2'))}).empty());
+  CHECK_FALSE(mac.ed().remove(id, e));
+  CHECK_FALSE(mac.ed().move(id, e[0], ""));
+  pc.pull(mac);
+  CHECK(album::find(pc.s, id)->folder.v == "/Users/me/Pictures/Holiday");
+  // Stop following: edits work again.
+  REQUIRE(mac.ed().follow_folder(id, "", true));
+  CHECK_FALSE(album::find(mac.s, id)->subfolders.v);
+  CHECK(mac.ed().add(id, {file("/h/2.jpg", print_of('2'))}).size() == 1);
+  const auto back = album::decode(album::encode(mac.s));
+  REQUIRE(back);
+  CHECK(album::encode(*back) == album::encode(mac.s));
+}
