@@ -20,7 +20,7 @@ namespace mv::driftwire::serve {
 
 namespace {
 
-constexpr std::array<std::pair<op, const char*>, 12> kOps = {{{op::roots, "roots"},
+constexpr std::array<std::pair<op, const char*>, 13> kOps = {{{op::roots, "roots"},
                                                              {op::list, "list"},
                                                              {op::stat, "stat"},
                                                              {op::read_range, "read_range"},
@@ -31,7 +31,33 @@ constexpr std::array<std::pair<op, const char*>, 12> kOps = {{{op::roots, "roots
                                                              {op::mkdir, "mkdir"},
                                                              {op::move, "move"},
                                                              {op::remove, "delete"},
-                                                             {op::writes_at_once, "writes_at_once"}}};
+                                                             {op::writes_at_once, "writes_at_once"},
+                                                             {op::claims, "claims"}}};
+
+void write_refs(json::writer& w, const char* key, const std::vector<asset_ref>& refs) {
+  if (refs.empty()) return;
+  w.key(key).begin_array();
+  for (const auto& r : refs) w.begin_object().key("a").string(r.asset).key("n").string(r.name).end_object();
+  w.end_array();
+}
+
+// nullopt: not a list of well-formed refs (at most kMaxClaimsAtOnce).
+std::optional<std::vector<asset_ref>> read_refs(const json::value& doc, const char* key) {
+  std::vector<asset_ref> out;
+  const json::value* a = doc.find(key);
+  if (!a) return out;
+  if (a->k != json::kind::array || a->a.size() > kMaxClaimsAtOnce) return std::nullopt;
+  for (const auto& v : a->a) {
+    const std::string* asset = v.str("a");
+    const std::string* name = v.str("n");
+    if (!asset || !name || asset->empty() || asset->size() > kMaxAssetBytes || name->empty() ||
+        name->size() > kMaxWriteName) {
+      return std::nullopt;
+    }
+    out.push_back({*asset, *name});
+  }
+  return out;
+}
 
 bool lower_hex64(std::string_view s) noexcept {
   return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
@@ -215,6 +241,11 @@ std::vector<std::uint8_t> encode_open(const open_request& r) {
     w.key("size").integer(static_cast<std::int64_t>(r.size));
     w.key("hash").string(r.hash);
     if (r.taken != kNoTime) w.key("taken").integer(r.taken);
+    if (!r.asset.empty()) w.key("asset").string(r.asset);
+  }
+  if (r.kind == op::claims) {
+    write_refs(w, "ask", r.asks);
+    write_refs(w, "drop", r.drops);
   }
   if (r.kind == op::convert) w.key("seg").integer(r.segment);
   if (r.kind == op::move) w.key("to_root").string(r.to_root).key("to_rel").string(r.to_rel);
@@ -277,6 +308,17 @@ std::optional<open_request> parse_open(std::span<const std::uint8_t> body, bool&
     r.hash = *hash;
     // A time no file can carry is left out, not a reason to refuse the photo.
     if (const auto taken = doc->integer("taken"); in_range(taken, kMinTaken, kMaxTaken)) r.taken = *taken;
+    // An identity that could not be one is left out: the file is still taken, recorded under none.
+    if (const std::string* asset = doc->str("asset"); asset && !asset->empty() && asset->size() <= kMaxAssetBytes) {
+      r.asset = *asset;
+    }
+  }
+  if (r.kind == op::claims) {
+    auto asks = read_refs(*doc, "ask");
+    auto drops = read_refs(*doc, "drop");
+    if (!asks || !drops || r.root.empty()) return std::nullopt;
+    r.asks = std::move(*asks);
+    r.drops = std::move(*drops);
   }
   if (r.kind == op::convert) {
     const auto seg = doc->integer("seg");
@@ -295,6 +337,65 @@ std::optional<open_request> parse_open(std::span<const std::uint8_t> body, bool&
     r.meta = doc->boolean("meta").value_or(false);
   }
   return r;
+}
+
+std::string claims_json(const claims_reply& r) {
+  json::writer w;
+  w.begin_object().key("claims").begin_array();
+  for (const auto& a : r.answers) {
+    w.begin_object();
+    switch (a.k) {
+      case claim_answer::kind::mine: w.key("s").string("mine"); break;
+      case claim_answer::kind::done:
+        w.key("s").string("done").key("rel").string(a.rel).key("size").integer(static_cast<std::int64_t>(a.size))
+            .key("hash").string(a.hash);
+        if (!a.by.empty()) w.key("by").string(a.by);
+        if (a.other) w.key("other").boolean(true);
+        break;
+      case claim_answer::kind::busy:
+        w.key("s").string("busy");
+        if (!a.by.empty()) w.key("by").string(a.by);
+        break;
+    }
+    w.end_object();
+  }
+  w.end_array().key("unstamped").integer(static_cast<std::int64_t>(r.unstamped)).end_object();
+  return w.take();
+}
+
+std::optional<claims_reply> parse_claims_json(std::string_view text, std::size_t asked) {
+  const auto doc = json::parse(text, 4);
+  if (!doc) return std::nullopt;
+  const json::value* a = doc->find("claims");
+  if (!a || a->k != json::kind::array || a->a.size() != asked) return std::nullopt;
+  claims_reply out;
+  for (const auto& v : a->a) {
+    const std::string* s = v.str("s");
+    if (!s) return std::nullopt;
+    claim_answer c;
+    if (const std::string* by = v.str("by"); by && by->size() <= kMaxLabelBytes) c.by = *by;
+    if (*s == "done") {
+      const std::string* rel = v.str("rel");
+      const std::string* hash = v.str("hash");
+      const auto size = v.integer("size");
+      if (!rel || !driftwire::safe_relative(*rel) || !hash || !lower_hex64(*hash) ||
+          !in_range(size, 0, static_cast<std::int64_t>(kMaxFileBytes))) {
+        return std::nullopt;
+      }
+      c.k = claim_answer::kind::done;
+      c.rel = *rel;
+      c.hash = *hash;
+      c.size = static_cast<std::uint64_t>(*size);
+      c.other = v.boolean("other").value_or(false);
+    } else if (*s == "busy") {
+      c.k = claim_answer::kind::busy;
+    } else {
+      c.by.clear();  // mine, or a word this build does not know: go on as if alone
+    }
+    out.answers.push_back(std::move(c));
+  }
+  if (const auto u = doc->integer("unstamped"); u && *u > 0) out.unstamped = static_cast<std::uint64_t>(*u);
+  return out;
 }
 
 std::vector<std::uint8_t> encode_credit(std::uint32_t id, std::uint32_t bytes) {

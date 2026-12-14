@@ -12,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -365,6 +366,20 @@ void write_report(const std::string& dir, const progress& p, const std::vector<s
                static_cast<unsigned long long>(p.done), static_cast<unsigned long long>(p.found),
                static_cast<unsigned long long>(p.skipped),
                static_cast<unsigned long long>(p.failed), static_cast<unsigned long long>(p.bytes));
+  if (p.by_other > 0) {
+    std::fprintf(f, "already backed up by %s (not sent again): %llu\n", p.others.empty() ? "another device" : p.others.c_str(),
+                 static_cast<unsigned long long>(p.by_other));
+  }
+  if (p.elsewhere > 0) {
+    std::fprintf(f, "being backed up by %s now (counted on the next run): %llu\n",
+                 p.others.empty() ? "another device" : p.others.c_str(), static_cast<unsigned long long>(p.elsewhere));
+  }
+  if (p.unstamped > 0) {
+    std::fprintf(f,
+                 "copies whose file date could not be set to when the photo was taken (tried again on the next run): "
+                 "%llu\n",
+                 static_cast<unsigned long long>(p.unstamped));
+  }
   if (!failures.empty()) {
     std::fprintf(f, "\nNot backed up (run again, or check the file in Photos):\n");
     for (const std::string& name : failures) std::fprintf(f, "  %s\n", name.c_str());
@@ -579,6 +594,8 @@ class prefetcher {
 
 // How far past the file being copied the run looks for new files to fetch ahead.
 constexpr std::size_t kFetchAheadLookahead = 64;
+// Files one claims call asks about (a few ahead of the run, so two devices take turns closely).
+constexpr std::size_t kClaimsWindow = 8;
 
 }  // namespace
 
@@ -719,6 +736,14 @@ void engine::run() {
   };
   const bool check_only = options_.check_only;
   server_folder* const far = options_.server.get();
+  // A copy's time, set to when its photo was taken. One that cannot take it (a volume that keeps no
+  // such time, a refused change) is counted and said (issue #817); the next run sets it again, as
+  // its time still differs.
+  const auto stamp = [&](const std::string& path, std::int64_t when) {
+    const bool ok = options_.stamp ? options_.stamp(path, when) : static_cast<bool>(io::set_file_times(path, when));
+    if (!ok) set([](progress& p) { ++p.unstamped; });
+    return ok;
+  };
   // The place the files go answers: the folder, or the server's folder.
   const auto destination_answers = [&] {
     if (far) return far->reachable();
@@ -898,7 +923,10 @@ void engine::run() {
   const std::size_t first_pass = files.size();
   std::size_t k = 0;
   bool failed_again = false;  // the file being retried failed again (counted, listed)
+  bool claims_on = far != nullptr && !check_only;  // the server folder says who has what (below)
+  std::vector<asset_name> drops;  // claimed by this computer, then failed: another device may take them
   const auto fail_file = [&](const asset_file& f) {
+    if (claims_on && !f.cloud.empty()) drops.push_back({f.cloud, f.filename});
     if (k < first_pass) {
       const std::size_t index = order[k];  // a copy: push_back may move the vector
       order.push_back(index);
@@ -914,6 +942,43 @@ void engine::run() {
     }
     return false;
   };
+  // Together with a phone (issue #818; docs/design/26 "The Mac and the iPhone at once"): a server
+  // folder that keeps who has which photo is asked before a file is fetched, a few files ahead.
+  // Done by another device: recorded where it is, never fetched or sent. Busy (another device has
+  // it now): put after every other file, and asked about again then. Both list newest first, so
+  // each takes the next files nobody has, and the two share the library between them.
+  std::unordered_map<std::size_t, server_claim> claimed;  // files index -> the answer
+  std::unordered_set<std::size_t> deferred;                // places in `order` added for a busy file
+  std::set<std::string> other_names;
+  std::uint64_t folder_unstamped = 0;
+  const auto ask_claims = [&](std::size_t from) {
+    if (!claims_on) return;
+    std::vector<asset_name> asks;
+    std::vector<std::size_t> which;
+    for (std::size_t pos = from; pos < order.size() && asks.size() < kClaimsWindow; ++pos) {
+      const std::size_t i = order[pos];
+      const asset_file& g = files[i];
+      if (g.cloud.empty() || claimed.count(i) > 0) continue;
+      // Past the file asked for, only new ones: one with a manifest row is almost always there.
+      if (pos != from && log.lookup(g)) continue;
+      asks.push_back({g.cloud, g.filename});
+      which.push_back(i);
+    }
+    if (asks.empty()) return;
+    if (drops.size() > kClaimsAtOnce) drops.resize(kClaimsAtOnce);
+    auto r = far->claims(asks, drops);
+    if (!r) {
+      // An older service, or a folder that is not a backup folder: alone, as before. Any other
+      // error: these files go on as this computer's (the send itself finds an identical copy).
+      if (r.error() == status::unsupported_format) claims_on = false;
+      for (const std::size_t i : which) claimed[i] = server_claim{};
+      return;
+    }
+    drops.clear();
+    folder_unstamped = r->unstamped;
+    for (std::size_t j = 0; j < which.size(); ++j) claimed[which[j]] = std::move(r->answers[j]);
+  };
+
   // Fetched ahead (options::fetch_ahead): a new file (no manifest row, so the loop below will need
   // its bytes) a little past this one is handed to the prefetcher. A file with a row is fetched
   // here as before, if at all: most are already backed up and need nothing. So is the retry pass:
@@ -930,16 +995,22 @@ void engine::run() {
     while (scanned < first_pass && scanned <= k + kFetchAheadLookahead &&
            ahead->outstanding() < options_.fetch_ahead) {
       const asset_file& next = files[order[scanned]];
-      if (!log.lookup(next)) ahead->add(scanned, next);
+      if (!log.lookup(next)) {
+        // Never fetched ahead when another device has it or had it.
+        if (claims_on && !next.cloud.empty() && claimed.count(order[scanned]) == 0) ask_claims(scanned);
+        const auto c = claimed.find(order[scanned]);
+        if (c == claimed.end() || c->second.k == server_claim::kind::mine) ahead->add(scanned, next);
+      }
       ++scanned;
     }
   };
   for (; k < order.size(); ++k) {
     const asset_file& f = files[order[k]];
-    if (k >= first_pass) {
+    const bool second_look = deferred.count(k) > 0;  // a busy file, back after every other
+    if (k >= first_pass && !second_look) {
       failed_again = false;
       set([&](progress& p) {
-        p.retrying = order.size() - first_pass;
+        p.retrying = order.size() - first_pass - deferred.size();
         --p.failed;
       });
     }
@@ -948,7 +1019,7 @@ void engine::run() {
       break;
     }
     plan_ahead();
-    if (k >= first_pass) set([&](progress& p) { ++p.retried; });
+    if (k >= first_pass && !second_look) set([&](progress& p) { ++p.retried; });
     set([&](progress& p) { p.current = f.filename; });
 
     // Already there: the manifest says so and the file is where it was.
@@ -1053,7 +1124,7 @@ void engine::run() {
               if (const auto now = complete_copy(where, f, bytes, h)) {
                 log.record(f, row->path, bytes, now->hex());
               }
-              if (io::set_file_times(where, f.created_unix) && lib && known) {
+              if (stamp(where, f.created_unix) && lib && known) {
                 options_.index->record(options_.destination, where, bytes, f.created_unix, h);
               }
             }
@@ -1120,6 +1191,39 @@ void engine::run() {
         report.in_library.push_back({f.filename, std::move(where)});
       }
       continue;
+    }
+
+    // Another device delivered it, or has it now (ask_claims above).
+    if (claims_on && !f.cloud.empty()) {
+      const std::size_t index = order[k];
+      if (second_look) claimed.erase(index);  // asked afresh: it may be done now, or let go
+      if (claimed.count(index) == 0) ask_claims(k);
+      if (const auto c = claimed.find(index); c != claimed.end()) {
+        const server_claim& a = c->second;
+        if (a.k == server_claim::kind::done) {
+          log.record(f, a.place, a.size, a.hash);
+          set([&](progress& p) {
+            if (a.other) {
+              ++p.by_other;
+            } else {
+              ++p.skipped;
+            }
+          });
+          if (a.other && !a.by.empty()) other_names.insert(a.by);
+          ++report.in_backup;
+          continue;
+        }
+        if (a.k == server_claim::kind::busy) {
+          if (!a.by.empty()) other_names.insert(a.by);
+          if (!second_look) {
+            deferred.insert(order.size());
+            order.push_back(index);
+          } else {
+            set([&](progress& p) { ++p.elsewhere; });
+          }
+          continue;
+        }
+      }
     }
 
     std::string src;
@@ -1194,9 +1298,12 @@ void engine::run() {
       // against the same hash before the file takes its name), then sent.
       const auto st = io::stat_path(src);
       auto h = st ? io::hash_file(src, io::read_mode::sequential, &cancel_) : result<io::content_hash>(err(status::io));
-      auto name = h ? far->put(src, sub, f.filename, &cancel_,
+      put_about about;
+      about.taken = f.created_unix;
+      about.cloud = f.cloud;
+      auto name = h ? far->put(src, sub, f.filename, about, &cancel_,
                                [&](std::uint64_t delta) { set([&](progress& p) { p.bytes += delta; }); })
-                    : result<std::string>(err(h.error()));
+                    : result<put_done>(err(h.error()));
       if (!tmp.empty()) (void)io::remove_file(tmp);
       if (!name) {
         if (cancel_.load(std::memory_order_acquire)) {
@@ -1206,10 +1313,11 @@ void engine::run() {
         if (fail_file(f)) break;
         continue;
       }
-      log.record(f, sub.empty() ? *name : sub + "/" + *name, st->size, h->hex());
+      log.record(f, sub.empty() ? name->name : sub + "/" + name->name, st->size, h->hex());
       set([&](progress& p) {
         ++p.done;
         if (!tmp.empty()) ++p.fetched;
+        if (!name->stamped) ++p.unstamped;
       });
       continue;
     }
@@ -1267,7 +1375,7 @@ void engine::run() {
     std::uint64_t bytes = copied->bytes;
     io::content_hash hash = copied->source_hash;
     (void)complete_copy(final_path, f, bytes, hash);
-    if (f.created_unix > 0) (void)io::set_file_times(final_path, f.created_unix);
+    if (f.created_unix > 0) (void)stamp(final_path, f.created_unix);
     log.record(f, sub.empty() ? name : sub + "/" + name, bytes, hash.hex());
     // The library index learns the copy, so Import (and the next check)
     // knows these bytes are here without reading them.
@@ -1365,11 +1473,23 @@ void engine::run() {
     if (k >= first_pass) {
       if (failed_again) {
         ++j;
-      } else {
+      } else if (deferred.count(k) == 0) {
         set([&](progress& p) { ++p.failed; });
       }
     }
-    for (; j < order.size(); ++j) failures.push_back(files[order[j]].filename);
+    // A file another device had was not this run's to fail.
+    for (; j < order.size(); ++j) {
+      if (deferred.count(j) == 0) failures.push_back(files[order[j]].filename);
+    }
+  }
+  if (!other_names.empty() || folder_unstamped > 0) {
+    std::string names;
+    for (const std::string& n : other_names) names += (names.empty() ? "" : ", ") + n;
+    set([&](progress& p) {
+      p.others = std::move(names);
+      // The server's count is the folder's: copies either device sent, still not dated.
+      p.unstamped = std::max(p.unstamped, folder_unstamped);
+    });
   }
 
   if (check_only) {

@@ -41,22 +41,60 @@ class remote_folder final : public server_folder {
     return {};
   }
 
-  result<std::string> put(const std::string& local_utf8, const std::string& sub, const std::string& name,
-                          const std::atomic<bool>* cancel,
-                          const std::function<void(std::uint64_t delta)>& on_bytes) override {
+  result<put_done> put(const std::string& local_utf8, const std::string& sub, const std::string& name,
+                       const put_about& about, const std::atomic<bool>* cancel,
+                       const std::function<void(std::uint64_t delta)>& on_bytes) override {
     MV_TRY_VOID(ensure(sub));
     if (cancel && cancel->load(std::memory_order_acquire)) stop();
     if (stop_.stopped()) return err(status::cancelled);
     std::uint64_t last = 0;
-    auto added = lib_.add_file(key_of(sub, true), local_utf8, name, &stop_, [&](std::uint64_t sent) {
-      if (cancel && cancel->load(std::memory_order_acquire)) stop();
-      if (sent > last) {
-        if (on_bytes) on_bytes(sent - last);
-        last = sent;
-      }
-    });
+    remote::library::change_refused why;
+    bool stamped = true;
+    auto added = lib_.add_file(
+        key_of(sub, true), local_utf8, name, &stop_,
+        [&](std::uint64_t sent) {
+          if (cancel && cancel->load(std::memory_order_acquire)) stop();
+          if (sent > last) {
+            if (on_bytes) on_bytes(sent - last);
+            last = sent;
+          }
+        },
+        &why, about.taken != 0 ? about.taken : driftwire::serve::kNoTime, about.cloud, &stamped);
     if (!added) return err(added.error());
-    return remote::leaf_name(*added);
+    return put_done{remote::leaf_name(*added), stamped};
+  }
+
+  result<server_claims> claims(const std::vector<asset_name>& asks, const std::vector<asset_name>& drops) override {
+    std::vector<driftwire::serve::asset_ref> a, d;
+    for (const auto& x : asks) a.push_back({x.cloud, x.name});
+    for (const auto& x : drops) d.push_back({x.cloud, x.name});
+    auto r = lib_.claims(remote::make_key(at_), a, d);
+    if (!r) return err(r.error());
+    server_claims out;
+    out.unstamped = r->unstamped;
+    for (auto& c : r->answers) {
+      server_claim sc;
+      sc.k = static_cast<server_claim::kind>(c.k);
+      // The service names a place under its folder; this server folder may be a subfolder of it.
+      if (c.k == driftwire::serve::claim_answer::kind::done) {
+        if (!at_.rel.empty()) {
+          const std::string prefix = at_.rel + "/";
+          if (c.rel.compare(0, prefix.size(), prefix) != 0) {
+            sc.k = server_claim::kind::mine;  // delivered outside this person's folder: not theirs
+            out.answers.push_back(std::move(sc));
+            continue;
+          }
+          c.rel.erase(0, prefix.size());
+        }
+        sc.place = std::move(c.rel);
+        sc.size = c.size;
+        sc.hash = std::move(c.hash);
+        sc.other = c.other;
+      }
+      sc.by = std::move(c.by);
+      out.answers.push_back(std::move(sc));
+    }
+    return out;
   }
 
  private:
