@@ -34,6 +34,8 @@ namespace fs = std::filesystem;
 
 constexpr std::string_view kPhotos = "photos:";
 constexpr std::string_view kRemote = "remote:";
+// An edit's answer names its entries only up to this many (a folder's thousands would not fit).
+constexpr std::size_t kAnswerEntries = 64;
 
 // Not abi/guard.h: the Mac host compiles this file without the rest of the ABI (abi.cpp's
 // last-error table), so the guard is local. Nothing here throws by design; an allocation can.
@@ -514,6 +516,7 @@ extern "C" {
 
 MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out_utf8, uint32_t cap,
                                         uint32_t* needed) {
+  if (needed) *needed = 0;  // a refusal says nothing to grow: a caller never asks an edit again
   return static_cast<mv_status>(safe([&]() -> status {
     if (!request_json_utf8) return status::invalid_arg;
     const auto req = mv::json::parse(request_json_utf8, 8);
@@ -783,9 +786,13 @@ MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out
     w.begin_object();
     if (!made.empty()) w.key("id").string(made);
     if (!entries.empty()) {
-      w.key("entries").begin_array();
-      for (const auto& e : entries) w.string(e);
-      w.end_array();
+      // Short, so a caller's buffer never cuts it: the count, and the entry ids only for a few.
+      w.key("count").integer(static_cast<std::int64_t>(entries.size()));
+      if (entries.size() <= kAnswerEntries) {
+        w.key("entries").begin_array();
+        for (const auto& e : entries) w.string(e);
+        w.end_array();
+      }
     }
     w.end_object();
     return write_done(w.str(), out_utf8, cap, needed);

@@ -44,7 +44,8 @@ struct CollectionItem: Identifiable, Equatable {
   let name: String
   /// here, moved (found again and repointed), missing, remote (a Photos or server item).
   let state: String
-  var id: String { entry }
+  /// A followed folder's file has no entry (it is read from the folder): its path keys it.
+  var id: String { entry.isEmpty ? "path:" + path : entry }
   var missing: Bool { state == "missing" }
 }
 

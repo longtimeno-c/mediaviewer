@@ -288,7 +288,7 @@ public static partial class IslandHost
                 sheet.Message = got.Items.Count == 0 ? $"{got.Name} has nothing in it yet." : $"None of {got.Name}'s items can be found.";
                 return;
             }
-            int select = Math.Max(0, shown.FindIndex(i => i.Entry == entry));
+            int select = Math.Max(0, shown.FindIndex(i => i.Key == entry));
             string title = CollectionWords.ListTitle(got.Name, got.Items.Count - shown.Count);
             sheet.Flyout?.Hide();
             HostOpenList(title, shown.Select(i => i.Path).ToList(), null, select, how == 1);
@@ -769,7 +769,7 @@ public static partial class IslandHost
                 if (follows) return;
                 string? before = CollectionWords.Before(entries, at, delta);
                 if (before is null) return;
-                sheet.FocusNext = "item:" + item.Entry;
+                sheet.FocusNext = "item:" + item.Key;
                 CollectionsChange(sheet, CollectionWords.Request("move", ("id", id), ("entry", item.Entry), ("before", before)));
             }
             void Remove() => CollectionsChange(sheet, CollectionWords.Request("remove", ("id", id), ("entries", new[] { item.Entry })));
@@ -787,9 +787,9 @@ public static partial class IslandHost
             }
             string note = item.Missing ? "Missing · " + item.Path
                 : item.State == "moved" ? "Found at its new place · " + item.Path : item.Path;
-            body.Children.Add(CollectionsRow(sheet, "item:" + item.Entry, item.Path, 40, item.Name, note, () =>
+            body.Children.Add(CollectionsRow(sheet, "item:" + item.Key, item.Path, 40, item.Name, note, () =>
             {
-                if (!item.Missing) CollectionOpen(sheet, id, 0, item.Entry);
+                if (!item.Missing) CollectionOpen(sheet, id, 0, item.Key);
             }, menu, item.Missing, keys: (key, ctrl) =>
             {
                 if (follows || sheet.ReadOnly) return false;
@@ -802,7 +802,7 @@ public static partial class IslandHost
                 }
             }));
         }
-        if (items.Items.Count > 0) sheet.FocusFirst ??= sheet.Focusable.GetValueOrDefault("item:" + items.Items[0].Entry);
+        if (items.Items.Count > 0) sheet.FocusFirst ??= sheet.Focusable.GetValueOrDefault("item:" + items.Items[0].Key);
     }
 
     // ---- adding the selection ----

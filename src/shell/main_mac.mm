@@ -1642,7 +1642,8 @@ extern "C" int32_t mv_chrome_albums_call(const char* request_json, char* buf, in
     std::uint32_t needed = 0;
     const mv_status st = mv_albums_call(request_json, out.data(), static_cast<std::uint32_t>(out.size()), &needed);
     if (st == MV_OK) {
-      out.resize(needed > 0 ? needed - 1 : 0);
+      // An edit's answer is never cut (album_abi.cpp keeps it short), but never read past the buffer.
+      out.resize(std::min<std::size_t>(needed, out.size()) > 0 ? std::min<std::size_t>(needed, out.size()) - 1 : 0);
       return MvCopyOut(out, buf, size);
     }
     if (st != MV_ERR_INVALID_ARG || needed <= out.size()) {

@@ -55,6 +55,11 @@ final class CollectionsStore: ObservableObject {
 
   /// One verb, its answer read whole: a read that outgrows the buffer is asked again
   /// (reads change nothing; an edit's answer is short and never cut). [worker]
+  nonisolated static func isRead(_ request: String) -> Bool {
+    let verb = (CollectionsJSON.object(request)["do"] as? String) ?? ""
+    return ["list", "items", "suggestions", "containing", "pending"].contains(verb)
+  }
+
   nonisolated static func call(_ request: String) -> String {
     var size = 256 * 1024
     for _ in 0..<4 {
@@ -63,6 +68,8 @@ final class CollectionsStore: ObservableObject {
         request.withCString { mv_chrome_albums_call($0, b.baseAddress, Int32(b.count)) }
       })
       if need < size { return String(cString: buf) }
+      // Only a read is asked again: an edit is never run twice (and its answer is short).
+      guard Self.isRead(request) else { return String(cString: buf) }
       size = need + 4096
     }
     return "{\"error\":\"MV_ERR_OUT_OF_MEMORY\"}"
@@ -70,10 +77,20 @@ final class CollectionsStore: ObservableObject {
 
   /// Runs `request` on a worker, then `done` with its answer here; a refusal is said in the
   /// footer instead. The view re-reads once the albums' generation moves.
+  /// An edit on its way: a second submit (Return pressed twice) waits for none and is dropped,
+  /// so it never makes the same album twice.
+  private var editing = false
+
   func perform(_ request: String, done: @escaping @MainActor (String) -> Void = { _ in }) {
+    let isEdit = !Self.isRead(request)
+    if isEdit {
+      if editing { return }
+      editing = true
+    }
     Task.detached(priority: .userInitiated) {
       let answer = Self.call(request)
       await MainActor.run {
+        if isEdit { self.editing = false }
         if let error = CollectionsJSON.error(answer) {
           self.message = CollectionWords.error(error)
           NSSound.beep()
@@ -335,7 +352,8 @@ final class CollectionsStore: ObservableObject {
     let name = row(id)?.name ?? ""
     let asked = addPaths.count
     perform(CollectionsJSON.request("add", ["id": id, "items": addPaths])) { answer in
-      let added = (CollectionsJSON.object(answer)["entries"] as? [Any])?.count ?? 0
+      let reply = CollectionsJSON.object(answer)
+      let added = (reply["count"] as? Int) ?? (reply["entries"] as? [Any])?.count ?? 0
       self.finishAdding(CollectionWords.added(added, of: asked, to: name))
     }
   }

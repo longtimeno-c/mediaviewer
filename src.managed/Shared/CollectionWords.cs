@@ -32,6 +32,8 @@ public sealed record DeletedCollection(string Id, string Name, int Count);
 public sealed record CollectionItem(string Entry, string Path, string Name, string State)
 {
     public bool Missing => State == "missing";
+    /// <summary>What keys its row: the entry, or for a followed folder's file (no entry) its path.</summary>
+    public string Key => Entry.Length > 0 ? Entry : "path:" + Path;
 }
 
 public sealed record CollectionItems(string Id, string Name, IReadOnlyList<CollectionItem> Items, int Missing,
@@ -117,7 +119,11 @@ public static class CollectionWords
 
     public static string IdOf(string answer) => Str(Object(answer), "id");
 
-    public static int EntriesOf(string answer) => (Object(answer)["entries"] as JsonArray)?.Count ?? 0;
+    public static int EntriesOf(string answer)
+    {
+        var o = Object(answer);
+        return o["count"] is JsonValue c && c.TryGetValue<int>(out int n) ? n : (o["entries"] as JsonArray)?.Count ?? 0;
+    }
 
     public static (List<CollectionRow> Rows, List<DeletedCollection> Deleted, bool ReadOnly) Listing(string text)
     {
@@ -150,8 +156,8 @@ public static class CollectionWords
         foreach (JsonNode? r in o["items"] as JsonArray ?? new JsonArray())
         {
             string entry = Str(r, "entry");
-            if (entry.Length == 0) continue;
             string path = Str(r, "path");
+            if (entry.Length == 0 && path.Length == 0) continue;  // a followed folder's file has a path and no entry
             string name = Str(r, "name");
             string state = Str(r, "state");
             items.Add(new CollectionItem(entry, path, name.Length > 0 ? name : Leaf(path), state.Length > 0 ? state : "here"));
