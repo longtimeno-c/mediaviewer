@@ -107,8 +107,18 @@ typedef struct mv_mobile_month {
 #define MV_MOBILE_SCOPE_EVERYTHING 0u
 #define MV_MOBILE_SCOPE_FOLDER 1u  /* scope_key: a folder's key; everything beneath it too */
 #define MV_MOBILE_SCOPE_PERSON 2u  /* scope_key: a person's key */
+/* #814, the Timeline (docs/design/17 "Timeline"): every photo and clip by the day it was taken
+ * (the capture time's own calendar, no time-zone conversion), newest first, then the items with
+ * no trustworthy capture time. Its months are capture months, the last one key 0 for "No date";
+ * it has days (mv_mobile_list_day_at). scope_key is ignored. */
+#define MV_MOBILE_SCOPE_TIMELINE 3u
+/* #814, #815: the items of some days, ordered and grouped as the Timeline. scope_key:
+ * "20240601-20240630,20230614" (inclusive ranges; a lone day stands for itself), "none" for
+ * the No date items; MV_MOBILE_ERR_INVALID_ARG when it does not parse. */
+#define MV_MOBILE_SCOPE_DAYS 4u
 
-/* Newest first. A folder scope includes every folder beneath it. */
+/* Newest first. A folder scope includes every folder beneath it. Every scope but TIMELINE and
+ * DAYS orders by the date taken, else the file's modification time, as before. */
 mv_mobile_status mv_mobile_list_open(mv_mobile_library* library, uint32_t scope, const char* scope_key,
                                      mv_mobile_list** out);
 void mv_mobile_list_close(mv_mobile_list* list);
@@ -118,6 +128,18 @@ uint32_t mv_mobile_list_month_count(const mv_mobile_list* list);
 /* MV_MOBILE_ERR_INVALID_ARG for an index past the end. [no-block] */
 mv_mobile_status mv_mobile_list_month_at(const mv_mobile_list* list, uint32_t index, mv_mobile_month* out);
 mv_mobile_status mv_mobile_list_row_at(const mv_mobile_list* list, uint32_t index, mv_mobile_row* out);
+
+/* A day of a TIMELINE or DAYS list: rows first .. first + count - 1. */
+typedef struct mv_mobile_day {
+  int32_t key;             /* yyyymmdd; 0: No date */
+  uint32_t first;
+  uint32_t count;
+  int64_t cover_asset_id;  /* the item whose tile stands for the day */
+} mv_mobile_day;
+/* 0 for a list of another scope. [no-block] */
+uint32_t mv_mobile_list_day_count(const mv_mobile_list* list);
+/* MV_MOBILE_ERR_INVALID_ARG for an index past the end. [no-block] */
+mv_mobile_status mv_mobile_list_day_at(const mv_mobile_list* list, uint32_t index, mv_mobile_day* out);
 
 /* [no-block] */
 mv_mobile_status mv_mobile_library_row(const mv_mobile_library* library, int64_t asset_id, mv_mobile_row* out);
@@ -177,6 +199,30 @@ typedef void (*mv_mobile_year_fn)(void* user, int32_t year);
 mv_mobile_status mv_mobile_library_filter_options(mv_mobile_library* library, mv_mobile_string_fn visit_place,
                                                   mv_mobile_string_fn visit_camera, mv_mobile_year_fn visit_year,
                                                   void* user);
+
+/* ---- on this day and trips (#815) ------------------------------------------------------- */
+
+#define MV_MOBILE_MOMENT_ON_THIS_DAY 1u
+#define MV_MOBILE_MOMENT_TRIP 2u
+
+typedef struct mv_mobile_moment {
+  uint32_t kind;           /* MV_MOBILE_MOMENT_* */
+  int32_t first_day;       /* yyyymmdd; one day for On this day */
+  int32_t last_day;        /* inclusive */
+  uint32_t count;          /* items on those days */
+  int64_t cover_asset_id;
+  const char* name;        /* a trip's place ("Lisbon"), "" when the catalogue has no place labels
+                              (Places was not installed on the desktop): name it by its dates.
+                              Valid only during the call. */
+} mv_mobile_moment;
+typedef void (*mv_mobile_moment_fn)(void* user, const mv_mobile_moment* moment);
+/* The same day as `today` (the phone's local calendar day, yyyymmdd) in earlier years, newest
+ * first, then trips (runs of days away from where most of the library was taken), newest
+ * first. Computed here from the catalogue; nothing is sent anywhere. Open one with
+ * MV_MOBILE_SCOPE_DAYS and "first-last". MV_MOBILE_ERR_INVALID_ARG for a `today` that is not
+ * a day. */
+mv_mobile_status mv_mobile_library_moments(mv_mobile_library* library, int32_t today, mv_mobile_moment_fn visit,
+                                           void* user);
 
 /* ---- tiles ----------------------------------------------------------------------------- */
 

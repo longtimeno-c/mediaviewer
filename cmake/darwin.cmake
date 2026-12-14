@@ -1237,6 +1237,7 @@ if(MV_BUILD_TESTS)
       tests/test_ai_infer.cpp
       tests/test_ai_audio.cpp
       tests/test_ai_query.cpp
+      tests/test_ai_timeline.cpp  # #814, #815: date buckets, on this day, trips
       tests/test_ai_documents.cpp
       tests/test_ai_docs.cpp
       tests/test_ai_tiers.cpp

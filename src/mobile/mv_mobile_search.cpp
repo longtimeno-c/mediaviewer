@@ -165,6 +165,12 @@ mv_mobile_status mv_mobile_list_open(mv_mobile_library* l, uint32_t scope, const
     list->cat = l->cat;
     if (scope == MV_MOBILE_SCOPE_EVERYTHING) {
       list->listing = l->cat->everything();
+    } else if (scope == MV_MOBILE_SCOPE_TIMELINE) {
+      list->listing = l->cat->timeline();
+    } else if (scope == MV_MOBILE_SCOPE_DAYS && key) {
+      auto got = l->cat->on_days(key);
+      if (!got) return map_status(got.error());
+      list->listing = std::move(*got);
     } else if (key && (scope == MV_MOBILE_SCOPE_FOLDER || scope == MV_MOBILE_SCOPE_PERSON)) {
       auto got = scope == MV_MOBILE_SCOPE_FOLDER ? l->cat->in_folder(key) : l->cat->of_person(key);
       if (!got) return map_status(got.error());
@@ -194,6 +200,30 @@ mv_mobile_status mv_mobile_list_row_at(const mv_mobile_list* l, uint32_t index, 
   return guard([&]() -> mv_mobile_status {
     if (!l || !out || index >= l->listing->indices.size()) return MV_MOBILE_ERR_INVALID_ARG;
     fill_row(*l->cat, l->cat->rows()[l->listing->indices[index]], out);
+    return MV_MOBILE_OK;
+  });
+}
+
+uint32_t mv_mobile_list_day_count(const mv_mobile_list* l) { return l ? static_cast<uint32_t>(l->listing->days.size()) : 0; }
+
+mv_mobile_status mv_mobile_list_day_at(const mv_mobile_list* l, uint32_t index, mv_mobile_day* out) {
+  return guard([&]() -> mv_mobile_status {
+    if (!l || !out || index >= l->listing->days.size()) return MV_MOBILE_ERR_INVALID_ARG;
+    const auto& d = l->listing->days[index];
+    *out = mv_mobile_day{d.key, d.first, d.count, d.cover};
+    return MV_MOBILE_OK;
+  });
+}
+
+mv_mobile_status mv_mobile_library_moments(mv_mobile_library* l, int32_t today, mv_mobile_moment_fn visit, void* user) {
+  return guard([&]() -> mv_mobile_status {
+    if (!l || !visit) return MV_MOBILE_ERR_INVALID_ARG;
+    auto got = l->cat->moments(today);
+    if (!got) return map_status(got.error());
+    for (const auto& m : *got) {
+      const mv_mobile_moment row{static_cast<uint32_t>(m.what), m.first, m.last, m.count, m.cover, m.name.c_str()};
+      visit(user, &row);
+    }
     return MV_MOBILE_OK;
   });
 }
