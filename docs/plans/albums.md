@@ -234,37 +234,44 @@ only if the owner wants the albums inside the signed sample catalogue.
 
 ## 8. Suggested albums (Local search)
 
-Computed in the background by the Local search engine (`engine::suggestions_json`, a worker thread,
-yielding to the viewer like indexing), from what `index.db` and `faces.db` already hold. Nothing is
-created until the owner accepts; nothing is uploaded.
+Built (slice 3). `src/addons/ai/suggest.{h,cpp}` groups; `engine::album_suggestions_json` runs one
+pass at a time on its own thread (never the caller's), from what `index.db`, `faces.db` and the
+stored picture vectors already hold, caches the answer and starts a new pass when it is over 15
+minutes old. The pack's `album_suggestions_json` row carries it; `mv_albums_call` `suggestions`
+leaves out the answered ones. Nothing is created until the owner keeps one; nothing is uploaded; no
+file is read.
 
-| Kind | Signal | Thresholds (defaults) |
-|---|---|---|
-| Trip | `timeline::find_trips` (#815), named by `trip_name` | as #815 |
-| Event | a dense burst at one place on one day | ≥ 25 photos within 6 h, ≥ 60 % within 1 km of their median point, not a trip day already suggested, not at home with < 40 photos |
-| Person over time | a person cluster (named, or ≥ 40 photos) | ≥ 30 photos over ≥ 3 distinct months |
-| Group | two or three named people together | ≥ 15 photos with all of them |
-| Place visited often | a 1 km cell away from home | ≥ 4 distinct visits (days ≥ 7 apart), ≥ 20 photos |
-| Recent highlights | the last 30 days | 24 at most; leaves out screenshots, receipts, documents and near-duplicates |
+| Kind | Signal | Thresholds | Identity (hashed, §0) |
+|---|---|---|---|
+| Trip, On this day | the timeline's (#824), through the same type | as #824 | as #824 |
+| Event | a burst: a session (pauses under 90 min) whose densest 6 h holds the photos | ≥ 25 photos; of the located ones ≥ 60 % within 1 km of their median | its day(s), and place = whole-degree cell + `@` first hour (`38,-10@18`; `@09` with no location) |
+| Person over time | a named person | ≥ 30 photos over ≥ 90 days | people `name:<lower-case name>`, no dates |
+| Group | two named people together | ≥ 15 photos with both | both names, no dates |
+| Place visited often | a 0.01° cell (about 1 km), not home | ≥ 4 visits (a visit starts ≥ 7 days after the last photo there), ≥ 20 photos; home = a cell on over 40 % of the located days | place = the cell (`50.82,-0.14`), never the Places name |
+| Highlights | the last complete calendar month | ≥ 8 photos (no clips); the best 24 | first and last day of that month |
 
-**Leaving out.** Screenshots: no camera model and a PNG, or a CLIP match to "a screenshot of a phone
-screen" over its threshold. Receipts and documents: CLIP match to "a receipt", "a document". Near
-duplicates: consecutive shots within 10 s whose CLIP image embeddings have cosine ≥ 0.95, keeping the
-best-rated, then the sharpest. Without the CLIP model only the screenshot rule's first half applies.
+An identity carries nothing that moves as the library grows: more photos of Anna, a later visit,
+Places installed or removed do not make a dismissed suggestion new again.
 
-**Cover**: among the suggestion's 24 best candidates (rated first), the highest
-`sharpness × (1 + 0.5 × faces)`, where sharpness is the variance of the Laplacian of the 512 px tile
-(the cached tile, made if missing), and faces counts good-quality faces from `faces.db`.
+**Leaving out.** Screenshots, receipts and documents are in no suggestion: the search's own
+calibrated answer to the words "screenshot", "receipt" and "document" (its precision default), and
+any file whose name says screenshot. Near-duplicates (highlights only): shots within 10 s whose
+stored vectors have cosine ≥ 0.95; the better cover score stays.
 
-**Name and reason** from place and date: "Lisbon, 3–7 May 2026", "42 photos in Lisbon, 3 to 7 May,
-with two people you've named". Without Places: dates only ("3–7 May 2026"). Without faces: no people
-part, and no person or group kinds.
+**Cover**: the item with the best `sharpness × (1 + 0.5 × faces, two at most) × (1 + 0.1 × rating)`.
+Sharpness comes from the stored picture vectors, not pixels: the margin between the prompts "a
+sharp, in-focus photo" and "a blurry, out of focus photo", squashed to 0..1. (The pixel measure first
+planned here, the Laplacian of a tile, would mean decoding files in a pass meant to read nothing.)
 
-**Dismissed** suggestions are kept by a stable key (kind, first and last day, place cell or person ids)
-in `suggestions.json` in the add-on's data folder, and never offered again. **Accept** creates a manual
-album (this computer's, §2) with the items in order and the suggestion's cover, after which it is an
-ordinary album; the suggestion is then also never offered again. **Edit before accepting** opens the
-items with checkboxes and the name, then Accept.
+**Name and reason**: the most common Places name and the date ("Lisbon, 3 May 2026"; "40 photos in 3
+hours at Lisbon"); "Anna over the years", "Anna and Ben", "Brighton" ("5 visits to Brighton since
+2026, 30 photos"), "Highlights of November 2026". **Degrading**: without Places, names are dates (an
+event) or "A place you return to"; without faces, no person or group suggestions; without the picture
+model loaded, sharpness is unknown (0.5) and only files named as screenshots are left out.
+
+**Keep** stores an owner-visible collection with the suggestion's items, name and cover (all may be
+edited first; the id does not change); **Dismiss** stores a record with no items. Either way it is
+never offered again (§0).
 
 ## 9. Slices
 

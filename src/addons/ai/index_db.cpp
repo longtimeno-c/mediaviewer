@@ -1874,6 +1874,30 @@ result<std::vector<index_db::sized>> index_db::assets_of_size(std::uint64_t size
   return out;
 }
 
+result<std::vector<index_db::album_row>> index_db::album_rows() {
+  std::vector<album_row> out;
+  std::lock_guard lock(m_);
+  stmt s(db_,
+         "SELECT id, path, kind, COALESCE(taken_at, mtime), lat, lon, COALESCE(place, ''), COALESCE(rating, 0)"
+         " FROM assets WHERE kind IN (1, 2)");
+  if (!s.ok()) return err(status::io);
+  while (s.step_row()) {
+    album_row r;
+    r.id = s.i64(0);
+    r.path = s.text(1);
+    r.kind = static_cast<asset_kind>(s.i64(2));
+    r.when = s.i64(3);
+    if (!s.is_null(4) && !s.is_null(5)) {
+      r.lat = s.real(4);
+      r.lon = s.real(5);
+    }
+    r.place = s.text(6);
+    r.rating = static_cast<int>(s.i64(7));
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
 std::vector<std::int64_t> index_db::match_text(const std::string& words, std::size_t limit) {
   std::lock_guard lock(m_);
   std::vector<std::int64_t> out;

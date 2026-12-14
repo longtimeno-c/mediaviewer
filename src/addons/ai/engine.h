@@ -467,6 +467,10 @@ class engine {
   [[nodiscard]] std::string person_faces_json(std::int64_t person); // [worker-thread]
   // Albums: the indexed files of exactly `size` bytes, {"files":[{"path","taken"}]}. [worker-thread]
   [[nodiscard]] result<std::string> assets_of_size_json(std::uint64_t size);
+  // Suggested albums (docs/plans/albums.md §8): the last pass's suggestions, starting a pass in
+  // the background when there is none or it is over 15 minutes old ("computing" until the first
+  // is done). Never computes on the caller's thread. [no-block]
+  [[nodiscard]] result<std::string> album_suggestions_json();
   [[nodiscard]] expected person_rename(std::int64_t person, const std::string& name, std::int64_t cover = 0);
   [[nodiscard]] expected person_merge(std::int64_t into, std::int64_t from);
   [[nodiscard]] expected face_reject(std::int64_t face);
@@ -1391,6 +1395,13 @@ class engine {
   phone_view phone_;
   std::atomic<bool> phone_cancel_{false};
   std::thread phone_thread_;
+  // Suggested albums: one pass at a time on its own thread, joined in stop().
+  std::mutex suggest_m_;
+  std::thread suggest_thread_;     // under suggest_m_
+  bool suggest_running_ = false;   // under suggest_m_
+  std::string suggest_json_;       // under suggest_m_: the last pass's answer, "" before one
+  std::chrono::steady_clock::time_point suggest_at_{};  // under suggest_m_
+  [[nodiscard]] std::string compute_suggestions();
   // The control thread's alone (phone_tick).
   bool phone_check_ = true;      // compare the index with the published stamp, once
   bool phone_was_busy_ = false;

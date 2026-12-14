@@ -1597,6 +1597,7 @@ if(MV_BUILD_TESTS)
     tests/test_phone_chain.cpp
     tests/test_catalogue_packed.cpp
     tests/test_ai_face_refine.cpp
+    tests/test_ai_suggest.cpp  # suggested albums (docs/plans/albums.md §8)
     tests/test_ai_infer.cpp
     tests/test_ai_audio.cpp
     tests/test_ai_query.cpp

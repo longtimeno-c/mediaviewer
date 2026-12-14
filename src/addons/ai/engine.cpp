@@ -32,6 +32,7 @@
 #include "addons/ai/passages.h"
 #include "addons/ai/platform.h"
 #include "addons/ai/query.h"
+#include "addons/ai/suggest.h"
 #include "addons/ai/transfer.h"
 #include "addons/ai/vocabulary.h"
 #include "core/fold.h"
@@ -636,6 +637,14 @@ void engine::stop() noexcept {
   }
   workers_.clear();
   if (search_thread_.joinable()) search_thread_.join();
+  {
+    std::thread t;
+    {
+      std::lock_guard lock(suggest_m_);
+      t = std::move(suggest_thread_);
+    }
+    if (t.joinable()) t.join();  // a pass checks stopping_ between its steps
+  }
 }
 
 void engine::post(mv_addon_event_kind kind, std::uint64_t id, std::int64_t payload) const {
@@ -9442,6 +9451,130 @@ result<std::string> engine::assets_of_size_json(std::uint64_t size) {
   for (const auto& f : files) w.begin_object().key("path").string(f.path).key("taken").integer(f.taken_at).end_object();
   w.end_array().end_object();
   return w.take();
+}
+
+result<std::string> engine::album_suggestions_json() {
+  if (!db_) return err(status::not_found);
+  std::lock_guard lock(suggest_m_);
+  const auto now = std::chrono::steady_clock::now();
+  const bool stale = suggest_json_.empty() || now - suggest_at_ > std::chrono::minutes(15);
+  if (stale && !suggest_running_ && !stopping_) {
+    if (suggest_thread_.joinable()) suggest_thread_.join();  // the last pass, finished
+    suggest_running_ = true;
+    suggest_thread_ = std::thread([this] {
+      std::string json;
+      try {
+        json = compute_suggestions();
+      } catch (...) {
+        json.clear();  // a failed pass leaves the last answer
+      }
+      std::lock_guard l(suggest_m_);
+      if (!json.empty()) {
+        suggest_json_ = std::move(json);
+        suggest_at_ = std::chrono::steady_clock::now();
+      }
+      suggest_running_ = false;
+    });
+  }
+  if (suggest_json_.empty()) return std::string("{\"state\":\"computing\",\"suggestions\":[]}");
+  return suggest_json_;
+}
+
+// One pass (docs/plans/albums.md §8): the index's photos and clips, their faces, and three
+// readings of their stored vectors (screenshot or receipt, sharp versus blurred, near-duplicates
+// of a neighbour), then suggest::suggest_all. No file is read and nothing leaves the machine.
+// Without the picture model loaded the vectors are not read: sharpness is unknown and only a
+// file named like a screenshot is left out. Without faces there are no people suggestions; without
+// Places, names come from dates.
+std::string engine::compute_suggestions() {
+  auto rows = db_->album_rows();
+  if (!rows || stopping_) return {};
+  std::map<std::int64_t, faces_db::asset_faces> faces;
+  {
+    std::lock_guard lock(models_m_);
+    if (faces_) faces = faces_->faces_by_asset();
+  }
+  if (stopping_) return {};
+  // Screenshots, receipts and documents: the search's own calibrated answer to those words.
+  std::set<std::int64_t> junk;
+  for (const char* word : {"screenshot", "receipt", "document"}) {
+    for (const vector_store::hit& h : picture_hits(word, {}, true, kPrecisionDefault)) junk.insert(h.asset);
+    if (stopping_) return {};
+  }
+  // Sharp against blurred: the margin between two prompts, per asset (its best row).
+  std::unordered_map<std::int64_t, float> sharp_s, blur_s;
+  {
+    loaded_clip answer;
+    {
+      std::lock_guard lock(models_m_);
+      answer.model = answer_.model;
+      answer.meta = answer_.meta;
+    }
+    const std::vector<float> sv = query_vector(answer, "a sharp, in-focus photo");
+    const std::vector<float> bv = query_vector(answer, "a blurry, out of focus photo");
+    if (!sv.empty() && !bv.empty()) {
+      const std::size_t all = std::numeric_limits<std::size_t>::max();
+      for (const auto& h : store_.scan(sv, {}, all, false, -2.0f, -2.0f)) {
+        auto [it, fresh] = sharp_s.emplace(h.asset, h.score);
+        if (!fresh) it->second = std::max(it->second, h.score);
+      }
+      if (stopping_) return {};
+      for (const auto& h : store_.scan(bv, {}, all, false, -2.0f, -2.0f)) {
+        auto [it, fresh] = blur_s.emplace(h.asset, h.score);
+        if (!fresh) it->second = std::max(it->second, h.score);
+      }
+    }
+  }
+  if (stopping_) return {};
+  std::vector<suggest::photo> photos;
+  photos.reserve(rows->size());
+  std::vector<std::int64_t> ids;
+  for (const index_db::album_row& r : *rows) {
+    suggest::photo p;
+    p.path = r.path;
+    p.when = r.when;
+    p.video = r.kind == asset_kind::video;
+    p.lat = r.lat;
+    p.lon = r.lon;
+    p.place = r.place;
+    p.rating = r.rating;
+    if (auto f = faces.find(r.id); f != faces.end()) {
+      p.faces = f->second.faces;
+      p.people = f->second.names;
+    }
+    const auto s = sharp_s.find(r.id);
+    const auto b = blur_s.find(r.id);
+    if (s != sharp_s.end() && b != blur_s.end()) {
+      p.sharp = 1.0f / (1.0f + std::exp(-40.0f * (s->second - b->second)));
+    }
+    const std::u8string u8 = fs_path(r.path).filename().u8string();  // .string() throws on Windows
+    std::string name(reinterpret_cast<const char*>(u8.data()), u8.size());
+    for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    p.junk = junk.count(r.id) != 0 || name.find("screenshot") != std::string::npos ||
+             name.find("screen shot") != std::string::npos;
+    photos.push_back(std::move(p));
+    ids.push_back(r.id);
+  }
+  // Near-duplicates: only where highlights look (the last two months), from the stored vectors.
+  suggest::options o;
+  o.now = static_cast<std::int64_t>(std::time(nullptr));
+  std::vector<std::vector<float>> vec(photos.size());
+  for (std::size_t i = 0; i < photos.size(); ++i) {
+    if (photos[i].video || photos[i].when < o.now - 62 * 86400) continue;
+    std::vector<float> v;
+    if (store_.vector_of(ids[i], -1, v)) {
+      float n = 0;
+      for (float x : v) n += x * x;
+      n = std::sqrt(n);
+      if (n > 0) {
+        for (float& x : v) x /= n;
+        vec[i] = std::move(v);
+      }
+    }
+  }
+  suggest::mark_near_duplicates(photos, vec);
+  if (stopping_) return {};
+  return suggest::to_json(suggest::suggest_all(std::move(photos), o), true);
 }
 
 std::string engine::person_faces_json(std::int64_t person) {

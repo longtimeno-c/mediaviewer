@@ -199,6 +199,44 @@ TEST_CASE("mv_albums_call: create, add, list, items, rename, remove, delete and 
   CHECK(list.find("albums")->a[0].boolean("pinned") == true);
   CHECK(call("{\"do\":\"order\",\"id\":\"" + id2 + "\",\"before\":\"" + id + "\"}") == "{}");
 
+  // ---- suggested albums from Local search (slice 3) ----
+  CHECK(*parsed(call("{\"do\":\"suggestions\"}")).str("state") == "unavailable");  // no Local search
+  const std::string sa = write_file(dir / "media" / "s1.jpg", 's'), sb = write_file(dir / "media" / "s2.jpg", 't');
+  std::string offered = "{\"state\":\"ready\",\"suggestions\":["
+                        "{\"kind\":\"event\",\"first\":20261101,\"last\":20261101,\"place\":\"51,-1@18\","
+                        "\"people\":[],\"name\":\"Party\",\"reason\":\"30 photos in 3 hours\",\"items\":[" +
+                        quoted(sa) + "," + quoted(sb) + "],\"cover\":1},"
+                        "{\"kind\":\"place\",\"first\":0,\"last\":0,\"place\":\"50.82,-0.14\",\"people\":[],"
+                        "\"name\":\"Brighton\",\"reason\":\"5 visits\",\"items\":[" + quoted(sa) + "],\"cover\":0}]}";
+  mv::addon::publish_ai_suggestions([&]() -> mv::result<std::string> { return offered; });
+  auto sugg = parsed(call("{\"do\":\"suggestions\"}"));
+  CHECK(*sugg.str("state") == "ready");
+  REQUIRE(sugg.find("suggestions")->a.size() == 2);
+  const auto ev = sugg.find("suggestions")->a[0];
+  CHECK(ev.str("id")->size() == 32);
+  CHECK(*ev.str("reason") == "30 photos in 3 hours");
+  CHECK(ev.integer("count") == 2);
+  CHECK(*ev.str("cover_path") == sb);
+  // Dismiss the place: never offered again.
+  (void)call("{\"do\":\"dismiss\",\"suggestion\":"
+             "{\"kind\":\"place\",\"first\":0,\"last\":0,\"place\":\"50.82,-0.14\",\"people\":[]}}", &st);
+  CHECK(st == MV_OK);
+  sugg = parsed(call("{\"do\":\"suggestions\"}"));
+  REQUIRE(sugg.find("suggestions")->a.size() == 1);
+  // Keep the event, renamed by the owner: a kept collection with its items, and its id unchanged.
+  const std::string kept_ev = *parsed(call("{\"do\":\"keep\",\"suggestion\":{\"kind\":\"event\",\"first\":20261101,"
+                                        "\"last\":20261101,\"place\":\"51,-1@18\",\"people\":[],\"name\":\"Sam's party\","
+                                        "\"items\":[" + quoted(sa) + "," + quoted(sb) + "],\"cover\":1}}")).str("id");
+  CHECK(kept_ev == *ev.str("id"));
+  CHECK(parsed(call("{\"do\":\"suggestions\"}")).find("suggestions")->a.empty());
+  items = parsed(call("{\"do\":\"items\",\"id\":\"" + kept_ev + "\"}"));
+  CHECK(*items.str("name") == "Sam's party");
+  CHECK(items.find("items")->a.size() == 2);
+  // Computing: passed through.
+  offered = "{\"state\":\"computing\",\"suggestions\":[]}";
+  CHECK(*parsed(call("{\"do\":\"suggestions\"}")).str("state") == "computing");
+  mv::addon::publish_ai_suggestions(nullptr);
+
   // ---- a folder as an album (owner, 2026-12-14) ----
   const fs::path hol = dir / "Holiday";
   fs::create_directories(hol / "Day 2");
