@@ -1525,9 +1525,28 @@ std::vector<std::string> expand_pair_targets(app_state* app, std::vector<std::st
 
 // docs/design/16 Ctrl+E: open the containing folder with this file selected, so a
 // culling pass can jump to Explorer without copying the path.
+//
+// In the gallery, the outlined folder tile is what is shown (selected in its
+// parent), and with no file selected at all, the open folder itself opens, so
+// a folder of folders or of other files is one key from Explorer too.
 void reveal_current_in_explorer(app_state* app) noexcept {
   if (!app) return;
-  const std::string utf8 = current_item_path(app);
+  std::string utf8;
+  if (app->gallery_visible && app->folder_cursor >= 0) {
+    utf8 = subfolder_path_at(app, static_cast<std::uint32_t>(app->folder_cursor));
+  }
+  if (utf8.empty()) utf8 = current_item_path(app);
+  if (utf8.empty() && app->list_title.empty() && !mv::remote::is_key(app->current_dir) &&
+      !app->current_dir.empty()) {
+    const std::wstring dir = wide_from_utf8(app->current_dir);
+    if (!dir.empty() &&
+        reinterpret_cast<INT_PTR>(::ShellExecuteW(app->window, L"explore", dir.c_str(), nullptr,
+                                                  nullptr, SW_SHOWNORMAL)) > 32) {
+      return;
+    }
+    ::MessageBeep(MB_ICONWARNING);
+    return;
+  }
   if (utf8.empty()) {
     ::MessageBeep(MB_ICONWARNING);
     return;

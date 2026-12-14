@@ -527,6 +527,17 @@ Core: `io::list_subfolders` / `summarize_dir` (`io/dir_tree.cpp`, platform primi
 `scan_subdirs`), `shell::browse_path` (`shell/browse_path.h`, trail arithmetic),
 `command_id::folder_up`. Chrome: SwiftUI and the WinUI gallery and breadcrumb.
 
+### Other files
+A folder's files that are neither media nor folders (installers, documents, archives) are listed
+under the photos in a **Files** section, one row each as Explorer's details view or Finder's list
+(name, date modified, size). The viewer never opens them: a double-click or `Enter` / `Return` hands
+one to its own app, and the right-click menu shows it in Explorer / Finder. They come from the
+same directory pass as the media (`io::list_still_files`'s `other` out-parameter), so a folder is
+read once; hidden, system and junk files and photo sidecars (`.xmp`, `.thm`, `.aae`) are left out.
+A tile whose folder holds such files but no photos says "No photos", not "Empty". File search hides
+the section. Windows reads them through `mv_folder_file_*` (ABI 0.48), the Mac through
+`folder_model::listing::files` and `mv_chrome_file_*`.
+
 **Verify:** open a root whose only contents are subfolders → the gallery opens on folder tiles
 with covers and counts, no file I/O on the UI thread; click through three levels, the
 breadcrumb and `Ctrl/Cmd+Up` walk back; a mixed folder shows tiles above images and Up/Down
