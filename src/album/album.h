@@ -183,7 +183,10 @@ struct state {
 struct suggestion {
   enum kind kind = kind::trip;
   day_key first = 0, last = 0;
-  std::string place;                // a label, or a place cell ("38.7,-9.1"): part of the id
+  // Part of the id, so it must not change when a name does: a trip's is its median's whole-degree
+  // cell, "38,-10" (floor of lat, floor of lon); On this day and kinds without a place: "".
+  // The name shown goes in `name`, never here.
+  std::string place;
   std::vector<std::string> people;  // person keys: part of the id
   std::string name;                 // "Lisbon, 3–7 May 2026"
   std::string reason;               // "42 photos in Lisbon, 3 to 7 May, with two people you've named"

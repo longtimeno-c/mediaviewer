@@ -34,6 +34,12 @@ collections.
 |---|---|
 | `album` | the owner |
 | `trip`, `on-this-day` | the timeline work (#814, #815, PR #824). It produces them as suggestions through this type and does not store them itself |
+
+**Ids for the timeline's kinds.** One id per suggestion: `suggestion_id`. A trip passes
+`first`, `last` and `place` = its median's whole-degree cell (`"38,-10"`, the floor of each), no
+people. On this day passes `first` = `last` = that earlier day, place `""`. The trip's name
+(`trip_name`) goes in `name`, which is not part of the id, so renaming a place or installing Places
+never brings a dismissed trip back.
 | `person`, `place`, `event`, `highlights` | Local search's suggestions (§8, slice 3) |
 
 **The transitions.** A suggestion is not stored while it is only offered: its producer recomputes
