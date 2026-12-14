@@ -68,7 +68,10 @@ def piece_of(data: dict, role: str, folder: str):
     return None
 SLOTTED = {"pictures", "speech"}
 OPTIONAL = {"sounds"}  # a tier may have no sound search (Potato)
-EXPORT_TOOLS = {"face-export.py", "clip-export.py"}
+EXPORT_TOOLS = {"face-export.py", "clip-export.py", "sensitive-export.py"}
+# #833: LAION's sensitive-content heads live on GitHub, not Hugging Face; an entry
+# that says "host": "github" is fetched from raw.githubusercontent.com, pinned the same way.
+GITHUB_RAW = "https://raw.githubusercontent.com/"
 
 
 def sha256_file(path: Path) -> str:
@@ -85,6 +88,8 @@ def load() -> dict:
 
 def url_of(entry: dict) -> str:
     """The fixed URL of a pinned upstream file: a plain GET, no token, no query."""
+    if entry.get("host") == "github":
+        return f"{GITHUB_RAW}{entry['repo']}/{entry['revision']}/{entry['file']}"
     return f"https://huggingface.co/{entry['repo']}/resolve/{entry['revision']}/{entry['file']}"
 
 
@@ -167,6 +172,8 @@ def export(entry: dict, src: Path, target: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         if tool == "face-export.py":
             cmd += ["--arch", ex["arch"]]
+        elif tool == "sensitive-export.py":
+            cmd += ["--tower", ex["tower"]]
         else:
             # The checkpoint's config, pinned in ai-models.json with the weights.
             config = Path(tmp) / "config.json"
@@ -289,12 +296,15 @@ def check(_args) -> int:
                 ex = entry.get("export")
                 if ex is not None and (ex.get("tool") not in EXPORT_TOOLS or len(ex.get("golden", [])) != 17 or
                                        (ex.get("tool") == "clip-export.py" and
-                                        (ex.get("tower") not in ("image", "text") or not ex.get("config")))):
+                                        (ex.get("tower") not in ("image", "text") or not ex.get("config"))) or
+                                       (ex.get("tool") == "sensitive-export.py" and not ex.get("tower"))):
                     bad.append(f"{piece}:{folder}/{entry.get('as', '?')} has an export without its golden check")
                 if len(entry.get("revision", "")) != 40 or len(entry.get("sha256", "")) != 64:
                     bad.append(f"{piece}:{folder}/{entry.get('as', '?')} is not pinned")
-                elif not url_of(entry).startswith(hf) or any(c in url_of(entry) for c in "?#"):
-                    bad.append(f"{piece}:{folder}/{entry.get('as', '?')} is not a plain Hugging Face URL")
+                elif not (url_of(entry).startswith(hf) or
+                          (entry.get("host") == "github" and url_of(entry).startswith(GITHUB_RAW))) or \
+                        any(c in url_of(entry) for c in "?#"):
+                    bad.append(f"{piece}:{folder}/{entry.get('as', '?')} is not a plain Hugging Face or GitHub URL")
                 total += (ex or {}).get("installed_size", entry.get("size", 0))
         sizes[piece] = total
     for b in bad:

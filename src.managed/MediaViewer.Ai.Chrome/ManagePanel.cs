@@ -558,7 +558,7 @@ internal sealed partial class ManagePanel
     private static Border Pad(UIElement child) => new() { Child = child, Padding = new Thickness(12) };
 
     private static string SensitiveDetail(bool available) => available
-        ? "Blurs thumbnails of pictures that look like nudity or sexual content, and asks before showing one. Decided on this PC from what Local search already knows; nothing leaves it. It can be wrong both ways: right-click a picture to change it."
+        ? "Blurs thumbnails of pictures that look like nudity or sexual content, and asks before showing one. Decided on this PC from what Local search already knows; nothing leaves it. It can be wrong both ways: right-click a picture to change it. Explorer previews are not blurred."
         : "Needs the search model's latest version: update it above.";
 
     private FrameworkElement Row(string title, string detail, FrameworkElement control) =>

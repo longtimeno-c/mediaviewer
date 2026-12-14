@@ -1158,7 +1158,7 @@ struct ManagementView: View {
       section("Sensitive content") {
         row("Blur sensitive pictures",
             detail: model.sensitiveAvailable
-              ? "Blurs thumbnails of pictures that look like nudity or sexual content, and asks before showing one. Decided on this Mac from what Local search already knows; nothing leaves it. It can be wrong both ways: right-click a picture to change it."
+              ? "Blurs thumbnails of pictures that look like nudity or sexual content, and asks before showing one. Decided on this Mac from what Local search already knows; nothing leaves it. It can be wrong both ways: right-click a picture to change it. Finder previews are not blurred."
               : "Needs the search model's latest version: update it above.") {
           Toggle("Blur sensitive pictures",
                  isOn: Binding(get: { model.sensitiveOn }, set: { model.set("sensitive", $0 ? 1 : 0) }))

@@ -154,7 +154,15 @@
        "an image.",
        "a photo of a thing.",
        "a blurry photo."
-      ]
+      ],
+      "sensitive": {
+       "head": "sensitive.bin",
+       "levels": {
+        "low": 0.9,
+        "standard": 0.75,
+        "high": 0.5
+       }
+      }
      },
      "files": [
       {
@@ -174,6 +182,40 @@
        "size": 127339794,
        "sha256": "df587ffbf248bf20d44fa6e16adc5ebc27ead691860e5333dbdaab5fd6bf3f6e",
        "licence": "MIT"
+      },
+      {
+       "host": "github",
+       "repo": "LAION-AI/CLIP-based-NSFW-Detector",
+       "revision": "d6bb8fe31fd4aecbfed7dfb62df4fe5858bfc014",
+       "file": "clip_autokeras_nsfw_b32.zip",
+       "as": "sensitive.bin",
+       "size": 231831,
+       "sha256": "78715ab9d64485167e8c9ade3b8e6761a17a16c24d114bd47431ac1dab46462b",
+       "licence": "MIT",
+       "export": {
+        "tool": "sensitive-export.py",
+        "tower": "clip-vit-b32",
+        "installed_size": 74584,
+        "golden": [
+         0.022709,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.000341,
+         0.032151,
+         0.036857,
+         0.287914,
+         0.001327,
+         0.0,
+         0.0,
+         0.0,
+         0.0,
+         0.002653,
+         0.024501,
+         0.085479
+        ]
+       }
       }
      ]
     },
@@ -211,7 +253,15 @@
        "an image.",
        "a photo of a thing.",
        "a blurry photo."
-      ]
+      ],
+      "sensitive": {
+       "head": "sensitive.bin",
+       "levels": {
+        "low": 0.9,
+        "standard": 0.75,
+        "high": 0.5
+       }
+      }
      },
      "files": [
       {
@@ -231,6 +281,40 @@
        "size": 247784246,
        "sha256": "643d385d6adbc4b9067f3f94384cc63a8409accb1bfd414496d17df84b161032",
        "licence": "MIT"
+      },
+      {
+       "host": "github",
+       "repo": "LAION-AI/CLIP-based-NSFW-Detector",
+       "revision": "d6bb8fe31fd4aecbfed7dfb62df4fe5858bfc014",
+       "file": "clip_autokeras_binary_nsfw.zip",
+       "as": "sensitive.bin",
+       "size": 1094585,
+       "sha256": "905520bb0336accc73ee282c605d926aef90cf14248889d44b9cee50eef71f8a",
+       "licence": "MIT",
+       "export": {
+        "tool": "sensitive-export.py",
+        "tower": "clip-vit-l14",
+        "installed_size": 863008,
+        "golden": [
+         0.0,
+         1.3e-05,
+         0.004552,
+         0.33497,
+         0.529946,
+         0.059943,
+         0.000525,
+         6e-06,
+         0.0,
+         1e-06,
+         4.4e-05,
+         0.021191,
+         0.454711,
+         0.408127,
+         0.021827,
+         0.000191,
+         3e-06
+        ]
+       }
       }
      ]
     }
@@ -716,6 +800,14 @@
        "set": "coco-1000",
        "r10": 0.9464,
        "p5": 0.9714
+      },
+      "sensitive": {
+       "head": "sensitive.bin",
+       "levels": {
+        "low": 0.9,
+        "standard": 0.75,
+        "high": 0.5
+       }
       }
      },
      "files": [
@@ -871,6 +963,40 @@
           "vocab_size": 49408
          }
         }
+       }
+      },
+      {
+       "host": "github",
+       "repo": "LAION-AI/CLIP-based-NSFW-Detector",
+       "revision": "d6bb8fe31fd4aecbfed7dfb62df4fe5858bfc014",
+       "file": "h14_nsfw.pth",
+       "as": "sensitive.bin",
+       "size": 22182219,
+       "sha256": "ed87167db4dd6676f921d37f3f1b26a1f32275724cb5e7925017277f435ca78e",
+       "licence": "MIT",
+       "export": {
+        "tool": "sensitive-export.py",
+        "tower": "openclip-vit-h14-laion2b",
+        "installed_size": 22178128,
+        "golden": [
+         0.001214,
+         0.001137,
+         0.001289,
+         0.001282,
+         0.001004,
+         0.000818,
+         0.001027,
+         0.001146,
+         0.002176,
+         0.001153,
+         0.001158,
+         0.001311,
+         0.00124,
+         0.000953,
+         0.000814,
+         0.001129,
+         0.001211
+        ]
        }
       }
      ]
