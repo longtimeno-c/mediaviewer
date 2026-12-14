@@ -196,6 +196,12 @@ class client {
   // only its owner removes it (on the host). No listing shows it after.
   [[nodiscard]] result<change_done> remove(const std::string& root, const std::string& rel,
                                            change_refused* why = nullptr);
+  // #832 S3: a remove undone. `trash_rel` is remove's answer; the file goes back to `to_rel`
+  // in the same folder, never replacing (`exists`). Unsupported unless caps().ops has
+  // kRestoreOp (a service from before it).
+  [[nodiscard]] result<change_done> restore(const std::string& root, const std::string& trash_rel,
+                                            const std::string& to_rel, change_refused* why = nullptr);
+  [[nodiscard]] bool restores_files() const noexcept;
 
   // One request of the owner's (kAdminOp in `ops`). The answer's JSON. Refused,
   // or not the owner: status::permission_denied; `code` says how it ended,

@@ -62,6 +62,7 @@ enum class op : std::uint8_t {
   roots = 0, list = 1, stat = 2, read_range = 3, admin = 4, upgrade = 5, write = 6, convert = 7,
   mkdir = 8, move = 9, remove = 10,  // remove's wire name is "delete"
   writes_at_once = 11,
+  restore = 12,  // #832 S3: back out of the folder's trash
 };
 // What a phone can use to read. `admin` is apart: granted only to the owner's session.
 inline constexpr std::uint32_t kAllOps = (1u << 4) - 1;
@@ -97,6 +98,10 @@ inline constexpr std::uint32_t kChangeOps = kMkdirOp | kMoveOp | kDeleteOp;
 // opened included. One from before (2026-11-28) refused such a copy's file on every later run,
 // so a phone sends one file at a time unless the service lists it.
 inline constexpr std::uint32_t kWritesAtOnceOp = 1u << 11;
+// `restore` (#832 S3, Clear-out's Put back): a `delete` undone. Apart from kChangeOps so that
+// a service from before it still changes files; a client offers Put back only when it is listed.
+// Granted with kChangeOps, and checked against the device's role like them.
+inline constexpr std::uint32_t kRestoreOp = 1u << 12;
 inline constexpr std::size_t kMaxCandidates = 8;
 inline constexpr int kPunchMs = 10000;
 struct candidate {
@@ -167,6 +172,10 @@ inline constexpr std::size_t kMaxWriteName = 200;              // bytes of the l
 //       folder's hidden trash on the same volume, as `<kTrashFolder>/<YYYY-MM-DD>/<rel>`
 //       (numbered " (2)" when that is taken), so its old place is kept in its name. Nothing
 //       empties the trash; its owner does, on the host. ok {"trash":"<YYYY-MM-DD>/<rel>"}.
+//   {"op":"restore","root","rel","to_rel"}: `rel` is a delete's "trash" answer, in `root`'s
+//       trash; it is moved back to `to_rel` in the same folder (the folders above it made).
+//       Never replaces: a taken `to_rel` is {"why":"exists"}. Only a rename on the trash's
+//       own volume. ok {"name":to_rel}.
 // Refusals: refused with {"why"} (kWhyNotAllowed: not "change", or a folder never changed
 // (the Catalogue); kWhyPath: the folder itself, a hidden or unsafe name, a folder moved into
 // itself; kWhyExists; kWhyBusy: another request is on that name now; kWhyName; kWhyLimit and
