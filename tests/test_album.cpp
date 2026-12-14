@@ -456,6 +456,11 @@ TEST_CASE("collection suggestion ids: stable, and the documented formula", "[alb
   const auto s = lisbon_trip();
   // Computed independently from the formula in album.h (FNV-1a 64, two offset bases).
   CHECK(album::suggestion_id(s) == "bd19eb75b2f574ea5cc9815446abff2f");
+  // The timeline's own (PR #824 computes these without linking mv_album): they must agree.
+  CHECK(album::suggestion_id(album::kind::on_this_day, 20241214, 20241214, "", {}) ==
+        "bb07479a467b4e2cef67c305dfae7069");
+  CHECK(album::suggestion_id(album::kind::trip, 20250501, 20250507, "38,-10", {}) ==
+        "310faff3b8e126955344275390713216");
   // People in any order, items and name do not matter.
   auto t = s;
   t.people = {"p1", "p2"};
