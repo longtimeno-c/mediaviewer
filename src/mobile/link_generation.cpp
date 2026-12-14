@@ -107,6 +107,20 @@ std::optional<asset_file> generation_view::file(std::int64_t asset) const {
   return out;
 }
 
+std::optional<std::int64_t> generation_view::find(const std::string& uuid, const std::string& rel) const {
+  sqlite3_stmt* q = nullptr;
+  if (sqlite3_prepare_v2(db_, "SELECT id FROM assets WHERE (disk_path = ?1 OR (disk_path IS NULL AND path = ?1)) LIMIT 1", -1, &q,
+                         nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  const std::string path = "/" + uuid + "/" + rel;
+  sqlite3_bind_text(q, 1, path.c_str(), static_cast<int>(path.size()), SQLITE_TRANSIENT);
+  std::optional<std::int64_t> out;
+  if (sqlite3_step(q) == SQLITE_ROW) out = sqlite3_column_int64(q, 0);
+  sqlite3_finalize(q);
+  return out;
+}
+
 void generation_view::for_each_asset(const std::function<void(const listed_asset&)>& fn) const {
   sqlite3_stmt* q = nullptr;
   if (sqlite3_prepare_v2(db_,

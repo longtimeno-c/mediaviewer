@@ -452,6 +452,7 @@
 				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
 					"$(inherited)",
 					"$(SRCROOT)/../build-ios-iphonesimulator/libmv_mobile_link.a",
+					"$(SRCROOT)/../build-ios-iphonesimulator/libmv_mobile_albums.a",
 					"$(SRCROOT)/../build-ios-iphonesimulator/libmv_mobile_vpn_code.a",
 					"$(SRCROOT)/../build-ios-iphonesimulator/libmv_mobile_search.a",
 					"$(SRCROOT)/../build-ios-iphonesimulator/libmv_ai_engine.a",
@@ -487,6 +488,7 @@
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"$(SRCROOT)/../build-ios-iphoneos/libmv_mobile_link.a",
+					"$(SRCROOT)/../build-ios-iphoneos/libmv_mobile_albums.a",
 					"$(SRCROOT)/../build-ios-iphoneos/libmv_mobile_vpn_code.a",
 					"$(SRCROOT)/../build-ios-iphoneos/libmv_mobile_search.a",
 					"$(SRCROOT)/../build-ios-iphoneos/libmv_ai_engine.a",
@@ -547,6 +549,7 @@
 				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
 					"$(inherited)",
 					"$(SRCROOT)/../build-ios-iphonesimulator/libmv_mobile_link.a",
+					"$(SRCROOT)/../build-ios-iphonesimulator/libmv_mobile_albums.a",
 					"$(SRCROOT)/../build-ios-iphonesimulator/libmv_mobile_vpn_code.a",
 					"$(SRCROOT)/../build-ios-iphonesimulator/libmv_mobile_search.a",
 					"$(SRCROOT)/../build-ios-iphonesimulator/libmv_ai_engine.a",
@@ -582,6 +585,7 @@
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"$(SRCROOT)/../build-ios-iphoneos/libmv_mobile_link.a",
+					"$(SRCROOT)/../build-ios-iphoneos/libmv_mobile_albums.a",
 					"$(SRCROOT)/../build-ios-iphoneos/libmv_mobile_vpn_code.a",
 					"$(SRCROOT)/../build-ios-iphoneos/libmv_mobile_search.a",
 					"$(SRCROOT)/../build-ios-iphoneos/libmv_ai_engine.a",
