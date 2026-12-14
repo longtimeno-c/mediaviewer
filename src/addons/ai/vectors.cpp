@@ -312,6 +312,33 @@ bool vector_store::vector_of(std::int64_t asset, std::int64_t pts_ms, std::vecto
   return true;
 }
 
+std::unordered_map<std::int64_t, std::vector<float>> vector_store::first_vectors(
+    const std::unordered_set<std::int64_t>& want) const {
+  std::unordered_map<std::int64_t, std::vector<float>> out;
+  if (want.empty()) return out;
+  std::shared_lock lock(m_);
+  std::unordered_map<std::int64_t, std::size_t> first;
+  for (std::size_t r = 0; r < asset_.size(); ++r) {
+    if (!alive_[r] || !want.count(asset_[r])) continue;
+    auto [it, fresh] = first.emplace(asset_[r], r);
+    if (!fresh && pts_[r] < pts_[it->second]) it->second = r;
+  }
+  for (const auto& [asset, r] : first) {
+    std::vector<float> v(dim_);
+    float n = 0;
+    for (std::uint32_t i = 0; i < dim_; ++i) {
+      v[i] = data_[r * dim_ + i] * scale_[r];
+      n += v[i] * v[i];
+    }
+    n = std::sqrt(n);
+    if (n > 0) {
+      for (float& x : v) x /= n;
+    }
+    out.emplace(asset, std::move(v));
+  }
+  return out;
+}
+
 namespace {
 // Acklam's rational approximation of the standard normal quantile (|error|
 // below 1.2e-9), enough for a threshold.

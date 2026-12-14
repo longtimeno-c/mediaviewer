@@ -420,6 +420,8 @@ public unsafe struct MvAiApi
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, uint, uint*, MvStatus> PhoneJson;
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, MvStatus> PhoneLink;
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, uint, uint*, MvStatus> PhoneLinkJson;
+    // Clear-out (#832): appended. Read only when StructSize covers it and it is non-null (AiApi.HasClearout).
+    public delegate* unmanaged[Cdecl]<IntPtr, byte*, byte*, uint, uint*, MvStatus> ClearoutJson;
 }
 
 /// <summary>Mirrors <c>MV_AI_DRY_RUN</c>: person_refine_json / people_dedupe_json look first.</summary>
@@ -504,6 +506,7 @@ public sealed unsafe class AiApi
     private static readonly uint EndPeopleDedupeJson = EndOf(t => (byte*)&t->PeopleDedupeJson);
     private static readonly uint EndPhoneJson = EndOf(t => (byte*)&t->PhoneJson);
     private static readonly uint EndPhoneLinkJson = EndOf(t => (byte*)&t->PhoneLinkJson);
+    private static readonly uint EndClearoutJson = EndOf(t => (byte*)&t->ClearoutJson);
 
     private static MediaViewerException Missing(string what) => new(MvStatus.UnsupportedFormat, $"ai.{what}", 0);
 
@@ -998,5 +1001,16 @@ public sealed unsafe class AiApi
     {
         if (!HasPhoneLink) throw Missing(nameof(PhoneLinkJson));
         return ReadJson((b, c, n) => _api->PhoneLinkJson(Ctx, b, c, n));
+    }
+
+    /// <summary>A pack with Clear-out's piles and decisions (#832).</summary>
+    public bool HasClearout => _api->StructSize >= EndClearoutJson && _api->ClearoutJson != null;
+
+    /// <summary>One Clear-out request <c>{"do": …}</c> and its answer (mediaviewer_ai.h clearout_json). [worker-thread]</summary>
+    public string ClearoutJson(string requestJson)
+    {
+        if (!HasClearout) throw Missing(nameof(ClearoutJson));
+        var r = Z(requestJson);
+        return ReadJson((b, c, n) => { fixed (byte* p = r) return _api->ClearoutJson(Ctx, p, b, c, n); });
     }
 }

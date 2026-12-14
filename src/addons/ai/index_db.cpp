@@ -1919,6 +1919,63 @@ std::uint64_t index_db::pixel_stats_pending(std::span<const std::int64_t> skip) 
   return s.step_row() ? static_cast<std::uint64_t>(s.i64(0)) : 0;
 }
 
+std::vector<index_db::clearout_source> index_db::clearout_sources() {
+  std::lock_guard lock(m_);
+  std::vector<clearout_source> out;
+  // asset_text answers a rowid the same way as FTS5 or as a plain table.
+  const std::string sql = std::string(
+      "SELECT a.id, a.path, a.root_id, r.path, a.kind, a.size, a.mtime, a.duration_ms, a.taken_at, a.tags,"
+      " (COALESCE(a.camera, '') <> '' OR COALESCE(a.lens, '') <> ''), COALESCE(a.rating, 0),"
+      " COALESCE(a.label, '') <> '', COALESCE(a.width, 0), COALESCE(a.height, 0), COALESCE(a.audio, -1),"
+      " COALESCE(a.software, ''), COALESCE(a.name, ''), a.photos_flags, COALESCE(a.motion, '') <> '', a.cloud,"
+      " p.edge, p.mean, p.spread, p.sharp, p.dark, p.bright,"
+      " (SELECT substr(t.text, 1, 16384) FROM asset_text t WHERE t.rowid = a.id)"
+      " FROM assets a JOIN roots r ON r.id = a.root_id"
+      " LEFT JOIN pixel_stats p ON p.asset_id = a.id AND p.mtime = a.mtime AND p.size = a.size"
+      " WHERE r.enabled = 1 AND a.kind IN (1, 2) ORDER BY a.id");
+  stmt s(db_, sql.c_str());
+  while (s.step_row()) {
+    clearout_source c;
+    c.id = s.i64(0);
+    c.path = s.text(1);
+    c.root = s.i64(2);
+    c.root_path = s.text(3);
+    c.kind = static_cast<asset_kind>(s.i64(4));
+    c.size = s.i64(5);
+    c.mtime = s.i64(6);
+    c.duration_ms = s.i64(7);
+    if (!s.is_null(8)) c.taken_at = s.i64(8);
+    c.tags = static_cast<int>(s.i64(9));
+    c.camera = s.i64(10) != 0;
+    c.rating = static_cast<int>(s.i64(11));
+    c.labelled = s.i64(12) != 0;
+    c.width = static_cast<std::uint32_t>(s.i64(13));
+    c.height = static_cast<std::uint32_t>(s.i64(14));
+    c.audio = static_cast<int>(s.i64(15));
+    c.software = s.text(16);
+    c.name = s.text(17);
+    if (!s.is_null(18)) c.photos_flags = static_cast<std::uint32_t>(s.i64(18));
+    c.live = s.i64(19) != 0;
+    c.cloud = s.i64(20) != 0;
+    if (!s.is_null(21)) {
+      pixel_stats_row p;
+      p.asset = c.id;
+      p.mtime = c.mtime;
+      p.size = static_cast<std::uint64_t>(c.size);
+      p.edge = static_cast<std::uint32_t>(s.i64(21));
+      p.mean = static_cast<float>(s.real(22));
+      p.spread = static_cast<float>(s.real(23));
+      p.sharp = static_cast<float>(s.real(24));
+      p.dark = static_cast<float>(s.real(25));
+      p.bright = static_cast<float>(s.real(26));
+      c.pixels = p;
+    }
+    c.text = s.text(27);
+    out.push_back(std::move(c));
+  }
+  return out;
+}
+
 expected index_db::commit_pixel_stats(std::span<const pixel_stats_row> rows) {
   if (rows.empty()) return {};
   std::lock_guard lock(m_);

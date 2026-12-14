@@ -332,6 +332,8 @@ class faces_db {
   [[nodiscard]] std::vector<std::int64_t> people_named(const std::string& name);
   // Every named person, (id, name): the query language's names (query.h).
   [[nodiscard]] std::vector<std::pair<std::int64_t, std::string>> names();
+  // #832: every asset with a face filed under a person who has a name.
+  [[nodiscard]] std::vector<std::int64_t> named_assets();
   // The person nearest a face vector, if within `same_person`: the online
   // matcher's scorer (exemplars over a shortlist), without the ambiguity rule.
   [[nodiscard]] std::int64_t nearest_person(std::span<const float> emb);

@@ -639,6 +639,31 @@ class index_db {
   // the measurement is dropped.
   [[nodiscard]] expected commit_pixel_stats(std::span<const pixel_stats_row> rows);
   [[nodiscard]] result<pixel_stats_row> pixel_stats_of(std::int64_t asset);
+
+  // #832 Clear-out (S1): what the pile rules read of every photo and clip in
+  // an enabled root, in id order, in one statement (no decode, no file read).
+  struct clearout_source {
+    std::int64_t id = 0;
+    std::string path;       // the key: a file path or "photos:<id>"
+    std::int64_t root = 0;
+    std::string root_path;  // "photos:" for the library
+    asset_kind kind = asset_kind::photo;
+    std::int64_t size = 0, mtime = 0, duration_ms = 0;
+    std::optional<std::int64_t> taken_at;
+    int tags = 0;           // the tags level read (0: none yet)
+    bool camera = false;    // a camera make, model or lens in the file
+    int rating = 0;
+    bool labelled = false;
+    std::uint32_t width = 0, height = 0;
+    int audio = -1;
+    std::string software, name;
+    std::optional<std::uint32_t> photos_flags;
+    bool live = false;      // a Live Photo still (its paired movie)
+    bool cloud = false;     // only in iCloud / online-only
+    std::optional<pixel_stats_row> pixels;  // for its current stamp
+    std::string text;       // the words read off it (at most 16 KB)
+  };
+  [[nodiscard]] std::vector<clearout_source> clearout_sources();
   // Every asset with tags read (any level), for the engine's memory at start.
   [[nodiscard]] expected each_tags(const std::function<void(const asset_tags&)>& visit);
   // #398: the assets with coordinates (lat and lon both set), id above

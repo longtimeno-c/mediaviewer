@@ -252,6 +252,14 @@ mv_status MV_CALL t_faces_enable(void* ctx, uint32_t enable) {
 mv_status MV_CALL t_people_json(void* ctx, char* out, uint32_t cap, uint32_t* needed) {
   return guard([&] { return write_out(eng(ctx).people_json(), out, cap, needed); });
 }
+mv_status MV_CALL t_clearout_json(void* ctx, const char* request, char* out, uint32_t cap, uint32_t* needed) {
+  return guard([&] {
+    if (!request) return MV_ERR_INVALID_ARG;
+    // A short buffer's retry takes the answer made for it: a decision is never made twice.
+    return write_out_once(std::string("clearout\x1f") + request, [&] { return eng(ctx).clearout_json(request); }, out,
+                          cap, needed);
+  });
+}
 mv_status MV_CALL t_people_in_json(void* ctx, const char* scope_dir, uint32_t scope, char* out, uint32_t cap,
                                    uint32_t* needed) {
   return guard([&] { return write_out(eng(ctx).people_json(str(scope_dir), scope), out, cap, needed); });
@@ -749,6 +757,7 @@ mv_status make(uint32_t host_api, const mv_host_api* host, mv_addon_api* out, bo
     a.person_refine_json = &t_person_refine_json;  // 2026-11-02, in detail
     a.people_dedupe_json = &t_people_dedupe_json;
     a.faces_json = &t_faces_json;              // edit-refresh S10
+    a.clearout_json = &t_clearout_json;        // #832 Clear-out
 
     *out = mv_addon_api{};
     out->struct_size = sizeof(mv_addon_api);
