@@ -1667,6 +1667,22 @@ void present_lab_mac::render_thread_main() noexcept {
           }
         }
 
+        // Issue #578: P pins the still on screen as compare's left half; P
+        // again (or Esc) drops it. A share of the resident texture, never a
+        // decode; it outlives a folder change.
+        if (snapshot.compare_pin_seq != seen_compare_pin_seq_) {
+          seen_compare_pin_seq_ = snapshot.compare_pin_seq;
+          pinned_image_.reset();
+          if (snapshot.compare_pinned && current_image_ && current_image_->valid() && !video_frame_ &&
+              !anim_frame_) {
+            pinned_image_ = std::make_unique<image::gpu_image_mac>(current_image_->share());
+          }
+          redraw = true;
+        } else if (!snapshot.compare_pinned && pinned_image_) {
+          pinned_image_.reset();
+          redraw = true;
+        }
+
         // close_item(): the canvas goes back to the welcome. A clip closes on
         // a worker (retire_media), never here.
         const std::uint64_t cleared = cleared_through_.load(std::memory_order_acquire);
@@ -2410,7 +2426,8 @@ void present_lab_mac::render_thread_main() noexcept {
             // view_x is the right half here; the left one starts at the split.
             const float pad = 12.0f * scale;
             const float fs = 16.0f * scale;
-            const char* label = previous_image_ ? "|  previous" : "|  no previous still yet";
+            const char* label =
+                compare_left_label(compare_left_source(pinned_image_ != nullptr, previous_image_ != nullptr));
             const float lx = compare_split_.left_x + pad;
             fg->AddText(ImGui::GetFont(), fs, ImVec2(lx + scale, view_y + pad + scale),
                         IM_COL32(0, 0, 0, 200), label);
@@ -2586,11 +2603,12 @@ void present_lab_mac::render_thread_main() noexcept {
               }
             }
           }
-          if (split && previous_image_) {
+          if (split && (pinned_image_ || previous_image_)) {
             // The previous still in the left half: a second draw of a texture
             // already resident, in this same present (shell/compare.h). The
             // camera is the current one's, linked as a fraction of each picture.
-            const image::gpu_image_mac& prev = *previous_image_;
+            // Issue #578: a pinned reference wins over the previous still.
+            const image::gpu_image_mac& prev = pinned_image_ ? *pinned_image_ : *previous_image_;
             const edit::placement pp = place_image(prev);
             const edit_view* pev = edit_for(prev.item_id);
             gfx::blit_params_mac pb;
@@ -2738,6 +2756,7 @@ void present_lab_mac::render_thread_main() noexcept {
     }
     current_image_.reset();
     previous_image_.reset();
+    pinned_image_.reset();
     fade_from_.reset();
     fade_.cancel();
     result_fade_.cancel();

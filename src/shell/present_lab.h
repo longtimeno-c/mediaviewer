@@ -478,6 +478,11 @@ class present_lab {
   // canvas, or !valid for one-up. The camera frames the current still in the
   // right half; the left half is previous_image_ through linked_camera.
   compare_split compare_split_;
+  // Issue #578: P's pinned reference for the left half (a share of the still
+  // that was on screen, never a decode), and the pin edge last seen. One held
+  // texture outside the LRU's accounting, at most; a tiled still's overview only.
+  mv::abi::gpu_image_ptr pinned_image_;
+  std::uint32_t seen_compare_pin_seq_ = 0;
   // Presented frames that drew both halves, for the --json report: a compare
   // soak must show it measured two draws, not one.
   std::uint64_t compare_frames_ = 0;

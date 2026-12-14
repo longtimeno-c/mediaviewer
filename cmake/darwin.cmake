@@ -1039,6 +1039,7 @@ if(MV_BUILD_TESTS)
     tests/test_print_layout.cpp
     tests/test_edit_workspace.cpp
     tests/test_compare_source.cpp
+    tests/test_culling.cpp
     tests/test_pane_width.cpp
     tests/test_video_timeline.cpp
     tests/test_export_carried.cpp

@@ -91,7 +91,7 @@ The command bar and transport are not modes: focused, `A` / `D` still walk and `
 
 `resolve_back` picks one target per press, never quits: text field → popup (`?`, go-to, find) →
 Settings → Live Photo motion → selected text → crop (cancel) → canvas tool (put down) → trim
-(disarm) → pane → gallery → slideshow → fullscreen → runner → canvas focus → result list ("Back
+(disarm) → pane → gallery → compare's pin → compare (a still, canvas focus) → slideshow → fullscreen → runner → canvas focus → result list ("Back
 to folder"; from the empty window, back to it). Nothing to leave: not handled. A confirmation in
 a pane field takes the first `Esc` (Windows: `SetMetaEdit` returns `S_FALSE`).
 `Ctrl+W` / `Alt+F4` close the window.
@@ -189,12 +189,20 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | hold `Z` | browse, video | Loupe: 100 % around the cursor or a keyboard point; arrows nudge. Same texture |
 | hold `\` | browse, video | Previous item for burst pick, from the GPU LRU (a 512 MB byte budget, 3–12 entries) (Mac: the last still, kept on the GPU) |
 | `\|` | browse, video | **Two-up compare** toggle (below); `--compare` starts with it on |
+| `P` | browse | **Pin compare reference** (issue #578): the still on screen becomes the left half, and compare comes up; `P` again unpins. View ▸ Pin Compare Reference on the Mac |
 | `;` | browse, video | Play a Live Photo's motion once with audio; `;`, `Esc` or navigation return early. Mac: not built |
 | `Ctrl+Shift+A` | all | Always on top (`HWND_TOPMOST`) |
 
 **Two-up compare** (`shell/compare.h`): current still right, the previous still's resident
 texture left, one present, no decode; pan/zoom/`0`–`4` move both at the same fit-relative scale;
 walking keeps the split. Stills only (one-up on a clip, in crop, under blackout).
+**Pinned reference** (issue #578): `P` pins the still on screen, so walking a burst (`D`, `→`)
+compares every frame with one fixed pick under the same linked camera; the label reads
+"| pinned". The pin is one more reference to the resident texture (`share_gpu_image` on
+Windows, `gpu_image_mac::share` on the Mac): no decode, one texture held outside the LRU at
+most, and a tiled still keeps only its overview. It survives a folder change, not a device
+rebuild. `Esc` unpins first, then leaves compare (after the gallery and popups, before
+slideshow and fullscreen; with focus in a strip it returns to the canvas first).
 
 **Page sidebar.** Filmstrip hidden + multi-page PDF/DOCX/PPTX: page thumbnails down the left,
 current outlined, click turns the page. Never with the filmstrip; reserves its width; hidden

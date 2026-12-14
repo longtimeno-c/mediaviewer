@@ -8371,6 +8371,8 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuEnclosing: return folder_up;
     case kMenuNewFolder: return new_folder;
     case kMenuPasteFiles: return paste_files;
+    case kMenuCompare: return compare_two_up;
+    case kMenuComparePin: return compare_pin;
     default: return none;
   }
 }
@@ -8558,6 +8560,8 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuEnclosing: if (![self navigateUp]) NSBeep(); break;
     case kMenuNewFolder: if (![self newFolderHere]) NSBeep(); break;
     case kMenuPasteFiles: if (![self pasteFilesHere]) NSBeep(); break;
+    case kMenuCompare: (void)[self runCommand:mv::shell::command_id::compare_two_up back:mv::shell::back_target::none]; break;
+    case kMenuComparePin: (void)[self runCommand:mv::shell::command_id::compare_pin back:mv::shell::back_target::none]; break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
     case kMenuMetadata: [self runCommand:mv::shell::command_id::metadata_pane back:mv::shell::back_target::none]; break;
@@ -8680,6 +8684,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   }
   if (tag == kMenuFolderTree) item.state = _treeVisible ? NSControlStateValueOn : NSControlStateValueOff;
   if (tag == kMenuPageSidebar) item.state = _pageSidebarWanted ? NSControlStateValueOn : NSControlStateValueOff;
+  // Issue #578: compare and its pin show their state, as levels.
+  if (tag == kMenuCompare) item.state = _snap.compare ? NSControlStateValueOn : NSControlStateValueOff;
+  if (tag == kMenuComparePin) {
+    item.state = _snap.compare_pinned ? NSControlStateValueOn : NSControlStateValueOff;
+    if (!_snap.compare_pinned && [self currentViewState].item != mv::shell::item_kind::still) return NO;
+  }
   if ([self menuCmdBlocked:tag]) return NO;
   switch (static_cast<MvMenuCmd>(item.tag)) {
     case kMenuOpen: case kMenuOpenFolder: case kMenuFit: case kMenuOneToOne: case kMenuFullscreen: case kMenuHelp: case kMenuSettings: case kMenuOverlay:
@@ -8911,6 +8921,11 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [self addMenuItem:@"Folder Tree" cmd:kMenuFolderTree key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Wider Side Pane" cmd:kMenuPaneWider key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Narrower Side Pane" cmd:kMenuPaneNarrower key:@"" mods:0 toMenu:view];
+  // The culling set: compare, its pin (issue #578).
+  [view addItem:[NSMenuItem separatorItem]];
+  [self addMenuItem:@"Compare with Previous" cmd:kMenuCompare key:@"" mods:0 toMenu:view];
+  [self addMenuItem:@"Pin Compare Reference" cmd:kMenuComparePin key:@"" mods:0 toMenu:view];
+  [view addItem:[NSMenuItem separatorItem]];
   NSMenuItem* sortHolder = [view addItemWithTitle:@"Sort By" action:nil keyEquivalent:@""];
   NSMenu* sortMenu = [[NSMenu alloc] initWithTitle:@"Sort By"];
   sortHolder.submenu = sortMenu;
@@ -9467,6 +9482,8 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
   s.tool = [self toolArmed] == YES;
   s.tool_pending = [self toolPending] == YES;
+  s.compare = _snap.compare;  // issue #578: Esc unpins, then leaves compare
+  s.compare_pinned = _snap.compare_pinned;
   return s;
 }
 
@@ -9595,6 +9612,15 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
           break;
         case mv::shell::back_target::trim: [self setTrimArmed:NO]; break;
         case mv::shell::back_target::tool: [self toolDown]; break;
+        case mv::shell::back_target::compare_unpin:  // issue #578: the pin goes first
+          _snap.compare_pinned = false;
+          ++_snap.compare_pin_seq;
+          [self pokeSnapshot];
+          break;
+        case mv::shell::back_target::compare:
+          _snap.compare = false;
+          [self pokeSnapshot];
+          break;
         case mv::shell::back_target::pane:
           if (_ws.open) {
             [self editClose];
@@ -9698,6 +9724,16 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case compare_two_up:
       // A level: the render thread splits only while a still is up.
       _snap.compare = !_snap.compare;
+      [self pokeSnapshot];
+      return YES;
+    case compare_pin:
+      // Issue #578: pin the still on screen as compare's left half (turning
+      // compare on), or drop the pin. The render thread shares the resident
+      // texture on the edge; nothing is decoded. A clip has nothing to pin.
+      if (!_snap.compare_pinned && [self currentViewState].item != mv::shell::item_kind::still) return YES;
+      _snap.compare_pinned = !_snap.compare_pinned;
+      if (_snap.compare_pinned) _snap.compare = true;
+      ++_snap.compare_pin_seq;
       [self pokeSnapshot];
       return YES;
     // PR 9. The overlays are levels the render thread draws from `_snap.meta`;

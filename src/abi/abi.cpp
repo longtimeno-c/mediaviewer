@@ -3585,6 +3585,13 @@ void release_gpu_image(image::gpu_image* image) {
   delete image;
 }
 
+image::gpu_image* share_gpu_image(const image::gpu_image* image) {
+  if (!image) return nullptr;
+  auto copy = clone_gpu(*image);
+  copy->tiles.reset();
+  return copy.release();
+}
+
 std::span<const gfx::tile_quad> tiles_frame(const image::gpu_image& image,
                                             const image::tile_view& view) noexcept {
   if (!image.tiles) return {};

@@ -57,6 +57,9 @@ enum MvMenuCmd : int32_t {
   kMenuHome,
   // docs/design/16 "Folder navigation" / "Drag and drop into folders".
   kMenuBack, kMenuForward, kMenuEnclosing, kMenuNewFolder, kMenuPasteFiles,
+  // The culling set, one appended block. Issue #578: View > Compare with
+  // Previous (|) and Pin Compare Reference (P).
+  kMenuCompare, kMenuComparePin,
 };
 typedef enum MvMenuCmd MvMenuCmd;
 

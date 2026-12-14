@@ -347,6 +347,7 @@ expected present_lab::rebuild_device() noexcept {
   current_video_ = {};
   current_image_.reset();
   previous_image_.reset();  // hold-previous's texture belongs to the same device
+  pinned_image_.reset();    // so does compare's pin (issue #578)
   result_fade_.cancel();
   side_image_.reset();      // docs/design/20 "Compare": so does the split's before
   fade_from_.reset();
@@ -609,6 +610,23 @@ void present_lab::render_thread_main() noexcept {
           camera_.fill(media_width(), media_height(), view.w, view.h, immediate);
         }
       }
+    }
+
+    // Issue #578: P pins the still on screen as compare's left half; P again
+    // (or Esc) drops it. A share of the resident texture, never a decode. The
+    // pin outlives a folder change (a pick can be held against another
+    // folder), not a device rebuild.
+    if (snapshot.compare_pin_seq != seen_compare_pin_seq_) {
+      seen_compare_pin_seq_ = snapshot.compare_pin_seq;
+      pinned_image_.reset();
+      if (snapshot.compare_pinned && current_image_ && current_image_->srv && !current_video_.texture &&
+          !anim_frame_) {
+        pinned_image_.reset(mv::abi::share_gpu_image(current_image_.get()));
+      }
+      redraw = true;
+    } else if (!snapshot.compare_pinned && pinned_image_) {
+      pinned_image_.reset();
+      redraw = true;
     }
 
     if (snapshot.discard_media_seq != seen_discard_seq_) {
@@ -1750,6 +1768,7 @@ void present_lab::render_thread_main() noexcept {
   current_video_ = {};
   current_image_.reset();
   previous_image_.reset();  // hold-previous's texture belongs to the same device
+  pinned_image_.reset();    // so does compare's pin (issue #578)
   result_fade_.cancel();
   side_image_.reset();      // docs/design/20 "Compare": so does the split's before
   fade_from_.reset();
@@ -1971,8 +1990,10 @@ bool present_lab::apply_compare_split(input_snapshot& snapshot,
 
 void present_lab::draw_compare_left(const input_snapshot& snapshot, double elapsed,
                                     const float theme_rgb[3]) noexcept {
+  // Issue #578: a pinned reference wins over the previous still.
   const image::gpu_image* prev =
-      previous_image_ && previous_image_->srv ? previous_image_.get()
+      pinned_image_ && pinned_image_->srv ? pinned_image_.get()
+      : previous_image_ && previous_image_->srv ? previous_image_.get()
       : (options_.scripted_pan && current_image_ && current_image_->srv) ? current_image_.get()
                                                                           : nullptr;
   if (!prev) return;
@@ -2175,7 +2196,7 @@ void present_lab::draw_view_overlays(const input_snapshot& snapshot) noexcept {
   if (compare_split_.valid) {
     // `view` is the right half here; the left one starts at the split.
     label(compare_split_.left_x + pad, view.y + pad,
-          previous_image_ ? "|  previous" : "|  no previous still yet");
+          compare_left_label(compare_left_source(pinned_image_ != nullptr, previous_image_ != nullptr)));
   }
 
   // Marks are visible without the mouse and without O (PR 6 verify: "mark").

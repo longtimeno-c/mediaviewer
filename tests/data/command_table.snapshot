@@ -129,6 +129,7 @@ Ctrl+[	Go back	228	1
 Ctrl+]	Go forward	229	1
 Ctrl+Shift+N	New folder	230	1
 Ctrl+V	Paste files here	231	1
+P	Pin compare reference	232	1
 
 [video]
 Left	Previous	9	1

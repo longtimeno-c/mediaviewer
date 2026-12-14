@@ -498,6 +498,11 @@ class present_lab_mac {
   // still keeps the camera in the right half, previous_image_ draws in the
   // left through linked_camera. Render thread only.
   compare_split compare_split_;
+  // Issue #578: P's pinned reference for the left half: one more retain of
+  // the still that was on screen (gpu_image_mac::share), never a decode. One
+  // held texture outside the still cache's budget, at most.
+  std::unique_ptr<image::gpu_image_mac> pinned_image_;
+  std::uint32_t seen_compare_pin_seq_ = 0;
   // Docks the split on the render thread's copy of the snapshot (chrome_left_px)
   // and refits a fitted / filled camera when it moves. True when it changed.
   bool apply_compare_split(input_snapshot& snapshot, std::uint32_t host_chrome_left) noexcept;

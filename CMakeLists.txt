@@ -1299,6 +1299,8 @@ if(MV_BUILD_TESTS)
     src/shell/edit_workspace.cpp
     # docs/design/20 "Compare": what the still is compared with, the split's maths.
     tests/test_compare_source.cpp
+    # The culling set (issues #578, #579, #581, #582, #602): pure parts.
+    tests/test_culling.cpp
     # The right column's width (docs/plans/edit-refresh.md §2.1).
     tests/test_pane_width.cpp
     # PR 30: the Video Editor's timeline.

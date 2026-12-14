@@ -276,6 +276,12 @@ struct input_snapshot {
   // `|` (issue #208, shell/compare.h): the previous still beside the current
   // one under one camera. A level; the render thread splits only over a still.
   bool compare = false;
+  // Issue #578: P pins the still on screen as the left half. `compare_pinned`
+  // is the level; each bump of `compare_pin_seq` with it set takes the still
+  // on screen as the pin (a share of its texture, never a decode), and with it
+  // clear drops the pin.
+  bool compare_pinned = false;
+  std::uint32_t compare_pin_seq = 0;
   // docs/design/20 "Compare" (shell/compare_source.h): the before/after split
   // of the still on screen. `before_after` 0 off; 1 the before is this item
   // with no edit (its own texture, an identity placement, no colour); 2 the

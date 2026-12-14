@@ -8617,6 +8617,8 @@ mv::shell::view_state view_state_of(app_state* app) noexcept {
   // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
   s.tool = tool_armed(app);
   s.tool_pending = tool_pending(app);
+  s.compare = app->input.compare;  // issue #578: Esc unpins, then leaves compare
+  s.compare_pinned = app->input.compare_pinned;
   return s;
 }
 
@@ -9296,6 +9298,15 @@ void walk_back(app_state* app, mv::shell::back_target target) noexcept {
       return;
     case back_target::tool:  // S3: the tool goes down, its strokes kept
       tool_down(app);
+      return;
+    case back_target::compare_unpin:  // issue #578: the pin goes first
+      app->input.compare_pinned = false;
+      ++app->input.compare_pin_seq;
+      (void)set_level(app);
+      return;
+    case back_target::compare:
+      app->input.compare = false;
+      (void)set_level(app);
       return;
     case back_target::game:
       app->game_on = false;
@@ -11298,6 +11309,15 @@ bool run_canvas_command(app_state* app, mv::shell::command_id command) noexcept 
       // A level, like the background: the render thread splits only while a
       // still is up (shell/compare.h), so on a clip this just arms or clears it.
       app->input.compare = !app->input.compare;
+      return set_level(app);
+    case compare_pin:
+      // Issue #578: pin the still on screen as compare's left half (turning
+      // compare on), or drop the pin. The render thread shares the resident
+      // texture on the edge; nothing is decoded. A clip has nothing to pin.
+      if (!app->input.compare_pinned && view_state_of(app).item != mv::shell::item_kind::still) return true;
+      app->input.compare_pinned = !app->input.compare_pinned;
+      if (app->input.compare_pinned) app->input.compare = true;
+      ++app->input.compare_pin_seq;
       return set_level(app);
     case info_overlay:
       app->input.info_overlay = !app->input.info_overlay;
