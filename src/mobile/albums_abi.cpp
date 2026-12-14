@@ -10,9 +10,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -29,8 +31,16 @@ using mv::status;
 constexpr std::string_view kPhotos = "photos:";
 constexpr std::string_view kRemote = "remote:";
 
+// A library's store and its gate: every call holds the gate shared, a Forget holds it alone and
+// closes it, so an edit in flight finishes before the file goes and none starts after (an edit
+// landing after the delete would write the file, and its folder, back).
+struct held_store {
+  std::shared_ptr<album::store> st;
+  std::shared_mutex gate;
+  bool closed = false;  // under gate
+};
 std::mutex g_m;
-std::map<std::string, std::shared_ptr<album::store>> g_stores;  // under g_m; by file
+std::map<std::string, std::shared_ptr<held_store>> g_stores;  // under g_m; by file
 std::atomic<std::uint64_t> g_gen{0};
 
 std::int64_t now_ms() {
@@ -41,12 +51,13 @@ std::int64_t now_ms() {
 // The store for `file`, loaded on first use. An unreadable or other-format file leaves it
 // read-only (store::load), which every edit then says.
 // Shared, so a Forget on another thread never pulls it from under a call in progress.
-std::shared_ptr<album::store> store_for(const std::string& file) {
+std::shared_ptr<held_store> store_for(const std::string& file) {
   std::lock_guard lock(g_m);
   auto& slot = g_stores[file];
   if (!slot) {
-    slot = std::make_shared<album::store>(file);
-    (void)slot->load();
+    slot = std::make_shared<held_store>();
+    slot->st = std::make_shared<album::store>(file);
+    (void)slot->st->load();
   }
   return slot;
 }
@@ -186,11 +197,93 @@ int32_t answer(std::string text, char** out) {
   return MV_ALBUMS_OK;
 }
 
+// The server revision this copy has (docs/plans/albums.md §3.2), beside the store:
+// albums-<library>.rev. 0 when there is none.
+std::string rev_file(const std::string& store_file) {
+  const auto dot = store_file.rfind(".json");
+  return (dot == std::string::npos ? store_file : store_file.substr(0, dot)) + ".rev";
+}
+
+std::filesystem::path fs_of(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); }
+
+std::int64_t read_rev(const std::string& store_file) {
+  std::ifstream in(fs_of(rev_file(store_file)));
+  std::int64_t v = 0;
+  in >> v;
+  return in && v > 0 ? v : 0;
+}
+
+bool write_rev(const std::string& store_file, std::int64_t v) {
+  const auto to = fs_of(rev_file(store_file));
+  auto tmp = to;
+  tmp += ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << v;
+    if (!out.flush()) return false;
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp, to, ec);  // replaces: the old revision or the new, never half
+  return !ec;
+}
+
+void stamp_into(mv::json::writer& w, const album::stamp& t) {
+  w.begin_object().key("ms").integer(t.ms).key("n").integer(t.n).key("dev").string(t.dev).end_object();
+}
+
+std::optional<album::stamp> stamp_of(const mv::json::value* v) {
+  if (!v || v->k != mv::json::kind::object) return std::nullopt;
+  album::stamp t;
+  const auto ms = v->integer("ms");
+  const auto n = v->integer("n");
+  const std::string* dev = v->str("dev");
+  if (!ms || !n || !dev || *ms < 0 || *n < 0 || *n > 0xFFFFFFFFll) return std::nullopt;
+  t.ms = *ms;
+  t.n = static_cast<std::uint32_t>(*n);
+  t.dev = *dev;
+  return t;
+}
+
+// The phone's half of a sync with the server (the link's mv_link_albums carries it):
+// "outbox" gives the puts of what this copy has not sent, with the stamp they reach and the
+// revision to ask from; "merge_server" takes the server's answer, and that stamp once every put
+// was taken. Puts of at most 3,500 bytes, as the desktop's (album_abi.cpp).
+int32_t sync_verb(album::store& st, const std::string& verb, const mv::json::value& req, char** out) {
+  if (verb == "outbox") {
+    album::state delta;
+    album::stamp upto;
+    st.read([&](const album::state& s) {
+      delta = album::changed_since(s, st.sent());
+      upto = album::newest(s);
+    });
+    mv::json::writer w;
+    w.begin_object().key("rev").integer(read_rev(st.file())).key("pieces").begin_array();
+    for (const std::string& p : album::put_pieces(delta, 3500)) w.string(p);
+    w.end_array().key("upto");
+    stamp_into(w, upto);
+    w.end_object();
+    return answer(w.take(), out);
+  }
+  const std::string* text = req.str("state");
+  const auto rev = req.integer("rev");
+  if (!text || !rev || *rev < 0) return MV_ALBUMS_INVALID;
+  auto in = album::decode(*text);
+  if (!in) return MV_ALBUMS_INVALID;
+  if (auto r = st.merge_in(*in); !r) return code_of(r.error());
+  if (const auto upto = stamp_of(req.find("upto"))) {
+    if (auto r = st.set_sent(*upto); !r) return code_of(r.error());
+  }
+  if (!write_rev(st.file(), *rev)) return MV_ALBUMS_IO;
+  g_gen.fetch_add(1, std::memory_order_acq_rel);
+  return answer("{}", out);
+}
+
 int32_t call(album::store& st, const mv::json::value& req, char** out) {
   const std::string* verb = req.str("do");
   if (!verb) return MV_ALBUMS_INVALID;
   const std::string id = req.str("id") ? *req.str("id") : std::string();
 
+  if (*verb == "outbox" || *verb == "merge_server") return sync_verb(st, *verb, req, out);
   if (*verb == "list") {
     std::string text;
     const bool ro = st.read_only();
@@ -348,8 +441,12 @@ int32_t mv_mobile_albums_call(const char* store_file, const char* request_json, 
   try {
     const auto req = mv::json::parse(request_json, 8);
     if (!req || req->k != mv::json::kind::object) return MV_ALBUMS_INVALID;
-    const auto st = store_for(store_file);
-    return call(*st, *req, out_json);
+    for (;;) {
+      const auto h = store_for(store_file);
+      std::shared_lock gate(h->gate);
+      if (h->closed) continue;  // forgotten while this waited: a fresh, empty store
+      return call(*h->st, *req, out_json);
+    }
   } catch (...) {
     return MV_ALBUMS_INTERNAL;
   }
@@ -362,11 +459,26 @@ uint64_t mv_mobile_albums_generation(void) { return g_gen.load(std::memory_order
 int32_t mv_mobile_albums_forget(const char* store_file) {
   if (!store_file || !*store_file) return MV_ALBUMS_INVALID;
   try {
-    std::lock_guard lock(g_m);
-    g_stores.erase(store_file);
-    std::error_code ec;
     const std::string file(store_file);
-    std::filesystem::remove(std::filesystem::path(std::u8string(file.begin(), file.end())), ec);
+    std::shared_ptr<held_store> h;
+    {
+      std::lock_guard lock(g_m);
+      if (auto it = g_stores.find(file); it != g_stores.end()) h = it->second;
+    }
+    // The calls in flight finish first; one that comes while this holds the gate finds it closed
+    // and starts again on a fresh store, made only once the file is gone.
+    std::unique_lock<std::shared_mutex> gate;
+    if (h) {
+      gate = std::unique_lock<std::shared_mutex>(h->gate);
+      h->closed = true;
+    }
+    std::error_code ec, rev_ec;
+    std::filesystem::remove(fs_of(file), ec);
+    std::filesystem::remove(fs_of(rev_file(file)), rev_ec);
+    {
+      std::lock_guard lock(g_m);
+      if (auto it = g_stores.find(file); it != g_stores.end() && it->second == h) g_stores.erase(it);
+    }
     g_gen.fetch_add(1, std::memory_order_acq_rel);
     return ec ? MV_ALBUMS_IO : MV_ALBUMS_OK;
   } catch (...) {

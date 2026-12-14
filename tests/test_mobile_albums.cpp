@@ -246,3 +246,52 @@ TEST_CASE("mobile albums: a file it cannot read is kept as it is and edits are r
   CHECK(call(s.file, R"({"do":"create","name":"X"})").status == MV_ALBUMS_OK);
   CHECK(mv_mobile_albums_generation() > before);
 }
+
+TEST_CASE("mobile albums: the outbox sends an edit once, and the server's answer merges in", "[mobile-albums]") {
+  scratch s;
+  auto made = call(s.file, R"({"do":"create","name":"Trip","items":[")" + item("a.jpg") + R"("]})");
+  REQUIRE(made.status == MV_ALBUMS_OK);
+  const std::string id = str(*made.json, "id");
+  auto box = call(s.file, R"({"do":"outbox"})");
+  REQUIRE(box.status == MV_ALBUMS_OK);
+  CHECK(box.json->integer("rev") == 0);
+  const mv::json::value* pieces = box.json->find("pieces");
+  REQUIRE(pieces);
+  REQUIRE(pieces->a.size() == 1);
+  CHECK(pieces->a[0].s.find("Trip") != std::string::npos);
+
+  // The server's answer: this phone's album as it took it, and another device's album.
+  album::state server;
+  auto mine = album::decode(pieces->a[0].s);
+  REQUIRE(mine);
+  album::merge(server, *mine);
+  album::clock pc("pc");
+  int n = 0;
+  album::editor ed{server, pc, 9'000'000'000'000, [&](std::size_t digits) {
+                     std::string out = "f" + std::to_string(++n);
+                     out.resize(digits, '0');
+                     return out;
+                   }};
+  const std::string theirs = ed.create("From the PC");
+  REQUIRE_FALSE(theirs.empty());
+  mv::json::writer w;
+  w.begin_object().key("do").string("merge_server").key("state").string(album::encode(server)).key("rev").integer(7);
+  w.key("upto").begin_object();
+  const mv::json::value* upto = box.json->find("upto");
+  REQUIRE(upto);
+  w.key("ms").integer(*upto->integer("ms")).key("n").integer(*upto->integer("n")).key("dev").string(*upto->str("dev"));
+  w.end_object().end_object();
+  REQUIRE(call(s.file, w.take()).status == MV_ALBUMS_OK);
+
+  auto list = call(s.file, R"({"do":"list"})");
+  REQUIRE(list.status == MV_ALBUMS_OK);
+  CHECK(list.json->find("albums")->a.size() == 2);
+  // Sent: nothing waits now, and the next sync asks from revision 7.
+  auto after = call(s.file, R"({"do":"outbox"})");
+  CHECK(after.json->find("pieces")->a.empty());
+  CHECK(after.json->integer("rev") == 7);
+  // An edit made after is sent next time; a bad answer is refused.
+  REQUIRE(call(s.file, R"({"do":"rename","id":")" + id + R"(","name":"Lisbon"})").status == MV_ALBUMS_OK);
+  CHECK(call(s.file, R"({"do":"outbox"})").json->find("pieces")->a.size() == 1);
+  CHECK(call(s.file, R"({"do":"merge_server","state":"nope","rev":8})").status == MV_ALBUMS_INVALID);
+}

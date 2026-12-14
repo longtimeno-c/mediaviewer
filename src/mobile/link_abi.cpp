@@ -3,6 +3,7 @@
 #include <sodium.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -1173,6 +1174,29 @@ int32_t mv_link_can_convert(mv_mobile_link* l, int32_t* out) {
     return MV_LINK_OK;
   });
 }
+
+int32_t mv_link_albums(mv_mobile_link* l, int64_t since, const char* put, int64_t* rev, char** state_json) {
+  if (state_json) *state_json = nullptr;
+  return catch_all([&]() -> int32_t {
+    if (!l || !rev || !state_json || since < 0) return MV_LINK_INVALID;
+    if (!l->session) return MV_LINK_UNSUPPORTED;  // the sample: its albums stay on the phone
+    auto a = l->session->albums(since, put ? std::string(put) : std::string());
+    if (!a) {
+      if (a.error() == status::unsupported_format) return MV_LINK_UNSUPPORTED;
+      if (a.error() == status::invalid_arg) return MV_LINK_INVALID;
+      return status_of_read(a.error());
+    }
+    char* text = static_cast<char*>(std::malloc(a->state.size() + 1));
+    if (!text) return MV_LINK_INTERNAL;
+    std::memcpy(text, a->state.data(), a->state.size());
+    text[a->state.size()] = '\0';
+    *rev = a->rev;
+    *state_json = text;
+    return MV_LINK_OK;
+  });
+}
+
+void mv_link_free_text(char* text) { std::free(text); }
 
 int32_t mv_files_convert_plan(mv_mobile_link* l, const char* root, const char* rel, mv_convert_plan* out) {
   return catch_all([&]() -> int32_t {

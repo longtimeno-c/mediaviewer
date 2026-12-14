@@ -85,12 +85,15 @@ public struct CollectionContents: Hashable, Sendable {
   public let entries: [CollectionEntry]
   /// The entry shown as its cover.
   public let coverEntry: String?
+  /// The server could not be asked: the items not found may only be out of reach, not gone.
+  public let unreachable: Bool
 
-  public init(id: String, name: String, entries: [CollectionEntry], coverEntry: String?) {
+  public init(id: String, name: String, entries: [CollectionEntry], coverEntry: String?, unreachable: Bool = false) {
     self.id = id
     self.name = name
     self.entries = entries
     self.coverEntry = coverEntry
+    self.unreachable = unreachable
   }
 }
 

@@ -414,6 +414,15 @@ typedef struct mv_convert_plan {
 } mv_convert_plan;
 /* BLOCKS. `out` 1 when the service converts, 0 when not (an older one, turned off, the sample). */
 int32_t mv_link_can_convert(mv_mobile_link* link, int32_t* out);
+
+/* BLOCKS. The library's albums on the server (docs/plans/albums.md §3.2): merges `put` (an album
+ * state's JSON from mv_mobile_albums_call "outbox", "" or NULL for none) and sets *rev to the
+ * server's revision and *state_json to the albums changed after `since`, which the caller frees
+ * with mv_link_free_text (on MV_LINK_OK only; NULL otherwise). MV_LINK_UNSUPPORTED: a service
+ * without albums, or the sample. MV_LINK_DENIED: a put this phone may not make (a limited
+ * pairing reads only). */
+int32_t mv_link_albums(mv_mobile_link* link, int64_t since, const char* put, int64_t* rev, char** state_json);
+void mv_link_free_text(char* text);
 /* BLOCKS. A clip's plan: MV_LINK_UNSUPPORTED when not offered or not a clip. */
 int32_t mv_files_convert_plan(mv_mobile_link* link, const char* root, const char* rel, mv_convert_plan* out);
 int32_t mv_asset_convert_plan(mv_mobile_link* link, int64_t asset, mv_convert_plan* out);

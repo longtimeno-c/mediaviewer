@@ -23,6 +23,12 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
   private let seed: (@Sendable (LinkCollections, URL) async -> Bool)?
   private let lock = NSLock()
   private var seeding: [String: Task<Bool, Never>] = [:]
+  /// The sync with the server in flight (one at a time), and when this phone last pulled; under lock.
+  private var syncing = false
+  private var again = false
+  private var pulledAt: [String: Date] = [:]
+  /// How often a listed library pulls the server's albums again (docs/plans/albums.md §3.2).
+  static let pullEvery: TimeInterval = 120
 
   public init(connection: LinkConnection, files: LinkFiles, catalogueItem: @escaping @Sendable (Int64) async -> MediaItem?,
               sources: @escaping @Sendable (LinkCollections) -> [SuggestionSource] = { _ in [] },
@@ -84,7 +90,79 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
     var target = file
     if target == nil { target = await store() }
     guard let target else { throw CollectionFailure.unavailable }
-    return try await Self.call(request, file: target)
+    let answer = try await Self.call(request, file: target)
+    if let verb = request["do"] as? String, !Self.reads.contains(verb) { syncSoon() }  // an edit goes at once
+    return answer
+  }
+
+  private static let reads: Set<String> = ["list", "items", "containing", "pending", "outbox", "merge_server"]
+
+  // MARK: Sync with the server (docs/plans/albums.md §3.2, §4)
+
+  /// Pushes this phone's edits and pulls the server's, off the caller, one sync at a time (an edit
+  /// made while one runs starts another after it). The sample and a server without albums keep
+  /// them on the phone; offline, the edits wait for the next sync.
+  func syncSoon() {
+    guard !isSample, let id = libraryID else { return }
+    let start: Bool = lock.withLock {
+      if syncing { again = true; return false }
+      syncing = true
+      return true
+    }
+    guard start else { return }
+    Task.detached(priority: .utility) { [self] in
+      var more = true
+      while more {
+        await syncOnce(id)
+        more = lock.withLock {
+          let next = again
+          again = false
+          if !next { syncing = false }
+          return next
+        }
+      }
+    }
+  }
+
+  private func syncOnce(_ id: String) async {
+    let file = Self.storeFile(for: id)
+    guard let link = await connection.awaitLink(),
+          let outbox = try? await Self.call(["do": "outbox"], file: file) else { return }
+    let since = (outbox["rev"] as? NSNumber)?.int64Value ?? 0
+    var pushed = true
+    for piece in outbox["pieces"] as? [String] ?? [] {
+      let code = await onLinkQueue { () -> Int32 in
+        var rev: Int64 = 0
+        var state: UnsafeMutablePointer<CChar>?
+        let code = mv_link_albums(link.raw, since, piece, &rev, &state)
+        mv_link_free_text(state)
+        return code
+      }
+      if code == 0 { continue }
+      pushed = false
+      if code != 10 { return }  // MV_LINK_DENIED: a limited pairing reads only; anything else, try later
+      break
+    }
+    let pulled = await onLinkQueue { () -> (Int64, String)? in
+      var rev: Int64 = 0
+      var state: UnsafeMutablePointer<CChar>?
+      guard mv_link_albums(link.raw, since, nil, &rev, &state) == 0, let state else { return nil }
+      defer { mv_link_free_text(state) }
+      return (rev, String(cString: state))
+    }
+    guard let (rev, state) = pulled else { return }
+    var merge: [String: Any] = ["do": "merge_server", "state": state, "rev": rev]
+    if pushed, let upto = outbox["upto"] { merge["upto"] = upto }
+    guard (try? await Self.call(merge, file: file)) != nil else { return }
+    lock.withLock { pulledAt[id] = Date() }
+    await MainActor.run { NotificationCenter.default.post(name: Notification.Name("MediaViewer.collectionsChanged"), object: nil) }
+  }
+
+  /// A pull when the last one is older than pullEvery (the list asks on every show).
+  private func pullIfDue() {
+    guard let id = libraryID else { return }
+    let due = lock.withLock { pulledAt[id].map { Date().timeIntervalSince($0) > Self.pullEvery } ?? true }
+    if due { syncSoon() }
   }
 
   static func call(_ request: [String: Any], file: URL) async throws -> [String: Any] {
@@ -146,21 +224,27 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
   /// The item a stored name stands for now, nil when this phone cannot find it (missing). Another
   /// server's item, or a Photos item, is not on this library: missing here.
   func item(named name: String, server: String?) async -> MediaItem? {
+    await lookup(named: name, server: server).item
+  }
+
+  /// As item(named:), and whether the server was out of reach (so a nil may not mean gone).
+  private func lookup(named name: String, server: String?) async -> (item: MediaItem?, unreachable: Bool) {
     guard name.hasPrefix("remote:"), let server else { return nil }
     let body = name.dropFirst("remote:".count)
     let parts = body.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
     guard parts.count == 3, parts[0] == server else { return nil }
     let root = String(parts[1]), rel = String(parts[2])
     if connection.current.fileMode || connection.current.catalogue == nil {
-      return await fileItem(FilePath(root: root, rel: rel))
+      return (await fileItem(FilePath(root: root, rel: rel)), false)
     }
-    guard let link = await connection.awaitLink() else { return nil }
-    let asset = await onLinkQueue { () -> Int64? in
+    guard let link = await connection.awaitLink() else { return (nil, true) }
+    let (code, asset) = await onLinkQueue { () -> (Int32, Int64) in
       var found: Int64 = 0
-      return mv_asset_find(link.raw, root, rel, &found) == 0 ? found : nil
+      let code = mv_asset_find(link.raw, root, rel, &found)
+      return (code, found)
     }
-    guard let asset else { return nil }
-    return await catalogueItem(asset)
+    guard code == 0 else { return (nil, code == 3) }  // MV_LINK_UNREACHABLE
+    return (await catalogueItem(asset), false)
   }
 
   /// File mode: the file as its folder lists it, nil when the folder no longer has it.
@@ -177,6 +261,7 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
 
   public func list() async throws -> CollectionsList {
     let json = try await call(["do": "list"])
+    pullIfDue()
     let server = await serverID()
     var live: [CollectionSummary] = []
     for row in json["albums"] as? [[String: Any]] ?? [] {
@@ -203,14 +288,17 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
     let json = try await call(["do": "items", "id": id])
     let server = await serverID()
     var entries: [CollectionEntry] = []
+    var unreachable = false
     for row in json["items"] as? [[String: Any]] ?? [] {
       let path = row["path"] as? String ?? ""
+      let found = await lookup(named: path, server: server)
+      unreachable = unreachable || found.unreachable
       entries.append(CollectionEntry(id: row["entry"] as? String ?? "", name: row["name"] as? String ?? "",
-                                     item: await item(named: path, server: server)))
+                                     item: found.item))
     }
     let cover = json["cover"] as? String
     return CollectionContents(id: id, name: json["name"] as? String ?? "", entries: entries,
-                              coverEntry: cover?.isEmpty == false ? cover : nil)
+                              coverEntry: cover?.isEmpty == false ? cover : nil, unreachable: unreachable)
   }
 
   public func create(named name: String, with items: [MediaItem]) async throws -> String {

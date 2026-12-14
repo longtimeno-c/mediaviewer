@@ -26,6 +26,11 @@ enum CollectionCopy {
       : "\(n) items are missing. They are no longer where they were on the server; they stay in the album until you remove them."
   }
 
+  static func unreachable(_ n: Int) -> String {
+    n == 1 ? "1 item can't be shown: the server can't be reached. It shows again once it can."
+      : "\(n) items can't be shown: the server can't be reached. They show again once it can."
+  }
+
   static func failure(_ error: Error) -> String {
     switch error as? CollectionFailure {
     case .readOnly: return readOnly
@@ -429,7 +434,8 @@ struct CollectionScreen: View {
     let gone = missing
     if !gone.isEmpty {
       VStack(alignment: .leading, spacing: 8) {
-        Text(CollectionCopy.missing(gone.count)).font(.footnote).foregroundStyle(Theme.body)
+        Text(contents?.unreachable == true ? CollectionCopy.unreachable(gone.count) : CollectionCopy.missing(gone.count))
+          .font(.footnote).foregroundStyle(Theme.body)
           .fixedSize(horizontal: false, vertical: true)
         ForEach(gone) { entry in
           HStack(spacing: 12) {
@@ -438,7 +444,7 @@ struct CollectionScreen: View {
               .clipShape(RoundedRectangle(cornerRadius: 6))
             VStack(alignment: .leading, spacing: 2) {
               Text(entry.name).foregroundStyle(Theme.title).lineLimit(1).truncationMode(.middle)
-              Text("Missing").font(.caption).foregroundStyle(Theme.warm)
+              Text(contents?.unreachable == true ? "Unavailable" : "Missing").font(.caption).foregroundStyle(Theme.warm)
             }
             Spacer()
             Button("Remove", role: .destructive) { act { try await collections.remove(entries: [entry.id], from: id) } }
