@@ -839,11 +839,14 @@ MV_API mv_status MV_CALL mv_video_state(mv_session_t session, uint32_t* out_stat
 MV_API mv_status MV_CALL mv_video_get_info(mv_session_t session, mv_video_info* out_info);
 MV_API mv_status MV_CALL mv_video_get_stats(mv_session_t session, mv_video_stats* out_stats);
 
-/* 0.48: albums (docs/plans/albums.md). A named, ordered list of references to items (files,
+/* 0.48: albums and collections (docs/plans/albums.md). One type for the owner's albums and the
+ * app's suggested collections (trips, On this day, people, places, events, highlights): owner
+ * decision 2026-12-14. A collection is a named, ordered list of references to items (files,
  * `photos:<id>` Photos items, `remote:<server>/<root>/<rel>` items on a paired computer); never a
  * copy or a move: no call here writes, moves or renames a media file. JSON in and out, as
  * {"do":"<verb>",...}:
- *   list                         {"albums":[{"id","name","count","cover":"<openable path or ''>"}],
+ *   list                         {"albums":[{"id","name","count","cover":"<openable path or ''>",
+ *                                 "kind","origin":"owner|app","first","last","place","pinned"}],
  *                                 "deleted":[{"id","name","count"}],"read_only":false}
  *   create  name [items]         {"id"}               items: openable paths, added in order
  *   rename  id name              {}
@@ -857,6 +860,15 @@ MV_API mv_status MV_CALL mv_video_get_stats(mv_session_t session, mv_video_stats
  *                                 resolves each file (a moved one is found by its fingerprint
  *                                 among the index's files of its size) and repoints moved ones.
  *   containing path              {"albums":[id,...]}  the live albums the item is in
+ *   pin     id pinned            {}                   pinned to the top of the Collections view
+ *   order   id [before]          {}                   its place among the collections
+ * Suggestions (a producer's offers; nothing is stored until the owner answers): a suggestion is
+ * {"kind":"trip|on-this-day|person|place|event|highlights","first":yyyymmdd,"last":yyyymmdd,
+ *  "place":"..","people":[keys],"name":"..","items":[openable paths],"cover":index}; its stable
+ * id comes from kind, first, last, place and people only (album.h suggestion_id).
+ *   pending suggestions:[...]    {"ids":[id per suggestion],"pending":[indexes not answered]}
+ *   keep    suggestion           {"id"}               a kept collection; never offered again
+ *   dismiss suggestion           {}                   never offered again (items not needed)
  * Errors: MV_ERR_INVALID_ARG for a bad request, an unknown album or entry, or a name that is
  * empty or over 256 bytes; MV_ERR_PERMISSION_DENIED while the album file is unreadable (it is
  * then never overwritten). Buffer rules as mv_folder_item_name, `needed` counting the NUL.

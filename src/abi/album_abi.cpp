@@ -169,22 +169,51 @@ status write_done(const std::string& text, char* out, uint32_t cap, uint32_t* ne
   return status::ok;
 }
 
-status of(const mv::expected& r) { return r ? status::ok : r.error(); }
+// A suggestion as the chromes write it: {"kind","first","last","place","people":[..],"name",
+// "items":[openable paths],"cover":index}. Items are measured here (file reads) when wanted.
+std::optional<album::suggestion> suggestion_of(const mv::json::value* v, bool with_items) {
+  if (!v || v->k != mv::json::kind::object) return std::nullopt;
+  const std::string* k = v->str("kind");
+  const auto kd = k ? album::kind_of(*k) : std::nullopt;
+  if (!kd || *kd == album::kind::album) return std::nullopt;
+  album::suggestion s;
+  s.kind = *kd;
+  s.first = static_cast<album::day_key>(v->integer("first").value_or(0));
+  s.last = static_cast<album::day_key>(v->integer("last").value_or(0));
+  if (const std::string* p = v->str("place")) s.place = *p;
+  s.people = strings_of(v->find("people"));
+  if (const std::string* n = v->str("name")) s.name = *n;
+  if (with_items) {
+    for (const std::string& p : strings_of(v->find("items"))) {
+      auto r = ref_of(p);
+      if (!r) return std::nullopt;
+      s.items.push_back(std::move(*r));
+    }
+    s.cover = static_cast<std::size_t>(std::max<std::int64_t>(0, v->integer("cover").value_or(0)));
+  }
+  return s;
+}
 
 std::string list_json(const album::state& s, bool read_only) {
   mv::json::writer w;
   w.begin_object().key("albums").begin_array();
-  for (const album::album* a : album::live(s)) {
+  for (const album::collection* a : album::live(s)) {
     const album::entry* c = album::cover_of(*a);
     w.begin_object()
         .key("id").string(a->id)
         .key("name").string(a->name.v)
         .key("count").integer(static_cast<std::int64_t>(album::ordered(*a).size()))
         .key("cover").string(c ? openable(c->ref) : std::string())
+        .key("kind").string(album::kind_name(a->kind))
+        .key("origin").string(a->origin == album::origin::app ? "app" : "owner")
+        .key("first").integer(a->first)
+        .key("last").integer(a->last)
+        .key("place").string(a->place)
+        .key("pinned").boolean(a->pinned.v)
         .end_object();
   }
   w.end_array().key("deleted").begin_array();
-  for (const album::album* a : album::deleted(s)) {
+  for (const album::collection* a : album::deleted(s)) {
     w.begin_object()
         .key("id").string(a->id)
         .key("name").string(a->name.v)
@@ -211,7 +240,7 @@ status items(album::store& st, const std::string& id, char* out, uint32_t cap, u
   std::string name;
   bool found = false;
   st.read([&](const album::state& s) {
-    if (const album::album* a = album::find(s, id)) {
+    if (const album::collection* a = album::find(s, id)) {
       found = true;
       name = a->name.v;
       for (const album::entry* e : album::ordered(*a)) list.push_back(*e);
@@ -241,8 +270,8 @@ status items(album::store& st, const std::string& id, char* out, uint32_t cap, u
   w.end_array().key("missing").integer(missing).end_object();
   if (!moved.empty()) {
     (void)st.touch([&](album::state& s) {
-      auto it = s.albums.find(id);
-      if (it == s.albums.end()) return false;
+      auto it = s.collections.find(id);
+      if (it == s.collections.end()) return false;
       for (const auto& [eid, path] : moved) {
         if (auto e = it->second.entries.find(eid); e != it->second.entries.end()) album::repoint(e->second, path);
       }
@@ -276,6 +305,28 @@ MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out
       return write_out(text, out_utf8, cap, needed);
     }
     if (*verb == "items") return items(*st, id, out_utf8, cap, needed);
+    if (*verb == "pending") {
+      // Which of a producer's suggestions are not answered yet, with each one's stable id.
+      const mv::json::value* list = req->find("suggestions");
+      if (!list || list->k != mv::json::kind::array) return status::invalid_arg;
+      std::vector<album::suggestion> offered;
+      for (const auto& v : list->a) {
+        auto sg = suggestion_of(&v, false);
+        if (!sg) return status::invalid_arg;
+        offered.push_back(std::move(*sg));
+      }
+      mv::json::writer w;
+      w.begin_object().key("ids").begin_array();
+      for (const auto& sg : offered) w.string(album::suggestion_id(sg));
+      w.end_array().key("pending").begin_array();
+      st->read([&](const album::state& s) {
+        for (std::size_t i = 0; i < offered.size(); ++i) {
+          if (!album::find(s, album::suggestion_id(offered[i]))) w.integer(static_cast<std::int64_t>(i));
+        }
+      });
+      w.end_array().end_object();
+      return write_out(w.str(), out_utf8, cap, needed);
+    }
     if (*verb == "containing") {
       const std::string* path = req->str("path");
       if (!path) return status::invalid_arg;
@@ -291,7 +342,7 @@ MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out
         plain.path = ref->path;
         const std::string by_path = plain.identity();
         st->read([&](const album::state& s) {
-          for (const album::album* a : album::live(s)) {
+          for (const album::collection* a : album::live(s)) {
             for (const album::entry* e : album::ordered(*a)) {
               const std::string k = e->ref.identity();
               if (k == key || k == by_path || (e->ref.src == ref->src && e->ref.path == ref->path)) {
@@ -345,6 +396,22 @@ MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out
       const std::string* before = req->str("before");
       if (!entry) return status::invalid_arg;
       r = st->edit(now_ms(), [&](album::editor& e) { return e.move(id, *entry, before ? *before : ""); });
+    } else if (*verb == "keep" || *verb == "dismiss") {
+      const bool keeping = *verb == "keep";
+      auto sg = suggestion_of(req->find("suggestion"), keeping);
+      if (!sg) return status::invalid_arg;
+      r = st->edit(now_ms(), [&](album::editor& e) {
+        if (!keeping) return e.dismiss(*sg);
+        made = e.keep(*sg);
+        return !made.empty();
+      });
+    } else if (*verb == "pin") {
+      const auto pinned = req->boolean("pinned");
+      if (!pinned) return status::invalid_arg;
+      r = st->edit(now_ms(), [&](album::editor& e) { return e.set_pinned(id, *pinned); });
+    } else if (*verb == "order") {
+      const std::string* before = req->str("before");
+      r = st->edit(now_ms(), [&](album::editor& e) { return e.move_collection(id, before ? *before : ""); });
     } else if (*verb == "cover") {
       const std::string* entry = req->str("entry");
       r = st->edit(now_ms(), [&](album::editor& e) { return e.set_cover(id, entry ? *entry : ""); });

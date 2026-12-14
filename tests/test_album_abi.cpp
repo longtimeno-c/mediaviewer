@@ -160,6 +160,45 @@ TEST_CASE("mv_albums_call: create, add, list, items, rename, remove, delete and 
   CHECK(*rows[3].str("path") == "remote:00112233aabbccdd/0123456789abcdef/2024/x.jpg");
   CHECK(*rows[3].str("state") == "remote");
 
+  // ---- collections: what a producer (the timeline, Local search) does ----
+  const std::string t1 = write_file(dir / "media" / "t1.jpg", 'x');
+  const std::string t2 = write_file(dir / "media" / "t2.jpg", 'y');
+  const std::string trip = "{\"kind\":\"trip\",\"first\":20260503,\"last\":20260507,\"place\":\"Lisbon\","
+                           "\"name\":\"Lisbon, 3\u20137 May 2026\",\"items\":[" + quoted(t1) + "," + quoted(t2) +
+                           "],\"cover\":1}";
+  const std::string otd = "{\"kind\":\"on-this-day\",\"first\":20251214,\"last\":20251214,\"name\":\"2025\"}";
+  auto pend = parsed(call("{\"do\":\"pending\",\"suggestions\":[" + trip + "," + otd + "]}"));
+  REQUIRE(pend.find("ids")->a.size() == 2);
+  CHECK(pend.find("pending")->a.size() == 2);
+  const std::string trip_id = pend.find("ids")->a[0].s;
+  const auto kept = parsed(call("{\"do\":\"keep\",\"suggestion\":" + trip + "}"));
+  CHECK(*kept.str("id") == trip_id);
+  CHECK(call("{\"do\":\"dismiss\",\"suggestion\":" + otd + "}") == "{}");
+  pend = parsed(call("{\"do\":\"pending\",\"suggestions\":[" + trip + "," + otd + "]}"));
+  CHECK(pend.find("pending")->a.empty());
+  (void)call("{\"do\":\"keep\",\"suggestion\":" + trip + "}", &st);
+  CHECK(st == MV_ERR_INVALID_ARG);  // already answered
+  (void)call("{\"do\":\"keep\",\"suggestion\":{\"kind\":\"album\",\"name\":\"x\"}}", &st);
+  CHECK(st == MV_ERR_INVALID_ARG);  // an album is the owner's, never a suggestion
+  list = parsed(call("{\"do\":\"list\"}"));
+  bool saw_trip = false;
+  for (const auto& c : list.find("albums")->a) {
+    if (*c.str("id") != trip_id) continue;
+    saw_trip = true;
+    CHECK(*c.str("kind") == "trip");
+    CHECK(*c.str("origin") == "app");
+    CHECK(c.integer("first") == 20260503);
+    CHECK(*c.str("place") == "Lisbon");
+    CHECK(*c.str("cover") == t2);
+  }
+  CHECK(saw_trip);
+  // Pin it: it lists first.
+  CHECK(call("{\"do\":\"pin\",\"id\":\"" + trip_id + "\",\"pinned\":true}") == "{}");
+  list = parsed(call("{\"do\":\"list\"}"));
+  CHECK(*list.find("albums")->a[0].str("id") == trip_id);
+  CHECK(list.find("albums")->a[0].boolean("pinned") == true);
+  CHECK(call("{\"do\":\"order\",\"id\":\"" + id2 + "\",\"before\":\"" + id + "\"}") == "{}");
+
   CHECK(fs::exists(dir / "store" / "albums.json"));
   fs::remove_all(dir);
 }

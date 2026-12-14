@@ -8,6 +8,52 @@ and the catalogue (`src/catalogue`, `docs/plans/mobile.md` §5).
 Owner rules that shape it: everything on-device, no network for analysis; files are never moved or
 rewritten to make an album; a new phone feature is demoable in SAMPLE; old apps and servers keep working.
 
+## 0. One collection type, shared (owner, 2026-12-14)
+
+Albums, trips, On this day and the other suggested sets are **one type**, `mv::album::collection`
+(`src/album/album.h`). The owner decided this on 2026-12-14, so that the timeline work and albums
+build on the same thing. **This work owns the type**, its storage, its sync to the server, guest
+scoping, and the keep and dismiss transitions. Timeline buckets (year, month, day) are not
+collections.
+
+| Field | Meaning |
+|---|---|
+| `id` | 32 hex. An owner's album is random. A suggestion's is `suggestion_id(kind, first, last, place, people)`, stable across recomputation (formula in album.h, computable on any platform) |
+| `kind` | `album`, `trip`, `on-this-day`, `person`, `place`, `event`, `highlights` |
+| `origin` | `owner` or `app` |
+| state | `suggested` (offered only, never stored), `kept`, `dismissed` |
+| `name` | the title |
+| `first`, `last` | yyyymmdd, inclusive (timeline.h's names); 0 for an album |
+| `place`, `people` | optional; part of a suggestion's id |
+| `cover`, items | an entry, and the ordered references (§1) |
+| `pinned`, `rank` | the Collections view: pinned first, then the owner's order, then by name |
+
+**Who produces which kinds**
+
+| Kind | Produced by |
+|---|---|
+| `album` | the owner |
+| `trip`, `on-this-day` | the timeline work (#814, #815, PR #824). It produces them as suggestions through this type and does not store them itself |
+| `person`, `place`, `event`, `highlights` | Local search's suggestions (§8, slice 3) |
+
+**The transitions.** A suggestion is not stored while it is only offered: its producer recomputes
+it at will. `pending()` (ABI: `pending`) drops the ones already answered. Only the owner's answer is
+stored:
+
+- **keep**: a kept collection with the suggestion's id, items and cover, an ordinary collection from then on;
+- **dismiss**: a dismissed record with the id and no items.
+
+Either way the suggestion is never offered again, on any device: the answer syncs like any other
+edit, and the later answer wins. Deleting a kept suggestion does not bring it back either. The
+records that stop a suggestion coming back are never erased by `compact`.
+
+**Views.** One Collections view, on desktop and phone, lists albums, trips, people and the other
+kept collections together, pinnable and reorderable, with the same slideshow on any of them. Pending
+suggestions show beside them with Keep and Dismiss. The timeline work adds its markers and
+"Keep as album" on its own screens, calling `keep`. No layout has been decided yet.
+
+The rest of this plan says "album" for any collection.
+
 ## 1. What an album is
 
 A named, ordered list of **references**. Adding an item never copies, moves, renames or writes the file,
@@ -146,7 +192,7 @@ list with a key it does not know, so it refuses every limited device until the o
 
 | Thing | Change | Older reader |
 |---|---|---|
-| `albums.json` (all copies) | `{"format":1,...}`, new | refuses another format; never guesses |
+| `albums.json` (all copies) | `{"format":1,"collections":[...]}`, new | refuses another format; never guesses |
 | Wire | optional `albums` op by name | not offered by an older server; never asked by an older client |
 | Catalogue | one more `files[]` row, `albums.json` | copied, ignored |
 | Grants | optional `albums` key | as §5: a rollback past albums refuses limited devices |

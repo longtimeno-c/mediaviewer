@@ -289,7 +289,7 @@ TEST_CASE("album merge fills in a fingerprint learnt elsewhere without a new sta
   album::item_ref known = on_server("r", "x.jpg");
   known.print = print_of('f');
   known.size = 1234;
-  for (auto& [eid, e] : mac.s.albums.at(id).entries) CHECK(album::fill_ref(e, known));
+  for (auto& [eid, e] : mac.s.collections.at(id).entries) CHECK(album::fill_ref(e, known));
   CHECK(album::newest(mac.s) == before);
   phone.pull(mac);
   CHECK(album::ordered(*album::find(phone.s, id))[0]->ref.print == print_of('f'));
@@ -301,8 +301,8 @@ TEST_CASE("album changed_since sends only what changed", "[album][sync]") {
   const auto mark = album::newest(mac.s);
   const std::string b = mac.ed().create("B");
   const auto delta = album::changed_since(mac.s, mark);
-  CHECK(delta.albums.size() == 1);
-  CHECK(delta.albums.count(b) == 1);
+  CHECK(delta.collections.size() == 1);
+  CHECK(delta.collections.count(b) == 1);
 }
 
 TEST_CASE("album compact erases only long-deleted, unedited things", "[album]") {
@@ -336,9 +336,9 @@ TEST_CASE("album file format round-trips and refuses what it does not know", "[a
   CHECK(album::find(*back, id)->entries.size() == 3);
 
   CHECK_FALSE(album::decode(""));
-  CHECK_FALSE(album::decode("{\"format\":2,\"albums\":[]}"));
-  CHECK_FALSE(album::decode("{\"format\":1,\"albums\":[{\"id\":\"x\"}]}"));
-  CHECK(album::decode("{\"format\":1,\"albums\":[],\"later\":true}"));
+  CHECK_FALSE(album::decode("{\"format\":2,\"collections\":[]}"));
+  CHECK_FALSE(album::decode("{\"format\":1,\"collections\":[{\"id\":\"x\"}]}"));
+  CHECK(album::decode("{\"format\":1,\"collections\":[],\"later\":true}"));
 }
 
 TEST_CASE("album resolve: here, moved by fingerprint, missing, remote", "[album]") {
@@ -431,4 +431,162 @@ TEST_CASE("album store: saves every edit, survives reload, never overwrites a ba
   std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   CHECK(text == "{not json");
   fs::remove_all(dir);
+}
+
+// ---- collections: the shared type (owner, 2026-12-14) --------------------------------------
+
+namespace {
+
+album::suggestion lisbon_trip() {
+  album::suggestion s;
+  s.kind = album::kind::trip;
+  s.first = 20260503;
+  s.last = 20260507;
+  s.place = "Lisbon";
+  s.people = {"p2", "p1"};
+  s.name = "Lisbon, 3–7 May 2026";
+  s.items = {on_server("r", "l/1.jpg"), on_server("r", "l/2.jpg"), on_server("r", "l/3.jpg")};
+  s.cover = 1;
+  return s;
+}
+
+}  // namespace
+
+TEST_CASE("collection suggestion ids: stable, and the documented formula", "[album][collection]") {
+  const auto s = lisbon_trip();
+  // Computed independently from the formula in album.h (FNV-1a 64, two offset bases).
+  CHECK(album::suggestion_id(s) == "bd19eb75b2f574ea5cc9815446abff2f");
+  // People in any order, items and name do not matter.
+  auto t = s;
+  t.people = {"p1", "p2"};
+  t.items.pop_back();
+  t.name = "Another name";
+  CHECK(album::suggestion_id(t) == album::suggestion_id(s));
+  // Kind, dates, place and people do.
+  t = s;
+  t.kind = album::kind::event;
+  CHECK(album::suggestion_id(t) != album::suggestion_id(s));
+  t = s;
+  t.last = 20260508;
+  CHECK(album::suggestion_id(t) != album::suggestion_id(s));
+  t = s;
+  t.place = "Porto";
+  CHECK(album::suggestion_id(t) != album::suggestion_id(s));
+  for (int k = 0; k < album::kKinds; ++k) {
+    const auto kk = static_cast<album::kind>(k);
+    CHECK(album::kind_of(album::kind_name(kk)) == kk);
+  }
+  CHECK(std::string(album::kind_name(album::kind::on_this_day)) == "on-this-day");
+  CHECK_FALSE(album::kind_of("nope"));
+}
+
+TEST_CASE("collections: keep and dismiss, and an answered suggestion is never offered again", "[album][collection]") {
+  device mac("mac", 'a');
+  const std::string album_id = mac.ed().create("My album");
+  auto trip = lisbon_trip();
+  auto otd = trip;
+  otd.kind = album::kind::on_this_day;
+  otd.first = otd.last = 20251214;
+  otd.place.clear();
+  otd.people.clear();
+  otd.name = "On this day, 2025";
+  CHECK(album::pending(mac.s, {trip, otd}).size() == 2);
+
+  const std::string kept = mac.ed().keep(trip);
+  REQUIRE(kept == album::suggestion_id(trip));
+  const album::collection* c = album::find(mac.s, kept);
+  CHECK(c->kind == album::kind::trip);
+  CHECK(c->origin == album::origin::app);
+  CHECK(c->answer() == album::decision::kept);
+  CHECK(c->first == 20260503);
+  CHECK(c->place == "Lisbon");
+  CHECK(c->people == std::vector<std::string>{"p1", "p2"});
+  CHECK(paths(mac.s, kept).size() == 3);
+  CHECK(album::cover_of(*c)->ref.path == "r/l/2.jpg");
+  // An owner album is kind album, origin owner, kept.
+  CHECK(album::find(mac.s, album_id)->kind == album::kind::album);
+  CHECK(album::find(mac.s, album_id)->answer() == album::decision::kept);
+
+  REQUIRE(mac.ed().dismiss(otd));
+  CHECK(album::find(mac.s, album::suggestion_id(otd))->answer() == album::decision::dismissed);
+  CHECK(album::find(mac.s, album::suggestion_id(otd))->entries.empty());
+
+  // Recomputed (other items, other name): neither comes back.
+  auto again = trip;
+  again.items.pop_back();
+  again.name = "Lisbon again";
+  CHECK(album::pending(mac.s, {again, otd}).empty());
+  CHECK(mac.ed().keep(again).empty());
+  CHECK_FALSE(mac.ed().dismiss(again));
+  // The Collections view: kept ones only, the album and the trip.
+  CHECK(album::live(mac.s).size() == 2);
+  // Deleting a kept suggestion does not bring it back either.
+  REQUIRE(mac.ed().remove_album(kept));
+  CHECK(album::pending(mac.s, {trip}).empty());
+  // Empty suggestions are not kept.
+  auto empty = otd;
+  empty.first = empty.last = 20241214;
+  empty.items.clear();
+  CHECK(mac.ed().keep(empty).empty());
+}
+
+TEST_CASE("collections: a dismissal on one device holds on every device", "[album][collection][sync]") {
+  device mac("mac", 'a'), phone("phone", 'c');
+  const auto trip = lisbon_trip();
+  REQUIRE(phone.ed().dismiss(trip));
+  mac.pull(phone);
+  CHECK(album::pending(mac.s, {trip}).empty());
+  // Both answered offline, differently: the later answer wins everywhere.
+  auto ev = trip;
+  ev.kind = album::kind::event;
+  REQUIRE(mac.ed().dismiss(ev));
+  phone.now = mac.now + 100;
+  REQUIRE_FALSE(phone.ed().keep(ev).empty());
+  mac.pull(phone);
+  phone.pull(mac);
+  const auto id = album::suggestion_id(ev);
+  CHECK(album::find(mac.s, id)->answer() == album::decision::kept);
+  CHECK(album::encode(mac.s) == album::encode(phone.s));
+}
+
+TEST_CASE("collections: pinned first, then the owner's order, then by name", "[album][collection]") {
+  device mac("mac", 'a');
+  const std::string c = mac.ed().create("Cats");
+  const std::string a = mac.ed().create("Apples");
+  const std::string b = mac.ed().create("Boats");
+  auto names = [&] {
+    std::vector<std::string> out;
+    for (const auto* x : album::live(mac.s)) out.push_back(x->name.v);
+    return out;
+  };
+  CHECK(names() == std::vector<std::string>{"Apples", "Boats", "Cats"});
+  REQUIRE(mac.ed().set_pinned(c, true));
+  CHECK(names() == std::vector<std::string>{"Cats", "Apples", "Boats"});
+  REQUIRE(mac.ed().move_collection(b, a));
+  CHECK(names() == std::vector<std::string>{"Cats", "Boats", "Apples"});
+  REQUIRE(mac.ed().move_collection(b, ""));
+  CHECK(names() == std::vector<std::string>{"Cats", "Apples", "Boats"});
+  REQUIRE(mac.ed().set_pinned(c, false));
+  CHECK(names().size() == 3);
+}
+
+TEST_CASE("collections: compact keeps the records that stop a suggestion coming back", "[album][collection]") {
+  device mac("mac", 'a');
+  auto trip = lisbon_trip();
+  auto ev = trip;
+  ev.kind = album::kind::event;
+  REQUIRE(mac.ed().dismiss(trip));
+  const std::string kept = mac.ed().keep(ev);
+  REQUIRE(mac.ed().remove_album(kept));
+  album::compact(mac.s, mac.now + album::kKeepDeletedMs + 1000);
+  CHECK(album::find(mac.s, album::suggestion_id(trip)));
+  REQUIRE(album::find(mac.s, kept));
+  CHECK(album::find(mac.s, kept)->entries.empty());
+  CHECK(album::pending(mac.s, {trip, ev}).empty());
+  // The collection fields round-trip through the file.
+  const auto back = album::decode(album::encode(mac.s));
+  REQUIRE(back);
+  CHECK(album::encode(*back) == album::encode(mac.s));
+  CHECK(album::find(*back, kept)->kind == album::kind::event);
+  CHECK(album::find(*back, kept)->people == std::vector<std::string>{"p1", "p2"});
 }

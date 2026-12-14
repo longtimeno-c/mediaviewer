@@ -1,17 +1,27 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Albums (docs/plans/albums.md): a named, ordered list of references to items, never a copy or a
-// move. The same model holds this computer's own albums, a paired server's (synced between the
-// Mac, the PC and every paired phone) and the phone's view of them.
+// Collections (docs/plans/albums.md): the ONE type for every named, ordered set of items the app
+// shows as a whole: an owner's album, and the sets the app suggests (a trip, On this day, a
+// person, a place, an event, recent highlights). Owner decision 2026-12-14: albums, trips and On
+// this day share this type. This module owns it, its storage, its sync and the keep / dismiss
+// transitions; the timeline work (#814, #815) produces trips and On this day as suggestions
+// through it, and Local search produces the rest. A collection holds references to items, never
+// a copy or a move. Timeline buckets (year, month, day) are not collections.
 //
-// The model is a state-based merge (docs/plans/albums.md §4): every field an edit can change is a
-// register stamped with a hybrid logical clock, and two copies merge by keeping, per register, the
-// later stamp. Merging is commutative, associative and idempotent, so it does not matter which
-// device syncs first, how often, or whether a copy was already merged. Nothing is ever lost to a
-// merge: removing an item or deleting an album sets a flag, which a later edit can clear again.
+// The same model holds this computer's own collections, a paired server's (synced between the
+// Mac, the PC and every paired phone) and the phone's view of them. It is a state-based merge
+// (docs/plans/albums.md §4): every field an edit can change is a register stamped with a hybrid
+// logical clock, and two copies merge by keeping, per register, the later stamp. Merging is
+// commutative, associative and idempotent. Nothing is lost to a merge: removing an item or
+// deleting a collection sets a flag, which a later edit can clear again.
 //
-// Pure C++: no file, clock or network here (the caller gives the time and does the I/O), so the
-// desktop, the server and the phone all build it. Portable (D9).
+// A suggestion is NOT stored while it is only offered: producers recompute it whenever they like.
+// Only the owner's answer is stored: keep (a kept collection with the suggestion's items) or
+// dismiss (a dismissed record with no items). Both carry the suggestion's stable id
+// (suggestion_id), so a recomputed suggestion with that id is never offered again (pending()).
+//
+// Pure C++: no file, clock or network here, so the desktop, the server and the phone all build
+// it. Portable (D9).
 #pragma once
 
 #include <compare>
@@ -99,6 +109,33 @@ struct item_ref {
 [[nodiscard]] std::string server_path(std::string_view root_id, std::string_view relative);
 [[nodiscard]] std::optional<std::pair<std::string, std::string>> split_server_path(std::string_view path);
 
+// ---- what a collection is ------------------------------------------------------------------
+
+// yyyymmdd, as timeline.h's day_key (20240614); 0: none.
+using day_key = std::int32_t;
+
+// Fixed when a collection is made. Spelt in files and JSON as kind_name() gives.
+enum class kind : std::uint8_t {
+  album = 0,        // the owner's own
+  trip = 1,         // timeline (#815): days away from home
+  on_this_day = 2,  // timeline (#815): the same day in an earlier year
+  person = 3,       // Local search: a person, or a group of people, over time
+  place = 4,        // Local search: a place visited again and again
+  event = 5,        // Local search: a dense burst at one place on one day
+  highlights = 6,   // Local search: recent best, without screenshots, receipts, near-duplicates
+};
+inline constexpr int kKinds = 7;
+[[nodiscard]] const char* kind_name(kind k) noexcept;  // "album", "trip", "on-this-day", ...
+[[nodiscard]] std::optional<kind> kind_of(std::string_view name) noexcept;
+
+// Who made it. Fixed when it is made.
+enum class origin : std::uint8_t { owner = 0, app = 1 };
+
+// The owner's answer. An owner's album is kept from the start. A suggestion only reaches the
+// state when the owner answers it.
+enum class decision : std::uint8_t { suggested = 0, kept = 1, dismissed = 2 };
+[[nodiscard]] const char* decision_name(decision s) noexcept;  // "suggested", "kept", "dismissed"
+
 // ---- the state ---------------------------------------------------------------------------
 
 struct entry {
@@ -110,17 +147,28 @@ struct entry {
   reg<std::string> pos;  // order key (between())
 };
 
-struct album {
-  std::string id;      // 32 hex
+struct collection {
+  std::string id;      // 32 hex: random for an owner's album, suggestion_id() for the app's
   stamp created;
+  // Fixed when it is made (the app's: what its id was derived from).
+  enum kind kind = kind::album;
+  enum origin origin = origin::owner;
+  day_key first = 0, last = 0;  // inclusive; 0: none (an album's dates come from its items)
+  std::string place;            // a place label ("Lisbon"); "" none
+  std::vector<std::string> people;  // person keys, sorted; empty none
+  // What the owner can change.
   reg<std::string> name;
   reg<std::string> cover;  // an entry id; "" or a removed one: the first item
   reg<bool> deleted;
+  reg<std::string> state;  // decision_name(): "kept" or "dismissed" once stored
+  reg<bool> pinned;        // pinned to the top of the Collections view
+  reg<std::string> rank;   // order key among collections in that view (between()); "" by name
   std::map<std::string, entry> entries;
+  [[nodiscard]] enum decision answer() const noexcept;
 };
 
 struct state {
-  std::map<std::string, album> albums;
+  std::map<std::string, collection> collections;
 };
 
 // ---- order keys ----------------------------------------------------------------------------
@@ -128,6 +176,34 @@ struct state {
 // A key strictly between `a` and `b` ("" for no bound) over the digits 0-9a-z, so an item can be
 // moved without renumbering the others. Prefers short keys.
 [[nodiscard]] std::string between(std::string_view a, std::string_view b);
+
+// ---- suggestions ---------------------------------------------------------------------------
+
+// What a producer offers: never stored until the owner answers it.
+struct suggestion {
+  enum kind kind = kind::trip;
+  day_key first = 0, last = 0;
+  std::string place;                // a label, or a place cell ("38.7,-9.1"): part of the id
+  std::vector<std::string> people;  // person keys: part of the id
+  std::string name;                 // "Lisbon, 3–7 May 2026"
+  std::string reason;               // "42 photos in Lisbon, 3 to 7 May, with two people you've named"
+  std::vector<item_ref> items;      // in order
+  std::size_t cover = 0;            // index into items
+};
+
+// The stable id of a suggestion: the same kind, dates, place and people give the same id on every
+// device and every recomputation, so a dismissed one stays dismissed and a kept one is not offered
+// again. 32 hex: two FNV-1a 64-bit hashes (offset bases 0xcbf29ce484222325 and
+// 0x84222325cbf29ce4, prime 0x100000001b3) of the UTF-8 text
+//   "mv.collection.v1|<kind_name>|<first>|<last>|<place>|<people sorted, joined by ','>"
+// written as two 16-digit lowercase hex numbers, first hash first. Any platform can compute it.
+[[nodiscard]] std::string suggestion_id(enum kind k, day_key first, day_key last, std::string_view place,
+                                        std::vector<std::string> people);
+[[nodiscard]] std::string suggestion_id(const suggestion& s);
+
+// The suggestions not yet answered on this state (no collection with their id, kept, dismissed
+// or deleted), in the order given.
+[[nodiscard]] std::vector<suggestion> pending(const state& s, std::vector<suggestion> offered);
 
 // ---- edits -------------------------------------------------------------------------------
 
@@ -153,6 +229,16 @@ struct editor {
   // Moves `entry` to just before `before` ("" : to the end).
   bool move(std::string_view album, std::string_view entry, std::string_view before);
   bool set_cover(std::string_view album, std::string_view entry);
+  bool set_pinned(std::string_view album, bool pinned);
+  // Moves a collection to just before `before` in the Collections view ("" : to the end).
+  bool move_collection(std::string_view album, std::string_view before);
+
+  // The owner keeps a suggestion: a kept collection of the app's with its id, name, items and
+  // cover. Its id; "" when it has no items, or was already answered (then nothing changes).
+  std::string keep(const suggestion& s);
+  // The owner dismisses it: a dismissed record with its id and no items, never offered again.
+  // False when it was already answered.
+  bool dismiss(const suggestion& s);
 };
 
 // Fills in what an entry's reference lacked (a fingerprint, size or capture time) without a new
@@ -186,17 +272,19 @@ merge_report merge(state& into, const state& from);
 
 // The album's items in order: present entries by (pos, id), an item at most once (its first
 // entry). Deleted albums still list (for Recently deleted).
-[[nodiscard]] std::vector<const entry*> ordered(const album& a);
-// Live albums (not deleted) ordered by name, case-insensitive, then id.
-[[nodiscard]] std::vector<const album*> live(const state& s);
-[[nodiscard]] std::vector<const album*> deleted(const state& s);
+[[nodiscard]] std::vector<const entry*> ordered(const collection& a);
+// Live collections (kept, not deleted), for the Collections view: pinned first, then by rank,
+// then by name (case-insensitive), then id.
+[[nodiscard]] std::vector<const collection*> live(const state& s);
+[[nodiscard]] std::vector<const collection*> deleted(const state& s);
 // The entry the album shows as its cover: the chosen one while present, else the first.
-[[nodiscard]] const entry* cover_of(const album& a);
-[[nodiscard]] const album* find(const state& s, std::string_view id);
+[[nodiscard]] const entry* cover_of(const collection& a);
+[[nodiscard]] const collection* find(const state& s, std::string_view id);
 
 // ---- the file format ---------------------------------------------------------------------
 
-// {"format":1,"albums":[{id,created,name,cover,deleted,entries:[...]}]} with every stamp. A
+// {"format":1,"collections":[{id,created,kind,origin,first,last,place,people,name,cover,deleted,
+//  state,pinned,rank,entries:[...]}]} with every stamp. A
 // reader refuses another format's file (nullopt) rather than guess. Unknown keys are ignored, so
 // a later version can add fields an older one carries along untouched only if it re-reads them;
 // it does not (stated in docs/plans/albums.md §6).
