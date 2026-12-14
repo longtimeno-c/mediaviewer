@@ -66,6 +66,28 @@ class clearout_db {
   [[nodiscard]] expected keep_like(const std::string& key, bool keep);
   [[nodiscard]] std::vector<std::string> like_keeps();
 
+  // ---- S3: what was binned, for Put back (and the backups' journal, S4) ----
+  // One "Move to the Trash" is a run; each item binned in it is recorded with
+  // where it went (`at`: a path in the Trash, the server trash's name, or ""
+  // for Photos, whose Recently Deleted PhotoKit cannot undo), and its
+  // decision is forgotten in the same transaction.
+  struct binned_row {
+    std::int64_t run = 0;
+    std::string key;
+    std::string place;  // "disk", "server" or "photos"
+    std::string at;
+    std::int64_t size = 0;
+    std::string pile;
+    std::int64_t when = 0;  // unix seconds
+    bool put_back = false;
+  };
+  [[nodiscard]] result<std::int64_t> begin_run();
+  [[nodiscard]] expected binned(const binned_row& row);
+  // The last run that still has a file not put back (Photos items, which only
+  // Photos recovers, never hold a run open), every item of it; empty: none.
+  [[nodiscard]] std::vector<binned_row> last_run();
+  [[nodiscard]] expected put_back(std::int64_t run, const std::string& key);
+
  private:
   clearout_db() = default;
   bool exec(const char* sql);

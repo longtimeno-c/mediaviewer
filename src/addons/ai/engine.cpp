@@ -9865,7 +9865,8 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     w.begin_object().key("error").string(why).end_object();
     return w.take();
   };
-  const bool writes = op == "decide" || op == "undo" || op == "keep_pile" || op == "keep_like" || op == "forget";
+  const bool writes = op == "decide" || op == "undo" || op == "keep_pile" || op == "keep_like" || op == "forget" ||
+                      op == "commit" || op == "photos_binned" || op == "put_back";
   if (writes && options_.read_only) return error("read_only");
   clearout_db* cdb = clearout_db_locked();
   if (writes && !cdb) return error("unavailable");
@@ -9966,7 +9967,72 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     w.end_array().end_object();
     return w.take();
   }
-  if (op != "summary" && op != "pile" && op != "staged") return error("unknown request");
+  // ---- S3: the bins happen, and are put back --------------------------------
+  const auto keys_of = [&](const char* name) {
+    std::vector<std::string> ks;
+    if (const json::value* v = req.find(name); v && v->k == json::kind::array) {
+      for (const json::value& k : v->a) {
+        if (k.k == json::kind::string && !k.s.empty()) ks.push_back(k.s);
+      }
+    }
+    return ks;
+  };
+  if (op == "photos_binned") {
+    // The chrome's PhotoKit delete went through (the system asked): recorded,
+    // for the backups (S4), and the decisions forgotten.
+    const std::int64_t run = req.integer("run").value_or(0);
+    if (run <= 0) return error("run");
+    const auto staged_rows = cdb->decisions();
+    for (const std::string& k : keys_of("keys")) {
+      const auto d = staged_rows.find(k);
+      if (!is_photos_key(k) || d == staged_rows.end() || d->second.decision != clearout_decision::bin) continue;
+      clearout_db::binned_row row{run, k, "photos", {}, d->second.size, d->second.pile, now, false};
+      if (!cdb->binned(row)) return error("io");
+    }
+    return R"({"ok":true})";
+  }
+  if (op == "last_run") {
+    json::writer w;
+    w.begin_object().key("items").begin_array();
+    std::int64_t run = 0;
+    if (cdb) {
+      for (const clearout_db::binned_row& r : cdb->last_run()) {
+        run = r.run;
+        w.begin_object().key("key").string(r.key).key("place").string(r.place).key("bytes").integer(r.size);
+        w.key("pile").string(r.pile).key("when").integer(r.when).key("put_back").boolean(r.put_back);
+        w.end_object();
+      }
+    }
+    w.end_array().key("run").integer(run).end_object();
+    return w.take();
+  }
+  if (op == "put_back") {
+    if (!host_.has_trash()) return error("unsupported");
+    const std::vector<std::string> only = keys_of("keys");
+    const std::set<std::string> wanted(only.begin(), only.end());
+    json::writer w;
+    w.begin_object().key("items").begin_array();
+    for (const clearout_db::binned_row& r : cdb->last_run()) {
+      if (r.put_back || r.place == "photos" || (!wanted.empty() && !wanted.count(r.key))) continue;
+      const char* why = nullptr;
+      if (r.at.empty()) {
+        why = "unknown";  // binned, but the host never said where
+      } else if (auto back = host_.put_back_item(r.key, r.at); !back) {
+        why = back.error() == status::not_found ? "gone" : "failed";
+      } else if (!*back) {
+        why = "taken";
+      }
+      // Put back, or no longer in the bin: either way this run has no more of it.
+      if (!why || std::string_view(why) == "gone") (void)cdb->put_back(r.run, r.key);
+      w.begin_object().key("key").string(r.key).key("ok").boolean(!why);
+      if (why) w.key("why").string(why);
+      w.end_object();
+    }
+    w.end_array().end_object();
+    return w.take();
+  }
+
+  if (op != "summary" && op != "pile" && op != "staged" && op != "commit") return error("unknown request");
 
   // ---- the candidates ----------------------------------------------------------
   const std::vector<index_db::clearout_source> sources = db_->clearout_sources();
@@ -9978,7 +10044,7 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     for (auto& pk : cdb->pile_keeps()) kept_piles.insert(std::move(pk));
     like_keys = cdb->like_keeps();
   }
-  const bool staged_op = op == "staged";
+  const bool staged_op = op == "staged" || op == "commit";
   const std::string dir = req.str("dir") ? *req.str("dir") : std::string();
   const auto scope =
       static_cast<std::uint32_t>(req.integer("scope").value_or(dir.empty() ? MV_AI_SCOPE_ALL : MV_AI_SCOPE_TREE));
@@ -10181,6 +10247,70 @@ std::string engine::clearout_answer_locked(const json::value& req) {
       ++staged_count;
       staged_bytes += c.size;
     }
+  }
+
+  if (op == "commit") {
+    // "Move to the Trash" on the final summary, for the ticked items: each
+    // judged again as the summary showed it, and only a bin still staged,
+    // there, unchanged and not protected now goes. Files and a server's go
+    // through the host, one at a time; a Photos item is the chrome's (PhotoKit
+    // asks the person), so it is only answered back.
+    if (!host_.has_trash()) return error("unsupported");
+    std::int64_t run = req.integer("run").value_or(0);
+    if (run <= 0) {
+      auto r = cdb->begin_run();
+      if (!r) return error("io");
+      run = *r;
+    }
+    std::unordered_map<std::string, const item*> judged;
+    for (const item& it : all) judged.emplace(it.src->path, &it);
+    std::unordered_map<std::string, const index_db::clearout_source*> by_key;
+    for (const auto& c : sources) by_key.emplace(c.path, &c);
+    std::unordered_map<std::string, clearout_row> bins;
+    for (clearout_row& r : cdb->staged()) bins.emplace(r.key, std::move(r));
+    json::writer w;
+    w.begin_object().key("run").integer(run).key("items").begin_array();
+    for (const std::string& key : keys_of("keys")) {
+      const char* why = nullptr;
+      bool photos_item = false;
+      const auto b = bins.find(key);
+      const auto src = by_key.find(key);
+      const auto j = judged.find(key);
+      if (b == bins.end()) {
+        why = "not_staged";
+      } else if (src == by_key.end()) {
+        why = "gone";
+      } else if (src->second->mtime != b->second.mtime || src->second->size != b->second.size) {
+        why = "changed";
+      } else if (j == judged.end() || j->second->v.protects != 0) {
+        why = "protected";
+      } else if (is_photos_key(key)) {
+        photos_item = true;
+      } else {
+        auto t = host_.trash_item(key);
+        if (!t) {
+          why = t.error() == status::not_found ? "gone" : "failed";
+        } else if (t->refused) {
+          why = "no_trash";
+        } else {
+          const bool server = key.starts_with("remote:");
+          clearout_db::binned_row row{run, key, server ? "server" : "disk", t->at, b->second.size, b->second.pile,
+                                      now, false};
+          // Binned already: a record that fails leaves it without a Put back, never binned twice.
+          if (!cdb->binned(row)) why = "unrecorded";
+        }
+      }
+      w.begin_object().key("key").string(key);
+      if (photos_item) {
+        w.key("photos").boolean(true);
+      } else {
+        w.key("ok").boolean(!why || std::string_view(why) == "unrecorded");
+        if (why) w.key("why").string(why);
+      }
+      w.end_object();
+    }
+    w.end_array().end_object();
+    return w.take();
   }
 
   if (staged_op) {

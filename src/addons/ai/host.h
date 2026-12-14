@@ -152,6 +152,18 @@ class host {
   // marked in a still's XMP, oriented as shown, at most 32. An older host has
   // none: has_face_hints() false.
   [[nodiscard]] bool has_face_hints() const noexcept;
+  // #832 S3, Clear-out: one item to its place's bin (a file's Trash or
+  // Recycle Bin, a paired server's folder trash), never a permanent delete:
+  // `refused` when the place has none and nothing was removed; `at` where it
+  // went. And that undone: false when a file of the name is there now (both
+  // kept), not_found when the bin no longer has it. An older host has none.
+  struct trashed {
+    bool refused = false;
+    std::string at;
+  };
+  [[nodiscard]] bool has_trash() const noexcept;
+  [[nodiscard]] result<trashed> trash_item(const std::string& key) const;
+  [[nodiscard]] result<bool> put_back_item(const std::string& key, const std::string& at) const;
   [[nodiscard]] result<std::vector<mv_addon_face_hint>> face_hints(const std::string& path) const;
   [[nodiscard]] bool has_jpeg_face_crop() const noexcept;
   [[nodiscard]] result<std::vector<std::uint8_t>> jpeg_face_crop(std::span<const std::uint8_t> jpeg,

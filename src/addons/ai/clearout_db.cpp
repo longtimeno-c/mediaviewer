@@ -53,6 +53,10 @@ constexpr const char* kSchema =
     "CREATE TABLE IF NOT EXISTS pile_keeps(place TEXT NOT NULL, pile TEXT NOT NULL, at INTEGER NOT NULL,"
     " PRIMARY KEY(place, pile));"
     "CREATE TABLE IF NOT EXISTS like_keeps(key TEXT PRIMARY KEY, at INTEGER NOT NULL);"
+    // S3: what each Move to the Trash binned, and where it went.
+    "CREATE TABLE IF NOT EXISTS binned(run INTEGER NOT NULL, key TEXT NOT NULL, place TEXT NOT NULL,"
+    " at TEXT NOT NULL, size INTEGER NOT NULL, pile TEXT NOT NULL, \"when\" INTEGER NOT NULL,"
+    " put_back INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run, key));"
     "INSERT OR IGNORE INTO meta(key, value) VALUES('schema', '1');";
 
 clearout_row row_of(const stmt& s) {
@@ -230,6 +234,59 @@ std::vector<std::string> clearout_db::like_keeps() {
   stmt s(db_, "SELECT key FROM like_keeps ORDER BY key");
   while (s.step_row()) out.push_back(s.text(0));
   return out;
+}
+
+result<std::int64_t> clearout_db::begin_run() {
+  std::lock_guard lock(m_);
+  stmt s(db_, "SELECT COALESCE(MAX(run), 0) + 1 FROM binned");
+  if (!s.step_row()) return err(status::io);
+  return s.i64(0);
+}
+
+expected clearout_db::binned(const binned_row& row) {
+  std::lock_guard lock(m_);
+  if (!exec("BEGIN IMMEDIATE")) return err(status::io);
+  stmt b(db_,
+         "INSERT OR REPLACE INTO binned(run, key, place, at, size, pile, \"when\", put_back)"
+         " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)");
+  stmt d(db_, "DELETE FROM decisions WHERE key = ?1");
+  stmt j(db_, "DELETE FROM journal WHERE key = ?1");
+  const bool ok = b.bind(1, row.run).bind(2, row.key).bind(3, row.place).bind(4, row.at).bind(5, row.size)
+                      .bind(6, row.pile).bind(7, row.when).run() &&
+                  d.bind(1, row.key).run() && j.bind(1, row.key).run();
+  if (!ok || !exec("COMMIT")) {
+    exec("ROLLBACK");
+    return err(status::io);
+  }
+  return {};
+}
+
+std::vector<clearout_db::binned_row> clearout_db::last_run() {
+  std::lock_guard lock(m_);
+  std::vector<binned_row> out;
+  stmt s(db_,
+         "SELECT run, key, place, at, size, pile, \"when\", put_back FROM binned WHERE run ="
+         " (SELECT MAX(run) FROM binned WHERE put_back = 0 AND place != 'photos') ORDER BY key");
+  while (s.step_row()) {
+    binned_row r;
+    r.run = s.i64(0);
+    r.key = s.text(1);
+    r.place = s.text(2);
+    r.at = s.text(3);
+    r.size = s.i64(4);
+    r.pile = s.text(5);
+    r.when = s.i64(6);
+    r.put_back = s.i64(7) != 0;
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+expected clearout_db::put_back(std::int64_t run, const std::string& key) {
+  std::lock_guard lock(m_);
+  stmt s(db_, "UPDATE binned SET put_back = 1 WHERE run = ?1 AND key = ?2");
+  if (!s.bind(1, run).bind(2, key).run()) return err(status::io);
+  return {};
 }
 
 }  // namespace mv::ai
