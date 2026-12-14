@@ -146,6 +146,9 @@ public static partial class IslandHost
                                      int selectIndex, bool gallery)
     {
         if (_folderSession is null || paths.Count == 0) return;
+        // #832 S2: any list ends a Clear-out review; the review's own list
+        // starts it again just after (IClearOutHost.StartClearoutReview).
+        Send(Command.ClearoutReview, 0);
         try
         {
             _pendingListGallery = gallery;

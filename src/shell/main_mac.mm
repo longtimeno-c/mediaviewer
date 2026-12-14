@@ -207,6 +207,7 @@ static bool MvCommandSupported(mv::shell::command_id c) {
     case search_next_match:
     case search_prev_match:
     case search_this_person:
+    case clearout_open:
       return mv::shell::addon_commands_available(mv::shell::addon_family::ai);
     default:
       return true;
@@ -1125,6 +1126,7 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (void)quitFromBackground;
 - (void)backgroundChanged;
 - (BOOL)listOpen;
+- (void)setClearoutReview:(BOOL)on;
 - (BOOL)liveClipIsShown;
 - (std::string)listTitle;
 - (std::string)currentItemPath;
@@ -1624,6 +1626,11 @@ bool MvViewerSeekShownClip(int64_t position_ms) {
 }
 extern "C" void mv_chrome_close_list(void) {
   if (g_chrome_app) [g_chrome_app closeList];
+}
+// #832 S2: the list the AI chrome opens (or just opened) is a Clear-out review:
+// mode::review while it is open. Any later list, or Back to folder, ends it.
+extern "C" void mv_chrome_set_clearout_review(bool on) {
+  if (g_chrome_app) [g_chrome_app setClearoutReview:on ? YES : NO];
 }
 extern "C" void mv_chrome_set_scrub_markers(const char* clip_path_utf8, const int64_t* ms,
                                             int32_t count, int32_t current) {
@@ -4438,6 +4445,8 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // none) and `_listNames` holds display names made unique within the list
   // (two folders' IMG_0001.JPG), which also key Swift's thumbnail slots.
   BOOL _listOpen;
+  // #832 S2: the open list is the AI chrome's Clear-out review (mode::review).
+  BOOL _clearoutReview;
   std::string _listTitle;
   std::string _listReturnDir;
   std::vector<std::int64_t> _moments;
@@ -5896,6 +5905,9 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   if (_listOpen) {
     [self photosListEnding];
     _listOpen = NO;
+    // #832 S2: a review ends with its list; the chrome puts its panel away.
+    if (_clearoutReview) (void)MvAddonsRunCommand("clearout_leave");
+    _clearoutReview = NO;
     _listTitle.clear();
     _listReturnDir.clear();
     _moments.clear();
@@ -8306,6 +8318,11 @@ static void MvRemoteListParts(const mv::remote::listing& l, const std::string& w
     }
     // S3: a tool layers over browse.
     if (under_mode == mv::shell::mode::tool) modes |= mv::shell::kBrowse;
+    // #832 S2: the review layers over the item's own mode.
+    if (under_mode == mv::shell::mode::review) {
+      under.review = false;
+      modes |= static_cast<std::int32_t>(mv::shell::mask_of(mv::shell::resolve_mode(under)));
+    }
     [MVChromeHost reloadHelpWithModes:modes];
   }
   self.helpHost.hidden = !visible;
@@ -8371,6 +8388,7 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuEnclosing: return folder_up;
     case kMenuNewFolder: return new_folder;
     case kMenuPasteFiles: return paste_files;
+    case kMenuClearOut: return clearout_open;
     default: return none;
   }
 }
@@ -8558,6 +8576,9 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuEnclosing: if (![self navigateUp]) NSBeep(); break;
     case kMenuNewFolder: if (![self newFolderHere]) NSBeep(); break;
     case kMenuPasteFiles: if (![self pasteFilesHere]) NSBeep(); break;
+    case kMenuClearOut:
+      if (![self runCommand:mv::shell::command_id::clearout_open back:mv::shell::back_target::none]) NSBeep();
+      break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
     case kMenuMetadata: [self runCommand:mv::shell::command_id::metadata_pane back:mv::shell::back_target::none]; break;
@@ -8615,6 +8636,7 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   const mv::shell::mode m = mv::shell::resolve_mode(vs);
   // S3: what tool mode refuses on a key it refuses from the menu too.
   if (m == mv::shell::mode::tool) return mv::shell::blocked_in_tool(command, vs.tool_pending) ? YES : NO;
+  if (m == mv::shell::mode::review) return mv::shell::blocked_in_review(command) ? YES : NO;
   if (m != mv::shell::mode::crop) return NO;
   return !mv::shell::command_live_in(command, mv::shell::kCrop);
 }
@@ -8698,6 +8720,8 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
       }
       return e != nullptr && !_listOpen && !_slideshowActive && !_edits.crop_active();
     }
+    case kMenuClearOut:
+      return mv::shell::addon_commands_available(mv::shell::addon_family::ai);
     case kMenuNewFolder:
     case kMenuPasteFiles: {
       const std::string here = [self changeFolder];
@@ -8865,6 +8889,8 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
                 key:[NSString stringWithFormat:@"%C", static_cast<unichar>(NSBackspaceCharacter)]
                mods:NSEventModifierFlagCommand
              toMenu:file];
+  // #832 S2: the review of likely junk (unbound; a key can be given in Settings).
+  [self addMenuItem:@"Clear Out…" cmd:kMenuClearOut key:@"" mods:0 toMenu:file];
   [file addItem:[NSMenuItem separatorItem]];
   // PR 15. No key equivalents here: the keys are rows in the remappable table.
   [self addMenuItem:@"Share…" cmd:kMenuShare key:@"" mods:0 toMenu:file];
@@ -9463,6 +9489,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   s.filmstrip_visible = [self filmstripVisible];
   // Milestone H: Esc from a result list is the path bar's "Back to folder".
   s.list_open = _listOpen;
+  s.review = _clearoutReview && _listOpen;
   s.text_selected = _text.has_selection();
   // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
   s.tool = [self toolArmed] == YES;
@@ -9595,6 +9622,12 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
           break;
         case mv::shell::back_target::trim: [self setTrimArmed:NO]; break;
         case mv::shell::back_target::tool: [self toolDown]; break;
+        case mv::shell::back_target::review:
+          // #832 S2: the chrome saves nothing more (each decision was saved
+          // as it was made); it shows the pile summary again.
+          _clearoutReview = NO;
+          (void)MvAddonsRunCommand("clearout_leave");
+          break;
         case mv::shell::back_target::pane:
           if (_ws.open) {
             [self editClose];
@@ -9992,7 +10025,13 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case search_similar:
     case search_next_match:
     case search_prev_match:
-    case search_this_person: {
+    case search_this_person:
+    case clearout_open:
+    case clearout_bin:
+    case clearout_keep:
+    case clearout_skip:
+    case clearout_undo:
+    case clearout_keep_like: {
       if (!mv::shell::addon_command_available(command)) {
         if (command != search_open) return NO;
         // The pack waiting since launch (issue #292), or a later window's
@@ -10005,7 +10044,8 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
                          : command == search_similar     ? "search_similar"
                          : command == search_next_match  ? "search_next_match"
                          : command == search_prev_match  ? "search_prev_match"
-                                                         : "search_this_person";
+                         : command == search_this_person ? "search_this_person"
+                                                         : mv::shell::command_slug(command).data();
       return MvAddonsRunCommand(name) ? YES : NO;
     }
     case metadata_pane:
@@ -15917,6 +15957,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   [self photosListEnding];
   if (!_listOpen) _listReturnDir = _currentDir;
   _listOpen = YES;
+  _clearoutReview = NO;  // #832 S2: openList: turns it on again after a review list opens
   _listTitle = title;
   _listNames.clear();
   _moments.clear();
@@ -16030,6 +16071,8 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 // welcome card lists the recent folders again.
 - (void)returnToWelcome {
   _listOpen = NO;
+  if (_clearoutReview) (void)MvAddonsRunCommand("clearout_leave");  // #832 S2
+  _clearoutReview = NO;
   _listTitle.clear();
   _listReturnDir.clear();
   _moments.clear();
@@ -16083,6 +16126,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 }
 
 - (BOOL)listOpen { return _listOpen; }
+- (void)setClearoutReview:(BOOL)on { _clearoutReview = on && _listOpen; }
 
 // The bar's Home (owner 2026-11-18): whatever is open closes -- the Edit
 // workspace, a slideshow, Settings, the folder or list -- and the welcome card

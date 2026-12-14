@@ -34,14 +34,17 @@ constexpr key C(char c) noexcept { return char_key(c); }
 // Crop mode (PR 10) owns its keys: walking the folder mid-crop would throw
 // the crop away, so A/D stop there; Esc, `?`, F3, fullscreen still work.
 constexpr mode_mask kNotCrop = kAllModes & static_cast<mode_mask>(~kCrop);
+// #832 S2: the Clear-out review walks its own list and opens nothing else over
+// it (key_router's blocked_in_review refuses the rows that remain, too).
+constexpr mode_mask kNotCropOrReview = kNotCrop & static_cast<mode_mask>(~kReview);
 
 constexpr binding kBindings[] = {
     // Browse. A/D walk the folder in every mode, including on a clip and with
     // the filmstrip focused (the strip only handles its own arrows).
     row(key::left, mod_none, kWalk, repeat, prev),
     row(key::right, mod_none, kWalk, repeat, next),
-    row(C('A'), mod_none, kNotCrop, repeat, prev),
-    row(C('D'), mod_none, kNotCrop, repeat, next),
+    row(C('A'), mod_none, kNotCropOrReview, repeat, prev),
+    row(C('D'), mod_none, kNotCropOrReview, repeat, next),
     row(key::backspace, mod_none, kWalk, repeat, prev),
     // Space is next on a still, play/pause on a clip or animation, pause in a
     // slideshow. It is never the lab sweep.
@@ -65,8 +68,8 @@ constexpr binding kBindings[] = {
     row(key::down, mod_none, kGallery, repeat, gallery_down),
     row(key::left, mod_none, kGallery, repeat, prev),
     row(key::right, mod_none, kGallery, repeat, next),
-    row(C('O'), mod_ctrl, kNotCrop, edge, open),
-    row(C('O'), mod_ctrl | mod_shift, kNotCrop, edge, open_folder),
+    row(C('O'), mod_ctrl, kNotCropOrReview, edge, open),
+    row(C('O'), mod_ctrl | mod_shift, kNotCropOrReview, edge, open_folder),
     row(C('E'), mod_ctrl, kAllModes, edge, reveal_in_explorer),
     row(C('W'), mod_ctrl, kAllModes, edge, close_window),
     row(C('N'), mod_ctrl, kAllModes, edge, new_window),
@@ -373,6 +376,17 @@ constexpr binding kBindings[] = {
     row(C(']'), mod_ctrl, kViewing, edge, folder_forward),
     row(C('N'), mod_ctrl | mod_shift, kViewing, edge, new_folder),
     row(C('V'), mod_ctrl, kViewing, edge, paste_files),
+    // #832 S2: appended, unbound, the AI pack's while it is loaded. The review's
+    // keys are live in mode::review only, which layers over the item's own mode.
+    row(key::none, mod_none, kViewing, edge, clearout_open),
+    row(C('X'), mod_none, kReview, edge, clearout_bin),
+    row(key::left, mod_none, kReview, edge, clearout_bin),
+    row(C('K'), mod_none, kReview, edge, clearout_keep),
+    row(key::right, mod_none, kReview, edge, clearout_keep),
+    row(key::down, mod_none, kReview, edge, clearout_skip),
+    row(C('S'), mod_none, kReview, edge, clearout_skip),
+    row(C('Z'), mod_ctrl, kReview, edge, clearout_undo),
+    row(C('K'), mod_shift, kReview, edge, clearout_keep_like),
 };
 
 // The router's index stores row + 1 in a byte.
@@ -612,6 +626,13 @@ constexpr command_info kCommands[] = {
     {folder_forward, "Go forward"},
     {new_folder, "New folder"},
     {paste_files, "Paste files here"},
+    {clearout_open, "Clear out…"},
+    {clearout_bin, "Bin (Clear out)"},
+    {clearout_keep, "Keep (Clear out)"},
+    {clearout_skip, "Skip (Clear out)"},
+    {clearout_undo, "Undo decision (Clear out)"},
+    {clearout_keep_like, "Keep all like this (Clear out)"},
+    {clearout_review, "Clear-out review", true},
 };
 
 const char* named_key(key k) noexcept {
@@ -1010,6 +1031,12 @@ addon_family addon_family_of(command_id id) noexcept {
     case search_next_match:
     case search_prev_match:
     case search_this_person:
+    case clearout_open:
+    case clearout_bin:
+    case clearout_keep:
+    case clearout_skip:
+    case clearout_undo:
+    case clearout_keep_like:
       return addon_family::ai;
     default:
       return addon_family::none;

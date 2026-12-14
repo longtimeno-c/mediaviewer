@@ -952,7 +952,8 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
 // argument and result is an object. [main-thread]
 
 // {"title": String, "paths": [String], "moments": [Number] (ms, -1 none),
-//  "select": Number, "gallery": Bool}. Enter / Cmd+Enter in the search panel.
+//  "select": Number, "gallery": Bool, "review": Bool}. Enter / Cmd+Enter in the
+// search panel; "review" from Clear out (#832 S2).
 - (NSNumber*)openList:(NSDictionary*)request {
   NSArray* paths = [request[@"paths"] isKindOfClass:[NSArray class]] ? request[@"paths"] : nil;
   if (paths.count == 0) return @NO;
@@ -985,16 +986,34 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
   mv::shell::set_read_only_paths(read_only);
   const bool ok = mv_chrome_open_list(title.UTF8String ?: "", ptrs.data(), ms.data(),
                                       static_cast<int32_t>(ptrs.size()), select, gallery);
+  // #832 S2: {"review": true} is the Clear-out review (mode::review, its keys
+  // live); any other list ends one. Set after the open: opening clears nothing.
+  const bool review = [request[@"review"] respondsToSelector:@selector(boolValue)] &&
+                      [request[@"review"] boolValue];
+  mv_chrome_set_clearout_review(ok && review);
   // docs/design/25 PR 59: the same query to the other Local search providers
   // (Places' "portugal"), on their workers; their rows show under the result
   // list's title when they arrive (CommandBarView ListTitleBar). A query with
   // place terms asks nobody: the pack intersected them already (#441).
-  if (ok) (void)mv::addon::default_slots().search(MV_SLOT_SCOPE_LOCAL, title.UTF8String ?: "", "");
+  // A Clear-out review's title is no query (#832 S2).
+  if (ok && !review) (void)mv::addon::default_slots().search(MV_SLOT_SCOPE_LOCAL, title.UTF8String ?: "", "");
   return ok ? @YES : @NO;
 }
 
 - (void)closeList {
+  mv_chrome_set_clearout_review(false);
   mv_chrome_close_list();
+}
+
+// #832 S2: the review's next item on the canvas (an index into the open list).
+- (void)selectListIndex:(NSNumber*)index {
+  if (![index respondsToSelector:@selector(intValue)] || !mv_chrome_list_open()) return;
+  mv_chrome_select_index(index.intValue);
+}
+
+// #832 S2: the review's list stays, its keys stop (the summary is back).
+- (void)endClearoutReview {
+  mv_chrome_set_clearout_review(false);
 }
 
 // #441: what Local search can do with `query`'s place terms, as

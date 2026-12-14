@@ -344,6 +344,42 @@ is 2 s).
   for it, so a decision is never made twice (`write_out_once`). The read-only door answers reads
   only.
 
+### Clear-out review (#832, S2)
+
+**Clear out…** (Mac: File → Clear Out…; Windows: the Open flyout; unbound, rebindable,
+`clearout_open`) opens the pile summary: a small window listing each pile with its count, the
+space it would free, six samples and one sentence of why, with **Review** and **Skip this pile**,
+the protected count, the "keep all like this" rules (each removable), and the staged total. A
+scope toggle limits it to the open folder.
+
+**Review** opens the pile as the viewer's result list on its own canvas (`openList:` with
+`"review": true` on the Mac, `IClearOutHost.StartClearoutReview` on Windows). The host keeps a
+`review` bit in `view_state`, so the key router is in **mode::review**, layered over the item's own
+mode (docs/design/16 "Modes"): `X` / `←` bin, `K` / `→` keep, `↓` / `S` skip, `Ctrl+Z` undo,
+`Shift+K` keep all like this, `Esc` leaves after the overlays. The keys reach the chrome as the
+AI family's commands (Mac `runCommand:` names, Windows `SearchCommand` kinds 7–12). A panel over the
+canvas that never takes focus shows the reasons as chips ("Screenshot · At iPhone 15 size · No
+camera · 2 years old"), "34 of 212 in Screenshots older than a year · 1.2 GB to free so far" and
+the same actions as buttons. Clips play on the canvas as any clip does (Space, Shift+M).
+
+Each decision is written as it is made (`decide`), then the next item comes up; the item decided
+is the one on the canvas, so a filmstrip click is honoured. Undo walks back through the session's
+decisions of this pile and returns to the item, taking back a "keep all like this" rule with
+its keep. *Keep all like this* offers the two scopes (an alert on the Mac, a small activated
+window on Windows: the panel never takes the keys), and keeps the item only once its rule is
+saved; then it reads the pile again. A decision applies only to an item of the pile on the canvas;
+while the review's own step to the next item has not landed, the review's index wins. The pile's
+last item stays after its decision (so `Ctrl+Z` still reaches it) until **Done** or `Esc`, which
+return to the summary (Done also leaves the list for the folder). A list closed any other way
+(Back to folder, opening a folder, another search) ends the review: the host tells the chrome
+(`clearout_leave`), and an answer for an ended review is dropped. Review mode also refuses move,
+rename, paste and new folder, so nothing leaves its place or changes key before the summary.
+
+**Final summary:** every staged item per place, unticking one forgets its bin; items gone,
+changed since or protected now (`staged`'s `"protected"`) are dimmed and will be refused. The
+**Move N items to the Trash** button is disabled until S3 moves anything; nothing leaves its
+place in S2.
+
 ## Cloud files in indexed folders
 
 `walk_files2` lists online-only files flagged (`FILE_ATTRIBUTE_RECALL_ON_*` / `SF_DATALESS`), never

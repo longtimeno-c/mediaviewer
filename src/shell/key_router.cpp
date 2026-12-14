@@ -34,6 +34,8 @@ mode resolve_mode(const view_state& s) noexcept {
   if (s.game && s.item == item_kind::none && !s.popup_open) return mode::runner;
   if (s.loupe_held) return mode::loupe;
   if (s.slideshow) return mode::slideshow;
+  // #832 S2: the review's keys, over a still or a clip on an uncovered canvas.
+  if (s.review && s.item != item_kind::none && !s.popup_open && !s.settings_open) return mode::review;
   // Issue #416 (was #361): a clip with the strip hidden skims on ← →, playing
   // or paused; with the strip up the arrows walk the folder. Skim layers over
   // video (on_key falls back to the video rows).
@@ -70,6 +72,8 @@ back_target resolve_back(const view_state& s) noexcept {
   // it before it moves focus, so one press is enough wherever focus is.
   if (s.game) return back_target::game;
   if (s.focus != focus_kind::canvas) return back_target::canvas_focus;
+  // #832 S2: the review is left before the list it is shown in.
+  if (s.review) return back_target::review;
   // Milestone H: a result list is a place, not an overlay: the outermost level.
   // Every overlay and window state above goes first (the grid over the list
   // closes, then the next Esc is "Back to folder").
@@ -114,6 +118,25 @@ bool blocked_in_tool(command_id id, bool pending) noexcept {
       return pending;
     default:
       return false;
+  }
+}
+
+bool blocked_in_review(command_id id) noexcept {
+  switch (id) {
+    case command_id::open:
+    case command_id::open_folder:
+    case command_id::reject:
+    case command_id::slideshow_start:
+    // Nothing leaves its place until the final summary, nor is renamed under
+    // the decision's key; nothing new is added to the place under review.
+    case command_id::move_to:
+    case command_id::move_to_pick:
+    case command_id::rename_file:
+    case command_id::paste_files:
+    case command_id::new_folder:
+      return true;
+    default:
+      return blocked_in_tool(id, true);
   }
 }
 
@@ -312,6 +335,18 @@ route key_router::on_key(const key_event& e, const view_state& s) noexcept {
     // row; everything else is the still's own key.
     b = lookup(e.k, e.mods, mode::browse);
   }
+  if (!b && m == mode::review) {
+    // #832 S2: the review layers over the item's own mode (M unmutes a clip,
+    // Space plays it, 1 zooms a still).
+    view_state under = s;
+    under.review = false;
+    const mode under_mode = resolve_mode(under);
+    b = lookup(e.k, e.mods, under_mode);
+    if (!b && under_mode == mode::skim) b = lookup(e.k, e.mods, mode::video);
+  }
+  // #832 S2: whichever row answered, review mode refuses what would walk away
+  // from the item under review or move it before the final summary.
+  if (b && m == mode::review && blocked_in_review(b->command)) return {command_id::none, back_target::none, true};
   if (!b) return {};
   // S3: whichever row answered (a kTool row, an all-modes row such as A / D, or
   // browse underneath), tool mode refuses what would wipe or walk away from

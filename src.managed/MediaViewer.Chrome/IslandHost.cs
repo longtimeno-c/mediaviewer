@@ -79,6 +79,8 @@ public static partial class IslandHost
         public const int FolderForward = 229;  // command_id::folder_forward
         public const int NewFolder = 230;      // command_id::new_folder
         public const int PasteFiles = 231;     // command_id::paste_files
+        public const int ClearoutOpen = 232;   // command_id::clearout_open (#832)
+        public const int ClearoutReview = 238; // command_id::clearout_review: arg 1 on, 0 off, 2 off + leave the list
         // Milestone G: arg 1/0 = the Import add-on is loaded / absent (its
         // commands exist only while it is). OpenPath: native pulls the path
         // with TakeTreePath and opens it in the viewer.

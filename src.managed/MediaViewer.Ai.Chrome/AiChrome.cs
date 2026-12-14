@@ -26,6 +26,10 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
     private SearchWindow? _window;
     private ManagePanel? _panel;
     private ModelPicker? _picker;
+    // #832 S2: Clear out's model, its summary window and the panel over the canvas.
+    private ClearOutModel? _clearOut;
+    private ClearOutWindow? _clearOutWindow;
+    private ClearOutHud? _clearOutHud;
     // #482: the picker opens by itself once a process, when no tier is chosen.
     private static bool _pickerOffered;
     private FaceCrops? _crops;
@@ -151,6 +155,12 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
         _statusThrottle?.Stop();
         _picker?.Close();
         _picker = null;
+        if (_clearOut?.Reviewing == true) (_host as IClearOutHost)?.EndClearoutReview(leaveList: false);
+        _clearOutHud?.Close();
+        _clearOutHud = null;
+        _clearOutWindow?.Close();
+        _clearOutWindow = null;
+        _clearOut = null;
         _window?.Dispose();
         _window = null;
         _panel?.Detach();
@@ -201,6 +211,27 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
                 return WalkMatch(+1);
             case SearchCommand.PrevMatch:
                 return WalkMatch(-1);
+            // #832 S2: Clear out…, and its review's keys while it is on the canvas.
+            case SearchCommand.ClearOut:
+                return OpenClearOut();
+            case SearchCommand.ClearOutBin:
+            case SearchCommand.ClearOutKeep:
+            case SearchCommand.ClearOutSkip:
+                if (_clearOut is not { Reviewing: true } bin) return false;
+                bin.Decide(command == SearchCommand.ClearOutBin ? "bin" : command == SearchCommand.ClearOutKeep ? "keep" : "skip");
+                return true;
+            case SearchCommand.ClearOutUndo:
+                if (_clearOut is not { Reviewing: true } undo) return false;
+                undo.Undo();
+                return true;
+            case SearchCommand.ClearOutKeepLike:
+                if (_clearOut is not { Reviewing: true }) return false;
+                _clearOutHud?.OfferKeepLike();
+                return true;
+            case SearchCommand.ClearOutLeave:
+                if (_clearOut is not { Reviewing: true } leave) return false;
+                leave.Leave(leaveList: false);
+                return true;
             case SearchCommand.IndexAnyway:
                 // The command-bar pill's menu, while indexing waits on battery.
                 try { _api.IndexAnyway(); }
@@ -210,6 +241,40 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
             default:
                 return false;
         }
+    }
+
+    // ---- Clear out (#832 S2) --------------------------------------------------------------
+
+    private bool OpenClearOut()
+    {
+        if (_api is null || _host is null || !_api.HasClearout || _host is not IClearOutHost) return false;
+        _clearOut ??= new ClearOutModel(this);
+        if (_clearOut.Reviewing) _clearOut.Leave(leaveList: true);
+        if (_clearOutWindow is null || _clearOutWindow.IsClosed) _clearOutWindow = new ClearOutWindow(this, _clearOut);
+        _clearOut.Opened();
+        _clearOutWindow.Present();
+        return true;
+    }
+
+    /// <summary>The pile as the viewer's list, in review mode (its keys live).</summary>
+    internal void ClearOutOpenList(string pileName, IReadOnlyList<string> keys, int select)
+    {
+        if (_host is not IClearOutHost review || keys.Count == 0) return;
+        _host.OpenList($"Clear out: {pileName}", keys, null, select, gallery: false);
+        review.StartClearoutReview();
+        _clearOutWindow?.Hide();
+        if (_clearOut is not null && (_clearOutHud is null || _clearOutHud.IsClosed)) _clearOutHud = new ClearOutHud(this, _clearOut);
+        _clearOutHud?.ShowOverCanvas();
+    }
+
+    internal void ClearOutSelect(int index) => (_host as IClearOutHost)?.SelectListItem(index);
+
+    /// <summary>Esc (the host left review mode already), Done, or the pile's end: the summary again.</summary>
+    internal void ClearOutReviewEnded(bool leaveList)
+    {
+        (_host as IClearOutHost)?.EndClearoutReview(leaveList);
+        _clearOutHud?.Hide();
+        if (_clearOutWindow is { IsClosed: false } w) w.Present();
     }
 
     public void OnFolderChanged(string? dir)
