@@ -141,13 +141,15 @@ if(IOS)
     set(_ort_slice "ios-arm64")
   endif()
   set(MV_ORT_INCLUDE "${MV_ORT_DIR}/onnxruntime.xcframework/${_ort_slice}/onnxruntime.framework/Headers")
+endif()
+if(IOS AND NOT MV_TVOS)
   add_library(mv_ort_static STATIC IMPORTED)
   set_target_properties(mv_ort_static PROPERTIES IMPORTED_LOCATION
     "${MV_ORT_DIR}/onnxruntime.xcframework/${_ort_slice}/onnxruntime.framework/onnxruntime")
   # What the archive's own objects need.
   target_link_libraries(mv_ort_static INTERFACE "-framework Foundation" "-framework CoreML"
                         "-framework UIKit" "-framework Network")
-else()
+elseif(NOT IOS)
   mv_fetch_ort(${_ort_package} ${_ort_rid} ${_ort_sha} MV_ORT_DIR)
   set(MV_ORT_INCLUDE "${MV_ORT_DIR}/include")
 endif()
@@ -202,7 +204,12 @@ if(WIN32)
   set(MV_AI_PLATFORM ${R}/src/addons/ai/platform_win.cpp)
 elseif(IOS)
   # The phone answers queries and indexes nothing (docs/plans/mobile.md 8.1).
-  set(MV_INFER_DYLIB ${R}/src/infer/ort_static_ios.cpp)
+  # The Apple TV has no ONNX Runtime to link (ort_none.cpp; docs/plans/apple-tv.md).
+  if(MV_TVOS)
+    set(MV_INFER_DYLIB ${R}/src/infer/ort_none.cpp)
+  else()
+    set(MV_INFER_DYLIB ${R}/src/infer/ort_static_ios.cpp)
+  endif()
   set(MV_AI_PLATFORM ${R}/src/addons/ai/platform_ios.cpp)
   set(MV_AI_PDF ${R}/src/addons/ai/pdf_none.cpp)
 else()
@@ -273,7 +280,7 @@ target_link_libraries(mv_infer PUBLIC mv_project_options)
 if(NOT WIN32)
   target_link_libraries(mv_infer PRIVATE ${CMAKE_DL_LIBS})
 endif()
-if(IOS)
+if(TARGET mv_ort_static)
   target_link_libraries(mv_infer PUBLIC mv_ort_static)
 endif()
 set_target_properties(mv_infer PROPERTIES POSITION_INDEPENDENT_CODE ON
@@ -311,8 +318,8 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/nfc.cpp
   ${R}/src/addons/ai/catalog.h
   ${R}/src/wire/secrets.h
-  # iOS: mv_wire carries secrets_file.cpp and secrets_ios.cpp (linked below).
-  $<$<NOT:$<PLATFORM_ID:iOS>>:${R}/src/wire/secrets_file.cpp>
+  # iOS and tvOS: mv_wire carries secrets_file.cpp and secrets_ios.cpp (linked below).
+  $<$<NOT:$<PLATFORM_ID:iOS,tvOS>>:${R}/src/wire/secrets_file.cpp>
   $<$<PLATFORM_ID:Windows>:${R}/src/wire/secrets_win.cpp>
   $<$<PLATFORM_ID:Darwin>:${R}/src/wire/secrets_mac.cpp>
   $<$<PLATFORM_ID:Linux>:${R}/src/wire/secrets_linux.cpp>

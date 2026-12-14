@@ -1,0 +1,298 @@
+// Copyright (C) 2026 longtimeno-c
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Full screen on the TV (docs/plans/apple-tv.md): a photo fitted to the screen, sharpened as the
+// ladder brings better copies; left and right on the remote move through the list; Play/Pause
+// starts a slideshow from here; Select on a clip plays it in AVPlayerViewController, which decodes
+// in hardware and gives tvOS's own transport controls (scrubbing, skip, info). Menu goes back.
+import AVKit
+import MobileKit
+import SwiftUI
+import TVKit
+
+#if os(tvOS)  // the TV's own screens; the package also builds for iOS, for TVKit's tests
+
+/// The best picture of one item that has arrived so far, fitted to the screen.
+struct FittedPicture: View {
+  let item: MediaItem
+  let images: ImageLadder
+  @State private var image: UIImage?
+  @State private var failed = false
+
+  var body: some View {
+    ZStack {
+      if let image {
+        Image(uiImage: image).resizable().scaledToFit()
+      } else if failed {
+        Label("This picture isn't available now.", systemImage: "exclamationmark.triangle")
+          .foregroundStyle(.secondary)
+      } else {
+        ProgressView()
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .task(id: item.id) { await load() }
+  }
+
+  private func load() async {
+    image = images.cachedImage(for: item.id)
+    failed = false
+    let screen = UIScreen.main.nativeBounds.size
+    do {
+      for try await event in images.ladder(for: item, fittingPixels: screen) {
+        if case .image(let picture, _) = event { image = picture }
+      }
+    } catch {
+      if image == nil { failed = true }
+    }
+  }
+}
+
+struct ViewerScreen: View {
+  @Bindable var model: TVModel
+  let list: any MediaList
+  @State private var index: Int
+  @State private var playing: MediaItem?
+  @State private var slideshow = false
+  @Environment(\.dismiss) private var dismiss
+
+  init(model: TVModel, list: any MediaList, start: Int) {
+    self.model = model
+    self.list = list
+    _index = State(initialValue: start)
+  }
+
+  var body: some View {
+    let item = list.item(at: index)
+    ZStack {
+      Color.black.ignoresSafeArea()
+      FittedPicture(item: item, images: model.services.images)
+        .ignoresSafeArea()
+      if item.kind == .clip {
+        VStack(spacing: 16) {
+          Image(systemName: "play.circle.fill").font(.system(size: 120))
+          Text("Press Select to play").font(.headline)
+        }
+        .foregroundStyle(.white)
+        .shadow(radius: 12)
+      }
+      VStack {
+        Spacer()
+        HStack {
+          Text(item.fileName)
+          Spacer()
+          Text(item.capturedAt.formatted(date: .long, time: .shortened))
+          Text("\(index + 1) of \(list.count)")
+        }
+        .font(.callout)
+        .foregroundStyle(.white.opacity(0.85))
+        .padding(.horizontal, 80).padding(.top, 60).padding(.bottom, 60)
+        .background {  // keeps the caption readable over a bright picture
+          LinearGradient(colors: [.clear, .black.opacity(0.6)], startPoint: .top, endPoint: .bottom)
+        }
+      }
+      .ignoresSafeArea()
+    }
+    .focusable()
+    .accessibilityIdentifier("tv.viewer")
+    .onMoveCommand { direction in
+      switch direction {
+      case .left: step(-1)
+      case .right: step(1)
+      default: break
+      }
+    }
+    .onPlayPauseCommand { slideshow = true }
+    .onTapGesture {  // Select on the remote
+      if item.kind == .clip { playing = item }
+    }
+    .onAppear { prefetch() }
+    .onChange(of: index) { prefetch() }
+    .fullScreenCover(item: $playing) { clip in
+      ClipPlayerScreen(clips: model.services.clips, item: clip)
+    }
+    .fullScreenCover(isPresented: $slideshow) {
+      SlideshowScreen(model: model, list: list, start: index)
+    }
+  }
+
+  private func step(_ by: Int) {
+    let next = index + by
+    guard next >= 0, next < list.count else { return }
+    index = next
+  }
+
+  /// The neighbours on either side, so moving through is instant (§8.2's ±2).
+  private func prefetch() {
+    let around = (max(0, index - 2)...min(list.count - 1, index + 2)).filter { $0 != index }.map { list.item(at: $0) }
+    model.services.images.prefetch(around, fittingPixels: UIScreen.main.nativeBounds.size)
+  }
+}
+
+/// A clip, played by AVKit over the same route the phone uses (a stream from the server).
+struct ClipPlayerScreen: View {
+  let clips: ClipService
+  let item: MediaItem
+  @State private var player: AVPlayer?
+  @State private var problem: String?
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    ZStack {
+      Color.black.ignoresSafeArea()
+      if let player {
+        PlayerController(player: player, title: item.fileName).ignoresSafeArea()
+      } else if let problem {
+        VStack(spacing: 32) {
+          Text(problem).font(.title3).multilineTextAlignment(.center)
+          Button("Back") { dismiss() }
+        }
+        .padding(80)
+      } else {
+        ProgressView()
+      }
+    }
+    .task { await open() }
+    .onDisappear { player?.pause() }
+  }
+
+  private func open() async {
+    switch await clips.route(for: item) {
+    case .stream(let asset), .converted(let asset):
+      let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+      self.player = player
+      player.play()
+    case .tooBigToStream(let needed, let available, _):
+      problem = "This clip needs about \(needed) Mbit/s and the connection to your server gives \(available). Play it at home, on the same network as your server."
+    case .notPlayableHere(let container, _):
+      problem = "Apple TV can't play \(container) files."
+    case .unavailable:
+      problem = "This clip isn't available now. Check your server is on, then try again."
+    }
+  }
+}
+
+/// AVPlayerViewController: tvOS's own transport bar, info panel and remote handling.
+struct PlayerController: UIViewControllerRepresentable {
+  let player: AVPlayer
+  let title: String
+
+  func makeUIViewController(context: Context) -> AVPlayerViewController {
+    let controller = AVPlayerViewController()
+    controller.player = player
+    let titleItem = AVMutableMetadataItem()
+    titleItem.identifier = .commonIdentifierTitle
+    titleItem.value = title as NSString
+    player.currentItem?.externalMetadata = [titleItem]
+    return controller
+  }
+
+  func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+    if controller.player !== player { controller.player = player }
+  }
+}
+
+/// The slideshow (TVKit's SlideshowRunner): one picture after another with a gentle cross-fade,
+/// the screen kept awake while it runs. Play/Pause pauses it, left and right skip, Menu ends it.
+struct SlideshowScreen: View {
+  @Bindable var model: TVModel
+  let list: any MediaList
+  @State private var runner: SlideshowRunner
+  /// The pictures decoded at screen size: the one showing and the next, so a fade is to a sharp
+  /// picture rather than a tile or a spinner.
+  @State private var pictures: [Int: UIImage] = [:]
+  @State private var shown: Int?
+  @State private var leaving: Int?
+  @State private var arrival: Double = 1
+
+  init(model: TVModel, list: any MediaList, start: Int?) {
+    self.model = model
+    self.list = list
+    let settings = model.slideshowSettings
+    let order = SlideshowOrder(candidates: SlideshowOrder.photoCandidates(of: list), startingAt: start,
+                               shuffle: settings.shuffle, seed: UInt64.random(in: 0...UInt64.max))
+    _runner = State(initialValue: SlideshowRunner(order: order, settings: settings,
+                                                  keepAwake: { UIApplication.shared.isIdleTimerDisabled = $0 }))
+  }
+
+  var body: some View {
+    ZStack {
+      Color.black.ignoresSafeArea()
+      if let index = runner.currentIndex {
+        // The cross-fade, drawn as two layers: the picture leaving stays whole underneath while
+        // the arriving one fades in over it, then the leaving one goes. The screen never dips to
+        // black between them.
+        if let leaving, leaving != index {
+          slide(leaving)
+        }
+        slide(index).opacity(arrival)
+      } else {
+        Text("There are no photos here to show.").foregroundStyle(.secondary)
+      }
+      if runner.isPaused {
+        Label("Paused", systemImage: "pause.fill")
+          .font(.headline)
+          .padding(.horizontal, 24).padding(.vertical, 12)
+          .background(.ultraThinMaterial, in: Capsule())
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+          .padding(60)
+      }
+    }
+    .focusable()
+    .accessibilityIdentifier("tv.slideshow")
+    .onPlayPauseCommand { runner.togglePause() }
+    .onMoveCommand { direction in
+      switch direction {
+      case .left: runner.previous()
+      case .right: runner.next()
+      default: break
+      }
+    }
+    .onChange(of: runner.currentIndex) { old, _ in
+      leaving = old
+      arrival = 0
+      withAnimation(.easeInOut(duration: SlideshowSettings.crossFade)) {
+        arrival = 1
+      } completion: {
+        if arrival == 1 { leaving = nil }
+      }
+    }
+    .onAppear { runner.start() }
+    .task(id: runner.position) { await preload() }
+    .onDisappear { runner.stop() }
+  }
+
+  /// One picture, full screen: the decoded one when it is ready, else whatever the ladder has.
+  private func slide(_ index: Int) -> some View {
+    Group {
+      if let picture = pictures[index] {
+        Image(uiImage: picture).resizable().scaledToFit()
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        FittedPicture(item: list.item(at: index), images: model.services.images)
+      }
+    }
+    .id(index)
+    .ignoresSafeArea()
+  }
+
+  /// Decodes the showing picture and the next one while this one shows, and drops the rest; the
+  /// one leaving stays until its fade is over, or it would go blank as it fades.
+  private func preload() async {
+    let wanted = [runner.currentIndex, runner.nextIndex].compactMap { $0 }
+    let leaving = shown
+    shown = runner.currentIndex
+    pictures = pictures.filter { wanted.contains($0.key) || $0.key == leaving }
+    for index in wanted where pictures[index] == nil {
+      var best: UIImage?
+      do {
+        for try await event in model.services.images.ladder(for: list.item(at: index),
+                                                            fittingPixels: UIScreen.main.nativeBounds.size) {
+          if case .image(let picture, _) = event { best = picture }
+        }
+      } catch {}  // FittedPicture shows what it can, or says it isn't available
+      guard !Task.isCancelled else { return }
+      if let best { pictures[index] = best }
+    }
+  }
+}
+#endif
