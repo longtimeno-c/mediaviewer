@@ -454,6 +454,10 @@ enum class command_id : std::uint16_t {
   folder_forward,  // Ctrl/Cmd+]
   new_folder,      // Ctrl/Cmd+Shift+N: a new folder in the one on screen
   paste_files,     // Ctrl/Cmd+V: copy the files on the clipboard into the folder on screen
+  // docs/plans/albums.md (#819): the Collections view and adding to an album. Appended.
+  open_collections,   // Ctrl/Cmd+L: albums, kept collections and suggestions
+  add_to_album,       // Ctrl/Cmd+Shift+L: the selection (or the item on screen) into an album
+  album_from_folder,  // no default key: the folder on screen as an album (snapshot or kept in step)
   count
 };
 inline constexpr int kAddonCommandSlots = 8;
