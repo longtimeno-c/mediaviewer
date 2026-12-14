@@ -232,6 +232,20 @@ albums are a local store seeded with two albums from the sample's own items; edi
 phone. Republishing the sample release is not needed for this (the seed is in the app); it is needed
 only if the owner wants the albums inside the signed sample catalogue.
 
+**Built (slice 1, phone).** A Collections tab (`src.ios/.../MobileUI/CollectionsScreen.swift`) over
+`CollectionsService` (MobileKit): albums and kept collections, pinned first then the owner's order;
+pending suggestions with Keep and Dismiss from any `SuggestionSource` (none on the phone yet but the
+sample's; the timeline's trips and On this day plug in as further sources); Recently deleted;
+Add to Album from the viewer, from a folder's Select bar and from an album's own Add. The store is
+`mv_mobile_albums_call` (`src/mobile/mv_mobile_albums.h`), the desktop's verbs over `mv::album::store`,
+one file per library: `Application Support/albums/albums-<library id>.json`, removed by Forget. Items
+are named as the desktop names them, `remote:<server>/<root>/<path>` (`mv_link_server_id`,
+`mv_asset_place`), and found again in the catalogue on the phone with `mv_asset_find` (in file mode,
+in the server's folder); one not found is listed as missing above the album's grid until removed.
+The sample's store is seeded on first open (two albums from the sample's items, one with an item that
+is not on the server) and the sample offers one suggestion (its busiest day); nothing in the signed
+sample changes.
+
 ## 8. Suggested albums (Local search)
 
 Computed in the background by the Local search engine (`engine::suggestions_json`, a worker thread,

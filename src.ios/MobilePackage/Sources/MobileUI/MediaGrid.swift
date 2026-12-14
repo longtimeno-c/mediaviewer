@@ -218,12 +218,47 @@ struct MediaGrid<Header: View>: View {
     // Never spoken: lets a test name which item a tile is (the live parity run).
     .accessibilityIdentifier(answering.isEmpty ? "tile:\(entry.item.id.raw)" : "tile:\(entry.item.id.raw)|\(answering)")
     .modifier(TransitionSource(id: source, namespace: namespace))
+    .modifier(TileMenu(item: entry.item))
   }
 
   private func open(_ entry: GridEntry) {
     model.open(ViewerRequest(context: context, entries: entries, startIndex: entry.position,
                              playClip: entry.item.kind == .clip),
                reduceMotion: reduceMotion)
+  }
+}
+
+/// One action in a tile's menu (a collection's Make Cover, Remove, ...).
+struct TileAction: Identifiable {
+  let id: String
+  let title: String
+  let systemImage: String
+  var destructive = false
+  let run: @MainActor () -> Void
+}
+
+extension EnvironmentValues {
+  /// What a grid's tiles offer when held, by item; nil: no menu (the library's own tiles).
+  @Entry var tileActions: (@MainActor (MediaItem) -> [TileAction])? = nil
+}
+
+/// The tile's menu, only where the grid offers one: elsewhere a hold keeps selecting (Choosable).
+private struct TileMenu: ViewModifier {
+  let item: MediaItem
+  @Environment(\.tileActions) private var actions
+
+  func body(content: Content) -> some View {
+    if let actions {
+      content.contextMenu {
+        ForEach(actions(item)) { action in
+          Button(role: action.destructive ? .destructive : nil) { action.run() } label: {
+            Label(action.title, systemImage: action.systemImage)
+          }
+        }
+      }
+    } else {
+      content
+    }
   }
 }
 
