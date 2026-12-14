@@ -293,6 +293,16 @@ int32_t mv_asset_folder_check(mv_mobile_link* link, int64_t asset);
 int32_t mv_asset_place(mv_mobile_link* link, int64_t asset, char* root_out, size_t root_size, char* rel_out,
                        size_t rel_size);
 
+/* BLOCKS (only to list the service's folders once per connection). The reverse of mv_asset_place:
+ * the catalogue item at (root id, path under it), for an album's item (mv_mobile_albums.h).
+ * MV_LINK_NOT_FOUND when the catalogue open on the link has none there (the item is missing),
+ * MV_LINK_UNREACHABLE when the folders could not be listed. */
+int32_t mv_asset_find(mv_mobile_link* link, const char* root, const char* rel, int64_t* asset);
+
+/* This library's server as the desktop names it in remote:<server>/... (16 hex digits and a NUL,
+ * so out_size >= 17): from the pinned service key, or the sample's publisher key. [no-block] */
+int32_t mv_link_server_id(mv_mobile_link* link, char* out, size_t out_size);
+
 int32_t mv_moments_get(mv_mobile_link* link, int64_t asset, mv_moment_fn fn, void* ctx);
 
 /* Until the search session's library store lands: every photo and clip, newest first. */

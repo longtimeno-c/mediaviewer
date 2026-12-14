@@ -45,6 +45,9 @@ class generation_view {
   [[nodiscard]] std::optional<std::span<const std::uint8_t>> tiny(std::int64_t asset) const;
   [[nodiscard]] std::optional<ai::catalog::thumb_location> thumb(std::int64_t asset) const;
   [[nodiscard]] std::optional<asset_file> file(std::int64_t asset) const;
+  // The reverse of file(): the asset at `rel` under catalogue root `uuid`, nullopt when
+  // this generation has none there (an album's item that is gone, or not catalogued yet).
+  [[nodiscard]] std::optional<std::int64_t> find(const std::string& uuid, const std::string& rel) const;
   [[nodiscard]] std::vector<moment_row> moments(std::int64_t asset) const;
 
   // Until the search session's library store lands: every photo and clip, newest first.

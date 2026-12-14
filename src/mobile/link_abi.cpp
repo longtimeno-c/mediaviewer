@@ -766,6 +766,79 @@ int32_t mv_asset_place(mv_mobile_link* l, int64_t asset, char* root_out, size_t 
   });
 }
 
+int32_t mv_asset_find(mv_mobile_link* l, const char* root, const char* rel, int64_t* asset) {
+  return catch_all([&]() -> int32_t {
+    if (!l || !root || !rel || !asset || !*root || !*rel) return MV_LINK_INVALID;
+    const std::string want_root(root), want_rel(rel);
+    std::map<std::string, generation_view::root_ref> roots;
+    {
+      std::shared_lock lock(l->view_m);
+      if (!l->view) return MV_LINK_NOT_FOUND;
+      roots = l->view->roots();
+    }
+    // Which of the catalogue's roots can be under this service folder, and with what prefix: the
+    // reverse of resolve_in_root.
+    std::vector<std::pair<std::string, std::string>> tries;  // uuid, prefix
+    {
+      std::lock_guard lock(l->roots_m);
+      if (!l->roots_known) {
+        auto listed = l->remote->roots();
+        if (!listed) return status_of_read(listed.error());
+        l->label_to_root.clear();
+        l->served.clear();
+        l->found_places.clear();
+        for (const auto& r : *listed) {
+          l->label_to_root[r.label] = r.id;
+          l->served.push_back({r.id, r.label});
+        }
+        l->roots_known = true;
+      }
+      for (const auto& [uuid, ref] : roots) {
+        if (const auto f = l->label_to_root.find(ref.share); f != l->label_to_root.end() && f->second == want_root) {
+          tries.emplace_back(uuid, ref.sub);
+        } else if (const auto p = l->found_places.find(uuid); p != l->found_places.end() && p->second.root == want_root) {
+          tries.emplace_back(uuid, p->second.prefix);
+        }
+      }
+    }
+    std::shared_lock lock(l->view_m);
+    if (!l->view) return MV_LINK_NOT_FOUND;
+    for (const auto& [uuid, prefix] : tries) {
+      std::string in_root = want_rel;
+      if (!prefix.empty()) {
+        if (want_rel.size() <= prefix.size() + 1 || want_rel.compare(0, prefix.size(), prefix) != 0 ||
+            want_rel[prefix.size()] != '/') {
+          continue;
+        }
+        in_root = want_rel.substr(prefix.size() + 1);
+      }
+      if (const auto found = l->view->find(uuid, in_root)) {
+        *asset = *found;
+        return MV_LINK_OK;
+      }
+    }
+    return MV_LINK_NOT_FOUND;
+  });
+}
+
+int32_t mv_link_server_id(mv_mobile_link* l, char* out, size_t out_size) {
+  return catch_all([&]() -> int32_t {
+    if (!l || !out || out_size < 17 || sodium_init() < 0) return MV_LINK_INVALID;
+    // The desktop's remote:<server> id (src/remote/library.cpp id_of): 8 bytes of BLAKE2b over
+    // the service's key. The sample has no service: its publisher's key stands in.
+    const key32& key = l->fixed ? l->sync.publisher_key : l->service.identity;
+    unsigned char h[8];
+    crypto_generichash(h, sizeof h, key.data(), key.size(), nullptr, 0);
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (std::size_t i = 0; i < sizeof h; ++i) {
+      out[2 * i] = kHex[h[i] >> 4];
+      out[2 * i + 1] = kHex[h[i] & 0xF];
+    }
+    out[16] = '\0';
+    return MV_LINK_OK;
+  });
+}
+
 int32_t mv_moments_get(mv_mobile_link* l, int64_t asset, mv_moment_fn fn, void* ctx) {
   return catch_all([&]() -> int32_t {
     if (!l || !fn) return MV_LINK_INVALID;

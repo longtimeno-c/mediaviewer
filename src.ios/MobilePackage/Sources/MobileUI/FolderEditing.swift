@@ -30,6 +30,13 @@ struct FolderEditing: ViewModifier {
   @State private var moving: MoveRequest?
   @State private var deleting: [FolderEntry] = []
   @State private var confirmingDelete = false
+  @State private var addingTo: [MediaItem]?
+  @State private var hasCollections = false
+
+  /// The chosen entries that are photos or clips (folders and files go in no album).
+  private var chosenItems: [MediaItem] {
+    page.chosen.compactMap { if case .item(let item) = $0 { return item } else { return nil } }
+  }
 
   func body(content: Content) -> some View {
     let editable = page.changeable
@@ -107,6 +114,10 @@ struct FolderEditing: ViewModifier {
       } message: {
         Text(ChangeCopy.deleteMessage(deleting.count, sample: model.connection.isSample))
       }
+      .sheet(isPresented: Binding(get: { addingTo != nil }, set: { if !$0 { addingTo = nil } })) {
+        AddToCollectionSheet(items: addingTo ?? []).environment(model)
+      }
+      .task(id: model.connection.libraryID) { hasCollections = await model.services.collections.isAvailable() }
       .sheet(item: $moving) { request in
         MovePicker(request: request) { destination in
           Task { await model.library.move(request.entries, from: page, to: destination) }
@@ -154,6 +165,13 @@ struct FolderEditing: ViewModifier {
     Button { moving = MoveRequest(entries: chosen, from: page.folder) } label: { Label("Move", systemImage: "folder") }
       .disabled(idle)
     Spacer()
+    // The chosen photos and clips into an album (docs/plans/albums.md §7): references, nothing moves.
+    if hasCollections {
+      Button { addingTo = chosenItems } label: { Label("Add to Album", systemImage: "rectangle.stack.badge.plus") }
+        .disabled(idle || chosenItems.isEmpty)
+        .accessibilityIdentifier("select-add-to-album")
+      Spacer()
+    }
     Button { if let one = chosen.first { startRename(one) } } label: { Label("Rename", systemImage: "pencil") }
       .disabled(idle || chosen.count != 1)
     Spacer()
