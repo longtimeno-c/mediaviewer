@@ -154,6 +154,28 @@ Owner and unlimited devices edit. A device with a grant (timed, scoped or guest)
 authorised by the Noise session's device key, the same as `write`/`move` today; the album state itself
 carries no signatures.
 
+### 3.3a As built (2026-12-14)
+
+- The server's side is `addons/driftwire/serve_albums.{h,cpp}` (`album_book`): `albums.json` and
+  `albums.rev` in the service's data folder, plus a revision per collection (`{"rev":N,"of":{id:rev}}`),
+  so `since` returns exactly the collections changed after it, and an edit pushed late after a long
+  time offline still reaches everyone. `serve` and `host` give it to the service through
+  `server::options::albums` (hooks), so `mv_wire`, which the phone links, carries no album code.
+- The answer streams the state as the body (as `list` does) and the revision in the end's `count`;
+  the request is capped at 8 KiB, so a client sends its changes as puts of at most 3,500 bytes of JSON
+  (`album::put_pieces`), each a whole album or an album's header with some of its entries.
+- Who may edit, as built: the owner and devices paired without a grant. A desktop paired with a plain
+  code has a "view" grant (owner call 1 of desktop-client.md) and reads only, until its admin lets it
+  change.
+- The desktop (`album_abi.cpp`): one store per paired server, `albums-<server id>.json` beside this
+  computer's; `list` adds every server's albums (each row's `server`, "" for this computer's) and a
+  `servers` array saying synced, unreachable, unsupported or read_only; an edit to a server's album
+  goes to its store and is pushed at once; the copy is pulled again when listed after 120 s, or on
+  `{"do":"sync"}`. A create with `"server"` makes the album there. A server album holds only that
+  server's items (O2).
+- Not built yet: §3.4 below (the catalogue copy), `pair-code --albums` on the command line (the
+  admin `guest_code` verb takes `albums` already).
+
 ### 3.4 Signed with the catalogue
 
 Each catalogue generation the publisher builds carries `albums.json`, the server's merged state as the

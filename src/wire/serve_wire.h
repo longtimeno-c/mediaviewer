@@ -62,6 +62,7 @@ enum class op : std::uint8_t {
   roots = 0, list = 1, stat = 2, read_range = 3, admin = 4, upgrade = 5, write = 6, convert = 7,
   mkdir = 8, move = 9, remove = 10,  // remove's wire name is "delete"
   writes_at_once = 11,
+  albums = 12,  // docs/plans/albums.md §3.2
 };
 // What a phone can use to read. `admin` is apart: granted only to the owner's session.
 inline constexpr std::uint32_t kAllOps = (1u << 4) - 1;
@@ -97,6 +98,12 @@ inline constexpr std::uint32_t kChangeOps = kMkdirOp | kMoveOp | kDeleteOp;
 // opened included. One from before (2026-11-28) refused such a copy's file on every later run,
 // so a phone sends one file at a time unless the service lists it.
 inline constexpr std::uint32_t kWritesAtOnceOp = 1u << 11;
+// `albums` (docs/plans/albums.md §3.2): the library's albums. Request {"since":rev,"put":"<an
+// mv::album state, as JSON text>"}; answered like `list`, the body being the album state changed
+// after `since` as this device may see it, the end's "count" the service's revision. A put from a
+// device that may not edit is refused {"why":"not-allowed"}. Listed only by a service that keeps
+// albums; an older one leaves it out of serve_caps, and a client then shows no server albums.
+inline constexpr std::uint32_t kAlbumsOp = 1u << 12;
 inline constexpr std::size_t kMaxCandidates = 8;
 inline constexpr int kPunchMs = 10000;
 struct candidate {
@@ -282,6 +289,9 @@ struct open_request {
   // move: where to
   std::string to_root;
   std::string to_rel;
+  // albums: the revision the device has, and its changes (an mv::album state's JSON text, "" none)
+  std::int64_t since = 0;
+  std::string put;
 };
 [[nodiscard]] std::vector<std::uint8_t> encode_open(const open_request& r);
 // nullopt: not a well-formed request at all. A name this build does not know

@@ -280,6 +280,11 @@ merge_report merge(state& into, const state& from);
 [[nodiscard]] stamp newest(const state& s);
 // The albums of `s` with any stamp after `since`, whole, for sending only what changed.
 [[nodiscard]] state changed_since(const state& s, const stamp& since);
+// `delta` as puts of at most `max_bytes` of JSON each (a server caps one request): whole albums
+// where they fit, several to a put; a bigger album as its header with as many entries as fit, in
+// as many puts as it takes. Merging a part is sound (each entry and register merges alone), so the
+// pieces may arrive in any order. Empty for an empty delta.
+[[nodiscard]] std::vector<std::string> put_pieces(const state& delta, std::size_t max_bytes);
 
 // ---- reading -------------------------------------------------------------------------------
 

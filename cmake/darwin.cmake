@@ -1103,7 +1103,7 @@ if(MV_BUILD_TESTS)
     # Issue #344 slice 3: the Places add-on's map, Place section and search.
     tests/test_places.cpp
   )
-  target_link_libraries(mv_tests PRIVATE mv_album_store
+  target_link_libraries(mv_tests PRIVATE mv_album_store mv_serve_albums
     mv_remote
     mv_wire
     mv_core

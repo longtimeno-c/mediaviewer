@@ -1429,7 +1429,7 @@ if(MV_BUILD_TESTS)
               -c Release)
     set_tests_properties(updater_manifest_verification PROPERTIES TIMEOUT 300 LABELS updater)
   endif()
-  target_link_libraries(mv_tests PRIVATE mv_album_store
+  target_link_libraries(mv_tests PRIVATE mv_album_store mv_serve_albums
     ${MV_SQLITE_TARGET}  # docs/design/26: the Photos backup engine's manifest
     mv_remote
     mv_wire

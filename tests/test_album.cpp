@@ -4,6 +4,7 @@
 // order keys, finding a moved file (§1) and the store.
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -616,4 +617,27 @@ TEST_CASE("collections: a folder-following album refuses item edits and syncs it
   const auto back = album::decode(album::encode(mac.s));
   REQUIRE(back);
   CHECK(album::encode(*back) == album::encode(mac.s));
+}
+
+TEST_CASE("albums: a big change goes as puts under the cap, and merging them in any order gives it whole",
+          "[album]") {
+  device mac("mac", 'a');
+  const std::string big = mac.ed().create("Big");
+  const std::string small = mac.ed().create("Small");
+  std::vector<album::item_ref> items;
+  for (int i = 0; i < 300; ++i) items.push_back(on_server("aaaaaaaaaaaaaaaa", "2024/IMG_" + std::to_string(i) + ".jpg"));
+  REQUIRE(mac.ed().add(big, items).size() == 300);
+  REQUIRE_FALSE(mac.ed().add(small, {on_server("aaaaaaaaaaaaaaaa", "x.jpg")}).empty());
+  auto pieces = album::put_pieces(mac.s, 3500);
+  REQUIRE(pieces.size() > 3);
+  for (const auto& p : pieces) CHECK(p.size() <= 3500);
+  CHECK(album::put_pieces(album::state{}, 3500).empty());
+  std::reverse(pieces.begin(), pieces.end());
+  album::state server;
+  for (const auto& p : pieces) {
+    auto in = album::decode(p);
+    REQUIRE(in);
+    album::merge(server, *in);
+  }
+  CHECK(album::encode(server) == album::encode(mac.s));
 }

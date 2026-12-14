@@ -9,6 +9,10 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <map>
+#include <span>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -19,6 +23,8 @@
 #include "core/json.h"
 #include "io/media_extensions.h"
 #include "io/paths.h"
+#include "io/replace.h"
+#include "remote/library.h"
 
 namespace {
 
@@ -68,6 +74,119 @@ album::store* local_store() {
 }
 
 void bump() { g_gen.fetch_add(1, std::memory_order_acq_rel); }
+
+// ---- a paired server's albums (docs/plans/albums.md §2, §3) ---------------------------------
+// One store per server, `albums-<server id>.json` beside this computer's, merged with the
+// server's own through the `albums` op on a worker: an edit is pushed at once, and the copy is
+// pulled again when listed after kPullEveryMs. The revision the copy has is `albums-<id>.rev`.
+constexpr std::int64_t kPullEveryMs = 120 * 1000;
+// One put's JSON, at most (escaped into a request of kMaxRequestBytes: quotes double at worst).
+constexpr std::size_t kPutPiece = 3500;
+
+struct server_albums {
+  std::string id;
+  std::shared_ptr<album::store> st;
+  std::atomic<bool> busy{false};
+  std::atomic<std::int64_t> pulled_ms{0};
+  std::atomic<std::int64_t> rev{0};
+  std::atomic<int> word{0};  // 0 not yet, 1 synced, 2 unreachable, 3 no albums there, 4 read-only here
+};
+std::map<std::string, std::shared_ptr<server_albums>> g_servers;  // under g_m
+
+std::string rev_file(const std::string& store_file) { return store_file.substr(0, store_file.size() - 5) + ".rev"; }
+
+std::int64_t read_rev(const std::string& file) {
+  std::ifstream in(fs_path(file));
+  std::int64_t v = 0;
+  in >> v;
+  return in ? v : 0;
+}
+
+void write_rev(const std::string& file, std::int64_t v) {
+  const std::string text = std::to_string(v);
+  const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
+  std::error_code ec;
+  if (fs::exists(fs_path(file), ec)) (void)mv::io::replace_atomic(file, bytes);
+  else (void)mv::io::write_new_atomic(file, bytes);
+}
+
+// The paired servers' stores, made for each server the library lists. Empty without one.
+std::vector<std::shared_ptr<server_albums>> server_stores() {
+  std::vector<std::shared_ptr<server_albums>> out;
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib) return out;
+  const auto dir = mv::io::albums_dir();
+  if (!dir) return out;
+  const auto servers = lib->servers();
+  std::lock_guard lock(g_m);
+  for (const auto& info : servers) {
+    auto& sa = g_servers[info.id];
+    if (!sa) {
+      sa = std::make_shared<server_albums>();
+      sa->id = info.id;
+      sa->st = std::make_shared<album::store>(dir.value() + "/albums-" + info.id + ".json");
+      (void)sa->st->load();
+      sa->rev = read_rev(rev_file(sa->st->file()));
+    }
+    out.push_back(sa);
+  }
+  return out;
+}
+
+std::shared_ptr<server_albums> server_store(const std::string& id) {
+  for (auto& sa : server_stores()) {
+    if (sa->id == id) return sa;
+  }
+  return nullptr;
+}
+
+// Pushes what this copy has not sent and pulls what changed there. [worker-thread]
+void sync_now(const std::shared_ptr<server_albums>& sa) {
+  mv::remote::library* lib = mv::remote::library::shared();
+  if (!lib) return;
+  album::state delta;
+  album::stamp upto;
+  sa->st->read([&](const album::state& s) {
+    delta = album::changed_since(s, sa->st->sent());
+    upto = album::newest(s);
+  });
+  std::int64_t rev = sa->rev.load();
+  bool pushed = true;
+  for (const std::string& piece : album::put_pieces(delta, kPutPiece)) {
+    auto a = lib->albums(sa->id, rev, piece);
+    if (!a) {
+      pushed = false;
+      sa->word = a.error() == status::unsupported_format ? 3 : a.error() == status::permission_denied ? 4 : 2;
+      if (a.error() != status::permission_denied) return;
+      break;  // a device that may not edit: its edits stay here, and it still pulls
+    }
+  }
+  auto a = lib->albums(sa->id, rev, "");
+  if (!a) {
+    sa->word = a.error() == status::unsupported_format ? 3 : 2;
+    return;
+  }
+  if (auto in = album::decode(a->state)) (void)sa->st->merge_in(*in);
+  if (pushed) (void)sa->st->set_sent(upto);
+  sa->rev = a->rev;
+  write_rev(rev_file(sa->st->file()), a->rev);
+  sa->pulled_ms = now_ms();
+  if (sa->word != 4) sa->word = 1;
+  bump();
+}
+
+// Starts a sync on its own thread unless one is running. The thread holds the store it uses.
+void sync_soon(const std::shared_ptr<server_albums>& sa) {
+  if (sa->busy.exchange(true)) return;
+  std::thread([sa] {
+    try {
+      sync_now(sa);
+    } catch (...) {
+      sa->word = 2;
+    }
+    sa->busy = false;
+  }).detach();
+}
 
 // An openable path (the viewer's) as a reference: a file is measured and fingerprinted here.
 std::optional<album::item_ref> ref_of(const std::string& path) {
@@ -244,9 +363,7 @@ std::optional<album::suggestion> suggestion_of(const mv::json::value* v, bool wi
   return s;
 }
 
-std::string list_json(const album::state& s, bool read_only) {
-  mv::json::writer w;
-  w.begin_object().key("albums").begin_array();
+void list_into(mv::json::writer& w, const album::state& s, const std::string& server) {
   for (const album::collection* a : album::live(s)) {
     const album::entry* c = album::cover_of(*a);
     std::int64_t count = static_cast<std::int64_t>(album::ordered(*a).size());
@@ -271,17 +388,47 @@ std::string list_json(const album::state& s, bool read_only) {
         .key("last").integer(a->last)
         .key("place").string(a->place)
         .key("pinned").boolean(a->pinned.v)
+        .key("server").string(server)
         .end_object();
   }
-  w.end_array().key("deleted").begin_array();
+}
+
+void deleted_into(mv::json::writer& w, const album::state& s, const std::string& server) {
   for (const album::collection* a : album::deleted(s)) {
     w.begin_object()
         .key("id").string(a->id)
         .key("name").string(a->name.v)
         .key("count").integer(static_cast<std::int64_t>(album::ordered(*a).size()))
+        .key("server").string(server)
         .end_object();
   }
-  w.end_array().key("read_only").boolean(read_only).end_object();
+}
+
+const char* word_name(int w) {
+  switch (w) {
+    case 1: return "synced";
+    case 2: return "unreachable";
+    case 3: return "unsupported";
+    case 4: return "read_only";
+    default: return "syncing";
+  }
+}
+
+// This computer's albums, then each paired server's (each row says which: "server", "" here).
+std::string list_json(album::store& local, const std::vector<std::shared_ptr<server_albums>>& servers) {
+  mv::json::writer w;
+  w.begin_object().key("albums").begin_array();
+  local.read([&](const album::state& s) { list_into(w, s, ""); });
+  for (const auto& sa : servers) sa->st->read([&](const album::state& s) { list_into(w, s, sa->id); });
+  w.end_array().key("deleted").begin_array();
+  local.read([&](const album::state& s) { deleted_into(w, s, ""); });
+  for (const auto& sa : servers) sa->st->read([&](const album::state& s) { deleted_into(w, s, sa->id); });
+  w.end_array().key("read_only").boolean(local.read_only());
+  w.key("servers").begin_array();
+  for (const auto& sa : servers) {
+    w.begin_object().key("id").string(sa->id).key("state").string(word_name(sa->word.load())).end_object();
+  }
+  w.end_array().end_object();
   return w.take();
 }
 
@@ -373,15 +520,41 @@ MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out
     if (!req || req->k != mv::json::kind::object) return status::invalid_arg;
     const std::string* verb = req->str("do");
     if (!verb) return status::invalid_arg;
-    album::store* st = local_store();
-    if (!st) return status::io;
+    album::store* local = local_store();
+    if (!local) return status::io;
+    album::store* st = local;
     const std::string id = req->str("id") ? *req->str("id") : std::string();
+    // A server's album (§3): its id is in that server's store, or a create names the server.
+    std::shared_ptr<server_albums> on;
+    {
+      bool here = id.empty();
+      if (!here) local->read([&](const album::state& s) { here = album::find(s, id) != nullptr; });
+      if (const std::string* srv = req->str("server"); srv && !srv->empty() && *verb == "create") {
+        on = server_store(*srv);
+        if (!on) return status::invalid_arg;
+      } else if (!here) {
+        for (auto& sa : server_stores()) {
+          bool has = false;
+          sa->st->read([&](const album::state& s) { has = album::find(s, id) != nullptr; });
+          if (has) {
+            on = sa;
+            break;
+          }
+        }
+      }
+      if (on) st = on->st.get();
+    }
 
     if (*verb == "list") {
-      std::string text;
-      const bool ro = st->read_only();
-      st->read([&](const album::state& s) { text = list_json(s, ro); });
-      return write_out(text, out_utf8, cap, needed);
+      auto servers = server_stores();
+      for (auto& sa : servers) {
+        if (now_ms() - sa->pulled_ms.load() > kPullEveryMs) sync_soon(sa);
+      }
+      return write_out(list_json(*local, servers), out_utf8, cap, needed);
+    }
+    if (*verb == "sync") {
+      for (auto& sa : server_stores()) sync_soon(sa);
+      return write_done("{}", out_utf8, cap, needed);
     }
     if (*verb == "items") return items(*st, id, out_utf8, cap, needed);
     if (*verb == "pending") {
@@ -490,6 +663,15 @@ MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out
       if (!r) return status::invalid_arg;
       refs.push_back(std::move(*r));
     }
+    if (on) {
+      // A server album holds only that server's items (O2), and is never a folder link.
+      for (const auto& rf : refs) {
+        if (rf.src != album::source::server || rf.library != on->id) return status::invalid_arg;
+      }
+      if (*verb == "from_folder" || *verb == "follow" || *verb == "keep" || *verb == "dismiss") {
+        return status::invalid_arg;
+      }
+    }
     const std::string name = req->str("name") ? *req->str("name") : std::string();
     std::string made;
     std::vector<std::string> entries;
@@ -596,6 +778,7 @@ MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out
     }
     if (!r) return r.error();
     bump();
+    if (on) sync_soon(on);  // pushed at once; queued here while the server is away
     mv::json::writer w;
     w.begin_object();
     if (!made.empty()) w.key("id").string(made);

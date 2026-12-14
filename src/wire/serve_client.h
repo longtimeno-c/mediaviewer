@@ -100,6 +100,16 @@ class client {
   // `truncated`, when given, says the service cut the listing short (kMaxListBytes).
   [[nodiscard]] result<std::vector<list_entry>> list(const std::string& root, const std::string& rel,
                                                      end_code* code = nullptr, bool meta = false, bool* truncated = nullptr);
+  // The library's albums (docs/plans/albums.md §3.2): merges `put` (an mv::album state's JSON,
+  // "" none) and returns {the service's revision, the albums changed after `since`}. Needs
+  // kAlbumsOp in options::ops and in the caps: status::unsupported_format from a service without
+  // it; permission_denied for a put this device may not make.
+  struct albums_answer {
+    std::int64_t rev = 0;
+    std::string state;  // an mv::album state's JSON
+  };
+  [[nodiscard]] result<albums_answer> albums(std::int64_t since, const std::string& put, end_code* code = nullptr);
+  [[nodiscard]] bool has_albums() const noexcept;
   [[nodiscard]] result<stat_info> stat(const std::string& root, const std::string& rel, end_code* code = nullptr,
                                        bool meta = false);
 

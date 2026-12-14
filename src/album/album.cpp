@@ -675,6 +675,45 @@ stamp newest(const state& s) {
   return best;
 }
 
+std::vector<std::string> put_pieces(const state& delta, std::size_t max_bytes) {
+  std::vector<std::string> out;
+  state batch;
+  auto flush = [&] {
+    if (!batch.collections.empty()) out.push_back(encode(batch));
+    batch.collections.clear();
+  };
+  for (const auto& [id, c] : delta.collections) {
+    state one;
+    one.collections.emplace(id, c);
+    if (encode(one).size() <= max_bytes) {
+      state next = batch;
+      next.collections.emplace(id, c);
+      if (encode(next).size() > max_bytes) flush();
+      batch.collections.emplace(id, c);
+      continue;
+    }
+    flush();
+    collection part = c;
+    part.entries.clear();
+    for (const auto& [eid, e] : c.entries) {
+      state probe;
+      probe.collections.emplace(id, part).first->second.entries.emplace(eid, e);
+      if (encode(probe).size() > max_bytes && !part.entries.empty()) {
+        state piece;
+        piece.collections.emplace(id, part);
+        out.push_back(encode(piece));
+        part.entries.clear();
+      }
+      part.entries.emplace(eid, e);
+    }
+    state piece;
+    piece.collections.emplace(id, part);
+    out.push_back(encode(piece));
+  }
+  flush();
+  return out;
+}
+
 state changed_since(const state& s, const stamp& since) {
   state out;
   for (const auto& [id, a] : s.collections) {

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <set>
 
 
@@ -20,7 +21,7 @@ namespace mv::driftwire::serve {
 
 namespace {
 
-constexpr std::array<std::pair<op, const char*>, 12> kOps = {{{op::roots, "roots"},
+constexpr std::array<std::pair<op, const char*>, 13> kOps = {{{op::roots, "roots"},
                                                              {op::list, "list"},
                                                              {op::stat, "stat"},
                                                              {op::read_range, "read_range"},
@@ -31,7 +32,8 @@ constexpr std::array<std::pair<op, const char*>, 12> kOps = {{{op::roots, "roots
                                                              {op::mkdir, "mkdir"},
                                                              {op::move, "move"},
                                                              {op::remove, "delete"},
-                                                             {op::writes_at_once, "writes_at_once"}}};
+                                                             {op::writes_at_once, "writes_at_once"},
+                                                             {op::albums, "albums"}}};
 
 bool lower_hex64(std::string_view s) noexcept {
   return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
@@ -218,6 +220,10 @@ std::vector<std::uint8_t> encode_open(const open_request& r) {
   }
   if (r.kind == op::convert) w.key("seg").integer(r.segment);
   if (r.kind == op::move) w.key("to_root").string(r.to_root).key("to_rel").string(r.to_rel);
+  if (r.kind == op::albums) {
+    w.key("since").integer(r.since);
+    if (!r.put.empty()) w.key("put").string(r.put);
+  }
   if (r.meta) w.key("meta").boolean(true);
   if (r.credit != 0) w.key("credit").integer(static_cast<std::int64_t>(r.credit));
   w.end_object();
@@ -289,6 +295,15 @@ std::optional<open_request> parse_open(std::span<const std::uint8_t> body, bool&
     if (!to_root || !to_rel) return std::nullopt;
     r.to_root = *to_root;
     r.to_rel = *to_rel;
+  }
+  if (r.kind == op::albums) {
+    const auto since = doc->integer("since");
+    if (!in_range(since, 0, std::numeric_limits<std::int64_t>::max())) return std::nullopt;
+    r.since = *since;
+    if (const json::value* p = doc->find("put")) {
+      if (p->k != json::kind::string) return std::nullopt;
+      r.put = p->s;
+    }
   }
   if (const json::value* m = doc->find("meta")) {
     if (m->k != json::kind::boolean) return std::nullopt;
