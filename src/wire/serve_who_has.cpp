@@ -108,10 +108,10 @@ void who_has::append(const root_config& root, const std::string& line) {
   out << line << '\n';
 }
 
-std::vector<claim_answer> who_has::claim(const root_config& root, const device_key& device, std::string_view label,
+std::vector<asset_claim> who_has::claim(const root_config& root, const device_key& device, std::string_view label,
                                          const std::vector<asset_ref>& asks, const std::vector<asset_ref>& drops,
                                          book* cache) {
-  std::vector<claim_answer> out;
+  std::vector<asset_claim> out;
   out.reserve(asks.size());
   // What to check on disk, done outside the lock (a hash may take a while).
   struct check {
@@ -138,7 +138,7 @@ std::vector<claim_answer> who_has::claim(const root_config& root, const device_k
       }
       auto& c = f.claims[key];
       if (c.device != device && c.until > t) {
-        out.back().k = claim_answer::kind::busy;
+        out.back().k = asset_claim::kind::busy;
         out.back().by = c.label;
         continue;
       }
@@ -156,9 +156,9 @@ std::vector<claim_answer> who_has::claim(const root_config& root, const device_k
       const std::string path = io::join_path(root.path, io::native_relative(c.e.rel));
       there = cache ? cache->same_file(path, c.e.size, c.e.hash) : same_file(path, c.e.size, c.e.hash);
     }
-    claim_answer& a = out[c.at];
+    asset_claim& a = out[c.at];
     if (there) {
-      a.k = claim_answer::kind::done;
+      a.k = asset_claim::kind::done;
       a.rel = c.e.rel;
       a.size = c.e.size;
       a.hash = c.e.hash;
@@ -177,10 +177,10 @@ std::vector<claim_answer> who_has::claim(const root_config& root, const device_k
       if (g >= gone.size() || checks[i].key != gone[g]) continue;
       ++g;
       f.done.erase(checks[i].key);
-      claim_answer& a = out[checks[i].at];
+      asset_claim& a = out[checks[i].at];
       auto& c = f.claims[checks[i].key];
       if (c.device != device && c.until > t) {
-        a.k = claim_answer::kind::busy;
+        a.k = asset_claim::kind::busy;
         a.by = c.label;
         continue;
       }

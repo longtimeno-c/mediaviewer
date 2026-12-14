@@ -16933,6 +16933,10 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   out->retrying = p.retrying;
   out->retried = p.retried;
   out->trashed = p.trashed;
+  out->by_other = p.by_other;
+  out->elsewhere = p.elsewhere;
+  out->unstamped = p.unstamped;
+  std::snprintf(out->others, sizeof(out->others), "%s", p.others.c_str());
   out->bytes = p.bytes;
   out->bytes_total = p.bytes_total;
   out->started_unix = p.started_unix;

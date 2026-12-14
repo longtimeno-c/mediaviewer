@@ -978,6 +978,38 @@ void engine::run() {
     folder_unstamped = r->unstamped;
     for (std::size_t j = 0; j < which.size(); ++j) claimed[which[j]] = std::move(r->answers[j]);
   };
+  // Asked once at the start with nothing to ask: whether the server folder keeps who has what at
+  // all, and so that it dates any copy it could not before (issue #817) on a run with nothing new.
+  if (claims_on) {
+    if (auto r = far->claims({}, {})) {
+      folder_unstamped = r->unstamped;
+    } else if (r.error() == status::unsupported_format) {
+      claims_on = false;
+    }
+  }
+  // iCloud's id for each file not backed up yet (a file with a row needs no asking), from Photos
+  // in batches; a source that knows them already has filled them in.
+  if (claims_on) {
+    constexpr std::size_t kCloudBatch = 500;
+    std::vector<std::string> ids;
+    std::unordered_map<std::string, std::vector<std::size_t>> files_of;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+      if (!files[i].cloud.empty() || (have_log && log.lookup(files[i]))) continue;
+      auto [at, fresh] = files_of.try_emplace(files[i].id);
+      at->second.push_back(i);
+      if (fresh) ids.push_back(files[i].id);
+    }
+    for (std::size_t from = 0; from < ids.size() && !cancel_.load(std::memory_order_acquire); from += kCloudBatch) {
+      const std::vector<std::string> batch(ids.begin() + static_cast<std::ptrdiff_t>(from),
+                                           ids.begin() + static_cast<std::ptrdiff_t>(std::min(ids.size(), from + kCloudBatch)));
+      const auto cloud = source_->cloud_ids(batch);
+      if (cloud.size() != batch.size()) break;  // none known
+      for (std::size_t j = 0; j < batch.size(); ++j) {
+        if (cloud[j].empty() || cloud[j].size() > 128) continue;
+        for (const std::size_t i : files_of[batch[j]]) files[i].cloud = cloud[j];
+      }
+    }
+  }
 
   // Fetched ahead (options::fetch_ahead): a new file (no manifest row, so the loop below will need
   // its bytes) a little past this one is handed to the prefetcher. A file with a row is fetched
@@ -1481,6 +1513,12 @@ void engine::run() {
     for (; j < order.size(); ++j) {
       if (deferred.count(j) == 0) failures.push_back(files[order[j]].filename);
     }
+  }
+  // At the end, with the files claimed and then failed given up: how many copies the folder has
+  // left undated now.
+  if (claims_on && abort_why == nullptr && !cancel_.load(std::memory_order_acquire)) {
+    if (drops.size() > kClaimsAtOnce) drops.resize(kClaimsAtOnce);
+    if (auto r = far->claims({}, drops)) folder_unstamped = r->unstamped;
   }
   if (!other_names.empty() || folder_unstamped > 0) {
     std::string names;

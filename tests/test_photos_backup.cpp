@@ -1000,8 +1000,9 @@ class fake_server final : public bk::server_folder {
     if (!up || mute) return mv::err(mv::status::io);
     return fs::is_regular_file(root / fs::path(place));
   }
-  mv::result<std::string> put(const std::string& local, const std::string& sub, const std::string& name,
-                              const std::atomic<bool>*, const std::function<void(std::uint64_t)>& on_bytes) override {
+  mv::result<bk::put_done> put(const std::string& local, const std::string& sub, const std::string& name,
+                               const bk::put_about&, const std::atomic<bool>*,
+                               const std::function<void(std::uint64_t)>& on_bytes) override {
     if (fail_from >= 0 && puts >= fail_from) up = false;
     if (!up) return mv::err(mv::status::io);
     ++puts;
@@ -1014,7 +1015,7 @@ class fake_server final : public bk::server_folder {
     }
     fs::copy_file(fs::path(local), dir / got);
     if (on_bytes) on_bytes(fs::file_size(dir / got));
-    return got;
+    return bk::put_done{got, true};
   }
 };
 

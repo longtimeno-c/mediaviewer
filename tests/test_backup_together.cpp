@@ -180,6 +180,16 @@ struct mac_photos final : mb::source {
     }
     return out;
   }
+  // As Photos' cloudIdentifierMappings (photos_backup_mac.mm): the phone's key for the same photo.
+  std::vector<std::string> cloud_ids(const std::vector<std::string>& ids) override {
+    std::vector<std::string> out(ids.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      for (const auto& p : lib.photos) {
+        if ("photos:" + p.local_mac == ids[i]) out[i] = p.cloud;
+      }
+    }
+    return out;
+  }
   // Everything is in iCloud only: each file is fetched, as on a Mac that optimises storage.
   mv::result<std::string> local_file(const mb::asset_file&) override { return std::string(); }
   mv::expected fetch(const mb::asset_file& f, const std::string& tmp, const std::atomic<bool>* cancel) override {
@@ -214,8 +224,9 @@ struct mac_server_folder final : mb::server_folder {
     return mv::err(st.error());
   }
   void stop() noexcept override { stop_flag.stop = true; }
-  mv::result<std::string> put(const std::string& local, const std::string& sub, const std::string& name,
-                              const std::atomic<bool>*, const std::function<void(std::uint64_t)>& on_bytes) override {
+  mv::result<mb::put_done> put(const std::string& local, const std::string& sub, const std::string& name,
+                               const mb::put_about& about, const std::atomic<bool>*,
+                               const std::function<void(std::uint64_t)>& on_bytes) override {
     std::string done;
     for (std::size_t from = 0; from <= sub.size() && !sub.empty();) {
       const std::size_t slash = std::min(sub.find('/', from), sub.size());
@@ -230,10 +241,32 @@ struct mac_server_folder final : mb::server_folder {
                              if (got > last && on_bytes) on_bytes(got - last);
                              last = std::max(last, got);
                            },
-                           &stop_flag, &why);
+                           &stop_flag, &why, about.taken != 0 ? about.taken : serve::kNoTime, about.cloud);
     if (!r) return mv::err(r.error());
     const auto slash = r->rel.rfind('/');
-    return slash == std::string::npos ? r->rel : r->rel.substr(slash + 1);
+    return mb::put_done{slash == std::string::npos ? r->rel : r->rel.substr(slash + 1), r->stamped};
+  }
+  // As photos_backup_server.cpp's, for a folder that is the backup folder itself.
+  mv::result<mb::server_claims> claims(const std::vector<mb::asset_name>& asks,
+                                       const std::vector<mb::asset_name>& drops) override {
+    std::vector<serve::asset_ref> a, d;
+    for (const auto& x : asks) a.push_back({x.cloud, x.name});
+    for (const auto& x : drops) d.push_back({x.cloud, x.name});
+    auto r = link.claims(root, a, d);
+    if (!r) return mv::err(r.error());
+    mb::server_claims out;
+    out.unstamped = r->unstamped;
+    for (auto& c : r->answers) {
+      mb::server_claim sc;
+      sc.k = static_cast<mb::server_claim::kind>(c.k);
+      sc.place = std::move(c.rel);
+      sc.size = c.size;
+      sc.hash = std::move(c.hash);
+      sc.by = std::move(c.by);
+      sc.other = c.other;
+      out.answers.push_back(std::move(sc));
+    }
+    return out;
   }
   mv::expected trash(const std::string& place) override {
     auto r = link.remove(root, place);
@@ -250,6 +283,7 @@ struct nas {
   std::unique_ptr<dw::secrets::store> store;
   key32 access{}, identity{};
   std::unique_ptr<serve::server> srv;
+  std::atomic<bool> refuse_stamps{false};
 
   nas() {
     REQUIRE(sodium_init() >= 0);
@@ -274,6 +308,11 @@ struct nas {
     b.reserve = 0;
     o.cfg.roots.push_back(b);
     o.free_bytes = [](const std::string&) { return std::uint64_t{1} << 40; };
+    // A volume that will not take a file's time, while refuse_stamps holds (issue #817).
+    o.stamp_file = [this](const std::string& path, std::int64_t taken) {
+      if (refuse_stamps.load()) return false;
+      return mv::io::set_file_times(path, taken).has_value();
+    };
     o.may_write = [](const key32&) { return true; };
     o.make_listener = [] { auto l = dw::net::listen_internet(0, true, 32); REQUIRE(l); return std::move(*l); };
     o.udp = false;
@@ -331,6 +370,13 @@ struct watcher {
   std::mutex m;
   std::map<std::string, std::pair<std::string, std::int64_t>> first;  // place -> hash, mtime
   int content_changes = 0, time_changes = 0;
+  std::map<std::string, int> times_of;  // place -> its time changes
+  [[nodiscard]] int most_time_changes() {
+    std::lock_guard lock(m);
+    int most = 0;
+    for (const auto& [place, n] : times_of) most = std::max(most, n);
+    return most;
+  }
   explicit watcher(fs::path r) : root(std::move(r)) {
     t = std::thread([this] {
       while (!stop.load()) {
@@ -364,6 +410,7 @@ struct watcher {
       }
       if (at->second.second != st->mtime_unix) {
         ++time_changes;
+        ++times_of[place];
         at->second.second = st->mtime_unix;
       }
     }
@@ -463,12 +510,20 @@ tally count_copies(const fs::path& root, const library& lib) {
   return t;
 }
 
+
+bool names(const std::vector<std::string>& list, const std::string& who) {
+  return std::find(list.begin(), list.end(), who) != list.end();
+}
+
 }  // namespace
 
-// What happens today, written down (docs/design/26 "The Mac and the iPhone at once"): each
-// number is the behaviour measured, not a goal.
-TEST_CASE("together: the Mac and the iPhone backing up one library at once, as they were", "[backup-together][.backup-together-before]") {
+// Issue #818: the Mac and the iPhone backing up one iCloud library into one folder at once. They
+// ask the service before fetching (serve::kClaimsOp), so each photo is fetched, sent and stored
+// once, by whichever reached it first; the other records it. Each app's own default layout too:
+// a photo the other delivered is recorded where it is, not copied again into this app's folders.
+TEST_CASE("together: the Mac and the iPhone back up one library at once without doubling it", "[backup-together]") {
   for (const bool same_layout : {true, false}) {
+    CAPTURE(same_layout);
     devices d(60);
     watcher w(d.n.backup);
     const auto r = same_layout ? d.run_both(pb::layout::year_month, mb::layout::year_month)
@@ -477,26 +532,118 @@ TEST_CASE("together: the Mac and the iPhone backing up one library at once, as t
     w.t.join();
     const tally t = count_copies(d.n.backup, d.lib);
     const std::uint64_t sent = d.n.written_by(d.phone_key) + d.n.written_by(d.mac_key);
-    WARN("layouts " << (same_layout ? "the same" : "each app's default") << ": files " << t.files
-                  << " distinct " << t.distinct << " extra copies " << t.extra_copies << " numbered " << t.numbered
-                  << " foreign " << t.foreign << " undated " << t.undated << "; bytes sent " << sent << " of " << d.lib.bytes << " ("
-                  << (100.0 * static_cast<double>(sent) / static_cast<double>(d.lib.bytes)) << "%)"
-                  << "; downloads phone " << d.phone_src.exports.load() << " Mac " << d.mac_fetches.load() << " of "
-                  << d.lib.file_count << "; overwrites " << w.content_changes << " restamps " << w.time_changes
-                  << "; phone copied " << r.phone.copied << " Mac sent " << r.mac.done);
+    const int downloads = d.phone_src.exports.load() + d.mac_fetches.load();
+    INFO("files " << t.files << " extra " << t.extra_copies << " undated " << t.undated << " sent " << sent << " of "
+                  << d.lib.bytes << " downloads " << downloads << " restamps " << w.time_changes << " phone copied "
+                  << r.phone.copied << " by Mac " << r.phone.by_other << " Mac sent " << r.mac.done << " by phone "
+                  << r.mac.by_other);
     CHECK(r.phone.now == pb::state::done);
     CHECK(r.mac.state == mb::run_state::done);
+    // Each file once, nothing foreign, nothing overwritten, every copy dated when it was taken.
     CHECK(t.foreign == 0);
+    CHECK(t.extra_copies == 0);
+    CHECK(t.numbered == 0);
+    CHECK(t.undated == 0);
     CHECK(w.content_changes == 0);
+    // A file's time is set once (from the moment it landed to when it was taken), never back and forth.
+    CHECK(w.most_time_changes() <= 1);
+    // About one library's worth sent and fetched: a file both reached in the same instant is the
+    // only overlap (the service's same-file check then stores it once).
+    CHECK(static_cast<double>(sent) <= 1.15 * static_cast<double>(d.lib.bytes));
+    CHECK(downloads <= static_cast<int>(d.lib.file_count * 115 / 100));
+    // Every file is in the folder, and the two reports add up to it.
+    CHECK(t.distinct == d.lib.file_count);
+    // Each says what the other covered, by name.
+    CHECK(r.phone.by_other > 0);
+    CHECK(r.mac.by_other > 0);
+    CHECK(names(r.phone.others, "MacBook"));
+    CHECK(r.mac.others.find("iPhone") != std::string::npos);
+
+    // Next time round, one after the other: nothing fetched, sent, overwritten or restamped.
+    const int exports_before = d.phone_src.exports.load(), fetches_before = d.mac_fetches.load();
+    watcher again(d.n.backup);
+    const auto phone2 = d.run_phone(same_layout ? pb::layout::year_month : pb::layout::year_month);
+    const auto mac2 = d.run_mac(same_layout ? mb::layout::year_month : mb::layout::year_day);
+    again.stop = true;
+    again.t.join();
+    CHECK(phone2.now == pb::state::done);
+    CHECK(mac2.state == mb::run_state::done);
+    CHECK(phone2.copied == 0);
+    CHECK(mac2.done == 0);
+    CHECK(d.phone_src.exports.load() == exports_before);
+    CHECK(d.mac_fetches.load() == fetches_before);
+    CHECK(phone2.bytes == 0);  // (a photo the Mac was still sending is recorded now: the ledger copy goes)
+    CHECK(d.n.written_by(d.mac_key) + d.n.written_by(d.phone_key) - sent < 64 * 1024);
+    CHECK(again.content_changes == 0);
+    CHECK(again.time_changes == 0);
   }
-  // One after the other: the phone has backed everything up, then the Mac runs for the first time.
-  devices d(60);
-  const auto phone = d.run_phone(pb::layout::year_month);
-  CHECK(phone.now == pb::state::done);
+}
+
+// One after the other: what the first delivered, the second records without fetching it.
+TEST_CASE("together: the second device records what the first delivered, fetching nothing", "[backup-together]") {
+  SECTION("the Mac after the phone") {
+    devices d(30);
+    CHECK(d.run_phone(pb::layout::year_month).now == pb::state::done);
+    const auto mac = d.run_mac(mb::layout::year_day);
+    CHECK(mac.state == mb::run_state::done);
+    CHECK(d.mac_fetches.load() == 0);
+    CHECK(d.n.written_by(d.mac_key) == 0);
+    CHECK(mac.by_other == d.lib.file_count);
+    CHECK(mac.others.find("iPhone") != std::string::npos);
+    const tally t = count_copies(d.n.backup, d.lib);
+    CHECK(t.files == d.lib.file_count);
+    CHECK(t.undated == 0);
+  }
+  SECTION("the phone after the Mac") {
+    devices d(30);
+    CHECK(d.run_mac(mb::layout::year_day).state == mb::run_state::done);
+    const auto phone = d.run_phone(pb::layout::year_month);
+    CHECK(phone.now == pb::state::done);
+    CHECK(d.phone_src.exports.load() == 0);
+    CHECK(phone.copied == 0);
+    CHECK(phone.bytes == 0);  // (the service counts this phone's ledger copy, sent as always)
+    CHECK(phone.by_other == d.lib.file_count);
+    CHECK(phone.backed_up == d.lib.photos.size());
+    CHECK(names(phone.others, "MacBook"));
+    const tally t = count_copies(d.n.backup, d.lib);
+    CHECK(t.files == d.lib.file_count);
+    CHECK(t.undated == 0);
+  }
+}
+
+// Issue #817 and the owner's complaint (photos on the phone all showing one date): the Mac's
+// server copies carry the time the photo was taken, as the phone's do.
+TEST_CASE("together: the Mac's copies on the server are dated when the photo was taken", "[backup-together]") {
+  devices d(20);
   const auto mac = d.run_mac(mb::layout::year_month);
   CHECK(mac.state == mb::run_state::done);
+  CHECK(mac.unstamped == 0);
   const tally t = count_copies(d.n.backup, d.lib);
-  WARN("the Mac after the phone: files " << t.files << " extra copies " << t.extra_copies << " undated " << t.undated
-       << "; Mac sent " << d.n.written_by(d.mac_key) << " bytes; Mac downloads " << d.mac_fetches.load() << " of "
-       << d.lib.file_count << "; Mac 'sent' " << mac.done);
+  CHECK(t.files == d.lib.file_count);
+  CHECK(t.undated == 0);
+}
+
+// Issue #817: a volume that will not take a file's time. Each run says how many copies are not
+// dated yet, and the service sets them once it can, without anything being sent again.
+TEST_CASE("together: a copy whose time could not be set is counted and dated later", "[backup-together]") {
+  devices d(10);
+  d.n.refuse_stamps = true;
+  const auto phone = d.run_phone(pb::layout::year_month);
+  CHECK(phone.now == pb::state::done);
+  CHECK(phone.unstamped == d.lib.file_count);
+  const auto mac = d.run_mac(mb::layout::year_month);
+  CHECK(mac.state == mb::run_state::done);
+  CHECK(mac.unstamped == d.lib.file_count);
+  CHECK(count_copies(d.n.backup, d.lib).undated == d.lib.file_count);
+
+  // The volume takes times again: the next run's first question dates them all.
+  d.n.refuse_stamps = false;
+  const std::uint64_t sent = d.n.written_by(d.phone_key) + d.n.written_by(d.mac_key);
+  const auto mac2 = d.run_mac(mb::layout::year_month);
+  CHECK(mac2.state == mb::run_state::done);
+  CHECK(mac2.unstamped == 0);
+  CHECK(count_copies(d.n.backup, d.lib).undated == 0);
+  CHECK(d.n.written_by(d.phone_key) + d.n.written_by(d.mac_key) == sent);
+  const auto phone2 = d.run_phone(pb::layout::year_month);
+  CHECK(phone2.unstamped == 0);
 }

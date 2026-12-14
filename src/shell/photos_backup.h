@@ -55,11 +55,6 @@ enum class file_kind : std::uint8_t {
 
 struct asset_file {
   std::string id;           // the asset's identifier, opaque here
-  // iCloud's id for the asset (PHCloudIdentifier), the same on every device signed in to the
-  // library: what the phone's backup keys a photo by. With the file's name, a server folder is
-  // asked whether another device has this file (server_folder::claims). "" when there is none
-  // (iCloud Photos off): backed up alone, as before.
-  std::string cloud;
   file_kind kind = file_kind::original;
   std::string filename;     // the original file name
   std::int64_t created_unix = 0;  // the asset's creation date: the layout's day
@@ -73,6 +68,11 @@ struct asset_file {
   double lat = 0, lon = 0;
   bool has_altitude = false;
   double altitude = 0;
+  // iCloud's id for the asset (PHCloudIdentifier), the same on every device signed in to the
+  // library: what the phone's backup keys a photo by. With the file's name, a server folder is
+  // asked whether another device has this file (server_folder::claims); source::cloud_ids fills it. "" when there is none
+  // (iCloud Photos off): backed up alone, as before.
+  std::string cloud{};
 };
 
 // What options::complete did to a copy.
@@ -103,6 +103,14 @@ class source {
   virtual void deleted_handled(const std::vector<std::string>& ids) { (void)ids; }
   [[nodiscard]] virtual expected fetch(const asset_file& file, const std::string& tmp_utf8,
                                        const std::atomic<bool>* cancel) = 0;
+  // [worker] asset_file::cloud for these asset ids, in their order ("" where Photos has none):
+  // asked only for files not backed up yet, before a server folder is asked who has them (issue
+  // #818), since Photos takes a while over a whole library. Empty: none known (then this
+  // computer backs up alone, as before).
+  [[nodiscard]] virtual std::vector<std::string> cloud_ids(const std::vector<std::string>& ids) {
+    (void)ids;
+    return {};
+  }
 };
 
 // The folders a new file is written into under the destination, from the
@@ -202,7 +210,7 @@ struct server_claims {
 };
 // One file of an asset, as every device knows it: asset_file::cloud and its original name.
 struct asset_name {
-  std::string cloud;
+  std::string cloud{};
   std::string name;
 };
 // What a send tells the service besides the bytes, and what it answers.

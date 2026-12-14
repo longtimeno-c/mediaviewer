@@ -707,7 +707,9 @@ point is simply not done, and the next run does it again.
 | The screen | Stays awake during a backup, with a switch to allow it to sleep |
 | Leaving the app | A backup the person started, on iOS 26: keeps going as a `BGContinuedProcessingTask` (identifier `…mobile.backup`; progress is Photos looked through, then files backed up) until it is done, the system takes the time back, or the person stops it from the system's progress view. An automatic run is not one the person started (Apple's rule for that API, as for the first copy in §8.4), so it gets the short time iOS gives an app that was just left (`beginBackgroundTask`, about 30 s) and the Backup screen offers "Keep going when I leave". Either way, when the time runs out it stops after the current file, or between two listing batches, and picks up where it left off next time. |
 | Same name, different photo | ` (2)`, never overwrites |
-| Same name and size already there | Hash the NAS file. If identical, record it and skip. This only helps in the same folder: the desktop's Photos backup does not do the same check and uses a different default layout, so running both into one tree can still make duplicates. |
+| Same name and size already there | Hash the NAS file. If identical, record it and skip. |
+| Together with the Mac | A Mac backing up the same iCloud library into the same folder (issue #818, 2026-12-14): before exporting, the phone asks the service about the next few photos by `PHCloudIdentifier` and name (`claims`, `serve::kClaimsOp`). One the Mac has delivered is recorded in the ledger where it is, nothing exported or sent, whatever layout put it there; one the Mac is sending now waits until after every other photo and is asked about again. The last run says "N already backed up by MacBook". See docs/design/26 "The Mac and the iPhone at once". |
+| Dates | Each copy's file time is set by the service to when the photo was taken; the Mac's copies too since 2026-12-14 (before, they were dated the upload day). One the volume would not take is counted, retried by the service at every run, and the last run says how many. Writing a missing date or place *into* a JPEG on the server, as the Mac's folder backup does, is an open call (§10b.1). |
 | Deleting | Never deletes from Photos. A photo deleted on the phone (Photos' persistent change history, full access only; never a photo merely missing from the listing, such as a hidden one) has its backed-up files moved into the backup folder's hidden trash on the next run, which only the owner empties (owner's call 2026-11-24; before, the NAS kept every copy). One put back from Recently Deleted is left alone. |
 | Storage limit | The service refuses writes past the limit set for the backup folder, and the screen says so |
 | A folder each | A family sharing one server: in "Back up to", the chevron beside a backup folder opens it, New Folder makes one inside (the service's `mkdir`; an older service's first backup makes it), and the phone backs up into the folder chosen, e.g. `iPhone/Tristan`. The phone's destination is `<backup folder id>/<path>` (`backup::parse_destination`): a safe relative path, never out of the folder. The storage limit and the trash stay the backup folder's, counting every person's folder; the ledger keeps rows per destination, so another folder is backed up afresh. The desktop's Phone access card adds only the backup folder; people's folders are made from the phone, from a Mac's Photos Library backup to that server (docs/design/26 "Backup to a server"), or in Finder/Explorer. |
@@ -722,6 +724,15 @@ on its next walk and the next published catalogue includes them. The app says so
 is not indexed.
 
 ### 10b.1 Open calls for 1.1 (written 2026-11-12, before M11 is built)
+
+- **(2026-12-14, issue #817) A phone copy missing its date or place inside the file.** The Mac's
+  folder backup writes a plain JPEG's missing capture date and GPS into the copy from Photos
+  (`complete_copy`, `meta/write.h`, Exiv2). On the phone path that needs Exiv2 where the copy is
+  made: the service (`src/wire` may include only wire/io/core today, so a module-graph change and
+  Exiv2 in the server builds) or the iOS app (Exiv2 is GPL; App Store terms). Recommended: the
+  service, so a copy from either device ends the same. Only plain JPEG can take it in place;
+  HEIC, PNG, MOV/MP4, RAW and MPF would need a sidecar, which the owner has ruled out. Until
+  decided, the date is the file time only.
 
 What §10b and §7.2 leave open. Each has a recommendation; none is built until answered.
 

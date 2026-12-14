@@ -119,7 +119,7 @@ struct asset_ref {
   std::string name;
   bool operator==(const asset_ref&) const = default;
 };
-struct claim_answer {
+struct asset_claim {
   enum class kind : std::uint8_t { mine = 0, done = 1, busy = 2 };
   kind k = kind::mine;
   std::string rel;          // done: where it is in the folder
@@ -129,7 +129,7 @@ struct claim_answer {
   bool other = false;       // done: another device sent it (not this one, in an earlier run)
 };
 struct claims_reply {
-  std::vector<claim_answer> answers;
+  std::vector<asset_claim> answers;
   std::uint64_t unstamped = 0;
 };
 [[nodiscard]] std::string claims_json(const claims_reply& r);

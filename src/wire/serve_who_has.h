@@ -59,7 +59,7 @@ class who_has {
 
   // One answer per ask, in order. `drops`: this device's own claims it gave up (a fetch that
   // failed). `label`: this device's name, which the other device is told while it is busy.
-  [[nodiscard]] std::vector<claim_answer> claim(const root_config& root, const device_key& device,
+  [[nodiscard]] std::vector<asset_claim> claim(const root_config& root, const device_key& device,
                                                 std::string_view label, const std::vector<asset_ref>& asks,
                                                 const std::vector<asset_ref>& drops, book* cache);
   // A write of this file opened, or sent more: the claim lives on (made if there is none).

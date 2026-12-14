@@ -345,14 +345,14 @@ std::string claims_json(const claims_reply& r) {
   for (const auto& a : r.answers) {
     w.begin_object();
     switch (a.k) {
-      case claim_answer::kind::mine: w.key("s").string("mine"); break;
-      case claim_answer::kind::done:
+      case asset_claim::kind::mine: w.key("s").string("mine"); break;
+      case asset_claim::kind::done:
         w.key("s").string("done").key("rel").string(a.rel).key("size").integer(static_cast<std::int64_t>(a.size))
             .key("hash").string(a.hash);
         if (!a.by.empty()) w.key("by").string(a.by);
         if (a.other) w.key("other").boolean(true);
         break;
-      case claim_answer::kind::busy:
+      case asset_claim::kind::busy:
         w.key("s").string("busy");
         if (!a.by.empty()) w.key("by").string(a.by);
         break;
@@ -372,7 +372,7 @@ std::optional<claims_reply> parse_claims_json(std::string_view text, std::size_t
   for (const auto& v : a->a) {
     const std::string* s = v.str("s");
     if (!s) return std::nullopt;
-    claim_answer c;
+    asset_claim c;
     if (const std::string* by = v.str("by"); by && by->size() <= kMaxLabelBytes) c.by = *by;
     if (*s == "done") {
       const std::string* rel = v.str("rel");
@@ -382,13 +382,13 @@ std::optional<claims_reply> parse_claims_json(std::string_view text, std::size_t
           !in_range(size, 0, static_cast<std::int64_t>(kMaxFileBytes))) {
         return std::nullopt;
       }
-      c.k = claim_answer::kind::done;
+      c.k = asset_claim::kind::done;
       c.rel = *rel;
       c.hash = *hash;
       c.size = static_cast<std::uint64_t>(*size);
       c.other = v.boolean("other").value_or(false);
     } else if (*s == "busy") {
-      c.k = claim_answer::kind::busy;
+      c.k = asset_claim::kind::busy;
     } else {
       c.by.clear();  // mine, or a word this build does not know: go on as if alone
     }

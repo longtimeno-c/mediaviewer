@@ -76,7 +76,7 @@ class remote_folder final : public server_folder {
       server_claim sc;
       sc.k = static_cast<server_claim::kind>(c.k);
       // The service names a place under its folder; this server folder may be a subfolder of it.
-      if (c.k == driftwire::serve::claim_answer::kind::done) {
+      if (c.k == driftwire::serve::asset_claim::kind::done) {
         if (!at_.rel.empty()) {
           const std::string prefix = at_.rel + "/";
           if (c.rel.compare(0, prefix.size(), prefix) != 0) {

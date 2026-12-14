@@ -67,7 +67,12 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   private let queue = DispatchQueue(label: "mediaviewer.backup", qos: .utility, attributes: .concurrent)
   private let defaults = UserDefaults.standard
   /// This run's copied and trashed counts, as the core last said (under `lock`).
-  private var runCounts: (copied: Int, trashed: Int) = (0, 0)
+  private var runCounts = RunCounts()
+  /// The run's counts for its last-run line, as the core last said them.
+  private struct RunCounts {
+    var copied = 0, trashed = 0, byOther = 0, elsewhere = 0, undated = 0
+    var others: [String] = []
+  }
 
   private enum Key {
     static let folderID = "backup.folderID", folderLabel = "backup.folderLabel", layout = "backup.layout"
@@ -472,7 +477,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       $0.state = .checking
       $0.failures = []
     }
-    lock.withLock { runCounts = (0, 0) }
+    lock.withLock { runCounts = RunCounts() }
     guard let h = await openHandle() else {
       change { $0.state = .unreachable }
       return
@@ -549,7 +554,8 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     // A run that went to its end is the last run, kept across launches (as the desktop's is).
     if final == 3 || final == 12 {
       let last = lock.withLock { runCounts }
-      let run = BackupLastRun(finished: Date(), copied: last.copied, failed: failures.count, trashed: last.trashed)
+      let run = BackupLastRun(finished: Date(), copied: last.copied, failed: failures.count, trashed: last.trashed,
+                              byOther: last.byOther, elsewhere: last.elsewhere, others: last.others, undated: last.undated)
       if let data = try? JSONEncoder().encode(run) { defaults.set(data, forKey: Key.lastRun) }
       change { $0.lastRun = run }
     }
@@ -850,7 +856,14 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       guard let base = raw.baseAddress else { return "" }
       return String(cString: base.assumingMemoryBound(to: CChar.self))
     }
-    lock.withLock { runCounts = (Int(s.copied), Int(s.trashed)) }
+    let others = withUnsafeBytes(of: s.others) { raw -> [String] in
+      guard let base = raw.baseAddress else { return [] }
+      return String(cString: base.assumingMemoryBound(to: CChar.self)).split(separator: "\n").map(String.init)
+    }
+    lock.withLock {
+      runCounts = RunCounts(copied: Int(s.copied), trashed: Int(s.trashed), byOther: Int(s.by_other),
+                            elsewhere: Int(s.elsewhere), undated: Int(s.unstamped), others: others)
+    }
     change {
       if s.state != 0 { $0.state = Self.state(s.state) }  // idle comes only from a stop: finishStopped says why
       $0.retrying = Int(s.retrying)

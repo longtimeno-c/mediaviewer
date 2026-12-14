@@ -31,6 +31,9 @@ namespace {
 
 // How often a file's progress is reported while it is sent (its end is reported at once).
 constexpr std::chrono::milliseconds kFractionEvery{250};
+// Photos asked about at once before exporting (issue #818): enough to keep the lanes fed, few
+// enough that another device is not kept off photos this phone will not reach for a while.
+constexpr std::size_t kClaimsWindow = 8;
 
 std::filesystem::path fs_path(const std::string& s) {
   return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
@@ -151,8 +154,13 @@ class over_link final : public target {
   result<serve::client::write_done> write(const std::string& root, const std::string& rel, std::uint64_t size,
                                           const std::string& hash_hex, std::uint64_t at, const serve::client::read_fn& read,
                                           const std::function<void(std::uint64_t)>& progress, const cancel_flag* cancel,
-                                          serve::client::write_refused* why, bool meta, std::int64_t taken) override {
-    return l_.write(root, rel, size, hash_hex, at, read, progress, cancel, why, meta, taken);
+                                          serve::client::write_refused* why, bool meta, std::int64_t taken,
+                                          const std::string& asset) override {
+    return l_.write(root, rel, size, hash_hex, at, read, progress, cancel, why, meta, taken, asset);
+  }
+  result<serve::claims_reply> claims(const std::string& root, const std::vector<serve::asset_ref>& asks,
+                                     const std::vector<serve::asset_ref>& drops) override {
+    return l_.claims(root, asks, drops);
   }
   result<std::vector<std::string>> ledger_ids(const std::string& root) override {
     auto listing = l_.list_meta(root, "");
@@ -272,7 +280,9 @@ class on_phone final : public target {
   result<serve::client::write_done> write(const std::string& root, const std::string& rel_in, std::uint64_t size,
                                           const std::string& hash_hex, std::uint64_t at, const serve::client::read_fn& read,
                                           const std::function<void(std::uint64_t)>& progress, const cancel_flag* cancel,
-                                          serve::client::write_refused* why, bool meta, std::int64_t taken) override {
+                                          serve::client::write_refused* why, bool meta, std::int64_t taken,
+                                          const std::string& asset) override {
+    (void)asset;  // one phone's own folder: nothing to share the work with
     const auto refuse = [&](const char* w, std::uint64_t have = 0) -> result<serve::client::write_done> {
       if (why) *why = {w, have};
       return err(status::permission_denied);
@@ -307,8 +317,9 @@ class on_phone final : public target {
           ec.clear();
           book_.drop(stale);
         }
-        if (taken != serve::kNoTime) (void)io::set_file_times(io::join_path(dir.value(), *found), taken);
-        return serve::client::write_done{shown(*found), true};
+        serve::client::write_done done{shown(*found), true};
+        if (taken != serve::kNoTime) done.stamped = io::set_file_times(io::join_path(dir.value(), *found), taken).has_value();
+        return done;
       }
     }
     const std::string part = io::join_path(dir.value(), serve::backup::part_name(name, device_id_));
@@ -384,12 +395,21 @@ class on_phone final : public target {
     }
     if (done.freed != 0) book_.removed(root_.id, done.freed);
     using kind = serve::backup::commit_result::kind;
+    bool stamped = true;
     if (!meta && taken != serve::kNoTime && (done.k == kind::placed || done.k == kind::existing)) {
-      (void)io::set_file_times(io::join_path(dir.value(), done.name), taken);
+      stamped = io::set_file_times(io::join_path(dir.value(), done.name), taken).has_value();
     }
     switch (done.k) {
-      case kind::placed: return serve::client::write_done{shown(done.name), false};
-      case kind::existing: return serve::client::write_done{shown(done.name), true};
+      case kind::placed: {
+        serve::client::write_done w{shown(done.name), false};
+        w.stamped = stamped;
+        return w;
+      }
+      case kind::existing: {
+        serve::client::write_done w{shown(done.name), true};
+        w.stamped = stamped;
+        return w;
+      }
       case kind::bad_hash:
         if (why) *why = {serve::kWhyHash, 0};
         return err(status::corrupt);
@@ -881,7 +901,7 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
   const std::size_t lanes = t_.writes_at_once() ? static_cast<std::size_t>(std::max(1, o_.uploads_at_once)) : 1;
   struct upload {
     std::size_t item = 0;
-    std::string key, kind, name, rel, hash, scratch;
+    std::string key, kind, name, rel, hash, scratch, asset;
     std::uint64_t size = 0, at = 0;
     std::int64_t taken = serve::kNoTime;
     std::size_t lane = 0;
@@ -907,6 +927,7 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
     bool queued_all = false;
   };
   std::map<std::size_t, item_track> tracks;
+  std::uint64_t unstamped_here = 0;  // this run's copies the service could not date
   int since_copy = 0;
   bool dirty = false;
   std::optional<state> halt;  // the first state that stops the run
@@ -965,6 +986,7 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
       ++st_.copied;
       ++st_.files_done;
       st_.bytes += written->existing ? 0 : u.size - u.at;
+      if (!written->stamped) ++unstamped_here;
       if (++since_copy >= o_.ledger_copy_every) {
         since_copy = 0;
         copy_ledger();
@@ -1025,19 +1047,112 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
     ucv.notify_all();
   };
 
+  // Another device backing up to this folder (issue #818): before a photo is exported, the
+  // service says, for it and the next few, which another device has delivered already (recorded
+  // here, nothing exported or sent) and which one is sending now (left until after every other
+  // photo, then asked again). A service without it: this phone backs up alone, as before.
+  using res_at = std::pair<std::size_t, std::size_t>;  // item, resource
+  bool claims_on = true;
+  std::map<res_at, serve::asset_claim> claimed;
+  std::vector<serve::asset_ref> drops;  // claimed by this phone, then not sent: another may take them
+  std::set<std::string> other_names;
+  std::uint64_t folder_unstamped = 0;
+  std::vector<std::size_t> deferred;    // items another device was sending
+  // Asked once at the start with nothing to ask: whether the service has it at all, and so that
+  // it dates any copy it could not before (issue #817) even on a run with nothing new.
+  if (auto r = t_.claims(d_.root, {}, {})) {
+    folder_unstamped = r->unstamped;
+  } else if (r.error() == status::unsupported_format) {
+    claims_on = false;
+  }
+  const auto asset_of = [](const item& it) {
+    // Only iCloud's id is the same photo on another device; a local id is this phone's alone.
+    return it.key.rfind("local:", 0) == 0 || it.key.size() > serve::kMaxAssetBytes ? std::string() : it.key;
+  };
+  const auto ask_claims = [&](std::size_t from) {
+    if (!claims_on) return;
+    std::vector<serve::asset_ref> asks;
+    std::vector<res_at> which;
+    for (std::size_t idx = from; idx < items_.size() && idx < from + kClaimsWindow; ++idx) {
+      const auto& it = items_[idx];
+      const std::string asset = asset_of(it);
+      if (asset.empty() || item_done(it)) continue;
+      for (std::size_t i = 0; i < it.resources.size(); ++i) {
+        const auto& res = it.resources[i];
+        if (claimed.count({idx, i}) > 0 || l_.find(o_.root, it.key, res.kind, res.name)) continue;
+        if (asks.size() >= serve::kMaxClaimsAtOnce) break;
+        asks.push_back({asset, res.name});
+        which.push_back({idx, i});
+      }
+    }
+    if (asks.empty()) return;
+    if (drops.size() > serve::kMaxClaimsAtOnce) drops.resize(serve::kMaxClaimsAtOnce);
+    auto r = t_.claims(d_.root, asks, drops);
+    if (!r) {
+      // An older service, or a target without it: alone. Any other error: these go on as this
+      // phone's (the service's write still finds an identical copy).
+      if (r.error() == status::unsupported_format) claims_on = false;
+      for (const auto& w : which) claimed[w] = serve::asset_claim{};
+      return;
+    }
+    drops.clear();
+    folder_unstamped = r->unstamped;
+    for (std::size_t j = 0; j < which.size() && j < r->answers.size(); ++j) claimed[which[j]] = std::move(r->answers[j]);
+  };
+  // Whether a delivered copy is in this destination (its subfolder, when it has one): one in
+  // another person's subfolder of a shared backup folder is not this phone's.
+  const auto in_this_destination = [&](const std::string& rel) {
+    if (rel.empty() || !driftwire::safe_relative(rel)) return false;
+    return d_.sub.empty() || rel.rfind(d_.sub + "/", 0) == 0;
+  };
+
   // One photo's files queued for sending. False: the run stops (left, or a halt).
-  const auto queue_item = [&](std::size_t idx) -> bool {
+  // `second_look`: a photo another device was sending, back after every other.
+  const auto queue_item = [&](std::size_t idx, bool second_look) -> bool {
     const auto& it = items_[idx];
     if (cancel && cancel->stopped()) {
       halt = state::idle;  // leaving the app: no ledger upload now; the next run sends it
       return false;
     }
     if (item_done(it)) return true;
+    const std::string asset = asset_of(it);
     tracks[idx] = item_track{};
     int ymd[3] = {it.year, it.month, it.day};
     for (std::size_t i = 0; i < it.resources.size() && !halt; ++i) {
       const auto& res = it.resources[i];
       if (l_.find(o_.root, it.key, res.kind, res.name)) continue;
+      if (claims_on && !asset.empty()) {
+        if (second_look) claimed.erase({idx, i});  // asked afresh: it may be done now, or let go
+        if (claimed.count({idx, i}) == 0) ask_claims(idx);
+        if (const auto c = claimed.find({idx, i}); c != claimed.end()) {
+          const serve::asset_claim& a = c->second;
+          if (a.k == serve::asset_claim::kind::done && in_this_destination(a.rel)) {
+            if (!l_.add({it.key, res.kind, res.name, a.size, a.hash, o_.root, a.rel, now_unix()})) {
+              st_.failures.push_back({it.key, res.name, "error"});
+              tracks[idx].whole = false;
+              break;
+            }
+            dirty = true;
+            ++st_.files_done;
+            if (a.other) {
+              ++st_.by_other;
+              if (!a.by.empty()) other_names.insert(a.by);
+            }
+            say();
+            continue;
+          }
+          if (a.k == serve::asset_claim::kind::busy) {
+            if (!a.by.empty()) other_names.insert(a.by);
+            if (!second_look) {
+              if (deferred.empty() || deferred.back() != idx) deferred.push_back(idx);
+            } else {
+              ++st_.elsewhere;
+            }
+            tracks[idx].whole = false;
+            break;
+          }
+        }
+      }
       // A lane free, and (past the first) the scratch files of those still sending under the
       // budget: a phone's free space is spent on one file and parallel_bytes more at most.
       reap_while([&] {
@@ -1063,6 +1178,7 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
         }
         st_.failures.push_back({it.key, res.name, exported.error() == status::not_found ? "gone" : "export"});
         tracks[idx].whole = false;
+        if (claims_on && !asset.empty()) drops.push_back({asset, res.name});
         break;
       }
       auto u = std::make_unique<upload>();
@@ -1112,6 +1228,7 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
       u->kind = res.kind;
       u->name = res.name;
       u->taken = it.taken;
+      u->asset = asset;
       u->scratch = scratch;
       u->lane = lane;
       lane_busy[lane] = true;
@@ -1126,7 +1243,7 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
                                     raw->sent.store(sent);
                                     notify();
                                   },
-                                  cancel, &raw->why, false, raw->taken);
+                                  cancel, &raw->why, false, raw->taken, raw->asset);
           if (raw->written) break;
           if (raw->why.why == serve::kWhyOffset) {
             raw->at = raw->why.have;  // this phone's unfinished copy from an earlier run
@@ -1148,9 +1265,16 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
     return !halt;
   };
   for (std::size_t idx = 0; idx < items_.size() && !halt; ++idx) {
-    if (!queue_item(idx)) break;
+    if (!queue_item(idx, false)) break;
   }
   // What is on its way finishes (or fails with the link) before the run says how it ended.
+  reap_while([] { return true; });
+  // Photos another device was sending: asked again now, after every other photo. Delivered by
+  // then: recorded; still on their way, or let go and so this phone's: as the answer says.
+  for (const std::size_t idx : deferred) {
+    if (halt) break;
+    if (!queue_item(idx, true)) break;
+  }
   reap_while([] { return true; });
   // A photo that failed (an iCloud download that timed out, a send the link dropped) is tried
   // once more after all the others, as the desktop's backup does (owner, 2026-12-01: both the
@@ -1169,11 +1293,19 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
       say();
       for (const std::size_t idx : again) {
         ++st_.retried;
-        if (!queue_item(idx)) break;
+        if (!queue_item(idx, true)) break;
       }
       reap_while([] { return true; });
     }
   }
+  // Claimed and then failed: given up now, so another device need not wait out the claim.
+  // Asked again with nothing new either way: how many copies the folder has left undated now.
+  if (claims_on && !halt) {
+    if (drops.size() > serve::kMaxClaimsAtOnce) drops.resize(serve::kMaxClaimsAtOnce);
+    if (auto r = t_.claims(d_.root, {}, drops)) folder_unstamped = r->unstamped;
+  }
+  st_.others.assign(other_names.begin(), other_names.end());
+  st_.unstamped = std::max(unstamped_here, folder_unstamped);
   if (halt) {
     if (*halt != state::idle && halt_copies_ledger && dirty) copy_ledger();
     return stop_with(*halt);
