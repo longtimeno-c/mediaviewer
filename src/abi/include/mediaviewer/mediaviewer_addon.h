@@ -1180,6 +1180,14 @@ typedef struct mv_host_api {
    * non-NULL. */
   mv_status(MV_CALL* face_hints)(void* host, const char* path_utf8, mv_addon_face_hint* out, uint32_t capacity,
                                  uint32_t* out_count);
+  /* [any-thread, CPU only] #833: a JPEG thumbnail blurred past recognition,
+   * as the desktop's blurred tiles are (image/sensitive_blur.h), same size,
+   * for the shared packs a phone reads. `*out_size` is always the bytes
+   * needed; MV_ERR_INVALID_ARG with it larger than `capacity`: call again.
+   * MV_ERR_CORRUPT: not a JPEG. Appended after face_hints: read only when
+   * `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* jpeg_sensitive_blur)(void* host, const uint8_t* jpeg, uint64_t jpeg_size, uint8_t* out,
+                                          uint64_t capacity, uint64_t* out_size);
 } mv_host_api;
 
 #define MV_ADDON_TREE_SUBTREE 1u

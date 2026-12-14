@@ -183,6 +183,15 @@ TEST_CASE("a phone blurs what the desktop blurred, and only that", "[mobile][sen
   CHECK(mv_mobile_library_sensitive(lib, 3) == 0);
   CHECK(mv_mobile_library_sensitive(lib, 999) == 0);
   CHECK(mv_mobile_library_sensitive(nullptr, 2) == 0);
+  // S5: its tile in tiny.pack is the blurred one; the others are as they were.
+  const uint8_t* bytes = nullptr;
+  uint32_t length = 0;
+  REQUIRE(mv_mobile_library_tile(lib, 2, &bytes, &length) == MV_MOBILE_OK);
+  CHECK(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
+  REQUIRE(mv_mobile_library_tile(lib, 1, &bytes, &length) == MV_MOBILE_OK);
+  CHECK_FALSE(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
+  REQUIRE(mv_mobile_library_tile(lib, 3, &bytes, &length) == MV_MOBILE_OK);
+  CHECK_FALSE(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
   mv_mobile_library_close(lib);
 }
 

@@ -31,6 +31,7 @@
 #include "addon/manifest.h"
 #include "addon/open_json.h"
 #include "abi/addon_media.h"
+#include "image/sensitive_blur.h"
 #include "addon/store.h"
 #include "core/json.h"
 #include "image/thumb.h"
@@ -894,6 +895,7 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
     svc.jpeg_shrink = &mv::addon::media::jpeg_shrink;     // the phone's catalogue
     svc.jpeg_face_crop = &mv::addon::media::jpeg_face_crop;  // its People covers
     svc.face_hints = &mv::addon::media::face_hints;          // People: faces the camera marked
+    svc.jpeg_sensitive_blur = &mv::image::blur_thumb_jpeg;  // #833: blurred tiles in shared packs
     svc.thumbnail_make = &mv::addon::media::make_thumbnail_jpeg;
     if (std::string_view(id) == "ai" && door == load_door::host) {
       svc.ai_hold_models = g_ai_hold_models.exchange(0, std::memory_order_acq_rel) != 0;

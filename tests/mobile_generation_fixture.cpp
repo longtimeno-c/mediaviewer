@@ -260,6 +260,12 @@ extern "C" int mv_mobile_test_make_generation(const char* root_utf8, int variant
     o.roots = {cat::root_map{7, p, "aaaaaaaa-0000-4000-8000-000000000001", "Photos", ""}};
     // #833: the desktop blurs b.jpg; a path the share does not hold is left out.
     o.sensitive_paths = {p + "/trip/b.jpg", "/elsewhere/x.jpg"};
+    // The tile itself with a mark after its end (a decoder ignores it), so a test sees which it got.
+    o.blur_tile = [](std::span<const std::uint8_t> tile) -> mv::result<std::vector<std::uint8_t>> {
+      std::vector<std::uint8_t> out(tile.begin(), tile.end());
+      for (const char c : std::string_view("#blurred")) out.push_back(static_cast<std::uint8_t>(c));
+      return out;
+    };
     o.thumbs = store->get();
     o.model_spec = spec;
     o.model_files = {(pack / "models/clip-l14/model.json").string(), (pack / "models/clip-l14/text.onnx").string(),

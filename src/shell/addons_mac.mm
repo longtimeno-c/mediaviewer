@@ -61,6 +61,7 @@
 #include "addon/open_json.h"
 #include "addon/script_host.h"
 #include "abi/addon_media.h"
+#include "image/sensitive_blur.h"
 #include "addon/store.h"
 #include "core/json.h"
 #include "image/thumb.h"
@@ -689,6 +690,7 @@ mv::addon::host_services ai_services() {
   svc.jpeg_shrink = &mv::addon::media::jpeg_shrink;     // the phone's catalogue
   svc.jpeg_face_crop = &mv::addon::media::jpeg_face_crop;  // its People covers
   svc.face_hints = &mv::addon::media::face_hints;          // People: faces the camera marked
+  svc.jpeg_sensitive_blur = &mv::image::blur_thumb_jpeg;  // #833: blurred tiles in shared packs
   svc.thumbnail_make = &mv::addon::media::make_thumbnail_jpeg;
   // piece_dir is left empty: loaded_addon::load serves the family's own
   // verified pieces from the store.

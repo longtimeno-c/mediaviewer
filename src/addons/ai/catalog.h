@@ -77,6 +77,11 @@ struct build_options {
   // asset ids, score 1: a phone blurs those, and nothing else is copied (no
   // score, no mark, nothing of the model's judgement on the rest).
   std::vector<std::string> sensitive_paths;
+  // S5: their 64 px tile as tiny.pack carries it, blurred past recognition
+  // (host::jpeg_sensitive_blur). Their JPEG-512 is not in thumbs.idx at all:
+  // a phone never reads the real picture before Show, which fetches the
+  // original. Unset or failing: the tile is left out too.
+  std::function<result<std::vector<std::uint8_t>>(std::span<const std::uint8_t>)> blur_tile;
   std::function<void()> after_thumb_snapshot;  // tests: the index moves on mid-build
 };
 

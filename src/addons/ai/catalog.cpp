@@ -494,9 +494,23 @@ expected write_thumb_files(const build_options& o, const std::string& catalogue,
       " FROM main.assets m JOIN src.assets a ON a.id = m.id"
       " JOIN led.thumbs l ON l.path = a.path AND l.size = a.size AND l.mtime = a.mtime"
       " WHERE l.pack IS NOT NULL AND l.length > 0";
+  // #833 S5: what the desktop blurs is never in the shared thumbnails as itself.
+  const std::string shown_join = std::string(kJoin) + " AND m.id NOT IN (SELECT asset_id FROM main.sensitive)";
   // One snapshot for every query below: the indexer goes on writing, and two
   // files read at different moments would disagree under one signature.
   if (!exec(db, "BEGIN")) return err(status::io);
+  // Their tiles, blurred (small: the set is a few pictures in thousands).
+  std::map<std::int64_t, std::vector<std::uint8_t>> blurred;
+  {
+    stmt q(db, std::string("SELECT m.id, l.tiny") + kJoin +
+                   " AND length(l.tiny) > 0 AND m.id IN (SELECT asset_id FROM main.sensitive)");
+    while (q.next()) {
+      if (!o.blur_tile) continue;
+      auto b = o.blur_tile(q.blob(1));
+      if (b && !b->empty()) blurred[q.i64(0)] = std::move(*b);
+    }
+    if (q.failed) return err(status::io);
+  }
   std::vector<std::string> packs;
   std::map<std::string, std::pair<std::uint64_t, std::string>> pack_facts;  // size, hash: a delivered one is not kept here
   {
@@ -507,9 +521,9 @@ expected write_thumb_files(const build_options& o, const std::string& catalogue,
   {
     std::uint64_t tiny_count = 0;
     {
-      stmt q(db, std::string("SELECT COUNT(*)") + kJoin + " AND length(l.tiny) > 0");
+      stmt q(db, std::string("SELECT COUNT(*)") + shown_join + " AND length(l.tiny) > 0");
       if (!q.next()) return err(status::io);
-      tiny_count = static_cast<std::uint64_t>(q.i64(0));
+      tiny_count = static_cast<std::uint64_t>(q.i64(0)) + blurred.size();
     }
     if (o.after_thumb_snapshot) o.after_thumb_snapshot();
     std::ofstream out(fs_path(o.out_dir + "/tiny.pack"), std::ios::binary | std::ios::trunc);
@@ -518,36 +532,48 @@ expected write_thumb_files(const build_options& o, const std::string& catalogue,
     put_u32(out, 0);
     std::uint64_t at = 16 + tiny_count * kTinyRow;
     {
-      stmt q(db, std::string("SELECT m.id, length(l.tiny)") + kJoin + " AND length(l.tiny) > 0 ORDER BY m.id");
-      while (q.next()) {
-        put_u64(out, static_cast<std::uint64_t>(q.i64(0)));
+      // Sorted by id, the blurred ones in their place among the rest.
+      stmt q(db, std::string("SELECT m.id, length(l.tiny)") + shown_join + " AND length(l.tiny) > 0 ORDER BY m.id");
+      auto b = blurred.begin();
+      const auto row = [&](std::int64_t id, std::uint64_t length) {
+        put_u64(out, static_cast<std::uint64_t>(id));
         put_u64(out, at);
-        put_u32(out, static_cast<std::uint32_t>(q.i64(1)));
+        put_u32(out, static_cast<std::uint32_t>(length));
         put_u32(out, 0);
-        at += static_cast<std::uint64_t>(q.i64(1));
+        at += length;
+      };
+      while (q.next()) {
+        for (; b != blurred.end() && b->first < q.i64(0); ++b) row(b->first, b->second.size());
+        row(q.i64(0), static_cast<std::uint64_t>(q.i64(1)));
       }
       if (q.failed) return err(status::io);
+      for (; b != blurred.end(); ++b) row(b->first, b->second.size());
     }
     {
-      stmt q(db, std::string("SELECT l.tiny") + kJoin + " AND length(l.tiny) > 0 ORDER BY m.id");
+      stmt q(db, std::string("SELECT m.id, l.tiny") + shown_join + " AND length(l.tiny) > 0 ORDER BY m.id");
+      auto b = blurred.begin();
+      const auto bytes = [&](std::span<const std::uint8_t> v) {
+        out.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size()));
+      };
       while (q.next()) {
-        const auto b = q.blob(0);
-        out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        for (; b != blurred.end() && b->first < q.i64(0); ++b) bytes(b->second);
+        bytes(q.blob(1));
       }
       if (q.failed) return err(status::io);
+      for (; b != blurred.end(); ++b) bytes(b->second);
     }
     out.flush();
     if (!out) return err(status::io);
     n.thumbs = tiny_count;
   }
   {
-    stmt q(db, std::string("SELECT DISTINCT l.pack") + kJoin + " ORDER BY l.pack");
+    stmt q(db, std::string("SELECT DISTINCT l.pack") + shown_join + " ORDER BY l.pack");
     while (q.next()) packs.push_back(q.text(0));
     if (q.failed) return err(status::io);
   }
   std::uint64_t entries = 0;
   {
-    stmt q(db, std::string("SELECT COUNT(*)") + kJoin);
+    stmt q(db, std::string("SELECT COUNT(*)") + shown_join);
     if (!q.next()) return err(status::io);
     entries = static_cast<std::uint64_t>(q.i64(0));
   }
@@ -563,7 +589,7 @@ expected write_thumb_files(const build_options& o, const std::string& catalogue,
   {
     std::map<std::string, std::uint32_t> pack_at;
     for (std::uint32_t i = 0; i < packs.size(); ++i) pack_at[packs[i]] = i;
-    stmt q(db, std::string("SELECT m.id, l.pack, l.length, l.offset") + kJoin + " ORDER BY m.id");
+    stmt q(db, std::string("SELECT m.id, l.pack, l.length, l.offset") + shown_join + " ORDER BY m.id");
     while (q.next()) {
       put_u64(out, static_cast<std::uint64_t>(q.i64(0)));
       put_u32(out, pack_at[q.text(1)]);

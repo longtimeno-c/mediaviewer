@@ -6676,6 +6676,9 @@ void engine::run_phone_publish(const std::string& destination, bool automatic) {
     b.settings_json = w.take();
   }
   b.sensitive_paths = sensitive_paths();
+  if (host_.has_jpeg_sensitive_blur()) {
+    b.blur_tile = [this](std::span<const std::uint8_t> jpeg) { return host_.jpeg_sensitive_blur(jpeg); };
+  }
   b.roots = roots;
   b.thumbs = thumbs.get();
   if (people) b.faces_db = join(data_dir_, "faces.db");
