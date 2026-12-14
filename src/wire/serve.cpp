@@ -342,7 +342,9 @@ struct server::state {
   // refusal to send.
   [[nodiscard]] std::optional<std::pair<end_code, std::string>> needs_unlock(conn& c);
   // remote-admin.md: whether this paired device may ask for the admin verbs (behind the unlock).
-  [[nodiscard]] bool may_admin_remotely(const conn& c);
+  [[nodiscard]] bool may_admin_remotely(const conn& c) { return admin_refusal(c) == nullptr; }
+  // Why may_admin_remotely says no (kCapsAdminRefused), nullptr when it says yes.
+  [[nodiscard]] const char* admin_refusal(const conn& c);
   void note_remote_unlock(conn& c);
   [[nodiscard]] bool remote_admin_now(const std::array<std::uint8_t, 32>& key);
   [[nodiscard]] std::string owner_fields();
@@ -1941,6 +1943,11 @@ void server::state::session(conn& c, std::optional<message> first_message) {
     }
   }
   std::string extra = (ops & kAdminOp) != 0 ? owner_fields() : std::string();
+  // Asked for admin and not given it: why, so the computer can say what to do (remote-admin.md).
+  const char* admin_refused = nullptr;
+  if (hello && ops != 0 && (hello->ops & kAdminOp) != 0 && (ops & kAdminOp) == 0 && !c.is_owner) {
+    admin_refused = admin_refusal(c);
+  }
   if (c.grant) {
     // A limited phone is told its limit, so it can say so, and say it ended even offline.
     json::writer w;
@@ -1955,7 +1962,9 @@ void server::state::session(conn& c, std::optional<message> first_message) {
     // "admin" is the owner's session. Clients show their commands by it.
     const char* role = c.is_owner ? "admin" : (!c.grant || c.grant->backup) ? "change" : "view";
     json::writer w;
-    w.begin_object().key(kCapsRole).string(role).end_object();
+    w.begin_object().key(kCapsRole).string(role);
+    if (admin_refused) w.key(kCapsAdminRefused).string(admin_refused);
+    w.end_object();
     const std::string r = w.take();
     extra += (extra.empty() ? "" : ",") + r.substr(1, r.size() - 2);
   }
@@ -2550,16 +2559,19 @@ std::optional<std::pair<end_code, std::string>> server::state::needs_unlock(conn
   return refusal_json("needs-unlock");
 }
 
-bool server::state::may_admin_remotely(const conn& c) {
+const char* server::state::admin_refusal(const conn& c) {
   // A computer (paired as a desktop: device_shares lists it), paired for good: no end, every
   // folder, not by a guest code. Never a phone: a phone is never told the salt, so a lost one
   // gives nothing to guess against. The owner's session is not this.
-  if (c.is_owner) return false;
-  if (c.grant && (c.grant->guest || c.grant->expires != 0 || c.grant->roots.has_value())) return false;
+  // The reasons name only what the device was already told of its own pairing (its grant in the
+  // caps) or could learn by asking (a phone is never offered this): nothing about anyone else.
+  if (c.is_owner) return "not-computer";
+  if (c.grant && c.grant->guest) return "guest";
+  if (c.grant && (c.grant->expires != 0 || c.grant->roots.has_value())) return "limited";
   std::vector<device_shares::desk> desks;
-  if (!device_shares::load(*store, desks)) return false;
+  if (!device_shares::load(*store, desks)) return "not-computer";
   const auto* d = device_shares::find(desks, c.device);
-  return d && !d->gone;
+  return d && !d->gone ? nullptr : "not-computer";
 }
 
 void server::state::note_remote_unlock(conn& c) {
@@ -3272,6 +3284,27 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
       return {full ? end_code::too_many : end_code::error, {}};
     }
     return {end_code::ok, "{}"};
+  }
+  if (*what == "set_computer") {
+    // {"key"}: a device paired before this service kept its computers (0.1.48, 2026-11-28) is
+    // listed as a phone, so it gets neither a share login at home (§12) nor the admin offer
+    // (remote-admin.md "Why a computer is refused"). The owner says it is a computer; it
+    // keeps the access it has (its role stays). It adds access: unlocked only.
+    // Its next hello has the new caps (the computer reconnects to ask).
+    const auto key = device_key();
+    if (!key) return {end_code::bad_request, {}};
+    if (auto refused = needs_unlock(c)) return *refused;
+    const auto acc = access_of(*key);
+    if (acc.a == access::none) return {end_code::not_found, {}};
+    if (acc.a == access::unreadable) return {end_code::error, {}};
+    if (acc.g && acc.g->guest) return {end_code::refused, {}};  // a guest is never a computer user
+    std::vector<device_shares::desk> desks;
+    if (!device_shares::load(*store, desks)) return {end_code::error, {}};
+    if (const auto* d = device_shares::find(desks, *key); d && !d->gone) return {end_code::ok, "{}"};
+    note_desk(*key, true);
+    if (!device_shares::load(*store, desks)) return {end_code::error, {}};
+    const auto* d = device_shares::find(desks, *key);
+    return d && !d->gone ? std::pair<end_code, std::string>{end_code::ok, "{}"} : std::pair<end_code, std::string>{end_code::too_many, {}};
   }
   if (*what == "add_device") {
     const auto key = device_key();

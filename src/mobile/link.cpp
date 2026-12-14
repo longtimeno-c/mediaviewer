@@ -846,6 +846,16 @@ int link_session::role(std::string& word) const {
   return 1;
 }
 
+int link_session::admin_word(std::string& word) const {
+  std::lock_guard lock(m_);
+  if (!live_ || live_->closed()) return -1;
+  const auto& c = live_->caps();
+  word = (c.ops & serve::kAdminOp) != 0 ? std::string("offered")
+         : c.admin_refused.empty()      ? std::string("older")
+                                        : c.admin_refused;
+  return 1;
+}
+
 bool link_session::share_login(std::string& user, std::string& password) const {
   std::lock_guard lock(m_);
   if (!live_ || live_->closed() || live_->caps().share_user.empty()) return false;

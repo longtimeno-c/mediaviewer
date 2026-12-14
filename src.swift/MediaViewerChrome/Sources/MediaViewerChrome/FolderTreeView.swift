@@ -204,21 +204,7 @@ final class FolderTreeStore: ObservableObject {
     }
   }
 
-  private func readServerLines() -> [RemoteServer.Plain] {
-    var buf = [CChar](repeating: 0, count: 8 * 1024)
-    while true {
-      let needed = Int(buf.withUnsafeMutableBufferPointer { mv_chrome_remote_servers($0.baseAddress, Int32($0.count)) })
-      if needed < 0 { return [] }
-      if needed < buf.count { break }
-      buf = [CChar](repeating: 0, count: needed + 1)
-    }
-    return String(cString: buf).split(separator: "\n").compactMap { line in
-      let f = line.split(separator: "\t", omittingEmptySubsequences: false)
-      guard f.count >= 3 else { return nil }
-      return RemoteServer.Plain(name: String(f[0]), key: String(f[1]), state: String(f[2]),
-                                role: f.count >= 4 ? String(f[3]) : "")
-    }
-  }
+  private func readServerLines() -> [RemoteServer.Plain] { RemoteServerList.read() }
 
   private func readCrumbs() -> [(name: String, path: String)] {
     var out: [(String, String)] = []
@@ -247,6 +233,7 @@ final class RemoteServer: ObservableObject, Identifiable {
     let key: String
     let state: String
     var role = ""
+    var admin = ""  // ServerAdminRefusal: "offered" or why not; "" not known
   }
   let name: String
   let key: String
@@ -658,5 +645,25 @@ private struct PlaceRow: View {
     .foregroundStyle(here ? MVTheme.accent : MVTheme.title)
     .help(place.path)
     .folderDropTarget(place.path, name: place.name, radius: MVTheme.radius(4))
+  }
+}
+
+/// The paired servers, as the host lists them (mv_chrome_remote_servers: "name\tkey\tstate\trole\tadmin"
+/// per line). No I/O. [main-thread]
+enum RemoteServerList {
+  static func read() -> [RemoteServer.Plain] {
+    var buf = [CChar](repeating: 0, count: 8 * 1024)
+    while true {
+      let needed = Int(buf.withUnsafeMutableBufferPointer { mv_chrome_remote_servers($0.baseAddress, Int32($0.count)) })
+      if needed < 0 { return [] }
+      if needed < buf.count { break }
+      buf = [CChar](repeating: 0, count: needed + 1)
+    }
+    return String(cString: buf).split(separator: "\n").compactMap { line in
+      let f = line.split(separator: "\t", omittingEmptySubsequences: false)
+      guard f.count >= 3 else { return nil }
+      return RemoteServer.Plain(name: String(f[0]), key: String(f[1]), state: String(f[2]),
+                                role: f.count >= 4 ? String(f[3]) : "", admin: f.count >= 5 ? String(f[4]) : "")
+    }
   }
 }

@@ -1987,7 +1987,7 @@ extern "C" int32_t mv_chrome_remote_servers(char* buf, int32_t size) {
   if (lib) {
     for (const auto& s : lib->servers()) {
       out += MvFlat(s.name) + "\t" + mv::remote::server_key(s.id) + "\t" + mv::remote::reach_name(s.state) + "\t" +
-             s.role + "\n";
+             s.role + "\t" + s.admin + "\n";
     }
   }
   return MvCopyOut(out, buf, size);
