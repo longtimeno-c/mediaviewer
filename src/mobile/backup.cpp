@@ -708,7 +708,8 @@ void engine::trash_deleted(const cancel_flag* cancel) {
   // once and recorded for both): it stays for that one; only this photo's row goes.
   std::set<std::string> relied_on;
   for (const auto& r : l_.all(o_.root)) {
-    if (!going.count(r.key)) relied_on.insert(r.rel);
+    // Kept too: a key the reset guard keeps (bulk, not journalled) still names its file.
+    if (!going.count(r.key) || (bulk && !deliberate_.count(r.key))) relied_on.insert(r.rel);
   }
   bool changed = false;
   bool out_of_reach = false;

@@ -171,7 +171,8 @@ void deletions_handled(const std::vector<std::string>& keys);
 // already knows), and kept 60 days or until the backup finished with them.
 // The backup moves their copies to its trash however many there are; the
 // 100-at-once guard still holds for everything else.
-void note_deliberate(const std::vector<std::string>& keys);
+// `withdraw` takes keys out (a delete the person declined). False: not saved.
+[[nodiscard]] bool note_deliberate(const std::vector<std::string>& keys, bool withdraw = false);
 [[nodiscard]] std::vector<std::string> deliberate_deletions();
 // Writes the original's bytes to `dest_utf8`, from this Mac or from iCloud
 // (network allowed: the user asked for a copy). A cancel leaves nothing.

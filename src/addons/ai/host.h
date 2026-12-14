@@ -166,7 +166,7 @@ class host {
   [[nodiscard]] result<bool> put_back_item(const std::string& key, const std::string& at) const;
   // #832 S4: Photos keys about to be deleted on purpose, for the host's backup.
   // unsupported_format on a host without (no Photos library, or older).
-  [[nodiscard]] expected note_deleted_photos(const std::vector<std::string>& keys) const;
+  [[nodiscard]] expected note_deleted_photos(const std::vector<std::string>& keys, bool withdraw = false) const;
   [[nodiscard]] result<std::vector<mv_addon_face_hint>> face_hints(const std::string& path) const;
   [[nodiscard]] bool has_jpeg_face_crop() const noexcept;
   [[nodiscard]] result<std::vector<std::uint8_t>> jpeg_face_crop(std::span<const std::uint8_t> jpeg,

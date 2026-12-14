@@ -206,7 +206,7 @@ result<bool> host::put_back_item(const std::string& key, const std::string& at) 
   return taken == 0;
 }
 
-expected host::note_deleted_photos(const std::vector<std::string>& keys) const {
+expected host::note_deleted_photos(const std::vector<std::string>& keys, bool withdraw) const {
   if (!api_ || api_->struct_size < offsetof(mv_host_api, note_deleted_photos) + sizeof(api_->note_deleted_photos) ||
       !api_->note_deleted_photos) {
     return err(status::unsupported_format);
@@ -214,7 +214,8 @@ expected host::note_deleted_photos(const std::vector<std::string>& keys) const {
   std::vector<const char*> ptrs;
   ptrs.reserve(keys.size());
   for (const std::string& k : keys) ptrs.push_back(k.c_str());
-  const mv_status s = api_->note_deleted_photos(api_->host, ptrs.data(), static_cast<uint32_t>(ptrs.size()));
+  const mv_status s = api_->note_deleted_photos(api_->host, ptrs.data(), static_cast<uint32_t>(ptrs.size()),
+                                                       withdraw ? 1u : 0u);
   if (s != MV_OK) return err(to_status(s));
   return {};
 }

@@ -715,7 +715,7 @@ mv_status MV_CALL t_put_back_item(void* host, const char* key, const char* at, u
   });
 }
 
-mv_status MV_CALL t_note_deleted_photos(void* host, const char* const* keys, uint32_t count) {
+mv_status MV_CALL t_note_deleted_photos(void* host, const char* const* keys, uint32_t count, uint32_t withdraw) {
   return guarded([&] {
     if (!keys && count > 0) return MV_ERR_INVALID_ARG;
     const auto& fn = self(host).services().note_deleted_photos;
@@ -724,8 +724,7 @@ mv_status MV_CALL t_note_deleted_photos(void* host, const char* const* keys, uin
     for (uint32_t i = 0; i < count; ++i) {
       if (keys[i] && std::string_view(keys[i]).starts_with("photos:")) ks.emplace_back(keys[i]);
     }
-    fn(ks);
-    return MV_OK;
+    return fn(ks, withdraw != 0) ? MV_OK : MV_ERR_IO;
   });
 }
 

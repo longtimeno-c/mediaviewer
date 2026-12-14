@@ -633,8 +633,13 @@ final class ClearOutModel: ObservableObject {
       if !photoKeys.isEmpty {
         // The backups' clear-out journal first (S4): a backup that reads Photos' history while
         // the system asks already knows these were deleted on purpose.
-        _ = await call("photos_journal", ["keys": photoKeys])
+        for _ in 0..<3 where await call("photos_journal", ["keys": photoKeys]) == nil {
+          try? await Task.sleep(nanoseconds: 500_000_000)
+        }
         let deleted = await PhotosLibrary.deleteForClearOut(photoKeys)
+        // Declined in the system's prompt (or out of reach): out of the journal again.
+        let declined = Array(Set(photoKeys).subtracting(deleted))
+        if !declined.isEmpty { _ = await call("photos_journal", ["keys": declined, "withdraw": true]) }
         if !deleted.isEmpty, run > 0 {
           // Deleted already: recorded for the backups' journal (S4), tried again if the pack is busy.
           for _ in 0..<3 where await call("photos_binned", ["run": run, "keys": deleted]) == nil {

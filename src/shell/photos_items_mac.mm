@@ -656,7 +656,7 @@ deletions load_deletions() {
   return d;
 }
 
-void save_deletions(const deletions& d) {
+bool save_deletions(const deletions& d) {
   NSMutableArray* pending = [NSMutableArray array];
   for (const auto& k : d.pending) [pending addObject:ns(k)];
   NSMutableDictionary* dict = [NSMutableDictionary dictionaryWithObject:pending forKey:@"pending"];
@@ -666,7 +666,7 @@ void save_deletions(const deletions& d) {
     for (const auto& [k, when] : d.deliberate) journal[ns(k)] = @(when);
     dict[@"clearout"] = journal;
   }
-  [dict writeToURL:deletions_file() atomically:YES];
+  return [dict writeToURL:deletions_file() atomically:YES];
 }
 
 std::mutex g_deletions_m;
@@ -727,16 +727,23 @@ void deletions_handled(const std::vector<std::string>& keys) {
   }
 }
 
-void note_deliberate(const std::vector<std::string>& keys) {
-  if (keys.empty()) return;
+bool note_deliberate(const std::vector<std::string>& keys, bool withdraw) {
+  if (keys.empty()) return true;
   std::lock_guard lock(g_deletions_m);
   deletions d = load_deletions();
   const auto now = static_cast<std::int64_t>(std::time(nullptr));
+  // Expired entries go here too: a Mac with no backup never reads the journal.
+  std::erase_if(d.deliberate, [&](const auto& e) { return now - e.second > kDeliberateKeepSeconds; });
   for (const std::string& k : keys) {
-    if (is_key(k)) d.deliberate[k] = now;
+    if (!is_key(k)) continue;
+    if (withdraw) {
+      d.deliberate.erase(k);
+    } else {
+      d.deliberate[k] = now;
+    }
   }
   @autoreleasepool {
-    save_deletions(d);
+    return save_deletions(d);
   }
 }
 
