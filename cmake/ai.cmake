@@ -343,6 +343,8 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/text_reader.h
   ${R}/src/addons/ai/passages.cpp
   ${R}/src/addons/ai/passages.h
+  ${R}/src/addons/ai/pixel_stats.cpp
+  ${R}/src/addons/ai/pixel_stats.h
   ${R}/src/addons/ai/pdf_reader.h
   ${MV_AI_PDF}
   ${MV_AI_PLATFORM}

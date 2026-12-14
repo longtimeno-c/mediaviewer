@@ -402,6 +402,11 @@ bool tag_facts(const std::string& path, mv_addon_tag_facts& out) {
   out.shutter_us = f.shutter_us;
   put(out.label_utf8, sizeof(out.label_utf8), f.label);
   out.duration_ms = f.duration_ms;  // a clip's length from its header (the phone's catalogue)
+  // #832 (Clear-out): the size as shown, the sound track and the writing software.
+  out.width = f.width;
+  out.height = f.height;
+  out.audio = f.audio;
+  put(out.software_utf8, sizeof(out.software_utf8), f.software);
   return true;
 }
 

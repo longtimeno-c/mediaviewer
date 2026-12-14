@@ -215,6 +215,16 @@ runtime, provider, model, piece).
   open it. Schema 12's step moves level-3 rows with nothing to add (not a clip or audio, or a
   length already known) to 4, so an upgrade reads only clips without one. The publish stamp
   (`content_stamp`) includes `TOTAL(duration_ms)`.
+  Level 5 (#832 Clear-out S0; `MV_ADDON_TAG_FACTS_V4_SIZE`; no schema step) takes the picture's
+  size as shown (after EXIF orientation or a clip's display matrix), whether a clip has a sound
+  track, and the writing software (`Exif.Image.Software`, `xmp:CreatorTool`, QuickTime's
+  software key, the container's `encoder`) into `assets.width` / `height` / `audio` /
+  `software`; for a Photos asset, PhotoKit's pixel size, its name as shot (`assets.name`, from
+  `originalFilename` fetched with the walk) and `assets.photos_flags` (`photos_flag`:
+  screenshot, screen recording, favourite, edited, burst, Live, in an album the person made).
+  The flags are written again at each listing where they changed (`update_photos_flags`), since
+  favouriting or filing a photo moves no stamp the walk sees. Every level-4 row is read once
+  more for them (one bounded head read per file). A host from before V4 stops at level 4.
   `wait_idle` waits for it. Exports carry no tags.
 - **`tracks.points`:** ≤ 128 (`kTrackPoints`) evenly spaced, ends kept, int32 microdegree (lat, lon)
   LE. Served by `located_assets` / mv.ai.1 `each_location` as `MV_ADDON_LOCATION_ROUTE_POINT` rows
@@ -249,6 +259,33 @@ runtime, provider, model, piece).
     canvas corner, no focus. Resume loads the pack and sends `resume_root` 0; Dismiss loads nothing.
   - Settings shows a held root as "N of M · paused since last time" with **Resume**.
 - A root whose walk fails keeps its rows (`"error":"unreadable"`).
+
+### Clear-out signals (#832, S0)
+
+The columns above and `pixel_stats` are added once by a marked step (`meta('clearout_signals')`),
+not a schema number: the phone reads schema 12, so a catalogue built from this index stays
+readable by a phone on an older build (the new columns ride along unread).
+
+- **`pixel_stats(asset_id, mtime, size, edge, mean, spread, sharp, dark, bright)`**: a still's
+  luma mean and standard deviation, the variance of its 4-neighbour Laplacian (focus), and the
+  fractions at or under 16/255 and at or over 250/255, measured on the picture fitted to
+  `kStatsEdge` (448) whatever pass decoded it (`pixel_stats.h`). The picture pass measures the
+  decode it already has; photos indexed before are measured by `backfill_pixel_stats` on a
+  448 px decode, only while the picture pass is idle, ≤ 1 s a control-loop turn, yielding to the
+  viewer. Valid for its stamp; `edge` 0 means it could not be read here (only in iCloud, damaged)
+  and is not asked again until the asset changes. Clips are not measured here (S6).
+- Both backfills (tags and statistics) leave out roots that cannot be read now — held, the
+  Photos library without access, a root whose last walk failed (a drive unplugged) — so a
+  re-read for a new level never overwrites a row with nothing; a Photos asset the library's walk
+  has not listed this session waits for it. A still the statistics backfill cannot read for any
+  other reason than damage (`corrupt`, `unsupported_format`) is passed over until the next walk,
+  not stored.
+- **Open for later slices:** a Photos library clip gets no `audio` or `software` (PhotoKit's
+  listing does not say; S6 reads the clip); `sharp` from the picture pass's 1,024 px decode
+  box-fitted to 448 and from the backfill's 448 px decode are close but not identical, so S1's
+  blur threshold is set on both.
+- Nothing here suggests or moves anything: the piles and the review are later slices
+  (issue #832).
 
 ## Cloud files in indexed folders
 

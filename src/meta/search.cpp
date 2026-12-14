@@ -186,6 +186,27 @@ search_facts search_facts_of(const metadata& m) {
   f.focal_mm = focal_mm(m.s.focal_length);
   f.shutter_us = shutter_us(m.s.exposure, &f.shutter_den);
   if (m.is_clip && m.s.duration_seconds > 0) f.duration_ms = std::llround(m.s.duration_seconds * 1000.0);
+  // #832: the size as shown. EXIF 5..8 turn a still a quarter; a clip's
+  // display matrix does the same.
+  const bool swapped = m.is_clip ? m.s.quarter_turned : (m.s.orientation >= 5 && m.s.orientation <= 8);
+  f.width = swapped ? m.s.height : m.s.width;
+  f.height = swapped ? m.s.width : m.s.height;
+  if (m.is_clip) {
+    f.audio = std::any_of(m.streams.begin(), m.streams.end(),
+                          [](const stream_info& s) { return s.kind == stream_kind::audio; })
+                  ? 1
+                  : 0;
+  }
+  for (const char* t : {"Exif.Image.Software", "Xmp.xmp.CreatorTool", "Container.com.apple.quicktime.software",
+                        "Container.encoder"}) {
+    if (const property* p = find_tag(m, t)) {
+      std::string v = trim(value_of(*p));
+      if (!v.empty()) {
+        f.software = std::move(v);
+        break;
+      }
+    }
+  }
 
   builder b{f, {}};
   b.add(m.s.camera);

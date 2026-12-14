@@ -13,6 +13,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/display.h>
 #include <libavutil/opt.h>
 }
 
@@ -135,7 +136,8 @@ bool encode_into(AVFormatContext* oc, AVCodecContext* enc, AVStream* st, AVFrame
 
 // `quicktime_date`: also written as QuickTime's com.apple.quicktime.creationdate, as an iPhone does
 // beside creation_time (the same moment in UTC).
-bool write_mp4(const std::string& path, const char* muxer = "mp4", const char* quicktime_date = nullptr) {
+bool write_mp4(const std::string& path, const char* muxer = "mp4", const char* quicktime_date = nullptr,
+               int rotate_deg = 0) {
   AVFormatContext* oc = nullptr;
   if (avformat_alloc_output_context2(&oc, nullptr, muxer, path.c_str()) < 0) return false;
   const AVCodec* vcodec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
@@ -168,6 +170,13 @@ bool write_mp4(const std::string& path, const char* muxer = "mp4", const char* q
   av_dict_set(&oc->metadata, "title", "Fixture clip", 0);
   av_dict_set(&oc->metadata, "creation_time", "2024-05-01T14:03:22.000000Z", 0);
   av_dict_set(&as->metadata, "language", "eng", 0);
+  if (rotate_deg != 0) {
+    // A phone's portrait clip: coded landscape, turned by its display matrix.
+    AVPacketSideData* sd = av_packet_side_data_new(&vs->codecpar->coded_side_data, &vs->codecpar->nb_coded_side_data,
+                                                   AV_PKT_DATA_DISPLAYMATRIX, 9 * sizeof(int32_t), 0);
+    ok = ok && sd != nullptr;
+    if (sd) av_display_rotation_set(reinterpret_cast<int32_t*>(sd->data), rotate_deg);
+  }
   AVDictionary* mux = nullptr;
   if (quicktime_date) {
     av_dict_set(&oc->metadata, "com.apple.quicktime.creationdate", quicktime_date, 0);
@@ -637,8 +646,10 @@ TEST_CASE("the search read gives a clip its length from the header", "[meta][cli
   CHECK(still->duration_ms == 0);
 }
 
-// meta_cache.db schema 2 -> 3 adds duration_ms in place: the library's rows
-// stay, a still is served from its row, and only a clip is read again.
+// meta_cache.db schema 2 -> 3 -> 4 adds duration_ms, then (#832) the size,
+// sound and software columns, in place: the library's rows stay (not made
+// again). Since schema 4 every row from before it is read once more, still or
+// clip, for its size; after that both are served from their rows.
 TEST_CASE("meta_cache keeps its rows across the length column and reads only clips again", "[meta][clip][search]") {
   const fs::path dir = fs::temp_directory_path() / "mv_meta_test_cache3";
   std::error_code ec;
@@ -662,6 +673,10 @@ TEST_CASE("meta_cache keeps its rows across the length column and reads only cli
     REQUIRE(sqlite3_open((dir / "meta_cache.db").string().c_str(), &db) == SQLITE_OK);
     CHECK(sqlite3_exec(db,
                        "ALTER TABLE files DROP COLUMN duration_ms;"
+                       "ALTER TABLE files DROP COLUMN width;"
+                       "ALTER TABLE files DROP COLUMN height;"
+                       "ALTER TABLE files DROP COLUMN audio;"
+                       "ALTER TABLE files DROP COLUMN software;"
                        "UPDATE files SET camera = 'from the row';"
                        "UPDATE meta SET value = '2' WHERE key = 'schema';",
                        nullptr, nullptr, nullptr) == SQLITE_OK);
@@ -672,8 +687,18 @@ TEST_CASE("meta_cache keeps its rows across the length column and reads only cli
   CHECK(cache.rows() == 2);  // migrated, not made again
   auto still = mv::meta::cached_or_read(cache, jpg.utf8());
   REQUIRE(still);
-  CHECK(still->facts.camera == "from the row");
+  CHECK(still->facts.camera != "from the row");  // #832: read again once, for its size
+  CHECK(still->facts.width == 8);
   CHECK(still->facts.duration_ms == 0);
+  {
+    // Stored: a still is the row's from now on.
+    auto row = cache.lookup(jpg.utf8(), still->size, still->mtime);
+    REQUIRE(row);
+    CHECK_FALSE(row->shape_unread);
+    CHECK(row->facts.width == 8);
+    CHECK(row->facts.height == 8);
+    CHECK(row->facts.audio == -1);
+  }
   auto clip = mv::meta::cached_or_read(cache, mp4.utf8());
   REQUIRE(clip);
   CHECK(clip->facts.camera != "from the row");  // read again
@@ -683,8 +708,72 @@ TEST_CASE("meta_cache keeps its rows across the length column and reads only cli
   REQUIRE(again);
   CHECK_FALSE(again->duration_unread);
   CHECK(again->facts.duration_ms == clip->facts.duration_ms);
+  CHECK(again->facts.width == 320);
+  CHECK(again->facts.audio == 1);
+  CHECK(again->facts.software == clip->facts.software);
   cache.close();
   fs::remove_all(dir, ec);
+}
+
+// #832 (Clear-out): the tag pass's read gives the size as shown, whether a
+// clip has a sound track and the software that wrote it.
+TEST_CASE("the search read gives the size as shown, a clip's sound and its encoder", "[meta][clip][search][clearout]") {
+  SECTION("a clip: coded size, a sound track, the muxer's encoder tag") {
+    temp_file mp4("shape.mp4");
+    REQUIRE(write_mp4(mp4.utf8()));
+    auto f = mv::meta::read_search_facts(mp4.utf8());
+    REQUIRE(f);
+    CHECK(f->width == 320);
+    CHECK(f->height == 180);
+    CHECK(f->audio == 1);
+    CHECK(f->software.rfind("Lavf", 0) == 0);  // FFmpeg's own muxer, as a downloaded clip's
+  }
+  SECTION("a portrait phone clip is taller than wide") {
+    temp_file mp4("portrait.mp4");
+    REQUIRE(write_mp4(mp4.utf8(), "mp4", nullptr, 90));
+    auto f = mv::meta::read_search_facts(mp4.utf8());
+    REQUIRE(f);
+    CHECK(f->width == 180);
+    CHECK(f->height == 320);
+  }
+  SECTION("a still: its size, no sound track") {
+    temp_file jpg("shape.jpg");
+    auto rgb = flat_rgb(12, 8);
+    jpg.write(fixtures::jpeg_rgb(12, 8, rgb.data()));
+    auto f = mv::meta::read_search_facts(jpg.utf8());
+    REQUIRE(f);
+    CHECK(f->width == 12);
+    CHECK(f->height == 8);
+    CHECK(f->audio == -1);
+  }
+}
+
+TEST_CASE("search facts turn a still's size by its EXIF orientation", "[meta][search][clearout]") {
+  mv::meta::metadata m;
+  m.s.width = 4032;
+  m.s.height = 3024;
+  m.s.orientation = 6;  // turned a quarter: shown portrait
+  auto f = mv::meta::search_facts_of(m);
+  CHECK(f.width == 3024);
+  CHECK(f.height == 4032);
+  CHECK(f.audio == -1);
+  m.s.orientation = 3;  // upside down: same shape
+  f = mv::meta::search_facts_of(m);
+  CHECK(f.width == 4032);
+  CHECK(f.height == 3024);
+  // A clip with no sound track (a screen recording without the microphone).
+  mv::meta::metadata c;
+  c.is_clip = true;
+  c.s.width = 1920;
+  c.s.height = 1080;
+  c.s.quarter_turned = true;
+  mv::meta::stream_info v;
+  v.kind = mv::meta::stream_kind::video;
+  c.streams.push_back(v);
+  f = mv::meta::search_facts_of(c);
+  CHECK(f.width == 1080);
+  CHECK(f.height == 1920);
+  CHECK(f.audio == 0);
 }
 
 TEST_CASE("date parsing", "[meta][sort]") {

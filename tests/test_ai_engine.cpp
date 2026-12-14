@@ -11,6 +11,9 @@
 // their corrections and one-click deletion. The model numbers themselves
 // (recall, throughput) are tests/test_ai_infer.cpp and tools/ai-bench.
 #include "catch_compat.h"
+#if !defined(MV_CATCH2_AMALGAMATED)
+#include <catch2/catch_approx.hpp>
+#endif
 
 #include <mediaviewer/mediaviewer_ai.h>
 #include <sqlite3.h>
@@ -56,6 +59,7 @@
 #include "addon/host.h"
 #include "addons/ai/engine.h"
 #include "addons/ai/index_db.h"
+#include "addons/ai/pixel_stats.h"
 #include "addons/ai/query.h"
 #include "nle/search_session.h"
 #include "core/fold.h"
@@ -144,6 +148,8 @@ rgb colour_named(const std::string& name) {
   // ~0.023, blush by ~0.008 (the fake meta's result margin is 0.015).
   if (name.find("coral") != std::string::npos) return {200, 70, 70};
   if (name.find("blush") != std::string::npos) return {200, 75, 75};
+  // #832: a shot taken in a pocket, nearly black.
+  if (name.find("pocket") != std::string::npos) return {6, 6, 6};
   return {128, 128, 128};
 }
 
@@ -570,6 +576,10 @@ struct photos_lib {
     bool local = true;       // false: only iCloud has the original
     std::string clip_file;   // a local clip's file (the fake sampler reads its name)
     std::int64_t created = 0;  // creationDate, unix seconds (#404)
+    // #832: what PhotoKit says of it (photos_flag bits), its name as shot and size.
+    std::uint32_t flags = 0;
+    std::string name{};
+    std::uint32_t width = 0, height = 0;
   };
   std::mutex m;
   mv::ai::photos_access access = mv::ai::photos_access::full;
@@ -606,8 +616,16 @@ class fake_photos final : public mv::ai::photos_source {
       items = lib_->items;
     }
     for (const auto& it : items) {
-      mv::ai::photos_item pi{it.id, it.mtime, 100, it.kind};
+      mv::ai::photos_item pi;
+      pi.id = it.id;
+      pi.mtime = it.mtime;
+      pi.size = 100;
+      pi.kind = it.kind;
       pi.created = it.created;
+      pi.flags = it.flags;
+      pi.name = it.name;
+      pi.width = it.width;
+      pi.height = it.height;
       if (!visit(pi)) return mv::err(mv::status::cancelled);
     }
     return {};
@@ -801,6 +819,7 @@ mv_status MV_CALL walk2_with_cloud(void* host, const char* root, int32_t depth, 
 // answers the shorter struct, as an app not yet updated under a newer pack.
 std::atomic<bool> g_old_tag_host{false};
 std::atomic<bool> g_old_tag_host_v2{false};  // a host from before the clip length
+std::atomic<bool> g_old_tag_host_v3{false};  // #832: a host from before the size, sound and software
 std::mutex g_tag_m;
 std::map<void*, decltype(mv_host_api::tag_facts)> g_tag_facts;  // by host
 
@@ -814,6 +833,7 @@ mv_status MV_CALL tag_facts_maybe_old(void* host, const char* path, mv_addon_tag
   }
   if (g_old_tag_host.load() && out) out->struct_size = MV_ADDON_TAG_FACTS_V1_SIZE;
   if (g_old_tag_host_v2.load() && out) out->struct_size = MV_ADDON_TAG_FACTS_V2_SIZE;
+  if (g_old_tag_host_v3.load() && out) out->struct_size = MV_ADDON_TAG_FACTS_V3_SIZE;
   return real(host, path, out);
 }
 
@@ -1060,6 +1080,22 @@ struct rig {
       if (name.find("reject") != std::string::npos) out.rating = -1;
       // A clip's header length: "len42" is 42 s.
       if (name.find("len42") != std::string::npos) out.duration_ms = 42000;
+      // #832: "reel" is a downloaded vertical clip with music, written by
+      // FFmpeg; "mute" a clip with no sound track; anything else a 4:3 still.
+      if (name.find("reel") != std::string::npos) {
+        out.width = 1080;
+        out.height = 1920;
+        out.audio = 1;
+        std::strcpy(out.software_utf8, "Lavf58.76.100");
+      } else if (name.find("mute") != std::string::npos) {
+        out.width = 1920;
+        out.height = 1080;
+        out.audio = 0;
+      } else {
+        out.width = 4032;
+        out.height = 3024;
+        out.audio = -1;
+      }
       // #355: a song's tags (title, artist, album).
       if (name.find("song") != std::string::npos) fields = "Hey Jude\x1fThe Beatles\x1fPast Masters";
       // #404: "y2019" was taken on 2019-06-15 12:00 (wall clock read as UTC).
@@ -2889,7 +2925,7 @@ TEST_CASE("a clip's telemetry route is kept and streamed after its position", "[
     REQUIRE(d);
     CHECK((*d)->meta("schema") == kSchemaNow);
     // The photo has nothing more to read; the clip is read again for its route.
-    const auto todo = (*d)->assets_needing_tags(10);
+    const auto todo = (*d)->assets_needing_tags(10, 4);
     REQUIRE(todo.size() == 1);
     CHECK(todo[0].id == clip);
     mv::ai::asset_tags t;
@@ -2902,7 +2938,7 @@ TEST_CASE("a clip's telemetry route is kept and streamed after its position", "[
     for (int i = 0; i < 200; ++i) t.track.push_back({38.7975 + i * 1e-3, -9.3883 + i * 1e-3});
     t.track.push_back({std::nan(""), 0});  // dropped, never stored
     REQUIRE((*d)->commit_tags(std::span<const mv::ai::asset_tags>(&t, 1)));
-    CHECK((*d)->assets_needing_tags(10).empty());
+    CHECK((*d)->assets_needing_tags(10, 4).empty());
     auto located = (*d)->located_assets(0, 512);
     REQUIRE(located);
     REQUIRE(located->size() == 1);
@@ -3033,7 +3069,7 @@ TEST_CASE("a clip's length comes from the tag pass, before the content pass", "[
     REQUIRE(d);
     CHECK((*d)->meta("schema") == kSchemaNow);
     std::set<std::int64_t> todo;
-    for (const auto& a : (*d)->assets_needing_tags(10)) todo.insert(a.id);
+    for (const auto& a : (*d)->assets_needing_tags(10, 4)) todo.insert(a.id);
     CHECK(todo == std::set<std::int64_t>{clip, song});
     const std::string before = (*d)->content_stamp("", std::vector<std::int64_t>{(*d)->roots().front().id});
     mv::ai::asset_tags t;
@@ -10105,4 +10141,317 @@ TEST_CASE("a phone's reader ranks a description the gate holds back by closeness
   // Filters alone still list what they allow, newest first.
   CHECK(ranked(*phone, "video", MV_AI_KIND_ALL, false).size() == 1);
   CHECK(ranked(*phone, "photo", MV_AI_KIND_ALL, false).size() == 3);
+}
+
+// ---- #832 Clear-out, S0: the signals the piles will be built from -------------------------
+
+TEST_CASE("pixel statistics tell a black frame, a flat grey and a sharp pattern apart", "[ai][clearout]") {
+  const auto frame = [](std::uint32_t w, std::uint32_t h, auto at) {
+    mv::ai::rgb_frame f;
+    f.width = w;
+    f.height = h;
+    f.rgb.resize(static_cast<std::size_t>(w) * h * 3);
+    for (std::uint32_t y = 0; y < h; ++y) {
+      for (std::uint32_t x = 0; x < w; ++x) {
+        const std::uint8_t v = at(x, y);
+        std::uint8_t* p = f.rgb.data() + (static_cast<std::size_t>(y) * w + x) * 3;
+        p[0] = p[1] = p[2] = v;
+      }
+    }
+    return f;
+  };
+  const auto black = mv::ai::measure_pixels(frame(64, 48, [](auto, auto) { return std::uint8_t{3}; }));
+  CHECK(black.edge == 64);
+  CHECK(black.mean < 0.02f);
+  CHECK(black.dark == Catch::Approx(1.0f));
+  CHECK(black.spread == Catch::Approx(0.0f).margin(1e-4));
+  CHECK(black.sharp == Catch::Approx(0.0f).margin(1e-3));
+  const auto grey = mv::ai::measure_pixels(frame(64, 48, [](auto, auto) { return std::uint8_t{128}; }));
+  CHECK(grey.mean == Catch::Approx(128.0f / 255).margin(1e-3));
+  CHECK(grey.dark == 0.0f);
+  CHECK(grey.bright == 0.0f);
+  const auto checks = mv::ai::measure_pixels(
+      frame(64, 48, [](std::uint32_t x, std::uint32_t y) { return static_cast<std::uint8_t>(((x + y) % 2) ? 255 : 0); }));
+  CHECK(checks.spread > 0.45f);
+  CHECK(checks.bright == Catch::Approx(0.5f));
+  CHECK(checks.sharp > 1000.0f);
+  // A big picture is measured at kStatsEdge, the same scale as every other.
+  const auto big = mv::ai::measure_pixels(frame(4032, 3024, [](auto, auto) { return std::uint8_t{200}; }));
+  CHECK(big.edge == mv::ai::kStatsEdge);
+  CHECK(mv::ai::measure_pixels(mv::ai::rgb_frame{}).edge == 0);
+}
+
+TEST_CASE("the index adds the Clear-out columns once, in place, and level 5 tags fill them", "[ai][engine][clearout]") {
+  scratch_dir dir{"ai-clearout-index"};
+  const std::string path = utf8(dir / "index.db");
+  std::int64_t still = 0, clip = 0;
+  {
+    auto d = mv::ai::index_db::open(path);
+    REQUIRE(d);
+    auto root = (*d)->add_root("/library", true);
+    REQUIRE(root);
+    const std::vector<mv::ai::index_db::seen_file> files = {{"/library/a.png", 1, 100, mv::ai::asset_kind::photo},
+                                                            {"/library/b.mp4", 1, 100, mv::ai::asset_kind::video}};
+    auto ups = (*d)->see_assets(*root, files, (*d)->next_generation());
+    REQUIRE(ups);
+    still = (*ups)[0].id;
+    clip = (*ups)[1].id;
+    std::vector<mv::ai::asset_tags> tags(2);
+    for (int i = 0; i < 2; ++i) {
+      tags[i].id = (*ups)[i].id;
+      tags[i].mtime = 1;
+      tags[i].size = 100;
+      tags[i].level = 4;  // as a pack before #832 read them
+    }
+    REQUIRE((*d)->commit_tags(tags));
+  }
+  {
+    // As an index from before #832 was: no columns, no table, no mark.
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(path.c_str(), &db) == SQLITE_OK);
+    CHECK(sqlite3_exec(db,
+                       "ALTER TABLE assets DROP COLUMN width; ALTER TABLE assets DROP COLUMN height;"
+                       "ALTER TABLE assets DROP COLUMN audio; ALTER TABLE assets DROP COLUMN software;"
+                       "ALTER TABLE assets DROP COLUMN name; ALTER TABLE assets DROP COLUMN photos_flags;"
+                       "DROP TABLE pixel_stats; DELETE FROM meta WHERE key = 'clearout_signals';",
+                       nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(db);
+  }
+  auto d = mv::ai::index_db::open(path);
+  REQUIRE(d);
+  // Still schema 12, so a phone on an older build reads a catalogue made from it.
+  CHECK((*d)->meta("schema") == kSchemaNow);
+  CHECK((*d)->meta("clearout_signals") == "1");
+  // Level 4 rows are read again, for level 5.
+  CHECK((*d)->tags_pending(4) == 0);
+  CHECK((*d)->tags_pending() == 2);
+  // A level 4 read writes none of them.
+  mv::ai::asset_tags t;
+  t.id = clip;
+  t.mtime = 1;
+  t.size = 100;
+  t.level = 4;
+  t.width = 1080;
+  t.height = 1920;
+  t.audio = 1;
+  t.software = "Lavf58.76.100";
+  REQUIRE((*d)->commit_tags(std::span<const mv::ai::asset_tags>(&t, 1)));
+  auto f = (*d)->clearout_facts_of(clip);
+  REQUIRE(f);
+  CHECK(f->width == 0);
+  CHECK(f->audio == -1);
+  CHECK(f->software.empty());
+  // Level 5 does.
+  t.level = 5;
+  REQUIRE((*d)->commit_tags(std::span<const mv::ai::asset_tags>(&t, 1)));
+  f = (*d)->clearout_facts_of(clip);
+  REQUIRE(f);
+  CHECK(f->width == 1080);
+  CHECK(f->height == 1920);
+  CHECK(f->audio == 1);
+  CHECK(f->software == "Lavf58.76.100");
+  CHECK_FALSE(f->photos_flags.has_value());
+  // A still: no sound track to speak of (NULL), its size kept.
+  mv::ai::asset_tags s;
+  s.id = still;
+  s.mtime = 1;
+  s.size = 100;
+  s.level = 5;
+  s.width = 1179;
+  s.height = 2556;
+  REQUIRE((*d)->commit_tags(std::span<const mv::ai::asset_tags>(&s, 1)));
+  f = (*d)->clearout_facts_of(still);
+  REQUIRE(f);
+  CHECK(f->audio == -1);
+  CHECK(f->height == 2556);
+  CHECK((*d)->tags_pending() == 0);
+
+  // Pixel statistics: owed by the still only, for its current stamp.
+  CHECK((*d)->pixel_stats_pending() == 1);
+  const auto owed = (*d)->assets_needing_pixel_stats(10);
+  REQUIRE(owed.size() == 1);
+  CHECK(owed.front().id == still);
+  mv::ai::pixel_stats_row row;
+  row.asset = still;
+  row.mtime = 1;
+  row.size = 100;
+  row.edge = 448;
+  row.mean = 0.02f;
+  row.dark = 0.97f;
+  REQUIRE((*d)->commit_pixel_stats(std::span<const mv::ai::pixel_stats_row>(&row, 1)));
+  CHECK((*d)->pixel_stats_pending() == 0);
+  auto got = (*d)->pixel_stats_of(still);
+  REQUIRE(got);
+  CHECK(got->edge == 448);
+  CHECK(got->dark == Catch::Approx(0.97f));
+  // A measurement of a stamp the asset no longer has is dropped.
+  row.mtime = 7;
+  row.mean = 0.5f;
+  REQUIRE((*d)->commit_pixel_stats(std::span<const mv::ai::pixel_stats_row>(&row, 1)));
+  CHECK((*d)->pixel_stats_of(still)->mean == Catch::Approx(0.02f));
+  // The file changes: owed again.
+  const std::vector<mv::ai::index_db::seen_file> changed = {{"/library/a.png", 2, 100, mv::ai::asset_kind::photo}};
+  REQUIRE((*d)->see_assets((*d)->roots().front().id, changed, (*d)->next_generation()));
+  CHECK((*d)->pixel_stats_pending() == 1);
+}
+
+TEST_CASE("the tag pass keeps a file's size, sound and software, and a Photos asset's name and flags",
+          "[ai][engine][clearout][photos]") {
+  using namespace mv::ai;
+  rig r;
+  r.file("red_plain.jpg");
+  r.file("trip_reel.mp4");
+  r.file("party_mute.mp4");
+  photos_lib::item shot{"red-shot", 1, asset_kind::photo, true, ""};
+  shot.flags = kPhotosScreenshot;
+  shot.name = "IMG_4410.PNG";
+  shot.width = 1179;
+  shot.height = 2556;
+  photos_lib::item fav{"green-fav", 1, asset_kind::photo, true, ""};
+  fav.flags = kPhotosFavorite | kPhotosInAlbum;
+  fav.name = "IMG_0001.HEIC";
+  fav.width = 4032;
+  fav.height = 3024;
+  photos_lib::item pocket{"pocket-shot", 1, asset_kind::photo, true, ""};
+  r.library->items = {shot, fav, pocket};
+  r.start();
+  REQUIRE(r.eng->index_folder(utf8(r.photos()), false));
+  REQUIRE(r.eng->index_photos_library());
+  REQUIRE(r.idle());
+
+  // Photos changes what it says without changing the asset: the screenshot is
+  // favourited, the favourite leaves its album.
+  {
+    std::lock_guard lock(r.library->m);
+    r.library->items[0].flags = kPhotosScreenshot | kPhotosFavorite;
+    r.library->items[1].flags = kPhotosFavorite;
+  }
+  const int walks = r.library->enumerations.load();
+  r.library->notify();
+  REQUIRE(eventually([&] { return r.library->enumerations.load() > walks; }));
+  REQUIRE(r.idle());
+  r.eng.reset();
+
+  auto d = index_db::open(utf8(r.dir / "data" / "index.db"));
+  REQUIRE(d);
+  CHECK((*d)->tags_pending() == 0);
+  const auto facts = [&](const std::string& key) {
+    auto a = (*d)->asset_by_path(key);
+    REQUIRE(a);
+    auto f = (*d)->clearout_facts_of(a->id);
+    REQUIRE(f);
+    return *f;
+  };
+  const auto reel = facts(utf8(r.photos() / "trip_reel.mp4"));
+  CHECK(reel.width == 1080);
+  CHECK(reel.height == 1920);
+  CHECK(reel.audio == 1);
+  CHECK(reel.software == "Lavf58.76.100");
+  CHECK(reel.name.empty());  // a file's name is its path
+  CHECK_FALSE(reel.photos_flags.has_value());
+  CHECK(facts(utf8(r.photos() / "party_mute.mp4")).audio == 0);
+  const auto plain = facts(utf8(r.photos() / "red_plain.jpg"));
+  CHECK(plain.width == 4032);
+  CHECK(plain.audio == -1);
+
+  const auto s = facts("photos:red-shot");
+  CHECK(s.name == "IMG_4410.PNG");
+  CHECK(s.width == 1179);
+  CHECK(s.height == 2556);
+  REQUIRE(s.photos_flags);
+  CHECK(*s.photos_flags == (kPhotosScreenshot | kPhotosFavorite));  // the later walk's
+  const auto g = facts("photos:green-fav");
+  REQUIRE(g.photos_flags);
+  CHECK(*g.photos_flags == kPhotosFavorite);
+
+  // Every still was measured by the picture pass, at one scale; clips are not.
+  CHECK((*d)->pixel_stats_pending() == 0);
+  const auto stats = [&](const std::string& key) {
+    auto a = (*d)->asset_by_path(key);
+    REQUIRE(a);
+    auto p = (*d)->pixel_stats_of(a->id);
+    REQUIRE(p);
+    return *p;
+  };
+  const auto dark = stats("photos:pocket-shot");
+  CHECK(dark.edge > 0);
+  CHECK(dark.dark == Catch::Approx(1.0f));
+  CHECK(stats("photos:red-shot").dark == 0.0f);
+  CHECK(stats(utf8(r.photos() / "red_plain.jpg")).edge > 0);
+  auto clip_row = (*d)->asset_by_path(utf8(r.photos() / "trip_reel.mp4"));
+  REQUIRE(clip_row);
+  CHECK_FALSE((*d)->pixel_stats_of(clip_row->id));
+}
+
+TEST_CASE("a host from before #832 is read to level 4, and not asked again this run", "[ai][engine][clearout]") {
+  rig r;
+  r.file("trip_reel.mp4");
+  g_old_tag_host_v3 = true;
+  r.start();
+  REQUIRE(r.eng->index_folder(utf8(r.photos()), false));
+  REQUIRE(r.idle());
+  r.eng.reset();
+  g_old_tag_host_v3 = false;
+  auto d = mv::ai::index_db::open(utf8(r.dir / "data" / "index.db"));
+  REQUIRE(d);
+  CHECK((*d)->tags_pending(4) == 0);
+  CHECK((*d)->tags_pending() == 1);  // level 5 owed to the next host
+  auto a = (*d)->asset_by_path(utf8(r.photos() / "trip_reel.mp4"));
+  REQUIRE(a);
+  CHECK((*d)->clearout_facts_of(a->id)->width == 0);
+}
+
+TEST_CASE("photos indexed before the pixel statistics are measured once the picture pass is idle",
+          "[ai][engine][clearout]") {
+  rig r;
+  r.file("red_plain.jpg");
+  r.file("green_plain.jpg");
+  r.start();
+  REQUIRE(r.eng->index_folder(utf8(r.photos()), false));
+  REQUIRE(r.idle());
+  r.eng.reset();
+  {
+    // As an index from before them: the photos are embedded, nothing measured.
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(utf8(r.dir / "data" / "index.db").c_str(), &db) == SQLITE_OK);
+    CHECK(sqlite3_exec(db, "DELETE FROM pixel_stats;", nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(db);
+  }
+  const int embedded = r.fast->images_embedded.load() + r.high->images_embedded.load();
+  r.start();
+  REQUIRE(eventually([&] {
+    auto d = mv::ai::index_db::open(utf8(r.dir / "data" / "index.db"));
+    return d && (*d)->pixel_stats_pending() == 0;
+  }));
+  REQUIRE(r.idle());
+  // Measured from a fresh decode, not embedded again.
+  CHECK(r.fast->images_embedded.load() + r.high->images_embedded.load() == embedded);
+}
+
+// #832 review: a root that cannot be read now (held, no Photos access, a drive
+// unplugged) is left out of both backfills, so a re-read for a new level does
+// not overwrite its rows with nothing.
+TEST_CASE("the tag and pixel backfills leave out roots that cannot be read now", "[ai][engine][clearout]") {
+  scratch_dir dir{"ai-clearout-skip"};
+  auto d = mv::ai::index_db::open(utf8(dir / "index.db"));
+  REQUIRE(d);
+  auto here = (*d)->add_root("/here", true);
+  auto away = (*d)->add_root("/away", true);
+  REQUIRE(here);
+  REQUIRE(away);
+  const std::vector<mv::ai::index_db::seen_file> a = {{"/here/a.jpg", 1, 100, mv::ai::asset_kind::photo}};
+  const std::vector<mv::ai::index_db::seen_file> b = {{"/away/b.jpg", 1, 100, mv::ai::asset_kind::photo}};
+  REQUIRE((*d)->see_assets(*here, a, (*d)->next_generation()));
+  REQUIRE((*d)->see_assets(*away, b, (*d)->next_generation()));
+  const std::vector<std::int64_t> skip = {0, *away};
+  CHECK((*d)->tags_pending() == 2);
+  CHECK((*d)->tags_pending(mv::ai::kTagsLevel, skip) == 1);
+  const auto tags = (*d)->assets_needing_tags(10, mv::ai::kTagsLevel, skip);
+  REQUIRE(tags.size() == 1);
+  CHECK(tags.front().path == "/here/a.jpg");
+  CHECK((*d)->pixel_stats_pending() == 2);
+  CHECK((*d)->pixel_stats_pending(skip) == 1);
+  const auto stats = (*d)->assets_needing_pixel_stats(10, skip);
+  REQUIRE(stats.size() == 1);
+  CHECK(stats.front().path == "/here/a.jpg");
 }
