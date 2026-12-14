@@ -1097,7 +1097,8 @@ result<serve::claims_reply> link_session::claims(const std::string& root, const 
   auto c = client(nullptr);
   if (!c) return err(c.error());
   auto r = (*c)->claims(root, asks, drops);
-  if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+  // A slow answer is not a lost link (the service may be hashing): only a broken one is.
+  if (!r && r.error() == status::io) dropped(*c);
   return r;
 }
 

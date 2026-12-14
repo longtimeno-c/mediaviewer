@@ -1201,6 +1201,7 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
           ++st_.files_done;
           dirty = true;
         }
+        if (claims_on && !asset.empty()) drops.push_back({asset, res.name});  // nothing to send: let it go
         continue;
       }
       const std::string dir = subdir(ymd[0], ymd[1], ymd[2], o_.folders);
@@ -1220,6 +1221,7 @@ state engine::run(const cancel_flag* cancel, const std::function<void(const stat
             ++st_.files_done;
             dirty = true;
           }
+          if (claims_on && !asset.empty()) drops.push_back({asset, res.name});  // nothing to send: let it go
           continue;
         }
       }

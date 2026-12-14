@@ -23,6 +23,7 @@ namespace {
 
 constexpr int kAnswerMs = 8000;     // the caps
 constexpr int kRequestMs = 15000;   // a list, stat or roots
+constexpr int kClaimsMs = 60000;    // claims: the service may hash files to answer
 
 // How far a read may be consumed before more credit goes out: half a window.
 constexpr std::uint32_t kCreditRefill = 2;
@@ -726,6 +727,11 @@ result<claims_reply> client::claims(const std::string& root, const std::vector<a
   r.root = root;
   r.asks = asks;
   r.drops = drops;
+  // One request is at most kMaxRequestBytes (a longer one ends the session): drops go first, as
+  // they lapse by themselves (kClaimSeconds); asks that still do not fit are refused, and the
+  // caller goes on as if alone for them.
+  while (encode_open(r).size() > kMaxRequestBytes + 4 && !r.drops.empty()) r.drops.pop_back();
+  if (encode_open(r).size() > kMaxRequestBytes + 4) return err(status::invalid_arg);
   auto slot = st_->open_slot(r);
   struct removed {
     const std::shared_ptr<state>& st;
@@ -734,7 +740,8 @@ result<claims_reply> client::claims(const std::string& root, const std::vector<a
   } on_exit{st_, r.id};
   if (auto s = st_->ch->send(msg::stream_open, encode_open(r)); !s) return err(s.error());
   std::unique_lock lock(slot->m);
-  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRequestMs);
+  // The service may hash a few files to answer (kHashBytesAtOnce at most): longer than a list.
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kClaimsMs);
   while (!slot->ended) {
     if (st_->closing.load() || st_->ch->closed()) return err(status::io);
     if (std::chrono::steady_clock::now() >= until) return err(status::timeout);

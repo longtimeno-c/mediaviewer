@@ -1228,7 +1228,9 @@ void engine::run() {
     // Another device delivered it, or has it now (ask_claims above).
     if (claims_on && !f.cloud.empty()) {
       const std::size_t index = order[k];
-      if (second_look) claimed.erase(index);  // asked afresh: it may be done now, or let go
+      // Asked afresh on a second look, and before a failed file is tried again (its claim was
+      // given up when it failed): it may be done now, or another device's.
+      if (second_look || k >= first_pass) claimed.erase(index);
       if (claimed.count(index) == 0) ask_claims(k);
       if (const auto c = claimed.find(index); c != claimed.end()) {
         const server_claim& a = c->second;

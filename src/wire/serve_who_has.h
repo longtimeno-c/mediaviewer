@@ -37,6 +37,7 @@
 #include <string_view>
 #include <vector>
 
+#include "io/file_port.h"
 #include "wire/serve_wire.h"
 
 namespace mv::driftwire::serve::backup {
@@ -47,6 +48,11 @@ class book;
 inline constexpr int kClaimSeconds = 300;
 // A delivered file's time is set again at most this many times in one go (claims, a delivery).
 inline constexpr std::size_t kStampsAtOnce = 64;
+// Bytes hashed at most to answer one claims question (the rest are "busy", asked again later), so
+// it is answered well within the client's wait.
+inline constexpr std::uint64_t kHashBytesAtOnce = 1ull << 30;
+// Past this many claims held in a folder, the expired ones are forgotten.
+inline constexpr std::size_t kClaimsHeld = 4096;
 
 class who_has {
  public:
@@ -76,7 +82,13 @@ class who_has {
   struct entry {
     std::string rel, hash, by;
     std::uint64_t size = 0;
-    std::int64_t mtime_ns = 0;  // as it was when recorded (0: unknown)
+    // The file as it was when recorded, or last hashed: no hash is needed while all of these are
+    // still the same. A time alone is not enough: a copy deleted and another of the same name and
+    // size put there is dated to its own capture second, which may be the same. Not kept across a
+    // restart (the first question after one hashes).
+    std::int64_t mtime_ns = 0;  // 0: unknown
+    std::int64_t created = 0;
+    io::file_id id{};
     device_key device{};
   };
   struct held {
@@ -95,6 +107,7 @@ class who_has {
   void append(const root_config& root, const std::string& line);  // m_ held
   bool set_time(const std::string& path, std::int64_t taken) const;
   std::uint64_t retry_locked(const root_config& root, folder& f);
+  void follow_time(const root_config& root, folder& f, const std::string& rel, std::int64_t before_ns);  // m_ held
 
   std::mutex m_;
   std::map<std::string, folder> folders_;  // by root id + '\n' + path

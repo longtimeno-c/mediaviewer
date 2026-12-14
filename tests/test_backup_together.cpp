@@ -647,3 +647,26 @@ TEST_CASE("together: a copy whose time could not be set is counted and dated lat
   const auto phone2 = d.run_phone(pb::layout::year_month);
   CHECK(phone2.unstamped == 0);
 }
+
+// A claims question longer than one request may be (serve::kMaxRequestBytes) never reaches the
+// service, which would end the session and every upload on it: drops are left out first, and asks
+// that still do not fit are refused here, the link untouched.
+TEST_CASE("together: a claims question too long for one request leaves the link up", "[backup-together]") {
+  devices d(1);
+  mob::link_session link(d.n.config(d.phone_key));
+  mob::route_report report;
+  REQUIRE(link.connect(report));
+  const std::string asset(serve::kMaxAssetBytes, 'A');
+  std::vector<serve::asset_ref> asks, drops;
+  for (std::size_t i = 0; i < 8; ++i) asks.push_back({asset, "IMG_" + std::to_string(i) + ".HEIC"});
+  for (std::size_t i = 0; i < serve::kMaxClaimsAtOnce; ++i) drops.push_back({asset, std::string(150, 'd') + std::to_string(i)});
+  auto r = link.claims(kBackupRoot, asks, drops);  // fits once the drops are left out
+  REQUIRE(r);
+  CHECK(r->answers.size() == asks.size());
+  asks.clear();
+  for (std::size_t i = 0; i < serve::kMaxClaimsAtOnce; ++i) asks.push_back({asset, std::string(150, 'n') + std::to_string(i)});
+  r = link.claims(kBackupRoot, asks, {});
+  REQUIRE_FALSE(r);
+  CHECK(r.error() == mv::status::invalid_arg);
+  CHECK(link.list(kBackupRoot, ""));  // the session goes on
+}

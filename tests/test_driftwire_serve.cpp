@@ -1684,6 +1684,23 @@ TEST_CASE("serve backup: who has which photo, claimed, delivered, gone and dated
   t += std::chrono::seconds(serve::backup::kClaimSeconds + 1);
   a = who->claim(root, mac, "MacBook", {photo}, {}, nullptr);
   CHECK(a[0].k == serve::asset_claim::kind::mine);
+
+  // A copy deleted, then another photo of the same name and size put at its place and dated: the
+  // first photo's record never takes the newcomer's time, so it is not "done" with other bytes.
+  const serve::asset_ref raw_a{"CLOUD-A", "DSC_0001.NEF"}, raw_b{"CLOUD-B", "DSC_0001.NEF"};
+  const fs::path place = dir.root() / "2026" / "12" / "DSC_0001.NEF";
+  fs::create_directories(place.parent_path());
+  { std::ofstream(place, std::ios::binary) << "raw A bytes"; }
+  who->delivered(root, raw_a, "2026/12/DSC_0001.NEF", 11, hash_of("raw A bytes"), mac, "MacBook");
+  CHECK(who->stamp_file(root, "2026/12/DSC_0001.NEF", taken));
+  fs::remove(place);
+  { std::ofstream(place, std::ios::binary) << "raw B bytes"; }
+  who->delivered(root, raw_b, "2026/12/DSC_0001.NEF", 11, hash_of("raw B bytes"), phone, "iPhone");
+  CHECK(who->stamp_file(root, "2026/12/DSC_0001.NEF", taken));
+  t += std::chrono::seconds(serve::backup::kClaimSeconds + 1);
+  b = who->claim(root, phone, "iPhone", {raw_a, raw_b}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);  // A is copied back
+  CHECK(b[1].k == serve::asset_claim::kind::done);
 }
 
 TEST_CASE("serve backup: bytes that are not what was promised never become the file", "[driftwire-serve]") {
