@@ -16,11 +16,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-std::int64_t floor_div(std::int64_t a, std::int64_t b) noexcept {
-  const std::int64_t q = a / b;
-  return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
-}
-
 // The item nearest the middle of a bucket's time span, among those it prefers most.
 struct cover_pick {
   std::int64_t id = 0;
@@ -30,67 +25,6 @@ struct cover_pick {
 };
 
 }  // namespace
-
-// Howard Hinnant's civil_from_days / days_from_civil (public domain), proleptic Gregorian.
-civil civil_from_days(std::int64_t z) noexcept {
-  z += 719468;
-  const std::int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-  const auto doe = static_cast<std::uint32_t>(z - era * 146097);
-  const std::uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-  const std::int64_t y = static_cast<std::int64_t>(yoe) + era * 400;
-  const std::uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  const std::uint32_t mp = (5 * doy + 2) / 153;
-  const std::uint32_t d = doy - (153 * mp + 2) / 5 + 1;
-  const std::uint32_t m = mp < 10 ? mp + 3 : mp - 9;
-  return civil{static_cast<std::int32_t>(y + (m <= 2 ? 1 : 0)), m, d};
-}
-
-std::int64_t days_from_civil(std::int32_t y0, std::uint32_t m, std::uint32_t d) noexcept {
-  const std::int64_t y = static_cast<std::int64_t>(y0) - (m <= 2 ? 1 : 0);
-  const std::int64_t era = (y >= 0 ? y : y - 399) / 400;
-  const auto yoe = static_cast<std::uint32_t>(y - era * 400);
-  const std::uint32_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
-  const std::uint32_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  return era * 146097 + static_cast<std::int64_t>(doe) - 719468;
-}
-
-bool is_leap(std::int32_t y) noexcept { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
-
-std::uint32_t days_in_month(std::int32_t y, std::uint32_t m) noexcept {
-  static constexpr std::uint8_t kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-  if (m < 1 || m > 12) return 0;
-  return m == 2 && is_leap(y) ? 29u : kDays[m - 1];
-}
-
-bool valid(day_key k) noexcept {
-  if (k <= 0) return false;
-  const civil c = civil_of(k);
-  return c.month >= 1 && c.month <= 12 && c.day >= 1 && c.day <= days_in_month(c.year, c.month);
-}
-
-day_key day_of_wall(std::int64_t wall) noexcept { return key_of(civil_from_days(floor_div(wall, 86400))); }
-
-std::int64_t start_of(day_key k) noexcept {
-  const civil c = civil_of(k);
-  return days_from_civil(c.year, c.month, c.day) * 86400;
-}
-
-std::int64_t days_between(day_key a, day_key b) noexcept {
-  const civil x = civil_of(a), y = civil_of(b);
-  return days_from_civil(y.year, y.month, y.day) - days_from_civil(x.year, x.month, x.day);
-}
-
-std::optional<day_key> capture_day(std::optional<std::int64_t> taken_at, std::int64_t now_wall) noexcept {
-  if (!taken_at) return std::nullopt;
-  const std::int64_t t = *taken_at;
-  // 0 exactly is a clock that was never set (or a writer's "no date"), not a photo taken at the
-  // epoch's first second.
-  if (t == 0 || t < kEarliestWall) return std::nullopt;
-  if (now_wall != 0 && t > now_wall + 86400) return std::nullopt;
-  const day_key k = day_of_wall(t);
-  if (k > 99991231) return std::nullopt;
-  return k;
-}
 
 // ---- buckets ---------------------------------------------------------------------------
 

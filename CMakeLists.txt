@@ -1211,6 +1211,7 @@ if(MV_BUILD_TESTS)
     tests/test_spsc_ring.cpp
     tests/test_job_system.cpp
     tests/test_boot_timeline.cpp
+    tests/test_gallery_groups.cpp  # #814: the gallery's date groups, capture_day
     tests/test_abi_roundtrip.cpp
     tests/test_pacer.cpp
     tests/test_input_state.cpp

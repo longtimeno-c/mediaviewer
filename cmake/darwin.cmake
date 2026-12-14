@@ -936,6 +936,7 @@ if(MV_BUILD_TESTS)
   endif()
   add_executable(mv_tests
     tests/test_result.cpp
+    tests/test_gallery_groups.cpp  # #814: the gallery's date groups, capture_day
     tests/test_spsc_ring.cpp
     tests/test_job_system.cpp
     tests/test_boot_timeline.cpp

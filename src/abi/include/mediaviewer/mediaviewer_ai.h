@@ -830,7 +830,7 @@ typedef struct mv_ai_api {
   mv_status(MV_CALL* timeline_json)(void* ctx, const char* scope_dir_utf8, uint32_t scope, uint32_t kinds,
                                     char* out, uint32_t cap, uint32_t* needed);
   /* The items of some days, newest first (undated ones last), every one of them:
-   * {"paths":["..."],"ids":[..]}, to open as a list. `ranges_utf8`: "20240601-20240630,20230614"
+   * {"paths":["..."],"ids":[..],"days":[yyyymmdd or 0 for No date, ..]}, to open as a list. `ranges_utf8`: "20240601-20240630,20230614"
    * (inclusive; a lone day stands for itself), "none" for the undated. MV_ERR_INVALID_ARG for
    * ranges that do not parse. [worker-thread] */
   mv_status(MV_CALL* timeline_items_json)(void* ctx, const char* ranges_utf8, const char* scope_dir_utf8,

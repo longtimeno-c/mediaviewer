@@ -11,6 +11,8 @@
 // (On this day) is the caller's local calendar.
 #pragma once
 
+#include "core/calendar.h"
+
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -20,46 +22,22 @@
 
 namespace mv::ai::timeline {
 
-// yyyymmdd (20240614). 0 is no day.
-using day_key = std::int32_t;
-
-struct civil {
-  std::int32_t year = 1970;
-  std::uint32_t month = 1;  // 1..12
-  std::uint32_t day = 1;    // 1..31
-};
-
-[[nodiscard]] civil civil_from_days(std::int64_t days_since_epoch) noexcept;
-[[nodiscard]] std::int64_t days_from_civil(std::int32_t y, std::uint32_t m, std::uint32_t d) noexcept;
-[[nodiscard]] constexpr day_key key_of(const civil& c) noexcept {
-  return c.year * 10000 + static_cast<std::int32_t>(c.month * 100 + c.day);
-}
-[[nodiscard]] constexpr civil civil_of(day_key k) noexcept {
-  return civil{k / 10000, static_cast<std::uint32_t>(k / 100 % 100), static_cast<std::uint32_t>(k % 100)};
-}
-[[nodiscard]] bool is_leap(std::int32_t year) noexcept;
-[[nodiscard]] std::uint32_t days_in_month(std::int32_t year, std::uint32_t month) noexcept;
-// True for a real calendar day (not 20230229, not 20240431).
-[[nodiscard]] bool valid(day_key k) noexcept;
-// The day of a wall clock read as UTC (floor division: 1969-12-31 23:00 is 19691231).
-[[nodiscard]] day_key day_of_wall(std::int64_t wall_seconds) noexcept;
-// Wall seconds at 00:00 of the day.
-[[nodiscard]] std::int64_t start_of(day_key k) noexcept;
-// Days between two keys (b - a).
-[[nodiscard]] std::int64_t days_between(day_key a, day_key b) noexcept;
-
-// The earliest and latest capture time believed (wall seconds). Before the first photograph
-// (1826) is a camera whose clock was never set (0, or an EXIF date of year 0); later than
-// `now_wall` plus a day is one set wrong.
-inline constexpr std::int64_t kEarliestWall = -4575744000;  // 1825-01-01
-
-// THE accessor (docs/design/17 "Timeline"): the day an item was taken, from the one capture-time
-// field the index and the phone's catalogue expose (`taken_at`), or nullopt when there is no
-// trustworthy one: such an item belongs in "No date", never on the day it was indexed or its
-// file was modified. `now_wall` (the caller's clock as a wall clock, 0: no upper check) bounds
-// the future. Everything in this file and its callers groups by what this returns, so a change
-// to how capture time is derived flows through here.
-[[nodiscard]] std::optional<day_key> capture_day(std::optional<std::int64_t> taken_at, std::int64_t now_wall = 0) noexcept;
+// The calendar and THE capture-day accessor live in core/calendar.h (#814: the desktop
+// gallery groups by the same day); named here as they always were.
+using calendar::day_key;
+using calendar::civil;
+using calendar::civil_from_days;
+using calendar::days_from_civil;
+using calendar::key_of;
+using calendar::civil_of;
+using calendar::is_leap;
+using calendar::days_in_month;
+using calendar::valid;
+using calendar::day_of_wall;
+using calendar::start_of;
+using calendar::days_between;
+using calendar::kEarliestWall;
+using calendar::capture_day;
 
 // ---- buckets ---------------------------------------------------------------------------
 

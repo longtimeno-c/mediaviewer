@@ -120,6 +120,10 @@ result<std::string> engine::timeline_items_json(const std::string& ranges, const
   w.key("ids").begin_array();
   for (const dated_item* d : keep) w.integer(d->id);
   w.end_array();
+  // Each item's capture day (yyyymmdd; 0 No date): the gallery groups All photos by it.
+  w.key("days").begin_array();
+  for (const dated_item* d : keep) w.integer(d->day.value_or(0));
+  w.end_array();
   w.end_object();
   return w.take();
 }
