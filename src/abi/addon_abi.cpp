@@ -38,6 +38,8 @@
 #include "io/file_ops.h"
 #include "io/file_port.h"
 #include "io/paths.h"
+#include "remote/key.h"
+#include "remote/library.h"
 #include "io/volume.h"
 #include "meta/location.h"
 #include "meta/meta.h"
@@ -901,6 +903,31 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
       svc.ai_hold_models = g_ai_hold_models.exchange(0, std::memory_order_acq_rel) != 0;
     }
     // Find duplicates (PR 54): the Recycle Bin, refused where there is none.
+    // #832 S3, Clear-out: the Recycle Bin, refused where there is none, and a
+    // paired server's file into its folder's trash; each one put back.
+    svc.trash_item = [](const std::string& key) -> mv::result<mv::addon::host_services::trashed> {
+      mv::addon::host_services::trashed out;
+      if (mv::remote::is_key(key)) {
+        mv::remote::library* lib = mv::remote::library::shared();
+        if (!lib) return mv::err(mv::status::not_found);
+        auto r = lib->remove(key);
+        if (!r) return mv::err(r.error());
+        out.at = *r;
+        return out;
+      }
+      auto r = mv::io::recycle_file(key, &out.at);
+      if (!r) return mv::err(r.error());
+      out.refused = *r == mv::io::recycle_outcome::refused_no_recycle_bin;
+      return out;
+    };
+    svc.put_back_item = [](const std::string& key, const std::string& at) -> mv::result<bool> {
+      if (mv::remote::is_key(key)) {
+        mv::remote::library* lib = mv::remote::library::shared();
+        if (!lib) return mv::err(mv::status::not_found);
+        return lib->restore(key, at);
+      }
+      return mv::io::put_back_recycled(at, key);
+    };
     svc.recycle = [](const std::string& path) -> mv::result<bool> {
       auto r = mv::io::recycle_file(path);
       if (!r) return mv::err(r.error());

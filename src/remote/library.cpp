@@ -1331,6 +1331,10 @@ result<bool> library::restore(std::string_view key, const std::string& trash_rel
   if (!s) return err(s.error());
   change_refused w;
   auto r = s.value()->link->restore(k->root, trash_rel, k->rel, &w);
+  if (!r && w.why == serve::client::change_why::exists) {
+    if (why) *why = w;
+    return false;  // a file of that name is there now: both kept
+  }
   if (!r) {
     if (w.why == serve::client::change_why::not_allowed) recheck_rights(*s.value());
     return err(change_status(r.error(), w, why));
