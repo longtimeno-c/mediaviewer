@@ -373,6 +373,8 @@ constexpr binding kBindings[] = {
     row(C(']'), mod_ctrl, kViewing, edge, folder_forward),
     row(C('N'), mod_ctrl | mod_shift, kViewing, edge, new_folder),
     row(C('V'), mod_ctrl, kViewing, edge, paste_files),
+    // #814: the Timeline, beside Ctrl+F's search (Ctrl+T trims a clip; Shift+T is the page bar).
+    row(C('T'), mod_ctrl | mod_shift, kViewing, edge, timeline_open),
 };
 
 // The router's index stores row + 1 in a byte.
@@ -612,6 +614,7 @@ constexpr command_info kCommands[] = {
     {folder_forward, "Go forward"},
     {new_folder, "New folder"},
     {paste_files, "Paste files here"},
+    {timeline_open, "Timeline"},
 };
 
 const char* named_key(key k) noexcept {
@@ -1010,6 +1013,7 @@ addon_family addon_family_of(command_id id) noexcept {
     case search_next_match:
     case search_prev_match:
     case search_this_person:
+    case timeline_open:
       return addon_family::ai;
     default:
       return addon_family::none;

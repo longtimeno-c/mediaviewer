@@ -100,6 +100,7 @@
 #include "image/linear.h"
 #include "io/file.h"
 #include "io/file_port.h"
+#include "io/gallery_groups.h"
 #include "io/pairing.h"
 #include "io/rename_stop.h"
 #include "io/sort_order.h"
@@ -6660,6 +6661,47 @@ bool navigate_sibling(app_state* app, int delta) {
   return true;
 }
 
+// #814 (docs/design/16 "Gallery"): Up / Down while the island draws date groups.
+// The photos are the grid as shown (file search narrows it), each group starting a
+// row of its own; io::step_row walks it with the island's own section starts, so
+// the keys land where the rows are drawn. The folders keep their block above:
+// Down from the strip lands on the first photo row, same column; Up from the first
+// photo row goes to the strip. No I/O: the grid is the island's memory.
+void gallery_move_rows_grouped(app_state* app, int rows, int cols, int folders,
+                               const mv::shell::gallery_grid_model& grid) {
+  const std::size_t count = grid.items.size();
+  const auto ucols = static_cast<std::size_t>(cols);
+  if (count == 0) return;
+  if (app->folder_cursor >= 0) {
+    if (rows < 0) return;
+    const std::size_t first_end = grid.starts.size() > 1 ? grid.starts[1] : count;
+    const std::size_t col = static_cast<std::size_t>(std::min(app->folder_cursor, cols - 1));
+    app->folder_cursor = -1;
+    folder_select(app, static_cast<std::uint32_t>(grid.items[std::min(col, first_end - 1)]));
+    push_browse_state(app);
+    return;
+  }
+  std::uint32_t selected = 0;
+  if (mv_folder_selected(app->session, &selected) != MV_OK) selected = 0;
+  const auto at = std::find(grid.items.begin(), grid.items.end(), static_cast<std::int32_t>(selected));
+  if (at == grid.items.end()) {
+    // The selection is filtered out: the first match, as a Down into the grid would.
+    folder_select(app, static_cast<std::uint32_t>(grid.items.front()));
+    return;
+  }
+  const auto pos = static_cast<std::size_t>(at - grid.items.begin());
+  const std::size_t next = mv::io::move_rows(pos, rows, ucols, grid.starts, count);
+  if (next == pos) {
+    // Up from the first photo row: the folder strip, in the column it left.
+    if (rows < 0 && folders > 0) {
+      app->folder_cursor = std::min(static_cast<int>(pos % ucols), folders - 1);
+      push_browse_state(app);
+    }
+    return;
+  }
+  folder_select(app, static_cast<std::uint32_t>(grid.items[next]));
+}
+
 // Mac's galleryMoveRows: a mixed folder keeps folders in one strip; a
 // folders-only view shares a column count with nothing, so Up/Down stay in
 // the same column. Mixed Up/Down cross the strip in one step.
@@ -6668,6 +6710,14 @@ void gallery_move_rows(app_state* app, int rows) {
   const int cols = std::max(1, app->gallery_columns);
   const int folders = static_cast<int>(subfolder_count(app));
   const int items = static_cast<int>(folder_count(app));
+  // #814: date groups on screen: the island's grid and io::step_row.
+  if (items > 0) {
+    mv::shell::gallery_grid_model grid;
+    if (app->chrome.gallery_grid(grid, static_cast<std::uint32_t>(items))) {
+      gallery_move_rows_grouped(app, rows, grid.columns > 0 ? grid.columns : cols, folders, grid);
+      return;
+    }
+  }
   if (folders > 0 && items > 0) {
     if (app->folder_cursor >= 0) {
       if (rows < 0) return;
@@ -11665,8 +11715,14 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
     case search_similar:
     case search_next_match:
     case search_prev_match:
-    case search_this_person: {
+    case search_this_person:
+    case timeline_open: {
       if (!mv::shell::addon_command_available(command)) {
+        // #814: Ctrl+Shift+T starts a pack waiting since launch; its Timeline opens on attach.
+        if (command == timeline_open) {
+          return app->chrome.gallery_search(mv::shell::gallery_search_action::timeline) ==
+                 mv::shell::gallery_search_answer::took;
+        }
         // Ctrl+F without the pack (docs/design/16 "File search", 2026-09-28): the
         // island opens Local search's panel once a starting pack attaches,
         // or file search, which may need the gallery shown first.
@@ -11684,6 +11740,7 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
                                 : command == search_similar     ? 1
                                 : command == search_next_match  ? 2
                                 : command == search_prev_match  ? 3
+                                : command == timeline_open      ? 6
                                                                 : 5;
       const bool video = video_mode(app);
       std::uint32_t state = MV_PLAY_STOPPED;

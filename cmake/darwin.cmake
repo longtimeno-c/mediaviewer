@@ -936,6 +936,7 @@ if(MV_BUILD_TESTS)
   endif()
   add_executable(mv_tests
     tests/test_result.cpp
+    tests/test_gallery_groups.cpp  # #814: the gallery's date groups, capture_day
     tests/test_spsc_ring.cpp
     tests/test_job_system.cpp
     tests/test_boot_timeline.cpp
@@ -1239,6 +1240,7 @@ if(MV_BUILD_TESTS)
       tests/test_ai_infer.cpp
       tests/test_ai_audio.cpp
       tests/test_ai_query.cpp
+      tests/test_ai_timeline.cpp  # #814, #815: date buckets, on this day, trips
       tests/test_ai_documents.cpp
       tests/test_ai_docs.cpp
       tests/test_ai_tiers.cpp
