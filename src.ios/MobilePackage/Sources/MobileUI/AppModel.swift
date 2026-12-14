@@ -785,6 +785,11 @@ public final class LibraryModel {
   /// Hears of live folders re-sorted as their files' capture dates are read (LibraryStore.redated).
   @ObservationIgnored private var redating: Task<Void, Never>?
 
+  /// #814: the library by the day each item was taken, No date last (LibraryStore.timeline).
+  func timeline(days: String? = nil) async throws -> any MediaList { try await store.timeline(days: days) }
+  /// #815: On this day and trips, worked out on the phone (LibraryStore.moments).
+  func memories(today: Int) async throws -> [Memory] { try await store.moments(today: today) }
+
   init(store: LibraryStore, changes: FolderChanges = NoFolderChanges()) {
     self.store = store
     self.changes = changes

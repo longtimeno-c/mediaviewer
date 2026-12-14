@@ -483,6 +483,7 @@ that clashes with a built-in or earlier row is dropped and Settings says why (`s
 | `Ctrl+F` | Viewing | **With Local search:** its panel, focused. **Without:** file search |
 | `Ctrl+Shift+F` | Viewing | Find similar to the still or paused frame (Local search) |
 | `Ctrl+Shift+P` | Viewing | Find this person: largest face in the still or paused frame (Local search, People on) |
+| `Ctrl+Shift+T` | Viewing | Timeline: the index by year, month and day, with On this day and trips (Local search; loads it on demand) |
 | `N` / `Shift+N` | video | On a clip opened from results: next / previous matching moment |
 
 Also from the search icon on the command bar's folder path. Local search field keys:

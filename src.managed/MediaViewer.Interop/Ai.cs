@@ -420,6 +420,13 @@ public unsafe struct MvAiApi
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, uint, uint*, MvStatus> PhoneJson;
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, MvStatus> PhoneLink;
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, uint, uint*, MvStatus> PhoneLinkJson;
+
+    // Timeline, On this day, trips (#814, #815; docs/design/17 "Timeline"): appended.
+    // Each is read only when StructSize covers it and it is non-null (AiApi.HasTimeline).
+    public delegate* unmanaged[Cdecl]<IntPtr, byte*, uint, uint, byte*, uint, uint*, MvStatus> TimelineJson;
+    public delegate* unmanaged[Cdecl]<IntPtr, byte*, byte*, uint, uint, byte*, uint, uint*, MvStatus> TimelineItemsJson;
+    public delegate* unmanaged[Cdecl]<IntPtr, int, byte*, uint, uint, byte*, uint, uint*, MvStatus> MomentsJson;
+    public delegate* unmanaged[Cdecl]<IntPtr, long, byte*, uint, MvStatus> AssetThumb;
 }
 
 /// <summary>Mirrors <c>MV_AI_DRY_RUN</c>: person_refine_json / people_dedupe_json look first.</summary>
@@ -504,6 +511,10 @@ public sealed unsafe class AiApi
     private static readonly uint EndPeopleDedupeJson = EndOf(t => (byte*)&t->PeopleDedupeJson);
     private static readonly uint EndPhoneJson = EndOf(t => (byte*)&t->PhoneJson);
     private static readonly uint EndPhoneLinkJson = EndOf(t => (byte*)&t->PhoneLinkJson);
+    private static readonly uint EndTimelineJson = EndOf(t => (byte*)&t->TimelineJson);
+    private static readonly uint EndTimelineItemsJson = EndOf(t => (byte*)&t->TimelineItemsJson);
+    private static readonly uint EndMomentsJson = EndOf(t => (byte*)&t->MomentsJson);
+    private static readonly uint EndAssetThumb = EndOf(t => (byte*)&t->AssetThumb);
 
     private static MediaViewerException Missing(string what) => new(MvStatus.UnsupportedFormat, $"ai.{what}", 0);
 
@@ -998,5 +1009,59 @@ public sealed unsafe class AiApi
     {
         if (!HasPhoneLink) throw Missing(nameof(PhoneLinkJson));
         return ReadJson((b, c, n) => _api->PhoneLinkJson(Ctx, b, c, n));
+    }
+
+    // ---- timeline, On this day, trips (#814, #815; worker: each reads the index) ----
+
+    /// <summary>A pack with timeline_json (the day counts). The other three are checked each on its own.</summary>
+    public bool HasTimeline => _api->StructSize >= EndTimelineJson && _api->TimelineJson != null;
+
+    private bool HasTimelineItems => _api->StructSize >= EndTimelineItemsJson && _api->TimelineItemsJson != null;
+    private bool HasMoments => _api->StructSize >= EndMomentsJson && _api->MomentsJson != null;
+    private bool HasAssetThumb => _api->StructSize >= EndAssetThumb && _api->AssetThumb != null;
+
+    /// <summary>Worker: {"total","undated":{"count","cover"},"days":[[yyyymmdd,count,cover],…]}, newest first.</summary>
+    public string TimelineJson(string? scopeDir, MvAiScope scope, uint kinds)
+    {
+        if (!HasTimeline) throw Missing(nameof(TimelineJson));
+        byte[] dir = Z(scopeDir);
+        return ReadJson((b, c, n) =>
+        {
+            fixed (byte* d = dir) return _api->TimelineJson(Ctx, Opt(dir, d), (uint)scope, kinds, b, c, n);
+        });
+    }
+
+    /// <summary>Worker: {"paths":[…],"ids":[…]} for <paramref name="ranges"/> ("20240601-20240630,20230614", or "none").</summary>
+    public string TimelineItemsJson(string ranges, string? scopeDir, MvAiScope scope, uint kinds)
+    {
+        if (!HasTimelineItems) throw Missing(nameof(TimelineItemsJson));
+        byte[] r = Z(ranges);
+        byte[] dir = Z(scopeDir);
+        return ReadJson((b, c, n) =>
+        {
+            fixed (byte* rp = r)
+            fixed (byte* d = dir)
+            {
+                return _api->TimelineItemsJson(Ctx, rp, Opt(dir, d), (uint)scope, kinds, b, c, n);
+            }
+        });
+    }
+
+    /// <summary>Worker: {"today","places","on_this_day":[…],"trips":[…]}; <paramref name="today"/> is the local yyyymmdd.</summary>
+    public string MomentsJson(int today, string? scopeDir, MvAiScope scope, uint kinds)
+    {
+        if (!HasMoments) throw Missing(nameof(MomentsJson));
+        byte[] dir = Z(scopeDir);
+        return ReadJson((b, c, n) =>
+        {
+            fixed (byte* d = dir) return _api->MomentsJson(Ctx, today, Opt(dir, d), (uint)scope, kinds, b, c, n);
+        });
+    }
+
+    /// <summary>Worker: an indexed item's tile JPEG by asset id; may make it on a cache miss.</summary>
+    public string AssetThumb(long assetId)
+    {
+        if (!HasAssetThumb) throw Missing(nameof(AssetThumb));
+        return ReadPath((b, c) => _api->AssetThumb(Ctx, assetId, (byte*)b, c));
     }
 }

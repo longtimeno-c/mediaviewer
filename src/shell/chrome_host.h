@@ -373,6 +373,7 @@ enum class gallery_search_action : std::int32_t {
   open = 0,    // Ctrl+F without the Local search command: see gallery_search_answer
   escape = 1,  // Esc while a text control has focus: clear the field, then close it
   step = 2,    // Left / Right (arg -1 / +1): walk the name filter's matches
+  timeline = 3,  // #814: Ctrl+Shift+T without the pack loaded: it loads, the Timeline opens on attach
 };
 enum class gallery_search_answer : std::int32_t {
   took = 0,           // done: the field has the keyboard, or Local search's panel opens

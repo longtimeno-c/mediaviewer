@@ -68,6 +68,8 @@ public static partial class IslandHost
     // The path bar's search icon was clicked while the pack was still starting:
     // the panel opens when it attaches.
     private static bool _searchOpenPending;
+    // Ctrl+Shift+T while it was starting (#814): the Timeline opens when it attaches.
+    private static bool _timelineOpenPending;
 
     // Installed, verified and being loaded, not yet attached.
     private static bool AiStarting() =>
@@ -111,7 +113,11 @@ public static partial class IslandHost
     // A load of the AI pack started or failed: the icon follows.
     private static void OnSearchLoadChanged()
     {
-        if (SearchChrome is null && !AiStarting()) _searchOpenPending = false;
+        if (SearchChrome is null && !AiStarting())
+        {
+            _searchOpenPending = false;
+            _timelineOpenPending = false;
+        }
         // The load Faces started settled (attached or not): its faces are read again.
         if (_facesAwaitAi && !AiStarting())
         {
@@ -257,6 +263,12 @@ public static partial class IslandHost
         {
             _searchOpenPending = false;
             try { SearchChrome?.RunCommand(SearchCommand.Open); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
+        }
+        if (_timelineOpenPending)
+        {
+            _timelineOpenPending = false;
+            try { SearchChrome?.RunCommand(SearchCommand.Timeline); }
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
         }
     }

@@ -167,6 +167,8 @@ struct addon_slot {
   // ⌘F started this load: the panel opens once it attaches (or file search
   // and the reason, if it does not).
   bool open_when_attached = false;
+  // What opens then: "search_open", or "timeline_open" when ⌘⇧T started it (#814).
+  const char* open_command = "search_open";
   // The first window's pack verified at launch and waits, unloaded, for the
   // first search or Settings (issue #292, docs/design/17 "Starting on
   // demand"): no runtime, no model sessions, no indexing threads until then.
@@ -879,7 +881,7 @@ bool start_ai_load(bool hold_models = false) {
           sm.ai.resume_on_attach = false;
           resume_held_roots();  // the launch notice's Resume (issue #299)
         }
-        if (asked) (void)MvAddonsRunCommand("search_open");
+        if (asked) (void)MvAddonsRunCommand(sm.ai.open_command);
         return;
       }
       sm.ai.reason = chrome_reason(sm.ai.error.c_str(), "Local search");
@@ -1184,6 +1186,7 @@ bool ai_begin() {
 bool MvAddonsSearchOnDemand() {
   mac_addons& s = state();
   if (s.ai.chrome) return false;
+  s.ai.open_command = "search_open";
   if (!s.reader) {
     if (!ai_begin()) return false;
     s.ai.open_when_attached = true;  // the panel once it attaches, else the reason
@@ -1196,6 +1199,14 @@ bool MvAddonsSearchOnDemand() {
   // Too soon to look again: file search, with the note in the bar if that is why.
   if (s.ai.empty && s.alert.addon != "ai") raise_alert("ai", kReaderEmptyTitle, kReaderEmptyText, false, false);
   return false;
+}
+
+bool MvAddonsTimelineOnDemand() {
+  mac_addons& s = state();
+  if (s.ai.chrome) return false;
+  const bool started = MvAddonsSearchOnDemand();
+  if (started) s.ai.open_command = "timeline_open";
+  return started;
 }
 
 void MvAddonsOpenImport(const std::vector<std::string>& marks) {

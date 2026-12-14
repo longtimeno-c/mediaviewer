@@ -11665,8 +11665,14 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
     case search_similar:
     case search_next_match:
     case search_prev_match:
-    case search_this_person: {
+    case search_this_person:
+    case timeline_open: {
       if (!mv::shell::addon_command_available(command)) {
+        // #814: Ctrl+Shift+T starts a pack waiting since launch; its Timeline opens on attach.
+        if (command == timeline_open) {
+          return app->chrome.gallery_search(mv::shell::gallery_search_action::timeline) ==
+                 mv::shell::gallery_search_answer::took;
+        }
         // Ctrl+F without the pack (docs/design/16 "File search", 2026-09-28): the
         // island opens Local search's panel once a starting pack attaches,
         // or file search, which may need the gallery shown first.
@@ -11684,6 +11690,7 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
                                 : command == search_similar     ? 1
                                 : command == search_next_match  ? 2
                                 : command == search_prev_match  ? 3
+                                : command == timeline_open      ? 6
                                                                 : 5;
       const bool video = video_mode(app);
       std::uint32_t state = MV_PLAY_STOPPED;

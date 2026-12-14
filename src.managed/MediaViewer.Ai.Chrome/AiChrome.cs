@@ -24,6 +24,7 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
     private AiApi? _api;
     private Look? _look;
     private SearchWindow? _window;
+    private TimelineWindow? _timeline;
     private ManagePanel? _panel;
     private ModelPicker? _picker;
     // #482: the picker opens by itself once a process, when no tier is chosen.
@@ -153,6 +154,8 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
         _picker = null;
         _window?.Dispose();
         _window = null;
+        _timeline?.Dispose();
+        _timeline = null;
         _panel?.Detach();
         _panel = null;
         if (_host is not null)
@@ -201,6 +204,12 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
                 return WalkMatch(+1);
             case SearchCommand.PrevMatch:
                 return WalkMatch(-1);
+            case SearchCommand.Timeline:
+                // Ctrl+Shift+T (#814): a pack from before the timeline says no, and
+                // the host says so instead of opening an empty window.
+                if (!_api.HasTimeline) return false;
+                ShowTimeline();
+                return true;
             case SearchCommand.IndexAnyway:
                 // The command-bar pill's menu, while indexing waits on battery.
                 try { _api.IndexAnyway(); }
@@ -331,8 +340,18 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
             _window = new SearchWindow(this);
             _window.Hidden += () => ReadStatus();
         }
+        _timeline?.StepAside();
         _window.Present(similar);
         ReadStatus();
+    }
+
+    // One floating panel at a time: the timeline takes the search panel's place.
+    private void ShowTimeline()
+    {
+        if (_api is null || _host is null) return;
+        _window?.StepAside();
+        _timeline ??= new TimelineWindow(this);
+        _timeline.Present();
     }
 
     /// <summary>
@@ -566,5 +585,6 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
     {
         _look?.Refresh();
         _window?.OnThemeChanged();
+        _timeline?.OnThemeChanged();
     }
 }

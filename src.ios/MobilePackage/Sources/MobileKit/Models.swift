@@ -229,14 +229,66 @@ public struct MonthRange: Hashable, Sendable {
 public protocol MediaList: Sendable {
   var count: Int { get }
   var months: [MonthRange] { get }
+  /// #814: a timeline's days (LibraryStore.timeline), newest first, No date last; empty for
+  /// every other list.
+  var days: [DayRange] { get }
   /// Called on the main thread for what is on screen, so it must return within a frame.
   func item(at index: Int) -> MediaItem
+}
+
+extension MediaList {
+  public var days: [DayRange] { [] }
+}
+
+/// #814: one day of a timeline: the day it was taken (yyyymmdd, the capture time's own calendar,
+/// never moved by the phone's time zone), or 0 for the items with no trustworthy capture time.
+public struct DayRange: Hashable, Sendable {
+  public let key: Int
+  public let range: Range<Int>
+  /// The item that stands for the day.
+  public let cover: MediaItem?
+
+  public init(key: Int, range: Range<Int>, cover: MediaItem?) {
+    self.key = key
+    self.range = range
+    self.cover = cover
+  }
+
+  public var isUndated: Bool { key == 0 }
+  public var month: Int { key / 100 }
+  public var year: Int { key / 10000 }
+}
+
+/// #815: a memory: the same day in an earlier year, or a trip away from home.
+public struct Memory: Identifiable, Hashable, Sendable {
+  public enum Kind: Hashable, Sendable { case onThisDay, trip }
+  public let kind: Kind
+  public let first: Int  // yyyymmdd
+  public let last: Int   // inclusive
+  public let count: Int
+  public let cover: MediaItem?
+  /// A trip's place ("Lisbon"); "" when the library has no place names (Places was not on the Mac).
+  public let name: String
+
+  public init(kind: Kind, first: Int, last: Int, count: Int, cover: MediaItem?, name: String) {
+    self.kind = kind
+    self.first = first
+    self.last = last
+    self.count = count
+    self.cover = cover
+    self.name = name
+  }
+
+  public var id: String { "\(kind)-\(first)-\(last)" }
+  /// LibraryStore.timeline(days:)'s words for it.
+  public var days: String { first == last ? String(first) : "\(first)-\(last)" }
 }
 
 /// A list already in memory: results the core has handed over, and small or test libraries.
 public struct ArrayMediaList: MediaList {
   private let items: [MediaItem]
   public let months: [MonthRange]
+  public private(set) var days: [DayRange] = []
 
   /// `items` are newest first. Splits them in one pass, so call this off the main thread.
   public init(_ items: [MediaItem]) {
@@ -261,6 +313,53 @@ public struct ArrayMediaList: MediaList {
 
   public var count: Int { items.count }
   public func item(at index: Int) -> MediaItem { items[index] }
+}
+
+extension ArrayMediaList {
+  /// #814: a timeline of items that carry their own dates (fixtures, file mode): by the phone's
+  /// calendar day of `capturedAt`, newest first. A catalogue's timeline comes from the core,
+  /// which knows which items have no capture time; here every item has a day.
+  public static func timeline(_ items: [MediaItem], days wanted: String? = nil) -> ArrayMediaList {
+    let calendar = Calendar.current
+    func key(_ d: Date) -> Int {
+      let c = calendar.dateComponents([.year, .month, .day], from: d)
+      return (c.year ?? 0) * 10000 + (c.month ?? 0) * 100 + (c.day ?? 0)
+    }
+    let ranges = wanted.flatMap(DayRanges.init)
+    let sorted = items.filter { ranges?.contains(key($0.capturedAt)) ?? true }
+      .sorted { $0.capturedAt > $1.capturedAt }
+    var list = ArrayMediaList(sorted)
+    var days: [DayRange] = []
+    var start = 0
+    for i in sorted.indices where i == sorted.count - 1 || key(sorted[i].capturedAt) != key(sorted[i + 1].capturedAt) {
+      let range = start..<(i + 1)
+      days.append(DayRange(key: key(sorted[i].capturedAt), range: range, cover: sorted[range.lowerBound + range.count / 2]))
+      start = i + 1
+    }
+    list.days = days
+    return list
+  }
+}
+
+/// "20240601-20240630,20230614" or "none", as the core reads them (timeline::parse_ranges).
+public struct DayRanges: Sendable {
+  public let ranges: [ClosedRange<Int>]
+  public let undated: Bool
+
+  public init?(_ text: String) {
+    var ranges: [ClosedRange<Int>] = []
+    var undated = false
+    for part in text.split(separator: ",", omittingEmptySubsequences: false) {
+      if part == "none" { undated = true; continue }
+      let ends = part.split(separator: "-").compactMap { Int($0) }
+      guard (1...2).contains(ends.count), let a = ends.first, let b = ends.last, a <= b else { return nil }
+      ranges.append(a...b)
+    }
+    self.ranges = ranges
+    self.undated = undated
+  }
+
+  public func contains(_ day: Int) -> Bool { day == 0 ? undated : ranges.contains { $0.contains(day) } }
 }
 
 public enum LibraryScope: Hashable, Sendable {

@@ -152,6 +152,8 @@ struct MediaGrid<Header: View>: View {
   /// are and the words they answer ("40|mountains"), so a test can tell an answer from the one
   /// before it and count what is off screen.
   var answering: String = ""
+  /// A position to bring to the top: the timeline's scrubber and its month and year tiles.
+  var scrollTarget: Binding<Int?>? = nil
   @ViewBuilder var header: Header
 
   @Environment(AppModel.self) private var model
@@ -185,12 +187,24 @@ struct MediaGrid<Header: View>: View {
                   .padding(.horizontal, Theme.inset)
                   .padding(.top, 16)
                   .padding(.bottom, 8)
+                  .id("section:\(section.id)")
               }
             }
           }
         }
       }
       .dropsHold()
+      .onChange(of: scrollTarget?.wrappedValue) { _, target in
+        guard let target, entries.indices.contains(target) else { return }
+        // A section starting there: its header, so the day's name is on screen too.
+        if let section = sections.first(where: { $0.range.lowerBound == target && $0.title != nil }) {
+          proxy.scrollTo("section:\(section.id)", anchor: .top)
+        } else if let ids = entries.ids {
+          proxy.scrollTo(ids[target], anchor: .top)
+        } else {
+          proxy.scrollTo(target, anchor: .top)
+        }
+      }
       .onChange(of: model.viewerFocus) { _, focus in
         guard let focus, focus.hasPrefix(context + "/") else { return }
         guard let position = Int(focus.dropFirst(context.count + 1)) else { return }

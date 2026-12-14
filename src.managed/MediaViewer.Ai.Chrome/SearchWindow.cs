@@ -802,6 +802,9 @@ internal sealed class SearchWindow : Window, IDisposable
         });
     }
 
+    /// <summary>Another panel (the Timeline) takes this one's place.</summary>
+    internal void StepAside() => Hide();
+
     public void Dispose()
     {
         _disposing = true;

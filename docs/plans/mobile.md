@@ -761,6 +761,7 @@ over: native PhotoKit, and streaming rather than staging originals.
 | Connect | Nothing to type: the scan pairs the phone with the Mac and the Synology, then tests the outside route over mobile data | Code expired; code not readable; Synology not reachable (names which address failed); reachable only at home |
 | First copy | One progress line | "Copying library · 48 of 161 MB · about 25 seconds left" |
 | Library | Date-ordered grid, folders as pages | Route chip only when it matters |
+| Timeline (#814, #815) | All media itself, under its folders: Memories (On this day, trips), then Years, Months, Days with a header per day and a scrubber. Grouped on the phone from the catalogue's `taken_at`, `lat`/`lon` and `place`; no new catalogue field | No date last; no Memories when none fall on today or the library has no home; not offered in file mode |
 | Search | Field, recent searches, then results | Typing, results, nothing found |
 | Viewer | One photo, pinch and swipe | Refining; original unreachable |
 | Clip | Player and moment ticks | Too big to stream |

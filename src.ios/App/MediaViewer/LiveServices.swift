@@ -153,6 +153,25 @@ struct ModeLibrary: LibraryStore {
     return without(gone, list)
   }
 
+  /// #814, #815: the catalogue's (file mode lists folders, never a library-wide timeline).
+  func timeline(days: String?) async throws -> any MediaList {
+    guard !inFileMode(mode()) else { return ArrayMediaList([]) }
+    let list = try await catalogue.timeline(days: days)
+    guard !gone.isEmpty else { return list }
+    var kept: [MediaItem] = []
+    var dropped = false
+    for i in 0..<list.count {
+      let item = list.item(at: i)
+      if gone.contains(item.id.raw) { dropped = true } else { kept.append(item) }
+    }
+    return dropped ? ArrayMediaList.timeline(kept) : list
+  }
+
+  func moments(today: Int) async throws -> [Memory] {
+    guard !inFileMode(mode()) else { return [] }
+    return try await catalogue.moments(today: today)
+  }
+
   func folders(under parent: Folder?) async throws -> [Folder] {
     let found = try await store(for: parent).folders(under: parent)
     return gone.isEmpty ? found : found.filter { !gone.contains($0.id) }

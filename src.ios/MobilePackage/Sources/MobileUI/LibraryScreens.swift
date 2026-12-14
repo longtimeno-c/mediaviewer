@@ -45,6 +45,9 @@ struct FolderScreen: View {
   let page: FolderPage
   @Environment(AppModel.self) private var model
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  /// The timeline and Memories are the whole library's: on All media only, and not in file mode,
+  /// where the phone lists a server's folders and has no catalogue to group.
+  private var offersTimeline: Bool { page.path.isEmpty && !model.connection.fileMode }
 
   var body: some View {
     content
@@ -110,6 +113,16 @@ struct FolderScreen: View {
         .scrollBounceBehavior(.basedOnSize)
       }
       .background(Theme.ground)
+      .transition(.opacity)
+    } else if offersTimeline {
+      LibraryTimeline(page: page) {
+        noticeSlot
+        if !page.subfolders.isEmpty { FolderShelf(folders: page.subfolders) }
+        MemoryShelf()
+        if !page.others.isEmpty {
+          FileList(files: page.others, collapsedTo: Self.filesAbovePhotos)
+        }
+      }
       .transition(.opacity)
     } else {
       MediaGrid(sections: page.sections, entries: page.entries, context: page.context) {
