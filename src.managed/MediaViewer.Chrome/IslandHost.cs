@@ -79,6 +79,7 @@ public static partial class IslandHost
         public const int FolderForward = 229;  // command_id::folder_forward
         public const int NewFolder = 230;      // command_id::new_folder
         public const int PasteFiles = 231;     // command_id::paste_files
+        public const int ViewModeCycle = 233;  // command_id::view_mode_cycle (#581)
         // Milestone G: arg 1/0 = the Import add-on is loaded / absent (its
         // commands exist only while it is). OpenPath: native pulls the path
         // with TakeTreePath and opens it in the viewer.
@@ -1545,6 +1546,7 @@ public static partial class IslandHost
         AddGoItems(flyout);  // issue #220 (IslandHost.FileMenu.cs)
         flyout.Items.Add(Sep());
         flyout.Items.Add(Item("Clipping warnings", KeyOf(Command.Clipping), () => Send(Command.Clipping)));
+        flyout.Items.Add(Item("View aids", KeyOf(Command.ViewModeCycle), () => Send(Command.ViewModeCycle)));
         flyout.Items.Add(Item("Frame-time overlay", KeyOf(Command.Overlay), () => Send(Command.Overlay)));
         flyout.Items.Add(Item("Keyboard shortcuts", KeyOf(Command.Help), () => Send(Command.Help)));
     }

@@ -93,6 +93,7 @@
 #include "shell/filmstrip_hint.h"
 #include "shell/gesture.h"
 #include "shell/cull_hud.h"
+#include "gfx/view_aids.h"  // issue #581
 #include "shell/key_router.h"
 #include "shell/command_coverage.h"
 #include "shell/keymap.h"
@@ -11319,7 +11320,14 @@ bool run_canvas_command(app_state* app, mv::shell::command_id command) noexcept 
       app->input.sticky_zoom = !app->input.sticky_zoom;
       return set_level(app);
     case clipping:
-      app->input.clipping = !app->input.clipping;
+      // Issue #581: off -> blink -> steady -> off (gfx/view_aids.h).
+      app->input.clipping = static_cast<std::uint8_t>(
+          mv::gfx::next_clipping(static_cast<mv::gfx::clipping_mode>(app->input.clipping)));
+      return set_level(app);
+    case view_mode_cycle:
+      // Issue #581: peaking, R, G, B, luma, normal; one cbuffer value, no decode.
+      app->input.view_mode = static_cast<std::uint8_t>(
+          mv::gfx::next_view_mode(static_cast<mv::gfx::view_mode>(app->input.view_mode)));
       return set_level(app);
     case loupe:
     case loupe_release:

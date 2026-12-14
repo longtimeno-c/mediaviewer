@@ -120,4 +120,19 @@ inline void draw_histogram(ImDrawList* fg, ImFont* font, const image::histogram6
   fg->AddText(font, fs, ImVec2(x0, top + bh + pad * 0.5f), hi, words);
 }
 
+// Issue #581: the view aids' state ("Focus peaking", "Clipping: steady"), a
+// small pill centred on `cx` with its top at `top`. Nothing when `text` is "".
+inline void draw_view_aids_label(ImDrawList* fg, ImFont* font, const char* text, float cx, float top,
+                                 float dpi_scale) noexcept {
+  if (!fg || !text || !text[0]) return;
+  using cull_detail::rgba;
+  const float s = dpi_scale > 0.0f ? dpi_scale : 1.0f;
+  const float fs = 14.0f * s;
+  const float pad_x = 12.0f * s;
+  const float h = 26.0f * s;
+  const float w = font->CalcTextSizeA(fs, 1e9f, 0.0f, text).x + pad_x * 2.0f;
+  fg->AddRectFilled(ImVec2(cx - w * 0.5f, top), ImVec2(cx + w * 0.5f, top + h), rgba(0x141418, 0.78f), h * 0.5f);
+  fg->AddText(font, fs, ImVec2(cx - w * 0.5f + pad_x, top + (h - fs) * 0.5f), rgba(0xF5F5F8, 1.0f), text);
+}
+
 }  // namespace mv::shell

@@ -239,6 +239,7 @@ constexpr slug_row kSlugs[] = {
     {new_folder, "new_folder"},
     {paste_files, "paste_files"},
     {compare_pin, "compare_pin"},  // #578
+    {view_mode_cycle, "view_mode_cycle"},  // #581
 };
 
 struct claim {

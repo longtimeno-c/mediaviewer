@@ -34,6 +34,7 @@
 #include "core/trace.h"
 #include "gfx/present_policy.h"
 #include "gfx/texture.h"
+#include "gfx/view_aids.h"
 
 namespace mv::shell {
 
@@ -1072,6 +1073,12 @@ void present_lab::render_thread_main() noexcept {
       redraw = true;
     }
 
+    // Issue #581: blink <-> steady and the view mode are levels too.
+    if (snapshot.clipping != seen_clipping_ || snapshot.view_mode != seen_view_mode_) {
+      seen_clipping_ = snapshot.clipping;
+      seen_view_mode_ = snapshot.view_mode;
+      redraw = true;
+    }
     {
       const auto flags = static_cast<std::uint8_t>(
           (snapshot.sticky_zoom ? 0x4 : 0) |
@@ -1329,7 +1336,8 @@ void present_lab::render_thread_main() noexcept {
     const bool video_loading = video_open_ && !current_video_.texture;
     // docs/design/03 rule 4's one labelled exception: blinkies animate, so a still with
     // them on presents until C turns them off. Everything else here idles.
-    const bool blinkies = snapshot.clipping && current_image_ != nullptr;
+    // Issue #581: only blink (clipping 1) animates; steady idles like any still.
+    const bool blinkies = snapshot.clipping == 1 && current_image_ != nullptr;
     const bool fading = (fade_from_ && fade_.active(elapsed)) || result_fade_.active(elapsed);
     const bool live = video_active_ || video_loading || animating_ || camera_.moving() ||
                       pan_tail || blinkies || anim_live_ || fading;
@@ -1557,6 +1565,7 @@ void present_lab::render_thread_main() noexcept {
       bp.texture_h = static_cast<float>(shown->texture_height);
       for (int i = 0; i < 3; ++i) bp.theme_background[i] = theme_rgb[i];
       bp.clipping = snapshot.clipping;
+      bp.view_mode = snapshot.view_mode;
       bp.time_seconds = static_cast<float>(elapsed);
 
       const bool is_current = !show_previous && shown == current_image_.get();
@@ -2041,6 +2050,7 @@ void present_lab::draw_compare_left(const input_snapshot& snapshot, double elaps
   bp.texture_h = static_cast<float>(prev->texture_height);
   for (int i = 0; i < 3; ++i) bp.theme_background[i] = theme_rgb[i];
   bp.clipping = snapshot.clipping;
+  bp.view_mode = snapshot.view_mode;
   bp.time_seconds = static_cast<float>(elapsed);
   blitter_.draw(device_.context(), prev->srv.Get(), bp);
 }
@@ -2136,6 +2146,7 @@ void present_lab::draw_before(const input_snapshot& snapshot, const compare_fram
   for (int i = 0; i < 6; ++i) bp.uv_inverse[i] = inverse.m[i];
   for (int i = 0; i < 3; ++i) bp.theme_background[i] = theme_rgb[i];
   bp.clipping = snapshot.clipping;
+  bp.view_mode = snapshot.view_mode;
   bp.time_seconds = static_cast<float>(elapsed);
   blitter_.draw(device_.context(), b->srv.Get(), bp);
 }
@@ -2392,6 +2403,13 @@ void present_lab::draw_view_overlays(const input_snapshot& snapshot) noexcept {
     draw_cull_hud(fg, font, cull_hud_of(snapshot.meta.rating, snapshot.meta.label), view.x + view.w * 0.5f,
                   view.y + view.h - pad, snapshot.dpi_scale, snapshot.info_overlay ? 1.0f : flash);
   }
+  // Issue #581: what the view aids are showing, top-centre, while a still is up.
+  if (still_up) {
+    char aids[64];
+    gfx::view_aids_line(static_cast<gfx::clipping_mode>(snapshot.clipping),
+                        static_cast<gfx::view_mode>(snapshot.view_mode), aids, sizeof(aids));
+    draw_view_aids_label(fg, font, aids, view.x + view.w * 0.5f, view.y + pad, snapshot.dpi_scale);
+  }
 }
 
 void present_lab::draw_frame(const input_snapshot& snapshot, double elapsed_seconds) noexcept {
@@ -2591,7 +2609,7 @@ void present_lab::draw_overlay(const input_snapshot& snapshot) noexcept {
     ImGui::Text("view     zoom %.2f  pan %.1f, %.1f  %s", camera_.zoom(), camera_.pan_x(),
                 camera_.pan_y(), camera_.fit_mode() ? "fit" : (camera_.zoom() == 1.0f ? "100%" : ""));
     ImGui::Text("decode is off the render thread — pan must not start one");
-    if (snapshot.clipping && current_image_) {
+    if (snapshot.clipping == 1 && current_image_) {
       ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
                          "blinkies on: presenting until C (docs/design/03 rule 4 exception)");
     }

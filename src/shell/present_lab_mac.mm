@@ -54,6 +54,7 @@
 #include "core/crash_context.h"
 #include "core/trace.h"
 #include "gfx/pace_json.h"
+#include "gfx/view_aids.h"
 #include "image/pipeline_mac.h"
 #include "image/upload_mac.h"
 #include "io/file.h"
@@ -2134,7 +2135,7 @@ void present_lab_mac::render_thread_main() noexcept {
         // docs/design/03 rule 4's one labelled exception, as on Windows: blinkies
         // animate, so a still with them on presents until C turns them off.
         const bool blinkies =
-            snapshot.clipping && current_image_ && !video_frame_ && !snapshot.blackout;
+            snapshot.clipping == 1 && current_image_ && !video_frame_ && !snapshot.blackout;  // #581: steady idles
         req.animating = animating_ || blinkies;
         {
           float pw = 0, ph = 0;
@@ -2464,6 +2465,13 @@ void present_lab_mac::render_thread_main() noexcept {
                           view_x + view_w * 0.5f, view_y + view_h - pad, scale,
                           snapshot.info_overlay ? 1.0f : flash);
           }
+          // Issue #581: what the view aids are showing, top-centre.
+          if (still_shown) {
+            char aids[64];
+            gfx::view_aids_line(static_cast<gfx::clipping_mode>(snapshot.clipping),
+                                static_cast<gfx::view_mode>(snapshot.view_mode), aids, sizeof(aids));
+            draw_view_aids_label(fg, ImGui::GetFont(), aids, view_x + view_w * 0.5f, view_y + pad, scale);
+          }
         }
 
         ImGui::Render();
@@ -2542,6 +2550,7 @@ void present_lab_mac::render_thread_main() noexcept {
           for (int i = 0; i < 3; ++i) bp.theme_background[i] = theme_rgb[i];
           bp.time_seconds = static_cast<float>(elapsed);
           bp.clipping = snapshot.clipping;
+          bp.view_mode = snapshot.view_mode;
           // PR 11: the colour kernel's uniforms, and the FP16 working texture
           // in place of the 8-bit one once it has landed for this still; until
           // then the same kernel runs on the 8-bit texture.
@@ -2661,6 +2670,7 @@ void present_lab_mac::render_thread_main() noexcept {
             for (int i = 0; i < 3; ++i) pb.theme_background[i] = theme_rgb[i];
             pb.time_seconds = static_cast<float>(elapsed);
             pb.clipping = snapshot.clipping;
+            pb.view_mode = snapshot.view_mode;
             if (scissor_to(compare_split_.left_x, view_y, compare_split_.left_w, view_h)) {
               blitter_.draw((__bridge void*)enc, prev.texture, pb);
             }

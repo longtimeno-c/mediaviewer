@@ -179,7 +179,8 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | *(unbound)* | browse | **Auto enhance** (`auto_enhance`): the Edit header's ✦ Auto ([07](07-photo-editing.md) "Auto") |
 | *(unbound)* | Viewing | **Wider / Narrower side pane** (`pane_wider` / `pane_narrower`): right column ±40, 280–720 ([20](20-edit-workspace.md) "The right column") |
 | `S` | browse, video, island | Sticky zoom on advance |
-| `C` | Viewing | Clipping blinkies |
+| `C` | Viewing | Clipping: off → blinking → **steady** → off (issue #581). Steady shows the same red and blue without flashing and idles |
+| `Shift+P` | Viewing | **View aids** (issue #581): focus peaking → red → green → blue → luma → normal. A pill at the top of the canvas names what is on; View ▸ Cycle View Aids on the Mac |
 | `O` | Viewing | On-canvas info overlay (filename, index, exposure triangle), an RGB + luma histogram with the clipped / crushed share (top-right), and the cull HUD (below) |
 | `Shift+O` | Viewing | AF-point quads from maker notes already read |
 | `Shift+Z` | browse | Zoom to the AF point: 100 % on the in-focus point (`shell/af_focus.h`); "No AF point recorded" when none |
@@ -192,6 +193,14 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | `P` | browse | **Pin compare reference** (issue #578): the still on screen becomes the left half, and compare comes up; `P` again unpins. View ▸ Pin Compare Reference on the Mac |
 | `;` | browse, video | Play a Live Photo's motion once with audio; `;`, `Esc` or navigation return early. Mac: not built |
 | `Ctrl+Shift+A` | all | Always on top (`HWND_TOPMOST`) |
+
+**View aids** (issue #581, `gfx/view_aids.h`, the tokens in `gfx/view_aids_tokens.h` shared by
+`blit.hlsl`, the MSL in `blit_metal.mm` and the C++ tests). One cbuffer value each, `view_mode`
+(the old `unused0`) and `clipping` (0 off, 1 blink, 2 steady); no decode, no extra pass. **Focus
+peaking** is a 3×3 Sobel on √luma, its nine samples one screen pixel apart at the mip that matches
+the screen, so what lights green is what is sharp at the size shown; a soft edge and noise stay
+dark. **Isolation** shows R, G, B or Rec.709 luma as grey, after the edit's colour. Both work on
+the tiled path too (D3D11 `ps_tile` samples its own tile).
 
 **Two-up compare** (`shell/compare.h`): current still right, the previous still's resident
 texture left, one present, no decode; pan/zoom/`0`–`4` move both at the same fit-relative scale;

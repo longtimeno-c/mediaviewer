@@ -458,6 +458,9 @@ enum class command_id : std::uint16_t {
   // Issue #578 (docs/design/16 "View"): P pins the still on screen as two-up
   // compare's left half, so a burst walks against one fixed pick; again unpins.
   compare_pin,
+  // Issue #581 (docs/design/16 "View"): Shift+P cycles the view mode: focus
+  // peaking, then red / green / blue / luma isolation, then back to normal.
+  view_mode_cycle,
   count
 };
 inline constexpr int kAddonCommandSlots = 8;

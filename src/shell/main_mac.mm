@@ -115,6 +115,7 @@
 #include "meta/meta.h"
 #include "meta/tables.h"
 #include "shell/cull_hud.h"
+#include "gfx/view_aids.h"  // issue #581
 #include "shell/key_router.h"
 #include "shell/keymap.h"
 #include "shell/print_layout.h"
@@ -8376,6 +8377,7 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuPasteFiles: return paste_files;
     case kMenuCompare: return compare_two_up;
     case kMenuComparePin: return compare_pin;
+    case kMenuViewMode: return view_mode_cycle;
     default: return none;
   }
 }
@@ -8565,6 +8567,7 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuPasteFiles: if (![self pasteFilesHere]) NSBeep(); break;
     case kMenuCompare: (void)[self runCommand:mv::shell::command_id::compare_two_up back:mv::shell::back_target::none]; break;
     case kMenuComparePin: (void)[self runCommand:mv::shell::command_id::compare_pin back:mv::shell::back_target::none]; break;
+    case kMenuViewMode: (void)[self runCommand:mv::shell::command_id::view_mode_cycle back:mv::shell::back_target::none]; break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
     case kMenuMetadata: [self runCommand:mv::shell::command_id::metadata_pane back:mv::shell::back_target::none]; break;
@@ -8928,6 +8931,7 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [view addItem:[NSMenuItem separatorItem]];
   [self addMenuItem:@"Compare with Previous" cmd:kMenuCompare key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Pin Compare Reference" cmd:kMenuComparePin key:@"" mods:0 toMenu:view];
+  [self addMenuItem:@"Cycle View Aids" cmd:kMenuViewMode key:@"" mods:0 toMenu:view];  // #581
   [view addItem:[NSMenuItem separatorItem]];
   NSMenuItem* sortHolder = [view addItemWithTitle:@"Sort By" action:nil keyEquivalent:@""];
   NSMenu* sortMenu = [[NSMenu alloc] initWithTitle:@"Sort By"];
@@ -9703,7 +9707,18 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
       return YES;
     }
     // View state the render thread draws from (levels, not edges).
-    case clipping: _snap.clipping = !_snap.clipping; [self pokeSnapshot]; return YES;
+    case clipping:
+      // Issue #581: off -> blink -> steady -> off (gfx/view_aids.h).
+      _snap.clipping = static_cast<std::uint8_t>(
+          mv::gfx::next_clipping(static_cast<mv::gfx::clipping_mode>(_snap.clipping)));
+      [self pokeSnapshot];
+      return YES;
+    case view_mode_cycle:
+      // Issue #581: peaking, R, G, B, luma, normal; one cbuffer value, no decode.
+      _snap.view_mode = static_cast<std::uint8_t>(
+          mv::gfx::next_view_mode(static_cast<mv::gfx::view_mode>(_snap.view_mode)));
+      [self pokeSnapshot];
+      return YES;
     case loupe: case loupe_release:
       // The loupe magnifies a still. On a clip or an empty canvas Z is not
       // ours: do not swallow it and then draw nothing.

@@ -165,6 +165,8 @@ camera (pan and zoom move both), and `P` pins a reference, so every frame you wa
 one pick. `Esc` unpins, then closes the compare.
 In fullscreen, where the toolbar is hidden, every rating, label or reject flashes on the photo
 for a moment, and `O` adds a live RGB histogram with the share of clipped highlights and crushed shadows.
+`Shift+P` lights the sharp edges in green (focus peaking) or shows one colour channel at a time, and
+`C` pressed twice holds the clipping warning steady instead of blinking.
 
 ## Video that lives with your photos
 

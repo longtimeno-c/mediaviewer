@@ -376,6 +376,7 @@ constexpr binding kBindings[] = {
     // The culling set, one appended block. Issue #578: plain P was trim
     // preview only (kTrim); in browse it pins compare's reference.
     row(C('P'), mod_none, kBrowse, edge, compare_pin),
+    row(C('P'), mod_shift, kViewing, edge, view_mode_cycle),  // #581
 };
 
 // The router's index stores row + 1 in a byte.
@@ -616,6 +617,7 @@ constexpr command_info kCommands[] = {
     {new_folder, "New folder"},
     {paste_files, "Paste files here"},
     {compare_pin, "Pin compare reference"},
+    {view_mode_cycle, "View aids"},
 };
 
 const char* named_key(key k) noexcept {

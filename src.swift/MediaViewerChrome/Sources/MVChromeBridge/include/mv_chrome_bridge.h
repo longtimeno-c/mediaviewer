@@ -59,7 +59,7 @@ enum MvMenuCmd : int32_t {
   kMenuBack, kMenuForward, kMenuEnclosing, kMenuNewFolder, kMenuPasteFiles,
   // The culling set, one appended block. Issue #578: View > Compare with
   // Previous (|) and Pin Compare Reference (P).
-  kMenuCompare, kMenuComparePin,
+  kMenuCompare, kMenuComparePin, kMenuViewMode,
 };
 typedef enum MvMenuCmd MvMenuCmd;
 

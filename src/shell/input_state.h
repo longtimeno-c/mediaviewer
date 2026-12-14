@@ -274,7 +274,10 @@ struct input_snapshot {
   // activity_seq for its one redraw.
   welcome_recents recents;
   bool sticky_zoom = false;     // S
-  bool clipping = false;        // C
+  // C (issue #581: gfx::clipping_mode, 0 off, 1 blink, 2 steady; only blink
+  // animates) and Shift+P (gfx::view_mode: normal, peaking, R, G, B, luma).
+  std::uint8_t clipping = 0;
+  std::uint8_t view_mode = 0;
   bool loupe = false;           // held Z
   // Arrow nudges since Z went down, in steps of a twentieth of the canvas.
   std::int32_t loupe_steps_x = 0;

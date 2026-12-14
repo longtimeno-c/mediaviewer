@@ -13,6 +13,7 @@
 #include "edit/histogram.h"
 #include "image/colour.h"
 #include "image/histogram64.h"
+#include "gfx/view_aids.h"
 #include "image/linear.h"
 #include "shell/commands.h"
 #include "shell/cull_hud.h"
@@ -240,4 +241,103 @@ TEST_CASE("cull HUD: star points and the histogram polyline land in their boxes"
   CHECK(line[63 * 2] < 164.0f);
   histogram_polyline(bins, 3, 100.0f, 20.0f, 64.0f, 100.0f, line);
   CHECK(line[10 * 2 + 1] == 70.0f);
+}
+
+// ---- Issue #581: the view aids ------------------------------------------------
+
+TEST_CASE("view aids: C cycles off, blink, steady; only blink is live", "[culling][view_aids]") {
+  using mv::gfx::clipping_mode;
+  CHECK(mv::gfx::next_clipping(clipping_mode::off) == clipping_mode::blink);
+  CHECK(mv::gfx::next_clipping(clipping_mode::blink) == clipping_mode::steady);
+  CHECK(mv::gfx::next_clipping(clipping_mode::steady) == clipping_mode::off);
+  CHECK(mv::gfx::clipping_live(clipping_mode::blink));
+  CHECK_FALSE(mv::gfx::clipping_live(clipping_mode::steady));
+  CHECK_FALSE(mv::gfx::clipping_live(clipping_mode::off));
+}
+
+TEST_CASE("view aids: Shift+P walks every view mode and back to normal", "[culling][view_aids]") {
+  using mv::gfx::view_mode;
+  view_mode m = view_mode::normal;
+  const view_mode want[] = {view_mode::peaking, view_mode::red, view_mode::green, view_mode::blue,
+                            view_mode::luma, view_mode::normal};
+  for (view_mode w : want) {
+    m = mv::gfx::next_view_mode(m);
+    CHECK(m == w);
+  }
+  char line[64];
+  mv::gfx::view_aids_line(mv::gfx::clipping_mode::off, view_mode::normal, line, sizeof(line));
+  CHECK(std::strcmp(line, "") == 0);
+  mv::gfx::view_aids_line(mv::gfx::clipping_mode::steady, view_mode::peaking, line, sizeof(line));
+  CHECK(std::strcmp(line, "Focus peaking   \xC2\xB7   Clipping: steady") == 0);
+  mv::gfx::view_aids_line(mv::gfx::clipping_mode::blink, view_mode::normal, line, sizeof(line));
+  CHECK(std::strcmp(line, "Clipping: blink") == 0);
+  char tiny[6];
+  mv::gfx::view_aids_line(mv::gfx::clipping_mode::steady, view_mode::luma, tiny, sizeof(tiny));
+  CHECK(std::strlen(tiny) == 5);
+}
+
+TEST_CASE("view aids: isolation shows one channel as grey", "[culling][view_aids]") {
+  namespace k = mv::gfx::kernel;
+  const k::float3 c(0.8f, 0.4f, 0.1f);
+  auto same = [](k::float3 v, float x) { return std::fabs(v.x - x) < 1e-6f && v.x == v.y && v.y == v.z; };
+  CHECK(same(k::mv_isolate(c, 2.0f), 0.8f));
+  CHECK(same(k::mv_isolate(c, 3.0f), 0.4f));
+  CHECK(same(k::mv_isolate(c, 4.0f), 0.1f));
+  CHECK(same(k::mv_isolate(c, 5.0f), 0.2126f * 0.8f + 0.7152f * 0.4f + 0.0722f * 0.1f));
+  const k::float3 n = k::mv_isolate(c, 0.0f);
+  CHECK((n.x == c.x && n.y == c.y && n.z == c.z));
+  const k::float3 p = k::mv_isolate(c, 1.0f);  // peaking leaves the colour alone
+  CHECK((p.x == c.x && p.y == c.y && p.z == c.z));
+}
+
+namespace {
+// The peaking kernel over a 1-D step across x, its 3x3 window centred on the
+// edge: `blur` texels of linear ramp between dark and light (0 = a hard edge).
+float peak_across_edge(float dark, float light, int blur) {
+  namespace k = mv::gfx::kernel;
+  auto at = [&](int x) {
+    float t = blur <= 0 ? (x > 0 ? 1.0f : 0.0f)
+                        : std::fmin(std::fmax((static_cast<float>(x) + blur * 0.5f) / blur, 0.0f), 1.0f);
+    const float v = dark + (light - dark) * t;
+    return k::mv_peak_luma(k::float3(v, v, v));
+  };
+  const float l0 = at(-1), l1 = at(0), l2 = at(1);
+  return k::mv_peak_strength(l0, l1, l2, l0, l2, l0, l1, l2);
+}
+}  // namespace
+
+TEST_CASE("view aids: focus peaking lights a sharp edge, not a soft one or a flat field",
+          "[culling][view_aids]") {
+  namespace k = mv::gfx::kernel;
+  // Flat fields, dark to bright: nothing.
+  for (float v : {0.0f, 0.02f, 0.18f, 0.5f, 1.0f}) {
+    const float l = k::mv_peak_luma(k::float3(v, v, v));
+    CHECK(k::mv_peak_strength(l, l, l, l, l, l, l, l) == 0.0f);
+  }
+  // A hard edge of ordinary contrast lights fully; the same edge spread over
+  // eight texels (out of focus at this size) does not light at all.
+  CHECK(peak_across_edge(0.05f, 0.5f, 0) == 1.0f);
+  CHECK(peak_across_edge(0.05f, 0.5f, 8) == 0.0f);
+  // Sharper means brighter: strength never falls as the blur shrinks.
+  float last = -1.0f;
+  for (int blur = 12; blur >= 0; --blur) {
+    const float s = peak_across_edge(0.05f, 0.5f, blur);
+    CHECK(s >= last);
+    last = s;
+  }
+  // Noise-level steps (a 2 % step in the shadows) stay dark.
+  CHECK(peak_across_edge(0.02f, 0.04f, 0) == 0.0f);
+  // The tint pulls toward green by the strength; zero leaves the pixel alone.
+  const k::float3 g = k::mv_peak_tint(k::float3(0.2f, 0.2f, 0.2f), 1.0f);
+  CHECK(g.y > 0.8f);
+  CHECK(g.x < 0.2f);
+  const k::float3 z = k::mv_peak_tint(k::float3(0.2f, 0.3f, 0.4f), 0.0f);
+  CHECK((z.x == 0.2f && z.y == 0.3f && z.z == 0.4f));
+}
+
+TEST_CASE("view aids: Shift+P cycles the view mode; C stays clipping", "[culling][view_aids][router]") {
+  key_router r;
+  CHECK(r.on_key(down(char_key('P'), mod_shift), still()).command == command_id::view_mode_cycle);
+  CHECK(r.on_key(down(char_key('P')), still()).command == command_id::compare_pin);
+  CHECK(r.on_key(down(char_key('C')), still()).command == command_id::clipping);
 }

@@ -521,6 +521,8 @@ class present_lab {
   void draw_before(const input_snapshot& snapshot, const compare_frame& f, double elapsed,
                    const float theme_rgb[3]) noexcept;
   std::uint8_t seen_view_flags_ = 0;
+  std::uint8_t seen_clipping_ = 0;   // issue #581
+  std::uint8_t seen_view_mode_ = 0;
   // Issue #408: the theme's tokens (one redraw when they change) and the
   // home's ground effect, which ticks at 10 Hz by its rest rule.
   home_theme seen_home_{};
