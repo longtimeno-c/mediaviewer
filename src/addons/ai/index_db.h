@@ -583,6 +583,13 @@ class index_db {
     std::vector<track_point> track;  // #606: its route, from tracks; empty for most
   };
   [[nodiscard]] result<std::vector<located>> located_assets(std::int64_t after_id, std::size_t limit);
+  // Albums (docs/plans/albums.md §1): the files of exactly `size` bytes, with their capture time
+  // (0 when unknown), so an album can find a file again after a rename or a move. At most `limit`.
+  struct sized {
+    std::string path;
+    std::int64_t taken_at = 0;
+  };
+  [[nodiscard]] result<std::vector<sized>> assets_of_size(std::uint64_t size, std::size_t limit);
   // An FTS5 MATCH over asset_text (empty when the index has no FTS5). For a
   // reader that does not keep the text in memory. `words` is what was typed:
   // each word is matched as a quoted string (fts_phrases), never parsed as

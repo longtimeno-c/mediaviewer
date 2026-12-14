@@ -531,6 +531,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/driftwire.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/phone.cmake")
 # Another desktop opens the host's drives (docs/plans/desktop-client.md): part of the app.
 include("${CMAKE_CURRENT_LIST_DIR}/remote.cmake")
+# Albums (docs/plans/albums.md): part of the app.
+include("${CMAKE_CURRENT_LIST_DIR}/album.cmake")
 
 # Milestone H: host table v2's pixels (src/abi/addon_media.h) over the still
 # pipeline, the clip sampler and the JPEG-512 cache. In the app; knows no
@@ -762,6 +764,8 @@ set(MV_MAC_HOST_SOURCES
   # docs/plans/desktop-client.md §6a: a paired server's SMB shares in the Finder (NetFS).
   src/shell/lan_share_mac.mm
   src/shell/lan_share_mac.h
+  # Albums (docs/plans/albums.md): mv_albums_*, portable, the same file as Windows' core.
+  src/abi/album_abi.cpp
 )
 set_source_files_properties(
   src/shell/main_mac.mm
@@ -787,6 +791,7 @@ function(mv_mac_host target)
     # Phone access is the add-on's.
     mv_phone
     mv_remote
+    mv_album_store
     mv_io
     mv_player
     imgui::imgui
@@ -936,6 +941,10 @@ if(MV_BUILD_TESTS)
   endif()
   add_executable(mv_tests
     tests/test_result.cpp
+    # docs/plans/albums.md: the album model, its merge and conflict rule, the store.
+    tests/test_album.cpp
+    tests/test_album_abi.cpp
+    src/abi/album_abi.cpp
     tests/test_spsc_ring.cpp
     tests/test_job_system.cpp
     tests/test_boot_timeline.cpp
@@ -1094,7 +1103,7 @@ if(MV_BUILD_TESTS)
     # Issue #344 slice 3: the Places add-on's map, Place section and search.
     tests/test_places.cpp
   )
-  target_link_libraries(mv_tests PRIVATE
+  target_link_libraries(mv_tests PRIVATE mv_album_store
     mv_remote
     mv_wire
     mv_core

@@ -465,6 +465,8 @@ class engine {
   [[nodiscard]] std::string people_json(const std::string& scope_dir = std::string(),
                                         std::uint32_t scope = MV_AI_SCOPE_ALL);
   [[nodiscard]] std::string person_faces_json(std::int64_t person); // [worker-thread]
+  // Albums: the indexed files of exactly `size` bytes, {"files":[{"path","taken"}]}. [worker-thread]
+  [[nodiscard]] result<std::string> assets_of_size_json(std::uint64_t size);
   [[nodiscard]] expected person_rename(std::int64_t person, const std::string& name, std::int64_t cover = 0);
   [[nodiscard]] expected person_merge(std::int64_t into, std::int64_t from);
   [[nodiscard]] expected face_reject(std::int64_t face);

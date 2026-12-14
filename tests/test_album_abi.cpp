@@ -1,0 +1,165 @@
+// Copyright (C) 2026 longtimeno-c
+// SPDX-License-Identifier: GPL-3.0-or-later
+// mv_albums_call (mediaviewer.h 0.48, docs/plans/albums.md) over real files in a temporary
+// folder: never writes a media file, an item in many albums, a missing file shown as missing,
+// a renamed file found again through the index's files of its size.
+#include <catch2/catch_test_macros.hpp>
+
+#include <mediaviewer/mediaviewer.h>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include "album/store.h"
+#include "core/json.h"
+#include "io/paths.h"
+#if defined(__APPLE__)
+#include "addon/index_locations.h"
+#endif
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::string call(const std::string& req, mv_status* st = nullptr) {
+  std::string out(64 * 1024, '\0');
+  std::uint32_t needed = 0;
+  const mv_status s = mv_albums_call(req.c_str(), out.data(), static_cast<std::uint32_t>(out.size()), &needed);
+  if (st) *st = s;
+  out.resize(s == MV_OK ? needed - 1 : 0);
+  return out;
+}
+
+mv::json::value parsed(const std::string& text) {
+  auto v = mv::json::parse(text);
+  REQUIRE(v);
+  return *v;
+}
+
+std::string quoted(const std::string& s) {
+  mv::json::writer w;
+  w.string(s);
+  return w.take();
+}
+
+std::string write_file(const fs::path& p, char fill, std::size_t n = 5000) {
+  std::ofstream(p, std::ios::binary) << std::string(n, fill);
+  return p.string();
+}
+
+std::vector<std::uint8_t> bytes_of(const std::string& p) {
+  std::ifstream in(p, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+}  // namespace
+
+TEST_CASE("mv_albums_call: create, add, list, items, rename, remove, delete and restore", "[album][abi]") {
+  const fs::path dir = fs::temp_directory_path() / ("mv_album_abi_" + mv::album::random_hex(8));
+  fs::create_directories(dir / "media");
+  fs::create_directories(dir / "store");
+  // The store is process-wide and opened on first use: point it at this test's folder first.
+  mv::io::set_albums_dir_override((dir / "store").string());
+#if defined(_WIN32)
+  _putenv_s("MV_DEV_ALBUMS_DIR", (dir / "store").string().c_str());  // the core DLL's own copy
+#endif
+  const std::string a = write_file(dir / "media" / "a.jpg", 'a');
+  const std::string b = write_file(dir / "media" / "b.jpg", 'b');
+  const std::string c = write_file(dir / "media" / "c.jpg", 'c');
+  const auto a_bytes = bytes_of(a);
+
+  const auto made = parsed(call("{\"do\":\"create\",\"name\":\"Beach\",\"items\":[" + quoted(a) + "," + quoted(b) + "]}"));
+  const std::string id = *made.str("id");
+  REQUIRE(id.size() == 32);
+  const auto second = parsed(call("{\"do\":\"create\",\"name\":\"Best of\",\"items\":[" + quoted(a) + "]}"));
+  const std::string id2 = *second.str("id");
+  const auto gen = mv_albums_generation();
+
+  // Adding the item on screen and a marked set; an item already there is not added twice.
+  const auto added = parsed(call("{\"do\":\"add\",\"id\":\"" + id + "\",\"items\":[" + quoted(c) + "," + quoted(a) + "]}"));
+  REQUIRE(added.find("entries")->a.size() == 2);
+  CHECK(mv_albums_generation() > gen);
+
+  auto list = parsed(call("{\"do\":\"list\"}"));
+  const auto* albums = list.find("albums");
+  REQUIRE(albums->a.size() == 2);
+  CHECK(*albums->a[0].str("name") == "Beach");
+  CHECK(albums->a[0].integer("count") == 3);
+  CHECK(*albums->a[0].str("cover") == a);
+
+  // An item can be in many albums.
+  auto in = parsed(call("{\"do\":\"containing\",\"path\":" + quoted(a) + "}"));
+  CHECK(in.find("albums")->a.size() == 2);
+
+  // Remove b's file: it shows as missing, never dropped.
+  fs::remove(b);
+  auto items = parsed(call("{\"do\":\"items\",\"id\":\"" + id + "\"}"));
+  REQUIRE(items.find("items")->a.size() == 3);
+  CHECK(*items.find("items")->a[1].str("state") == "missing");
+  CHECK(*items.find("items")->a[1].str("name") == "b.jpg");
+  CHECK(items.integer("missing") == 1);
+  CHECK(*items.find("items")->a[0].str("state") == "here");
+
+#if defined(__APPLE__)
+  // Rename a's file: with the index's files of that size, found again and repointed.
+  const std::string renamed = (dir / "media" / "renamed.jpg").string();
+  fs::rename(a, renamed);
+  mv::addon::publish_ai_same_size([&](std::uint64_t) -> mv::result<std::string> {
+    return std::string("{\"files\":[{\"path\":") + quoted(renamed) + ",\"taken\":0}]}";
+  });
+  items = parsed(call("{\"do\":\"items\",\"id\":\"" + id + "\"}"));
+  CHECK(*items.find("items")->a[0].str("state") == "moved");
+  CHECK(*items.find("items")->a[0].str("path") == renamed);
+  mv::addon::publish_ai_same_size(nullptr);
+  items = parsed(call("{\"do\":\"items\",\"id\":\"" + id + "\"}"));
+  CHECK(*items.find("items")->a[0].str("state") == "here");  // repointed
+  CHECK(bytes_of(renamed) == a_bytes);  // never written
+#else
+  CHECK(bytes_of(a) == a_bytes);
+#endif
+
+  // Reorder, cover, remove, rename.
+  const std::string first = *items.find("items")->a[0].str("entry");
+  const std::string third = *items.find("items")->a[2].str("entry");
+  CHECK(call("{\"do\":\"move\",\"id\":\"" + id + "\",\"entry\":\"" + third + "\",\"before\":\"" + first + "\"}") == "{}");
+  CHECK(call("{\"do\":\"cover\",\"id\":\"" + id + "\",\"entry\":\"" + first + "\"}") == "{}");
+  CHECK(call("{\"do\":\"remove\",\"id\":\"" + id + "\",\"entries\":[\"" + first + "\"]}") == "{}");
+  CHECK(call("{\"do\":\"rename\",\"id\":\"" + id + "\",\"name\":\"Beach 2026\"}") == "{}");
+  items = parsed(call("{\"do\":\"items\",\"id\":\"" + id + "\"}"));
+  CHECK(*items.str("name") == "Beach 2026");
+  REQUIRE(items.find("items")->a.size() == 2);
+  CHECK(*items.find("items")->a[0].str("entry") == third);
+
+  // Delete is kept as Recently deleted; restore brings it back.
+  CHECK(call("{\"do\":\"delete\",\"id\":\"" + id2 + "\"}") == "{}");
+  list = parsed(call("{\"do\":\"list\"}"));
+  CHECK(list.find("albums")->a.size() == 1);
+  CHECK(list.find("deleted")->a.size() == 1);
+  CHECK(call("{\"do\":\"restore\",\"id\":\"" + id2 + "\"}") == "{}");
+  CHECK(parsed(call("{\"do\":\"list\"}")).find("albums")->a.size() == 2);
+
+  // Bad requests.
+  mv_status st = MV_OK;
+  (void)call("{\"do\":\"rename\",\"id\":\"" + id + "\",\"name\":\"\"}", &st);
+  CHECK(st == MV_ERR_INVALID_ARG);
+  (void)call("{\"do\":\"add\",\"id\":\"" + id + "\",\"items\":[" + quoted((dir / "nope.jpg").string()) + "]}", &st);
+  CHECK(st == MV_ERR_INVALID_ARG);
+  (void)call("{\"do\":\"frobnicate\"}", &st);
+  CHECK(st == MV_ERR_INVALID_ARG);
+  (void)call("not json", &st);
+  CHECK(st == MV_ERR_INVALID_ARG);
+
+  // Photos and paired-computer items are kept by reference and reported as remote.
+  (void)call("{\"do\":\"add\",\"id\":\"" + id + "\",\"items\":[\"photos:ABC/L0/001\",\"remote:00112233aabbccdd/0123456789abcdef/2024/x.jpg\"]}", &st);
+  CHECK(st == MV_OK);
+  items = parsed(call("{\"do\":\"items\",\"id\":\"" + id + "\"}"));
+  const auto& rows = items.find("items")->a;
+  REQUIRE(rows.size() == 4);
+  CHECK(*rows[2].str("path") == "photos:ABC/L0/001");
+  CHECK(*rows[3].str("path") == "remote:00112233aabbccdd/0123456789abcdef/2024/x.jpg");
+  CHECK(*rows[3].str("state") == "remote");
+
+  CHECK(fs::exists(dir / "store" / "albums.json"));
+  fs::remove_all(dir);
+}

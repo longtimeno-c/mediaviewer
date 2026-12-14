@@ -20,6 +20,7 @@ struct source_state {
   eyes_source eyes;              // under m (slice 6)
   faces_source faces;            // under m (edit-refresh S10)
   person_faces_source person_faces;  // under m (2026-11-07)
+  same_size_source same_size;        // under m (albums)
   std::uint32_t in_flight = 0;   // under m
   std::condition_variable changed;  // a publish or a decline
   index_wanted_fn wanted;           // under m
@@ -113,6 +114,7 @@ void retract_index_locations() noexcept {
     s.eyes = nullptr;
     s.faces = nullptr;
     s.person_faces = nullptr;
+    s.same_size = nullptr;
     s.epoch.fetch_add(1, std::memory_order_acq_rel);
   }
 }
@@ -298,6 +300,50 @@ person_faces_source ai_person_faces(const mv_ai_api* api) {
     if (st == MV_ERR_INVALID_ARG && needed > out.size()) {
       out.assign(needed, '\0');
       st = api->person_faces_json(api->ctx, person, out.data(), static_cast<std::uint32_t>(out.size()), &needed);
+    }
+    if (st != MV_OK) return err(static_cast<status>(st));
+    out.resize(std::strlen(out.c_str()));
+    return out;
+  };
+}
+
+void publish_ai_same_size(same_size_source source) {
+  source_state& s = state();
+  std::lock_guard lock(s.m);
+  s.same_size = std::move(source);
+}
+
+result<std::string> ai_same_size_json(std::uint64_t size) {
+  source_state& s = state();
+  same_size_source fn;
+  {
+    std::lock_guard lock(s.m);
+    if (!s.same_size) return err(status::not_found);
+    fn = s.same_size;
+    ++s.in_flight;
+  }
+  struct leave {
+    source_state& s;
+    ~leave() {
+      std::lock_guard lock(s.m);
+      if (--s.in_flight == 0) s.idle.notify_all();
+    }
+  } on_leave{s};
+  return fn(size);
+}
+
+same_size_source ai_same_size(const mv_ai_api* api) {
+  if (!api || api->struct_size < offsetof(mv_ai_api, assets_of_size_json) + sizeof(api->assets_of_size_json) ||
+      !api->assets_of_size_json) {
+    return nullptr;
+  }
+  return [api](std::uint64_t size) -> result<std::string> {
+    std::string out(64 * 1024, '\0');
+    std::uint32_t needed = 0;
+    mv_status st = api->assets_of_size_json(api->ctx, size, out.data(), static_cast<std::uint32_t>(out.size()), &needed);
+    if (st == MV_ERR_INVALID_ARG && needed > out.size()) {
+      out.assign(needed, '\0');
+      st = api->assets_of_size_json(api->ctx, size, out.data(), static_cast<std::uint32_t>(out.size()), &needed);
     }
     if (st != MV_OK) return err(static_cast<status>(st));
     out.resize(std::strlen(out.c_str()));

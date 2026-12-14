@@ -18,6 +18,7 @@ std::string g_addons_override;
 std::string g_open_addons_override;
 std::string g_addon_settings_override;
 std::string g_phone_override;
+std::string g_albums_override;
 std::string g_snapshot_override;
 std::string g_clipboard_override;
 
@@ -139,6 +140,26 @@ result<std::string> addon_settings_dir() {
     return err(status::io);
   }
   const std::wstring dir = std::wstring(local) + L"\\MediaViewer\\addon-settings";
+  return utf8_from_wide(dir.c_str());
+}
+
+void set_albums_dir_override(std::string_view utf8_dir) {
+  std::lock_guard lock(g_mu);
+  g_albums_override.assign(utf8_dir);
+}
+
+result<std::string> albums_dir() {
+  {
+    std::lock_guard lock(g_mu);
+    if (!g_albums_override.empty()) return g_albums_override;
+  }
+  // Tests: the core DLL has its own copy of the override above.
+  if (std::string dev = dev_override(L"MV_DEV_ALBUMS_DIR"); !dev.empty()) return dev;
+  wchar_t local[MAX_PATH]{};
+  if (FAILED(::SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local))) {
+    return err(status::io);
+  }
+  const std::wstring dir = std::wstring(local) + L"\\MediaViewer\\albums";
   return utf8_from_wide(dir.c_str());
 }
 

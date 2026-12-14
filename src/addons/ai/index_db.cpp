@@ -1862,6 +1862,18 @@ result<std::vector<index_db::located>> index_db::located_assets(std::int64_t aft
   return out;
 }
 
+result<std::vector<index_db::sized>> index_db::assets_of_size(std::uint64_t size, std::size_t limit) {
+  std::vector<sized> out;
+  std::lock_guard lock(m_);
+  // A scan of `assets` (no index on size): ~2 ms at 20k rows, run only for an album item that is
+  // not where it was added.
+  stmt s(db_, "SELECT path, COALESCE(taken_at, 0) FROM assets WHERE size = ?1 LIMIT ?2");
+  if (!s.ok()) return err(status::io);
+  s.bind(1, static_cast<std::int64_t>(size)).bind(2, static_cast<std::int64_t>(limit));
+  while (s.step_row()) out.push_back({s.text(0), s.i64(1)});
+  return out;
+}
+
 std::vector<std::int64_t> index_db::match_text(const std::string& words, std::size_t limit) {
   std::lock_guard lock(m_);
   std::vector<std::int64_t> out;

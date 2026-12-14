@@ -50,7 +50,7 @@ extern "C" {
  * wrong is a struct layout change nobody notices until a field reads garbage.
  * ------------------------------------------------------------------------- */
 #define MV_ABI_VERSION_MAJOR 0
-#define MV_ABI_VERSION_MINOR 47 /* 0.10: PR 13 / 14 clip jobs and keyframe index (mediaviewer_clip.h); 0.11: issue #44 mv_video_set_hold; 0.12: issue #42 mv_status eject error categories; 0.13: PR 30 keep_ranges; 0.14: Milestone H result listings (mv_folder_open_list); 0.15: mv_folder_item clip flag; 0.16: pages (mv_image_info.page_count, mv_folder_select_page); 0.17: docs/design/25 open add-ons (mv_open_addon_*); 0.18: docs/design/25 contributed commands (mv_addon_commands_json); 0.19: mv_folder_set_hidden_kinds; 0.20: issue #226 mv_folder_entries; 0.21: mv_folder_renamed; 0.22: mv_folder_set_kind_filter; 0.23: cull bits and mv_folder_note_metadata_written; 0.24: docs/design/25 PR 56 settings pages and keymap packs (mv_addon_settings_*, mv_open_addon_keymap_json); 0.25: docs/design/25 PRs 58-59 screens and slots (mv_slots_*, host table v3, #348); 0.26: docs/design/25 PR 57 script add-ons (mv_script_*); 0.27: #352 mv_meta_parse_location; 0.28: #291 mv_folder_tag_search; 0.29: #410 mv_slots_command (a slot add-on's manifest command); 0.30: #402 slot add-ons in every window (mv_addon_load_guest, mv_addon_slot_addons_json); 0.31: #441 place terms (mv_slots_place_terms, host table place_matches); 0.32: #429 page sidebar (mv_folder_page_thumbs, mv_folder_page_thumb_path, MV_COMPLETION_PAGE_THUMB_READY); 0.33: #452 add-on notices and keep-alive (mv_slots_notices_json, mv_slots_notice_action; host table notice_post / notice_authorize / keep_alive); 0.34: #612 Settings -> Storage (mv_storage_report_json, mv_thumb_cache_clear / _sweep / _set_cap); 0.35: Enhance in the Video Editor (mv_slots_editor_item, contribution API 11 editor_items; host table frames_keep / sound_keep); 0.36: the Video Editor's look (mv_clip_look, mv_clip_request.look); 0.37: its sound in playback (mv_video_set_sound_look); 0.38: the Places world map (mv_slots_open_list_json, host table open_list, MV_SLOT_EVENT_RESIZE); 0.39: docs/plans/edit-refresh.md S5 docked Edit screens (mv_slots_screen_command, contribution API 13 place "edit"), host table still_faces / still_extend; 0.40: docs/plans/driftwire-menu-and-tunnel.md kept menu rows (host table keep_menu, mv_slots_menu_action, MV_SLOT_EVENT_MENU); 0.41: Phone access in the app (mv_phone_*, docs/plans/phone-in-the-app.md); 0.42: folder tiles show three covers (mv_folder_summary.cover_count, mv_folder_summary_cover_thumb_path_at); 0.43: Phone access as an add-on (mv_phone_* removed, docs/plans/phone-access-addon.md); 0.44: another computer's folders (mv_remote_*, docs/plans/desktop-client.md); 0.45: changing them where the server allows it (mv_remote_can_write, _add, _make_folder, _move, _remove, _fetch); 0.46: Local search settings without model load (mv_ai_hold_models); 0.47: administering a paired server (mv_remote_admin_*, docs/plans/remote-admin.md) */
+#define MV_ABI_VERSION_MINOR 48 /* 0.10: PR 13 / 14 clip jobs and keyframe index (mediaviewer_clip.h); 0.11: issue #44 mv_video_set_hold; 0.12: issue #42 mv_status eject error categories; 0.13: PR 30 keep_ranges; 0.14: Milestone H result listings (mv_folder_open_list); 0.15: mv_folder_item clip flag; 0.16: pages (mv_image_info.page_count, mv_folder_select_page); 0.17: docs/design/25 open add-ons (mv_open_addon_*); 0.18: docs/design/25 contributed commands (mv_addon_commands_json); 0.19: mv_folder_set_hidden_kinds; 0.20: issue #226 mv_folder_entries; 0.21: mv_folder_renamed; 0.22: mv_folder_set_kind_filter; 0.23: cull bits and mv_folder_note_metadata_written; 0.24: docs/design/25 PR 56 settings pages and keymap packs (mv_addon_settings_*, mv_open_addon_keymap_json); 0.25: docs/design/25 PRs 58-59 screens and slots (mv_slots_*, host table v3, #348); 0.26: docs/design/25 PR 57 script add-ons (mv_script_*); 0.27: #352 mv_meta_parse_location; 0.28: #291 mv_folder_tag_search; 0.29: #410 mv_slots_command (a slot add-on's manifest command); 0.30: #402 slot add-ons in every window (mv_addon_load_guest, mv_addon_slot_addons_json); 0.31: #441 place terms (mv_slots_place_terms, host table place_matches); 0.32: #429 page sidebar (mv_folder_page_thumbs, mv_folder_page_thumb_path, MV_COMPLETION_PAGE_THUMB_READY); 0.33: #452 add-on notices and keep-alive (mv_slots_notices_json, mv_slots_notice_action; host table notice_post / notice_authorize / keep_alive); 0.34: #612 Settings -> Storage (mv_storage_report_json, mv_thumb_cache_clear / _sweep / _set_cap); 0.35: Enhance in the Video Editor (mv_slots_editor_item, contribution API 11 editor_items; host table frames_keep / sound_keep); 0.36: the Video Editor's look (mv_clip_look, mv_clip_request.look); 0.37: its sound in playback (mv_video_set_sound_look); 0.38: the Places world map (mv_slots_open_list_json, host table open_list, MV_SLOT_EVENT_RESIZE); 0.39: docs/plans/edit-refresh.md S5 docked Edit screens (mv_slots_screen_command, contribution API 13 place "edit"), host table still_faces / still_extend; 0.40: docs/plans/driftwire-menu-and-tunnel.md kept menu rows (host table keep_menu, mv_slots_menu_action, MV_SLOT_EVENT_MENU); 0.41: Phone access in the app (mv_phone_*, docs/plans/phone-in-the-app.md); 0.42: folder tiles show three covers (mv_folder_summary.cover_count, mv_folder_summary_cover_thumb_path_at); 0.43: Phone access as an add-on (mv_phone_* removed, docs/plans/phone-access-addon.md); 0.44: another computer's folders (mv_remote_*, docs/plans/desktop-client.md); 0.45: changing them where the server allows it (mv_remote_can_write, _add, _make_folder, _move, _remove, _fetch); 0.46: Local search settings without model load (mv_ai_hold_models); 0.47: administering a paired server (mv_remote_admin_*, docs/plans/remote-admin.md); 0.48: albums (mv_albums_*, docs/plans/albums.md) */
 
 /* Packed as (major << 16) | minor. [any-thread] */
 MV_API uint32_t MV_CALL mv_abi_version(void);
@@ -838,6 +838,34 @@ MV_API mv_status MV_CALL mv_video_position(mv_session_t session, int64_t* out_po
 MV_API mv_status MV_CALL mv_video_state(mv_session_t session, uint32_t* out_state);
 MV_API mv_status MV_CALL mv_video_get_info(mv_session_t session, mv_video_info* out_info);
 MV_API mv_status MV_CALL mv_video_get_stats(mv_session_t session, mv_video_stats* out_stats);
+
+/* 0.48: albums (docs/plans/albums.md). A named, ordered list of references to items (files,
+ * `photos:<id>` Photos items, `remote:<server>/<root>/<rel>` items on a paired computer); never a
+ * copy or a move: no call here writes, moves or renames a media file. JSON in and out, as
+ * {"do":"<verb>",...}:
+ *   list                         {"albums":[{"id","name","count","cover":"<openable path or ''>"}],
+ *                                 "deleted":[{"id","name","count"}],"read_only":false}
+ *   create  name [items]         {"id"}               items: openable paths, added in order
+ *   rename  id name              {}
+ *   delete  id / restore id      {}                   a deleted album is kept 30 days
+ *   add     id items             {"entries":[...]}    an item already there is not added twice
+ *   remove  id entries           {}
+ *   move    id entry [before]    {}                   before "" or absent: to the end
+ *   cover   id entry             {}                   "" : the first item
+ *   items   id                   {"id","name","items":[{"entry","path","name",
+ *                                 "state":"here|moved|missing|remote"}],"missing":N}
+ *                                 resolves each file (a moved one is found by its fingerprint
+ *                                 among the index's files of its size) and repoints moved ones.
+ *   containing path              {"albums":[id,...]}  the live albums the item is in
+ * Errors: MV_ERR_INVALID_ARG for a bad request, an unknown album or entry, or a name that is
+ * empty or over 256 bytes; MV_ERR_PERMISSION_DENIED while the album file is unreadable (it is
+ * then never overwritten). Buffer rules as mv_folder_item_name, `needed` counting the NUL.
+ * Reads and writes the album file, and `items`/`add` read files: [worker-thread]. */
+MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out_utf8, uint32_t cap,
+                                        uint32_t* needed);
+/* Bumped on every change to the albums, so a chrome refreshes only when it must. 0 before the
+ * first call. [any-thread][no-block] */
+MV_API uint64_t MV_CALL mv_albums_generation(void);
 
 /* [any-thread][no-block] True when the path is a clip we can open, by MAGIC
  * BYTES not extension (CLAUDE.md: "Probe by magic bytes, never extension").

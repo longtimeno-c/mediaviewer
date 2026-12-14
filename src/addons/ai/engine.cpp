@@ -9434,6 +9434,16 @@ std::string engine::people_json(const std::string& scope_dir, std::uint32_t scop
   return w.take();
 }
 
+result<std::string> engine::assets_of_size_json(std::uint64_t size) {
+  if (!db_) return err(status::not_found);
+  MV_TRY(std::vector<index_db::sized> files, db_->assets_of_size(size, 4096));
+  json::writer w;
+  w.begin_object().key("files").begin_array();
+  for (const auto& f : files) w.begin_object().key("path").string(f.path).key("taken").integer(f.taken_at).end_object();
+  w.end_array().end_object();
+  return w.take();
+}
+
 std::string engine::person_faces_json(std::int64_t person) {
   json::writer w;
   w.begin_array();

@@ -817,6 +817,12 @@ typedef struct mv_ai_api {
    * [no-block] */
   mv_status(MV_CALL* phone_link)(void* ctx, const char* request_json);
   mv_status(MV_CALL* phone_link_json)(void* ctx, char* out, uint32_t cap, uint32_t* needed);
+
+  /* ---- albums (docs/plans/albums.md §1) --------------------------------------------- */
+  /* Appended: read only when `struct_size` covers it and it is non-NULL. The indexed files of
+   * exactly `size` bytes, so an album finds a file again after a rename or a move:
+   * {"files":[{"path":"...","taken":wall_seconds or 0}]}, at most 4096. [worker-thread] */
+  mv_status(MV_CALL* assets_of_size_json)(void* ctx, uint64_t size, char* out, uint32_t cap, uint32_t* needed);
 } mv_ai_api;
 
 #ifdef __cplusplus
