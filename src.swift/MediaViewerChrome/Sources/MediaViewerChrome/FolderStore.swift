@@ -172,6 +172,10 @@ final class FolderStore: ObservableObject {
   // Another computer's tiles that failed and were asked for once more (a dropped link, or the
   // remote library's 10 s pause after a failed connect, fails every queued tile at once).
   private var retriedThumbs = Set<String>()
+  // Issue #835: per key, the C requests not yet answered, and the cells showing it now (the
+  // filmstrip's and the gallery's). A remote tile whose last cell goes is called off.
+  private var thumbsInFlight: [String: Int] = [:]
+  private var thumbCellsShown: [String: Int] = [:]
   // Decode order, oldest first, for eviction.
   private var decoded: [String] = []
   private let maxDecoded = 300
@@ -318,6 +322,8 @@ final class FolderStore: ObservableObject {
     slots = slots.filter { keep.contains($0.key) }
     requested.formIntersection(keep)
     retriedThumbs.formIntersection(keep)
+    thumbsInFlight = thumbsInFlight.filter { keep.contains($0.key) }
+    thumbCellsShown = thumbCellsShown.filter { keep.contains($0.key) }
     decoded.removeAll { !keep.contains($0) }
   }
 
@@ -646,7 +652,30 @@ final class FolderStore: ObservableObject {
     let key = thumbKey(at: index)
     guard !key.isEmpty, !requested.contains(key) else { return }
     requested.insert(key)
+    thumbsInFlight[key, default: 0] += 1
     mv_chrome_request_thumb(Int32(index))
+  }
+
+  /// A filmstrip or gallery cell showing `key` at `index` appeared: counted, then asked for.
+  func thumbCellAppeared(key: String, at index: Int) {
+    if !key.isEmpty { thumbCellsShown[key, default: 0] += 1 }
+    requestThumbnailIfNeeded(at: index)
+  }
+
+  /// A cell showing `key` went. When it was the last one and another computer's tile has not
+  /// come yet, that fetch is called off (issue #835): a fast scroll through a share does not
+  /// leave a queue of whole tiles behind it. Appearing again asks anew.
+  func thumbCellDisappeared(key: String, at index: Int) {
+    guard !key.isEmpty, let shown = thumbCellsShown[key] else { return }
+    if shown > 1 {
+      thumbCellsShown[key] = shown - 1
+      return
+    }
+    thumbCellsShown.removeValue(forKey: key)
+    guard Self.isRemoteThumbKey(key), requested.contains(key), slots[key]?.image == nil,
+          (thumbsInFlight[key] ?? 0) > 0, thumbKey(at: index) == key else { return }
+    requested.remove(key)
+    mv_chrome_thumb_gone(Int32(index))
   }
 
   /// Keeps the neighbours of the selection warm so arrow-key stepping lands on
@@ -665,10 +694,15 @@ final class FolderStore: ObservableObject {
   }
 
   fileprivate func thumbnailReady(key: String, path: String?) {
+    let waiting = max(0, (thumbsInFlight[key] ?? 0) - 1)
+    if waiting == 0 { thumbsInFlight.removeValue(forKey: key) } else { thumbsInFlight[key] = waiting }
     // A result for a key no longer listed (another folder opened, the file
     // rewritten) has no cell to fill.
     guard requested.contains(key) else { return }
     guard let path else {
+      // A request called off (its cell went) while a newer one for the key is still out:
+      // that one answers.
+      if waiting > 0 { return }
       // Failed: allow a later re-request rather than pinning a placeholder.
       requested.remove(key)
       retryRemoteThumbnail(key)

@@ -13,6 +13,7 @@
 #include <system_error>
 
 #include "core/json.h"
+#include "io/dir.h"
 #include "io/file.h"
 #include "io/media_extensions.h"
 #include "io/replace.h"
@@ -1032,8 +1033,61 @@ result<std::vector<std::uint8_t>> library::tile(std::string_view file_key, const
     return err(status::unsupported_format);
   }
   const auto stopped = [ctx, cancel] { return (ctx && ctx->cancelled()) || (cancel && cancel->stopped()); };
+  if (stopped()) return err(status::cancelled);
+  std::optional<std::string> local = kind == io::media_kind::video ? std::nullopt : cache_.find(*id);
+
+  // Every tile that uses the network takes a turn first (config::tile_fetches): a gallery's
+  // backlog never has more than that on the link beside the viewer's own fetch, and a tile
+  // whose cell went while it waited ends here without a byte.
+  struct turn {
+    library* lib = nullptr;
+    ~turn() {
+      if (!lib) return;
+      {
+        std::lock_guard lock(lib->tile_m_);
+        --lib->tile_slots_used_;
+      }
+      lib->stats_.tiles_running.fetch_sub(1, std::memory_order_relaxed);
+      lib->tile_cv_.notify_one();
+    }
+  } my_turn;
+  if (!local) {
+    const int cap = std::max(1, cfg_.tile_fetches);
+    std::unique_lock lock(tile_m_);
+    while (tile_slots_used_ >= cap) {
+      if (stopped()) return err(status::cancelled);
+      tile_cv_.wait_for(lock, std::chrono::milliseconds(20));
+    }
+    if (stopped()) return err(status::cancelled);
+    ++tile_slots_used_;
+    my_turn.lib = this;
+    const int now = stats_.tiles_running.fetch_add(1, std::memory_order_relaxed) + 1;
+    int peak = stats_.tiles_peak.load(std::memory_order_relaxed);
+    while (now > peak && !stats_.tiles_peak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+    }
+  }
+
   result<std::vector<std::uint8_t>> jpeg = err(status::unsupported_format);
-  if (kind == io::media_kind::video) {
+  // A picture not here: the server's own small JPEG when it offers one (issue #835), one round
+  // trip of tens of KB. A server without `thumb`, or a file it makes none of: as before.
+  bool server_made = false;
+  if (!local && kind != io::media_kind::video) {
+    MV_TRY_VOID(connect(*s, false, nullptr));
+    if (auto offered = s->link->can_thumb(); offered && offered.value()) {
+      auto made = s->link->thumb(k->root, k->rel, driftwire::serve::kDefaultThumbEdge, stopped);
+      if (made) {
+        stats_.bytes_read.fetch_add(made->size(), std::memory_order_relaxed);
+        stats_.thumb_fetches.fetch_add(1, std::memory_order_relaxed);
+        jpeg = std::move(made);
+        server_made = true;
+      } else if (made.error() != status::unsupported_format) {
+        return err(stopped() ? status::cancelled : made.error());
+      }
+    }
+  }
+  if (server_made) {
+    // kept below
+  } else if (kind == io::media_kind::video) {
     if (!cfg_.clip_tile) return err(status::unsupported_format);
     MV_TRY_VOID(connect(*s, false, nullptr));
     link_reader reader(*s->link, k->root, k->rel, id->size, ctx, stats_.bytes_read);
@@ -1043,7 +1097,6 @@ result<std::vector<std::uint8_t>> library::tile(std::string_view file_key, const
     // A file already here, or small enough to fetch whole (it is then here
     // for the viewer too): its bytes. A large one: its head first, where a
     // camera's embedded preview usually is.
-    std::optional<std::string> local = cache_.find(*id);
     // Only a RAW's head: its embedded preview is a whole JPEG near the start. A
     // JPEG, HEIC or TIFF cut short would decode (or half-decode) to a wrong
     // picture, so those are read whole.
@@ -1086,6 +1139,56 @@ result<std::vector<std::uint8_t>> library::tile(std::string_view file_key, const
   fs::create_directories(fs_path(tile_path).parent_path(), ec);
   (void)write_atomic(tile_path, jpeg.value());
   return jpeg;
+}
+
+result<folder_cover> library::cover(std::string_view folder_key, bool live, const mobile::cancel_flag* cancel) {
+  auto k = parse_key(folder_key);
+  if (!k || !k->folder) return err(status::invalid_arg);
+  if (k->root.empty()) return folder_cover{};  // a server's top: its named folders, no pictures
+  auto s = find(k->server);
+  if (!s) return err(status::not_found);
+  std::optional<listing> l = kept_listing(s->id, folder_key);
+  // Whether the server makes small JPEGs: asked of a live link only (no connect for it).
+  bool thumbs = false;
+  if (live && s->state.load() == reach::online && s->link) {
+    if (auto offered = s->link->can_thumb(); offered) thumbs = offered.value();
+  }
+  if (!l && thumbs) {
+    bool first = false;
+    {
+      std::lock_guard lock(covered_m_);
+      first = covered_.insert(std::string(folder_key)).second;
+    }
+    if (first) {
+      auto listed = list(folder_key, /*person=*/false, cancel);  // kept on disk by list()
+      if (listed) l = std::move(listed).value();
+    }
+  }
+  folder_cover out;
+  if (!l) return out;
+  out.listed = true;
+  out.media = static_cast<std::uint32_t>(l->files.size());
+  out.folders = static_cast<std::uint32_t>(l->folders.size());
+  std::vector<file> later;
+  for (const file& f : l->files) {
+    if (out.covers.size() >= io::kFolderCovers) break;
+    bool known = false;
+    const io::media_kind kind = kind_of(f.name, known);
+    if (!known || kind == io::media_kind::audio || kind == io::media_kind::document) continue;
+    const auto parts = parse_key(f.key);
+    if (!parts) continue;
+    const std::string made = cache_.tile_path(identity{parts->server, parts->root, parts->rel, f.size, f.mtime});
+    if (io::file_exists(made)) {
+      out.covers.push_back(f);
+    } else if (thumbs && kind != io::media_kind::video && later.size() < io::kFolderCovers) {
+      later.push_back(f);  // one small JPEG each from the server, when made
+    }
+  }
+  for (auto& f : later) {
+    if (out.covers.size() >= io::kFolderCovers) break;
+    out.covers.push_back(std::move(f));
+  }
+  return out;
 }
 
 void library::forget_rights(server_rt& s) {

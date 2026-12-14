@@ -799,7 +799,9 @@ file(GENERATE
 # (docs/design/08 "Execution & UX"; docs/design/12 2026-09-25). Beside MediaViewer.exe; no
 # mv_ prefix, so tools/package/build-release.ps1 ships it in the payload.
 add_executable(MediaViewerClipJob tools/clipjob/main.cpp)
-target_link_libraries(MediaViewerClipJob PRIVATE mv_clip mv_project_options shell32)  # shell32: CommandLineToArgvW (the phone's conversion)
+target_link_libraries(MediaViewerClipJob PRIVATE mv_clip mv_image mv_project_options shell32)  # shell32: CommandLineToArgvW (the phone's conversion)
+# Issue #835: the server's small JPEGs (--thumb), through the viewer's own still pipeline.
+target_compile_definitions(MediaViewerClipJob PRIVATE MV_CLIPJOB_THUMBS=1)
 target_include_directories(MediaViewerClipJob PRIVATE src)
 mv_asan_runtime_beside(MediaViewerClipJob)
 

@@ -419,6 +419,11 @@ struct server::state {
     std::lock_guard lock(conv_m);
     return conv;
   }
+  std::shared_ptr<thumbs::service> thumb_maker;  // under conv_m (options::thumbs)
+  std::shared_ptr<thumbs::service> thumbs_now() {
+    std::lock_guard lock(conv_m);
+    return thumb_maker;
+  }
   // The NAS as a VPN host (options::vpn): this service's own forwarding relay,
   // started and stopped by the owner's set_vpn and at start, under vpn_m.
   bool vpn_offered = false;
@@ -560,6 +565,33 @@ class session_state {
   }
   // The server's converter, asked at each convert request (it may be turned off).
   void set_converter(converter_fn fn) { converter_ = std::move(fn); }
+  using thumbs_fn = std::function<std::shared_ptr<thumbs::service>()>;
+  void set_thumbs(thumbs_fn fn) { thumbs_ = std::move(fn); }
+
+  // The tile maker's answer for stream `id` (a worker's thread, or the pump's on a hit).
+  void thumbed(std::uint32_t id, thumbs::outcome o, const std::string& file) {
+    io::file_reader reader;
+    const bool opened = o == thumbs::outcome::ok && reader.open(file, io::read_mode::sequential).has_value();
+    std::lock_guard lock(m_);
+    for (auto& t : streams_) {
+      if (t->id != id || t->kind != op::thumb || !t->waiting) continue;
+      t->waiting = false;
+      if (opened && reader.size() > 0 && reader.size() <= kMaxThumbBytes) {
+        t->reader = std::move(reader);
+        t->at = 0;
+        t->remaining = t->reader.size();
+      } else {
+        t->has_end = true;
+        t->end = o == thumbs::outcome::not_a_picture || o == thumbs::outcome::off ? end_code::unsupported
+                 : o == thumbs::outcome::busy                                     ? end_code::too_many
+                                                                                  : end_code::error;
+        if (o == thumbs::outcome::not_a_picture) t->end_json = why_json(kWhyNotAPicture);
+        if (o == thumbs::outcome::off) t->end_json = why_json(kWhyConvertOff);
+      }
+      cv_.notify_all();
+      break;
+    }
+  }
 
   // The converter's answer for stream `id` (its worker's thread, or the pump's on a hit).
   void converted(std::uint32_t id, convert::outcome o, const std::string& file, const convert_plan* plan) {
@@ -775,7 +807,7 @@ class session_state {
     return std::any_of(streams_.begin(), streams_.end(), [&](const auto& s) { return can_run(*s); });
   }
   [[nodiscard]] static bool finished(const stream& s) noexcept {
-    if (s.kind == op::convert) return !s.waiting && (s.has_end ? s.end_sent : s.remaining == 0);
+    if (s.kind == op::convert || s.kind == op::thumb) return !s.waiting && (s.has_end ? s.end_sent : s.remaining == 0);
     return s.kind == op::read_range ? s.remaining == 0 : s.body_at >= s.body.size();
   }
 
@@ -889,6 +921,7 @@ class session_state {
     if (r.meta && (!root->backup || !may_write(*root))) return send_end(r.id, end_code::refused, why_json(kWhyNotAllowed));
     if (r.kind == op::write) return open_write(r, *root);
     if (r.kind == op::convert) return r.meta ? send_end(r.id, end_code::refused) : open_convert(r, *root);
+    if (r.kind == op::thumb) return r.meta ? send_end(r.id, end_code::refused) : open_thumb(r, *root);
     const std::string rel = r.meta ? (r.rel.empty() ? std::string(kBackupMetaFolder) : std::string(kBackupMetaFolder) + "/" + r.rel) : r.rel;
     if (r.kind == op::read_range && rel.empty()) return send_end(r.id, end_code::refused);
     if (r.kind == op::stat) {
@@ -999,6 +1032,49 @@ class session_state {
         if (inbox->s) inbox->s->converted(id, o, file, nullptr);
       });
     }
+    return true;
+  }
+
+  // ---- thumb (issue #835) -------------------------------------------------------------------
+
+  bool open_thumb(const open_request& r, const root_config& root) {
+    const auto maker = thumbs_ ? thumbs_() : nullptr;
+    if (!maker) return send_end(r.id, end_code::unsupported, why_json(kWhyConvertOff));
+    // The same walk as a read: no link at any part. The maker gets the path it checked.
+    auto st = io::stat_beneath(root.path, r.rel);
+    if (!st) return send_failed(r.id, root, st.error());
+    if (st->is_directory) return send_end(r.id, end_code::refused);
+    thumbs::source src;
+    src.path = root.path;
+    if (!src.path.empty() && src.path.back() != '/' && src.path.back() != '\\') src.path += '/';
+    src.path += r.rel;
+    src.root_id = root.id;
+    src.rel = r.rel;
+    src.size = st->size;
+    src.mtime = st->mtime_unix;
+    auto s = std::make_unique<stream>();
+    s->id = r.id;
+    s->kind = op::thumb;
+    s->credit = r.credit;
+    s->waiting = true;
+    bool duplicate = false;
+    {
+      std::lock_guard lock(m_);
+      opening_ = 0;
+      if (opening_cancelled_) return true;
+      s->credit = static_cast<std::uint32_t>(
+          std::min<std::uint64_t>(std::uint64_t{s->credit} + opening_credit_, kMaxStreamCredit));
+      duplicate = std::any_of(streams_.begin(), streams_.end(), [&](const auto& t) { return t->id == r.id; });
+      if (!duplicate) streams_.push_back(std::move(s));
+    }
+    if (duplicate) return send_end(r.id, end_code::bad_request);
+    // Registered first: a cache hit answers on this thread, before this returns.
+    const auto inbox = inbox_;
+    const std::uint32_t id = r.id;
+    maker->thumb(src, r.edge, [inbox, id](thumbs::outcome o, const std::string& file) {
+      std::lock_guard lock(inbox->m);
+      if (inbox->s) inbox->s->thumbed(id, o, file);
+    });
     return true;
   }
 
@@ -1765,14 +1841,14 @@ class session_state {
 
   // One chunk of `s`. False ends the session.
   bool step(stream& s, std::vector<std::uint8_t>& buf) {
-    if (s.kind == op::convert && s.has_end) {
+    if ((s.kind == op::convert || s.kind == op::thumb) && s.has_end) {
       {
         std::lock_guard lock(m_);
         s.end_sent = true;
       }
       return send_end(s.id, s.end, s.end_json);
     }
-    if (s.kind == op::read_range || s.kind == op::convert) {
+    if (s.kind == op::read_range || s.kind == op::convert || s.kind == op::thumb) {
       const std::size_t chunk = s.bulk ? kBulkChunk : kInteractiveChunk;
       std::size_t want = 0;
       {
@@ -1837,6 +1913,7 @@ class session_state {
   config_fn cfg_;
   std::function<bool(const root_config&)> root_present_;
   converter_fn converter_;
+  thumbs_fn thumbs_;
   std::shared_ptr<convert_inbox> inbox_ = std::make_shared<convert_inbox>();
   const std::uint32_t ops_;
   admin_fn admin_;
@@ -1937,7 +2014,7 @@ void server::state::session(conn& c, std::optional<message> first_message) {
       const bool may_admin = c.is_owner || may_admin_remotely(c);
       ops = hello->ops & (kAllOps | (c.is_owner ? 0 : kWriteOp | kWritesAtOnceOp | kChangeOps) | (may_admin ? kAdminOp : 0) |
                           (c.relayed && !punched && !lan_only ? kUpgradeOp : 0) |
-                          (converter() ? kConvertOp : 0));
+                          (converter() ? kConvertOp : 0) | (thumbs_now() ? kThumbOp : 0));
     }
   }
   std::string extra = (ops & kAdminOp) != 0 ? owner_fields() : std::string();
@@ -2031,6 +2108,7 @@ void server::state::session(conn& c, std::optional<message> first_message) {
                   &book, c.device, [this, &c](const root_config& root) { return device_may_write(c, root); });
   s.set_root_present(root_present);
   s.set_converter([this] { return converter(); });
+  s.set_thumbs([this] { return thumbs_now(); });
   s.set_copy_moves(copy_moves);
   s.set_during_copy(during_copy);
   s.set_all_config([this] { return cfg(); });
@@ -3892,6 +3970,7 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   st.during_copy = o.during_copy;
   st.storage = o.storage;
   st.conv = o.converter;
+  st.thumb_maker = o.thumbs;
   st.vpn_offered = o.vpn && !o.lan_only;
   st.vpn_tweak = o.vpn_tweak;
   if (want_udp) {
@@ -4351,6 +4430,11 @@ bool server::replace_config(config next) {
 void server::set_converter(std::shared_ptr<convert::service> c) {
   std::lock_guard lock(st_->conv_m);
   st_->conv = std::move(c);
+}
+
+void server::set_thumbs(std::shared_ptr<thumbs::service> t) {
+  std::lock_guard lock(st_->conv_m);
+  st_->thumb_maker = std::move(t);
 }
 
 void server::recheck_devices() noexcept {

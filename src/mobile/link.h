@@ -213,6 +213,12 @@ class link_session final : public remote_file {
                                                                     const cancel_flag* cancel);
   [[nodiscard]] expected convert_read(const std::string& root, const std::string& rel, std::uint32_t segment,
                                       const byte_sink& sink, const cancel_flag* cancel);
+  // A picture's small JPEG made on the server (issue #835): whether the service offers `thumb`,
+  // and the JPEG. status::unsupported_format: not offered, or a file it makes none of (read
+  // the file instead); ::cancelled once `stop` answers true (polled while waiting).
+  [[nodiscard]] result<bool> can_thumb();
+  [[nodiscard]] result<std::vector<std::uint8_t>> thumb(const std::string& root, const std::string& rel,
+                                                        std::uint32_t edge, const std::function<bool()>& stop);
   [[nodiscard]] result<driftwire::serve::client::write_done> write(
       const std::string& root, const std::string& rel, std::uint64_t size, const std::string& hash_hex,
       std::uint64_t at, const driftwire::serve::client::read_fn& read, const std::function<void(std::uint64_t)>& progress,

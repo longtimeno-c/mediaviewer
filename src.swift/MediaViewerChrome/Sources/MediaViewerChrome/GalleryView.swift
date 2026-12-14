@@ -523,11 +523,16 @@ private struct GalleryCell: View {
           .accessibilityLabel("Matched tag: \(why)")
       }
     }
-    .onAppear { FolderStore.shared.requestThumbnailIfNeeded(at: index) }
+    .onAppear { FolderStore.shared.thumbCellAppeared(key: thumbKey, at: index) }
+    // Issue #835: another computer's tile not come yet is called off when its last cell goes.
+    .onDisappear { FolderStore.shared.thumbCellDisappeared(key: thumbKey, at: index) }
     // Cells are identified by index: a new listing (a result list replacing
     // the folder, another folder with the same names) or a rewritten file
     // reuses them without a fresh onAppear, so ask again.
-    .onChange(of: thumbKey) { _, _ in FolderStore.shared.requestThumbnailIfNeeded(at: index) }
+    .onChange(of: thumbKey) { old, new in
+      FolderStore.shared.thumbCellDisappeared(key: old, at: index)
+      FolderStore.shared.thumbCellAppeared(key: new, at: index)
+    }
   }
 }
 

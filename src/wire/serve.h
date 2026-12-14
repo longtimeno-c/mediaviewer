@@ -44,6 +44,7 @@
 #include "wire/net.h"
 #include "wire/secrets.h"
 #include "wire/serve_convert.h"
+#include "wire/serve_thumb.h"
 #include "wire/serve_wire.h"
 #include "wire/splice.h"
 #include "core/result.h"
@@ -192,6 +193,9 @@ class server {
     // Clips the phone can't play (docs/plans/phone-clip-convert.md): the host's converter, or
     // none. With one, every session's caps list `convert`. set_converter changes it later.
     std::shared_ptr<convert::service> converter;
+    // Small JPEGs of the pictures (issue #835, serve_wire.h "thumb"): the host's tile maker, or
+    // none. With one, every session's caps list `thumb`. set_thumbs changes it later.
+    std::shared_ptr<thumbs::service> thumbs;
     // The NAS as a VPN host (docs/design/28): the owner may turn on a relay of
     // this service's own that forwards (the Tunnel/VPN exit, as `driftwire host
     // vpn on` does). Only `driftwire serve` offers it; a host runs its own relay.
@@ -238,6 +242,8 @@ class server {
   // The converter turned on or off: sessions that start from now see the change in their
   // caps; one already listing `convert` is answered unsupported {"why":"off"} without one.
   void set_converter(std::shared_ptr<convert::service> c);
+  // The tile maker found or gone (the host's clip helper moved): as set_converter.
+  void set_thumbs(std::shared_ptr<thumbs::service> t);
   void stop() noexcept;
 
  private:

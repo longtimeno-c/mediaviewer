@@ -5,6 +5,7 @@
 #include <sodium.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <system_error>
 #include <vector>
@@ -88,7 +89,12 @@ void disk_cache::scan_locked() {
       for (fs::directory_iterator f(h->path(), ec), fend; !ec && f != fend; f.increment(ec)) {
         if (!f->is_regular_file(ec)) continue;
         if (f->path().extension() == fs_path(".part")) {
-          fs::remove(f->path(), ec);  // a fetch cut short by a quit
+          // A fetch cut short by a quit. Not one still being written: the first admit of a run
+          // scans, and other tiles' fetches are running then (issue #835: it took one of the
+          // two at once from under its writer, which then failed). A live fetch writes every
+          // few seconds at most; an hour untouched is a quit's.
+          const auto age = fs::file_time_type::clock::now() - f->last_write_time(ec);
+          if (!ec && age > std::chrono::hours(1)) fs::remove(f->path(), ec);
           continue;
         }
         const auto bytes = f->file_size(ec);

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -75,7 +76,11 @@ class folder_model {
   // [pool thread] A JPEG tile (<= image::kThumbLongEdge) for a virtual item,
   // or an error. Called by request_thumb for a path under `prefix` when the
   // cache has no row for it; the result is stored under the item's key.
-  using virtual_thumb_fn = std::function<result<std::vector<std::uint8_t>>(const std::string& path_utf8)>;
+  // `ctx` is cancelled once the tile is no longer wanted (issue #835): its cell
+  // left the screen (thumb_gone), or another folder or list opened. A provider
+  // that fetches over the network stops there, at the latest before its fetch.
+  using virtual_thumb_fn =
+      std::function<result<std::vector<std::uint8_t>>(const std::string& path_utf8, const job_context* ctx)>;
   // Paths starting with `prefix` are virtual items. Set before the first
   // open_list that lists one. One provider per prefix (the Photos library's
   // "photos:", a remote folder's "remote:"); a null `thumb` removes that
@@ -147,6 +152,11 @@ class folder_model {
   // cannot be decoded falls back to its poster like any folder tile.
   void request_thumb(std::string path_utf8, std::int64_t mtime_unix, std::uint64_t size,
                      thumb_ready_fn on_ready, std::int64_t moment_ms = -1);
+  // Issue #835: the cell showing a virtual item's tile has gone (scrolled away).
+  // Its request, if still queued or fetching, is cancelled through the provider's
+  // ctx and ends with an empty `thumb_path`; asking again makes a new request.
+  // Any thread; never blocks.
+  void thumb_gone(std::string_view path_utf8);
 
   // Issue #429, the page sidebar: looks up or renders the thumbnails of
   // `pages` of the document `path_utf8` in one job, from one open of the file
@@ -218,6 +228,12 @@ class folder_model {
     // requested (it would otherwise mis-associate an old-directory path
     // with the new directory's cache database).
     std::atomic<std::uint64_t> generation{0};
+    // Issue #835: each virtual tile asked for and not yet made, by path, and the
+    // generation its provider's ctx compares with (kWanted until it is not).
+    // Under `mutex`. Every open, open_list and close cancels them all.
+    static constexpr std::uint32_t kWanted = 1;
+    std::map<std::string, std::shared_ptr<std::atomic<std::uint32_t>>, std::less<>> wanted;
+    void drop_wanted_locked() noexcept;
   };
 
   static void watch_callback(void* user) noexcept;

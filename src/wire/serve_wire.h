@@ -61,7 +61,7 @@ inline constexpr std::size_t kMaxListBytes = 16u * 1024 * 1024;
 enum class op : std::uint8_t {
   roots = 0, list = 1, stat = 2, read_range = 3, admin = 4, upgrade = 5, write = 6, convert = 7,
   mkdir = 8, move = 9, remove = 10,  // remove's wire name is "delete"
-  writes_at_once = 11,
+  writes_at_once = 11, thumb = 12,
 };
 // What a phone can use to read. `admin` is apart: granted only to the owner's session.
 inline constexpr std::uint32_t kAllOps = (1u << 4) - 1;
@@ -97,6 +97,11 @@ inline constexpr std::uint32_t kChangeOps = kMkdirOp | kMoveOp | kDeleteOp;
 // opened included. One from before (2026-11-28) refused such a copy's file on every later run,
 // so a phone sends one file at a time unless the service lists it.
 inline constexpr std::uint32_t kWritesAtOnceOp = 1u << 11;
+// `thumb` (issue #835): a picture's small JPEG made on the server, so a desktop's tile costs one
+// round trip of tens of KB instead of a whole original. Listed only when the service has a tile
+// maker (the host's clip helper, serve_thumb.h); an older service leaves it out, and a client
+// then reads the file as before. See "thumb" below.
+inline constexpr std::uint32_t kThumbOp = 1u << 12;
 inline constexpr std::size_t kMaxCandidates = 8;
 inline constexpr int kPunchMs = 10000;
 struct candidate {
@@ -282,6 +287,8 @@ struct open_request {
   // move: where to
   std::string to_root;
   std::string to_rel;
+  // thumb: the longest edge wanted (kMinThumbEdge .. kMaxThumbEdge)
+  std::uint32_t edge = 0;
 };
 [[nodiscard]] std::vector<std::uint8_t> encode_open(const open_request& r);
 // nullopt: not a well-formed request at all. A name this build does not know
@@ -374,6 +381,19 @@ struct convert_plan {
 };
 [[nodiscard]] std::string convert_plan_json(const convert_plan& p);
 [[nodiscard]] std::optional<convert_plan> parse_convert_plan(std::string_view json);
+
+// ---- thumb (issue #835) --------------------------------------------------------------------
+// {"op":"thumb","root","rel","edge":512,"credit"}: a JPEG of the file whose longest edge is at
+// most `edge` (never enlarged), as stream_data then stream_end ok {"sent"}, as read_range. It
+// is made on the server (its own decoders, out of process) and kept in its cache, so the next
+// ask is a file read. A file it cannot make one of (a clip, a document, a damaged picture):
+// unsupported {"why":"not-a-picture"}; the maker gone since the caps: unsupported {"why":"off"}.
+// A hidden or escaping `rel` is refused before any file is looked at, as every request is.
+inline constexpr std::uint32_t kMinThumbEdge = 32;
+inline constexpr std::uint32_t kMaxThumbEdge = 1024;
+inline constexpr std::uint32_t kDefaultThumbEdge = 512;
+inline constexpr std::uint64_t kMaxThumbBytes = 4ull << 20;  // a made JPEG past this is not one
+inline constexpr const char* kWhyNotAPicture = "not-a-picture";
 
 // ---- pairing, claiming and the owner's requests -------------------------------------------
 // A single-use pairing code: 32 lowercase hex digits.
