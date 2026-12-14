@@ -296,6 +296,15 @@ expected engine::start() {
     std::lock_guard lock(settings_m_);
     deps_.set_tier(settings_.tier);
   }
+  // #833: the flagged set now, from the stored tower's scores and levels, so
+  // nothing shows unblurred while the models load.
+  if (!options_.read_only && deps_.clip_meta_of) {
+    if (auto m = deps_.clip_meta_of(db_->meta("active_spec"))) {
+      std::lock_guard lock(models_m_);
+      sensitive_start_meta_ = std::move(*m);
+    }
+  }
+  if (!options_.read_only) refresh_sensitive();
   if (options_.read_only) {
     control_ = std::thread([this] { reader_loop(); });
   } else {
@@ -418,52 +427,59 @@ bool engine::score_sensitive() {
     std::lock_guard lock(settings_m_);
     if (!settings_.sensitive) return false;
   }
-  // The tower indexing now: its rows are the ones that will answer.
-  clip_meta m;
+  // The tower answering first (its rows are the ones that blur now), then
+  // the one a migration is indexing, so its rows are ready when it answers.
+  std::vector<clip_meta> towers;
   {
     std::lock_guard lock(models_m_);
-    m = build_.meta.spec_key.empty() ? answer_.meta : build_.meta;
+    if (!answer_.meta.spec_key.empty()) towers.push_back(answer_.meta);
+    if (!build_.meta.spec_key.empty() && build_.meta.spec_key != answer_.meta.spec_key) {
+      towers.push_back(build_.meta);
+    }
   }
-  if (m.spec_key.empty()) return false;
-  const std::shared_ptr<sensitive_head> head = head_for(m);
-  if (!head) return false;
+  if (towers.empty()) return false;
   const std::uint64_t version = db_->frames_version();
   if (version == sensitive_seen_) return false;  // nothing committed since all was scored
   const auto started = std::chrono::steady_clock::now();
   bool wrote = false, more = false;
-  std::vector<float> v(m.dim);
   std::vector<moment_score> moments;
-  while (!stopping_ && std::chrono::steady_clock::now() - started < std::chrono::seconds(2)) {
-    const std::vector<index_db::sensitive_todo> todo = db_->sensitive_pending(m.spec_key, 128);
-    if (todo.empty()) {
-      sensitive_seen_ = version;
-      break;
-    }
-    std::vector<index_db::sensitive_score_in> rows;
-    rows.reserve(todo.size());
-    bool yielded = false;
-    for (const index_db::sensitive_todo& t : todo) {
-      if (stopping_) return true;
-      // The viewer first, as the tag backfill does: what is scored is kept.
-      if (host_.should_yield()) {
-        yielded = true;
+  for (const clip_meta& m : towers) {
+    const std::shared_ptr<sensitive_head> head = head_for(m);
+    if (!head) continue;
+    std::vector<float> v(m.dim);
+    bool done = false;
+    while (!stopping_ && !more && std::chrono::steady_clock::now() - started < std::chrono::seconds(2)) {
+      const std::vector<index_db::sensitive_todo> todo = db_->sensitive_pending(m.spec_key, 128);
+      if (todo.empty()) {
+        done = true;
         break;
       }
-      moments.clear();
-      (void)db_->each_frame_of(t.asset, m.spec_key, [&](const frame_out& f) {
-        if (f.emb.size() != m.dim) return;
-        for (std::size_t i = 0; i < v.size(); ++i) v[i] = static_cast<float>(f.emb[i]) * f.scale;
-        moments.push_back({f.pts_ms, head->score(v)});
-      });
-      const asset_score a = combine_moments(moments);
-      rows.push_back({t.asset, a.score, a.pts_ms, t.frames});
+      std::vector<index_db::sensitive_score_in> rows;
+      rows.reserve(todo.size());
+      for (const index_db::sensitive_todo& t : todo) {
+        if (stopping_) return true;
+        // The viewer first, as the tag backfill does: what is scored is kept.
+        if (host_.should_yield()) {
+          more = true;
+          break;
+        }
+        moments.clear();
+        (void)db_->each_frame_of(t.asset, m.spec_key, [&](const frame_out& f) {
+          if (f.emb.size() != m.dim) return;
+          for (std::size_t i = 0; i < v.size(); ++i) v[i] = static_cast<float>(f.emb[i]) * f.scale;
+          moments.push_back({f.pts_ms, head->score(v)});
+        });
+        const asset_score a = combine_moments(moments);
+        rows.push_back({t.asset, a.score, a.pts_ms, t.frames});
+      }
+      if (!rows.empty() && db_->put_sensitive(m.spec_key, rows)) wrote = true;
     }
-    if (!rows.empty() && db_->put_sensitive(m.spec_key, rows)) wrote = true;
-    if (yielded) {
+    if (!done) {
       more = true;
       break;
     }
   }
+  if (!more && !stopping_) sensitive_seen_ = version;
   if (!more && std::chrono::steady_clock::now() - started >= std::chrono::seconds(2)) more = true;
   if (wrote) refresh_sensitive();
   return more;
@@ -477,7 +493,7 @@ void engine::refresh_sensitive() {
     on = settings_.sensitive;
     level = settings_.sensitive_level;
   }
-  const bool was_on = sensitive_on_.exchange(on);
+  const bool was_on = sensitive_on_.load();
   std::vector<std::string> paths;
   if (on && db_) {
     // The tower answering searches: its scores and its thresholds. One that
@@ -485,7 +501,8 @@ void engine::refresh_sensitive() {
     clip_meta m;
     {
       std::lock_guard lock(models_m_);
-      m = answer_.meta.spec_key.empty() ? build_.meta : answer_.meta;
+      m = !answer_.meta.spec_key.empty() ? answer_.meta
+          : !build_.meta.spec_key.empty() ? build_.meta : sensitive_start_meta_;
     }
     const float threshold = m.sensitive_file.empty()
                                 ? 2.0f
@@ -500,11 +517,14 @@ void engine::refresh_sensitive() {
   }
   bool changed = false;
   {
+    // The switch and the paths together: a reader never sees "off" beside the
+    // old paths, nor "on" before them.
     std::lock_guard lock(sensitive_m_);
     if (paths != sensitive_paths_) {
       sensitive_paths_ = std::move(paths);
       changed = true;
     }
+    sensitive_on_.store(on);
   }
   if (changed) sensitive_gen_.fetch_add(1);
   // Turning it on or off with nothing flagged still changes what the app offers.
@@ -6265,7 +6285,17 @@ std::string engine::phone_stamp(std::span<const std::int64_t> roots) const {
     if (people && !faces_) return {};
     if (faces_) names = faces_->people_stamp(db_->asset_ids_in(roots));
   }
-  return db_->content_stamp(db_->meta("active_spec"), roots) + "|" + names;
+  // #833: the set the catalogue would carry (the setting, its level, marks
+  // and scores all move it), as a hash: never a path in the stamp.
+  std::uint64_t flagged = 1469598103934665603ull;
+  {
+    std::lock_guard lock(sensitive_m_);
+    for (const std::string& p : sensitive_paths_) {
+      for (const char c : p) flagged = (flagged ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+      flagged = (flagged ^ 0xFFu) * 1099511628211ull;
+    }
+  }
+  return db_->content_stamp(db_->meta("active_spec"), roots) + "|" + names + "|s" + std::to_string(flagged);
 }
 
 std::vector<std::int64_t> engine::phone_carried_roots() {
@@ -6715,7 +6745,7 @@ void engine::run_phone_publish(const std::string& destination, bool automatic) {
     const std::string keep = std::to_string(generation);
     for (std::filesystem::directory_iterator it(fs_path(local), ec), end; !ec && it != end; it.increment(ec)) {
       const auto name = it->path().filename();
-      if (name != fs_path(keep) && name != fs_path(keep + ".shared.json")) {
+      if (name != fs_path(keep) && name != fs_path(keep + ".shared.json") && name != fs_path(keep + ".redacted")) {
         std::error_code e2;
         std::filesystem::remove_all(it->path(), e2);
       }

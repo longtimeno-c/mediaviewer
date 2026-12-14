@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
@@ -192,6 +193,18 @@ TEST_CASE("a phone blurs what the desktop blurred, and only that", "[mobile][sen
   CHECK_FALSE(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
   REQUIRE(mv_mobile_library_tile(lib, 3, &bytes, &length) == MV_MOBILE_OK);
   CHECK_FALSE(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
+  // Its JPEG-512 is zeroed in the shared pack the phone reads; the others' stay.
+  std::size_t packs = 0, zero_runs = 0;
+  for (const auto& e : fs::recursive_directory_iterator(f.nas / ".mediaviewer")) {
+    if (!e.is_regular_file() || e.path().extension() != ".pack" || e.path().filename().string() == "tiny.pack") continue;
+    if (e.path().parent_path().filename() != "thumbs") continue;
+    ++packs;
+    std::ifstream in(e.path(), std::ios::binary);
+    const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (body.find(std::string(64, '\0')) != std::string::npos) ++zero_runs;
+  }
+  CHECK(packs >= 1);
+  CHECK(zero_runs == 1);
   mv_mobile_library_close(lib);
 }
 

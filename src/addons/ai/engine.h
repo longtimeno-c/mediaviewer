@@ -193,6 +193,10 @@ struct engine_deps {
   // The index key of a quality's tower, without opening it (sharing an
   // index: which Quality a file's vectors belong to). "" when not carried.
   std::function<std::string(std::uint32_t quality)> clip_spec;
+  // #833: a tower's meta by its index key, read from its model.json without
+  // opening it (nullopt: no installed tower has that key). Lets the flagged
+  // set be read at start, before any model loads.
+  std::function<std::optional<clip_meta>(const std::string& spec_key)> clip_meta_of;
   std::function<std::string()> runtime_version;
   // A vendor piece installed or removed since the runtime loaded: the
   // change needs the app to start again (the runtime cannot be swapped live).
@@ -948,7 +952,8 @@ class engine {
   std::map<std::string, std::shared_ptr<sensitive_head>> heads_;  // spec key -> head (or null)
   std::vector<std::string> sensitive_paths_;
   std::atomic<std::uint64_t> sensitive_gen_{1};
-  std::atomic<bool> sensitive_on_{false};  // settings_.sensitive, readable without settings_m_
+  std::atomic<bool> sensitive_on_{false};
+  clip_meta sensitive_start_meta_;  // the stored tower's, until a model loads (models_m_)  // settings_.sensitive, readable without settings_m_
   std::atomic<bool> sensitive_refresh_{true};  // the set needs recomputing
   std::uint64_t sensitive_seen_ = 0;           // frames_version when nothing was pending (control thread)
   // The tag level this host can serve (#405): kTagsLevel, or 1 once its

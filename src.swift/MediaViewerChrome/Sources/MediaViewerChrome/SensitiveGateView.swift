@@ -36,8 +36,9 @@ final class SensitiveGateStore: ObservableObject {
     if next != index {
       index = next
       host?.isHidden = next < 0
-      if covered, store.isClip(at: i) { pauseIfPlaying() }
     }
+    // Every pulse, not only when the cover moves: a clip that starts after it went up stops too.
+    if covered, store.isClip(at: i) { pauseIfPlaying() }
   }
 
   private func pauseIfPlaying() {

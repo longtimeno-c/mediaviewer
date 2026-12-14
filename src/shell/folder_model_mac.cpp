@@ -374,9 +374,14 @@ void folder_model::request_thumb(std::string path_utf8, std::int64_t mtime_unix,
   // #833: a picture in the sensitive set gets its blurred copy instead,
   // made here on the pool thread from the tile (or "" when it cannot be:
   // the chrome's placeholder, never the picture).
+  // Decided now, when the caller built its key (`#sensitive` or not), never
+  // when the tile lands: Show pressed meanwhile must not store the picture
+  // under the blurred key.
   if (on_ready) {
-    on_ready = [state = state_, on = std::move(on_ready), mtime_unix, size, moment_ms](std::string p, std::string thumb) {
-      if (!thumb.empty() && addon::is_sensitive(p)) {
+    const bool blur = addon::is_sensitive(path_utf8);
+    on_ready = [state = state_, on = std::move(on_ready), mtime_unix, size, moment_ms, blur](std::string p,
+                                                                                            std::string thumb) {
+      if (!thumb.empty() && blur) {
         auto blurred = image::blurred_thumb_file(state->thumbs, p, mtime_unix, size, moment_ms, thumb);
         thumb = blurred ? std::move(blurred).value() : std::string();
       }

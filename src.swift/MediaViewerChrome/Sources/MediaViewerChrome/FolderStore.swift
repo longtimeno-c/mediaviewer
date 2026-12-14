@@ -544,7 +544,7 @@ final class FolderStore: ObservableObject {
 
   /// #833: the item is blurred now (its key says so: mv_chrome_item_thumb_key).
   func isBlurred(at index: Int) -> Bool {
-    thumbKey(at: index).hasSuffix("\n#sensitive")
+    thumbKey(at: index).contains("\n#sensitive\n") || thumbKey(at: index).hasSuffix("\n#sensitive")
   }
 
   func slot(at index: Int) -> ThumbSlot { slot(for: thumbKey(at: index)) }

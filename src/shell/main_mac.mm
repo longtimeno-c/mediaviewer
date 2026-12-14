@@ -7679,6 +7679,15 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
         int32_t flags = 0;
         if (summary.photos_inside) flags |= 1;
         if (summary.search_incomplete) flags |= 2;
+        // #833: a picture in the sensitive set is never a folder's cover, shown
+        // this run or not (as abi.cpp's covers).
+        std::erase_if(summary.covers,
+                      [](const mv::io::dir_entry& e) { return mv::addon::in_sensitive_set(e.path_utf8); });
+        if (summary.covers.empty()) {
+          summary.has_cover = false;
+        } else {
+          summary.cover = summary.covers.front();
+        }
         if (!summary.has_cover) {
           deliver(dir_path, true, summary.media_count, summary.subdir_count, flags, {});
           return;

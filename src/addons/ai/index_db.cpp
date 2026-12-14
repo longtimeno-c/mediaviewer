@@ -449,9 +449,17 @@ result<std::unique_ptr<index_db>> index_db::open(const std::string& path) {
   // schema step (a reader refuses any schema but 12 and 11, so a step would
   // make every phone on an older app say "needs an update"); a reader that
   // predates them never asks for them.
-  if (!d->exec("CREATE TABLE IF NOT EXISTS sensitive(asset_id INTEGER PRIMARY KEY REFERENCES assets(id)"
+  // One row per asset and tower: during a tower migration the answering
+  // tower's rows keep blurring while the new tower's are scored beside them.
+  // A table from an early build keyed by asset alone is dropped (scores are
+  // made again; marks are in their own table).
+  {
+    stmt pk(d->db_, "SELECT COUNT(*) FROM pragma_table_info('sensitive') WHERE pk > 0");
+    if (pk.step_row() && pk.i64(0) == 1 && !d->exec("DROP TABLE sensitive;")) return err(status::corrupt);
+  }
+  if (!d->exec("CREATE TABLE IF NOT EXISTS sensitive(asset_id INTEGER NOT NULL REFERENCES assets(id)"
                " ON DELETE CASCADE, spec TEXT NOT NULL, score REAL NOT NULL, pts_ms INTEGER NOT NULL,"
-               " frames INTEGER NOT NULL);"
+               " frames INTEGER NOT NULL, PRIMARY KEY(asset_id, spec));"
                "CREATE TABLE IF NOT EXISTS sensitive_mark(name TEXT NOT NULL, mtime INTEGER NOT NULL,"
                " size INTEGER NOT NULL, state INTEGER NOT NULL, PRIMARY KEY(name, mtime, size));")) {
     return err(status::corrupt);
@@ -1674,7 +1682,7 @@ expected index_db::put_sensitive(const std::string& spec, std::span<const sensit
   if (!exec("BEGIN")) return err(status::io);
   {
     stmt ins(db_, "INSERT INTO sensitive(asset_id, spec, score, pts_ms, frames) VALUES(?1, ?2, ?3, ?4, ?5)"
-                  " ON CONFLICT(asset_id) DO UPDATE SET spec = excluded.spec, score = excluded.score,"
+                  " ON CONFLICT(asset_id, spec) DO UPDATE SET score = excluded.score,"
                   " pts_ms = excluded.pts_ms, frames = excluded.frames");
     for (const sensitive_score_in& r : rows) {
       ins.reset();

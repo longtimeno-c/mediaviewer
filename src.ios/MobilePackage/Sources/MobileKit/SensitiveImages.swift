@@ -139,12 +139,14 @@ public final class SensitiveImages: ImageLadder, SensitiveGate, @unchecked Senda
     let key = UUID()
     return await withTaskCancellationHandler {
       await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-        let now: Bool = lock.withLock {
+        // Cancelled before this ran: onCancel found no waiter, so none is left behind.
+        let now: Bool? = lock.withLock {
           if shown.contains(id) { return true }
+          if Task.isCancelled { return false }
           waiters[key] = (id, c)
-          return false
+          return nil
         }
-        if now { c.resume(returning: true) }
+        if let now { c.resume(returning: now) }
       }
     } onCancel: {
       let c = lock.withLock { waiters.removeValue(forKey: key)?.1 }

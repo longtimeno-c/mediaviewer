@@ -320,7 +320,9 @@ struct mv_session {
   std::string folder_select_path;
   std::uint32_t folder_selected = 0;
   std::atomic<std::uint32_t> folder_generation{1};
-  std::atomic<std::uint64_t> sensitive_seen{0};  // #833: the set's generation the listing was flagged by
+  std::atomic<std::uint64_t> sensitive_seen{0};
+  // #833: the selected item is on screen as its blurred copy (folder_mutex).
+  bool selected_blurred = false;  // #833: the set's generation the listing was flagged by
   mv::io::directory_watcher watcher;
   mv::image::thumb_store thumbs;
 
@@ -677,7 +679,11 @@ bool path_is_selected(mv_session* session, const std::string& path) {
     return !path.empty() && path == session->folder_select_path;
   }
   if (session->folder_selected >= session->folder_items.size()) return false;
-  return session->folder_items[session->folder_selected].path == path;
+  const auto& item = session->folder_items[session->folder_selected];
+  // #833: the blurred copy of a flagged item decodes and publishes as the
+  // selection (mv_folder_select), so the canvas shows it and the host's
+  // loading pulse ends.
+  return item.path == path || (session->selected_blurred && !item.blur_path.empty() && item.blur_path == path);
 }
 
 // Issue #166: wakes upload gates to re-check (the canvas stopped, a
@@ -1379,6 +1385,7 @@ void submit_prefetch(mv_session* session, uint32_t index, mv::generation gen) {
   }
 }
 
+void submit_selected_decode(mv_session* session, uint32_t index, mv::generation gen);
 void apply_folder_list(mv_session* session, std::vector<mv::io::listed_item> listed,
                        bool changed);
 
@@ -1897,8 +1904,10 @@ void apply_folder_list(mv_session* session, std::vector<mv::io::listed_item> lis
     // again: re-publishing would refit the camera under the user. Nor is the
     // file the folder was opened on, if its early decode already finished.
     if (!(changed && selected_path == previous_path)) {
-      shown_early = !changed && full_decode_shown(session, selected_path);
-      if (!shown_early) submit_decode_to_lru(session, selected_path, gen);
+      // #833: a flagged item is never "already shown": its blurred copy opens.
+      const bool flagged = mv::addon::is_sensitive(selected_path);
+      shown_early = !changed && !flagged && full_decode_shown(session, selected_path);
+      if (!shown_early) submit_selected_decode(session, selected, gen);
       loading = true;
     }
     submit_prefetch(session, selected, gen);
@@ -2404,6 +2413,9 @@ mv_status MV_CALL mv_folder_open(mv_session_t session, const char* utf8_dir,
       (void)session->jobs.submit_at(
           gen, [session, select, gen](const mv::job_context& ctx) -> status {
             if (ctx.cancelled() || !path_is_selected(session, select)) return status::ok;
+            // #833: a flagged file is never decoded as itself before the
+            // listing lands; the listing opens its blurred copy.
+            if (mv::addon::is_sensitive(select)) return status::ok;
             auto head = mv::io::read_prefix(select, mv::player::probe_bytes);
             if (!head) return status::ok;  // not a readable file: the listing decides
             if (mv::player::is_video(mv::player::probe(head.value()))) return status::ok;
@@ -2995,6 +3007,17 @@ mv_status MV_CALL mv_sensitive_refresh(mv_session_t session) {
       }
     }
     for (const uint32_t i : need) submit_thumb_at(session, i, true);
+    // The item on screen flagged or cleared meanwhile ("Blur this one", the
+    // setting turned on or off): it opens again, as itself or blurred.
+    bool reopen = false;
+    uint32_t selected = 0;
+    {
+      std::lock_guard lock(session->folder_mutex);
+      selected = session->folder_selected;
+      reopen = selected < session->folder_items.size() &&
+               mv::addon::is_sensitive(session->folder_items[selected].path) != session->selected_blurred;
+    }
+    if (reopen) (void)mv_folder_select(session, selected, nullptr);
     mv_completion c{};
     c.kind = MV_COMPLETION_FOLDER_CHANGED;
     c.status = MV_OK;
@@ -3041,53 +3064,70 @@ mv_status MV_CALL mv_folder_item_pair_path(mv_session_t session, uint32_t index,
   }));
 }
 
+namespace {
+// #833: decodes the selected item for the canvas: itself, or while it is in
+// the sensitive set and not shown, its blurred copy (made first when the tile
+// has not made it yet; nothing at all when it cannot be made). Records which,
+// so mv_sensitive_refresh can open it again when that changes.
+void submit_selected_decode(mv_session* session, uint32_t index, mv::generation gen) {
+  mv_session::folder_item item;
+  bool blurred = false;
+  {
+    std::lock_guard lock(session->folder_mutex);
+    if (index >= session->folder_items.size()) return;
+    item = session->folder_items[index];
+    blurred = mv::addon::is_sensitive(item.path);
+    if (index == session->folder_selected) session->selected_blurred = blurred;
+  }
+  if (!blurred) {
+    submit_decode_to_lru(session, std::move(item.path), gen);
+    return;
+  }
+  if (!item.blur_path.empty()) {
+    submit_decode_to_lru(session, item.blur_path, gen);
+    return;
+  }
+  const std::uint32_t folder_gen = session->folder_generation.load(std::memory_order_relaxed);
+  (void)session->jobs.submit_at(gen, [session, item = std::move(item), index, gen,
+                                      folder_gen](const mv::job_context& ctx) -> status {
+    auto thumb = cached_thumb_path(session, item.path, item.mtime_unix, item.size, ctx, folder_gen);
+    if (!thumb) return thumb.error();
+    auto blur = mv::image::blurred_thumb_file(session->thumbs, item.path, item.mtime_unix, item.size, item.moment_ms,
+                                              thumb.value());
+    if (!blur) return blur.error();
+    {
+      std::lock_guard lock(session->folder_mutex);
+      if (index < session->folder_items.size() && session->folder_items[index].path == item.path) {
+        session->folder_items[index].thumb_path = thumb.value();
+        session->folder_items[index].blur_path = blur.value();
+      }
+    }
+    if (ctx.cancelled()) return status::cancelled;
+    submit_decode_to_lru(session, blur.value(), gen);
+    return status::ok;
+  });
+}
+}  // namespace
+
 mv_status MV_CALL mv_folder_select(mv_session_t session, uint32_t index, uint64_t* out_job_id) {
   return static_cast<mv_status>(guard("mv_folder_select", [&]() -> status {
     MV_REQUIRE(valid(session), "session must not be null");
     std::string path;
-    mv_session::folder_item sensitive_item;
     bool sensitive = false;
     {
       std::lock_guard lock(session->folder_mutex);
       MV_REQUIRE(index < session->folder_items.size(), "index out of range");
       session->folder_selected = index;
       path = session->folder_items[index].path;
-      // #833: a blurred item opens as its blurred copy, a still (a clip does
-      // not play): the viewer asks before it shows (mv_folder_item_reveal,
-      // then select again).
-      if (mv::addon::is_sensitive(path)) {
-        sensitive = true;
-        sensitive_item = session->folder_items[index];
-      }
+      sensitive = mv::addon::is_sensitive(path);
+      session->selected_blurred = sensitive;
     }
     const mv::generation gen = session->jobs.bump_generation();
     const auto correlation = mv::abi::current_correlation_id();
     push_folder_selected(session, index);
     if (sensitive) {
       if (out_job_id) *out_job_id = 0;
-      if (!sensitive_item.blur_path.empty()) {
-        submit_decode_to_lru(session, sensitive_item.blur_path, gen);
-      } else {
-        const std::uint32_t folder_gen = session->folder_generation.load(std::memory_order_relaxed);
-        (void)session->jobs.submit_at(gen, [session, item = std::move(sensitive_item), index, gen,
-                                            folder_gen](const mv::job_context& ctx) -> status {
-          auto thumb = cached_thumb_path(session, item.path, item.mtime_unix, item.size, ctx, folder_gen);
-          if (!thumb) return thumb.error();
-          auto blur = mv::image::blurred_thumb_file(session->thumbs, item.path, item.mtime_unix, item.size,
-                                                    item.moment_ms, thumb.value());
-          if (!blur) return blur.error();
-          {
-            std::lock_guard lock(session->folder_mutex);
-            if (index < session->folder_items.size() && session->folder_items[index].path == item.path) {
-              session->folder_items[index].thumb_path = thumb.value();
-              session->folder_items[index].blur_path = blur.value();
-            }
-          }
-          if (ctx.cancelled()) return status::cancelled;
-          submit_decode_to_lru(session, blur.value(), gen);
-          return status::ok;
-        });
-      }
+      submit_selected_decode(session, index, gen);
       wake_upload_gates(session);
       submit_prefetch(session, index, gen);
       return status::ok;
@@ -3110,7 +3150,7 @@ mv_status MV_CALL mv_folder_select(mv_session_t session, uint32_t index, uint64_
       return status::ok;
     }
     if (out_job_id) *out_job_id = 0;
-    submit_decode_to_lru(session, std::move(path), gen);
+    submit_selected_decode(session, index, gen);
     // Issue #166: after the hand-off above, so a neighbour waiting at its
     // upload gate wakes as the selected path (not as a cancelled job between
     // the bump and the hand-off) and creates at once.

@@ -213,6 +213,11 @@ TEST_CASE("sensitive: scores and marks in the index", "[sensitive]") {
   CHECK((*d)->sensitive_pending(spec, 10).empty());
   CHECK((*d)->sensitive_scored(spec) == 2);
   CHECK((*d)->content_stamp(spec, std::vector<std::int64_t>{*root}) != stamp0);
+  // Another tower's scores sit beside them (a migration): neither replaces the other.
+  const index_db::sensitive_score_in other[] = {{id[0], 0.1f, -1, 1}};
+  REQUIRE((*d)->put_sensitive("clip-vit-h14-test", other));
+  CHECK((*d)->sensitive_scored(spec) == 2);
+  CHECK((*d)->sensitive_scored("clip-vit-h14-test") == 1);
 
   // A changed clip is scored again.
   const frame_in clip3[] = {clip_a, clip_b, frame_in{.pts_ms = 2000, .emb = e}};

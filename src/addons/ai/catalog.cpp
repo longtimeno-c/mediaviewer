@@ -571,6 +571,56 @@ expected write_thumb_files(const build_options& o, const std::string& catalogue,
     while (q.next()) packs.push_back(q.text(0));
     if (q.failed) return err(status::io);
   }
+  // #833 S5: a shared pack also holding a flagged picture's JPEG-512 is sent
+  // as a copy with those bytes zeroed, under its own content name ("t-" + 32
+  // hex, like any pack), made beside the generation folder (never in it: all
+  // of that folder is delivered). The original stays the thumb store's.
+  std::map<std::string, std::vector<std::pair<std::uint64_t, std::uint64_t>>> hidden;  // pack -> offset, length
+  {
+    stmt q(db, std::string("SELECT l.pack, l.offset, l.length") + kJoin +
+                   " AND m.id IN (SELECT asset_id FROM main.sensitive)");
+    while (q.next()) hidden[q.text(0)].push_back({static_cast<std::uint64_t>(q.i64(1)), static_cast<std::uint64_t>(q.i64(2))});
+    if (q.failed) return err(status::io);
+  }
+  std::map<std::string, shared_file> redacted;  // original pack name -> its copy
+  for (std::string& name : packs) {
+    const auto h = hidden.find(name);
+    if (h == hidden.end()) continue;
+    const std::string dir = o.out_dir + ".redacted";
+    std::error_code ec;
+    fs::create_directories(fs_path(dir), ec);
+    if (ec) return err(status::io);
+    const std::string tmp = dir + "/part.pack";
+    fs::copy_file(fs_path(o.thumbs->dir() + "/" + name), fs_path(tmp), fs::copy_options::overwrite_existing, ec);
+    if (ec) return err(status::io);
+    {
+      std::fstream f(fs_path(tmp), std::ios::binary | std::ios::in | std::ios::out);
+      if (!f) return err(status::io);
+      const std::vector<char> zeros(64u * 1024u, '\0');
+      for (const auto& [at, length] : h->second) {
+        f.seekp(static_cast<std::streamoff>(at));
+        for (std::uint64_t left = length; left > 0;) {
+          const auto n = static_cast<std::streamsize>(std::min<std::uint64_t>(left, zeros.size()));
+          f.write(zeros.data(), n);
+          left -= static_cast<std::uint64_t>(n);
+        }
+      }
+      f.flush();
+      if (!f) return err(status::io);
+    }
+    const auto hash = sha256_file_hex(tmp);
+    if (!hash) return err(status::io);
+    const std::string copy = "t-" + hash->substr(0, 32) + ".pack";
+    fs::rename(fs_path(tmp), fs_path(dir + "/" + copy), ec);
+    if (ec) return err(status::io);
+    shared_file f;
+    f.source = dir + "/" + copy;
+    f.rel = "thumbs/" + copy;
+    f.size = static_cast<std::uint64_t>(fs::file_size(fs_path(f.source), ec));
+    if (ec) return err(status::io);
+    f.sha256 = *hash;
+    redacted[name] = std::move(f);
+  }
   std::uint64_t entries = 0;
   {
     stmt q(db, std::string("SELECT COUNT(*)") + shown_join);
@@ -582,7 +632,8 @@ expected write_thumb_files(const build_options& o, const std::string& catalogue,
   put_u32(out, static_cast<std::uint32_t>(packs.size()));
   put_u32(out, static_cast<std::uint32_t>(entries));
   for (const std::string& name : packs) {
-    std::string fixed = name;
+    const auto r = redacted.find(name);
+    std::string fixed = r == redacted.end() ? name : utf8_of(fs_path(r->second.rel).filename());
     fixed.resize(kPackNameBytes, '\0');
     out.write(fixed.data(), static_cast<std::streamsize>(kPackNameBytes));
   }
@@ -603,6 +654,10 @@ expected write_thumb_files(const build_options& o, const std::string& catalogue,
   names.push_back("tiny.pack");
   names.push_back("thumbs.idx");
   for (const std::string& name : packs) {
+    if (const auto r = redacted.find(name); r != redacted.end()) {
+      n.shared.push_back(r->second);
+      continue;
+    }
     const std::string local = o.thumbs->dir() + "/" + name;
     shared_file f;
     f.source = local;
@@ -646,11 +701,13 @@ result<build_counts> build(const build_options& o, const control& c) {
   if (o.roots.empty() || o.active_spec.empty()) return err(status::invalid_arg);
   std::error_code ec;
   fs::remove_all(fs_path(o.out_dir), ec);
+  fs::remove_all(fs_path(o.out_dir + ".redacted"), ec);
   fs::create_directories(fs_path(o.out_dir), ec);
   if (ec) return err(status::io);
   const auto fail = [&](status s) -> result<build_counts> {
     std::error_code e2;
     fs::remove_all(fs_path(o.out_dir), e2);
+    fs::remove_all(fs_path(o.out_dir + ".redacted"), e2);
     return err(s);
   };
   build_counts n;
