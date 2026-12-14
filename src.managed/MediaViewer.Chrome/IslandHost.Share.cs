@@ -251,7 +251,48 @@ public static partial class IslandHost
         menu.MenuFlyoutPresenterStyle ??= MenuFlyoutPresenterStyle();
         if (menu.Items.Count > 0) menu.Items.Add(Sep());
         menu.Items.Add(ShareSubItem(vm.Index, anchor, at));
+        AddSensitiveItems(menu, vm);
         return menu;
+    }
+
+    /// <summary>#833: Show / Hide again (until the app quits) and the marks Local
+    /// search remembers, only while Settings → Local search → Sensitive content is on.</summary>
+    private static void AddSensitiveItems(MenuFlyout menu, FolderItemVm vm)
+    {
+        if (!MediaViewerSession.SensitiveEnabled || _folderSession is null) return;
+        menu.Items.Add(Sep());
+        uint index = (uint)vm.Index;
+        if (vm.Sensitive == 1) menu.Items.Add(Item("Show", null, () => _folderSession?.FolderItemReveal(index, true)));
+        if (vm.Sensitive == 2) menu.Items.Add(Item("Hide again", null, () => _folderSession?.FolderItemReveal(index, false)));
+        if (vm.Sensitive != 0)
+        {
+            menu.Items.Add(Item("This isn't sensitive", null, () => SensitiveMark(vm.Path, 0)));
+        }
+        else
+        {
+            menu.Items.Add(Item("Blur this one", null, () => SensitiveMark(vm.Path, 1)));
+        }
+    }
+
+    /// <summary>mv.ai.1 set_setting "sensitive_mark"; the pack posts AI_SENSITIVE and
+    /// the tiles re-read.</summary>
+    private static void SensitiveMark(string path, int mark)
+    {
+        if (_aiTable == IntPtr.Zero || string.IsNullOrEmpty(path)) return;
+        var buffer = new System.IO.MemoryStream();
+        using (var w = new System.Text.Json.Utf8JsonWriter(buffer))
+        {
+            w.WriteStartObject();
+            w.WriteString("path", path);
+            w.WriteNumber("state", mark);
+            w.WriteEndObject();
+        }
+        string json = System.Text.Encoding.UTF8.GetString(buffer.ToArray());
+        try { new AiApi(_aiTable).SetSetting("sensitive_mark", json); }
+        catch (Exception ex) when (ex is MediaViewerException or InvalidOperationException)
+        {
+            System.Diagnostics.Debug.WriteLine(ex.Message);
+        }
     }
 
     /// <summary>An add-on context entry the Share submenu already carries: Driftwire's

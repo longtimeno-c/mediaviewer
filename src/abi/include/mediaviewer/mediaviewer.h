@@ -748,6 +748,9 @@ MV_API mv_status MV_CALL mv_folder_item_reveal(mv_session_t session, uint32_t in
 MV_API mv_status MV_CALL mv_sensitive_refresh(mv_session_t session);
 MV_API mv_status MV_CALL mv_path_sensitive(const char* utf8_path, int32_t* out_state);
 MV_API mv_status MV_CALL mv_path_reveal(const char* utf8_path, int32_t reveal);
+/* Whether the setting is on (the pack is attached and says so): the chromes
+ * offer "Blur this one" and the like only then. */
+MV_API mv_status MV_CALL mv_sensitive_enabled(int32_t* out_on);
 
 /* -------------------------------------------------------------------------
  * PR 5 — video. docs/design/05-video-pipeline.md, docs/design/14-abi.md.

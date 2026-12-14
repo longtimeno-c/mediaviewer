@@ -4748,6 +4748,17 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
     [self.canvasGuide.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
   ]];
   [self.filmstripHost.trailingAnchor constraintEqualToAnchor:self.canvasGuide.trailingAnchor].active = YES;
+  // #833: the cover over a sensitive item, on the canvas and under the
+  // filmstrip and the transport (so the next item is a click or a key away).
+  // Hidden, taking no clicks, until the item on screen is one.
+  NSView* sensitiveGate = [MVChromeHost makeSensitiveGateView];
+  [container addSubview:sensitiveGate positioned:NSWindowBelow relativeTo:self.filmstripHost];
+  [NSLayoutConstraint activateConstraints:@[
+    [sensitiveGate.leadingAnchor constraintEqualToAnchor:self.canvasGuide.leadingAnchor],
+    [sensitiveGate.trailingAnchor constraintEqualToAnchor:self.canvasGuide.trailingAnchor],
+    [sensitiveGate.topAnchor constraintEqualToAnchor:self.canvasGuide.topAnchor],
+    [sensitiveGate.bottomAnchor constraintEqualToAnchor:self.canvasGuide.bottomAnchor],
+  ]];
   [NSLayoutConstraint activateConstraints:@[
     [self.transportHost.centerXAnchor constraintEqualToAnchor:self.canvasGuide.centerXAnchor],
     [self.transportHost.widthAnchor constraintLessThanOrEqualToConstant:720.0],

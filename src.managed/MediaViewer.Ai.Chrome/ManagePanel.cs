@@ -96,6 +96,14 @@ internal sealed partial class ManagePanel
     // greyed with a reason when this Windows has no OCR language.
     private readonly ToggleSwitch _readText;
     private readonly TextBlock _readTextDetail;
+    // #833 Sensitive content: off by default, turned on only here (owner call
+    // 2026-12-14); the Sensitivity and "Forget my choices" show while it is on.
+    private readonly ToggleSwitch _sensitive;
+    private readonly TextBlock _sensitiveDetail;
+    private readonly ComboBox _sensitiveLevel;
+    private readonly FrameworkElement _sensitiveLevelRow;
+    private readonly FrameworkElement _sensitiveForgetRow;
+    private static readonly string[] SensitivityNames = { "Low", "Standard", "High" };
     private MvAiMedia _videoIndexValue = MvAiMedia.Pictures;
     private bool _audioReady;
     // The faces bits and people count the People rows were last drawn for:
@@ -345,6 +353,32 @@ internal sealed partial class ManagePanel
         _readTextDetail = _look.Text(ReadTextDetail(true), 12);
         Section("Text in pictures").Children.Add(Row("Read text in photos", _readTextDetail, _readText));
 
+        // #833: nothing is scored until this is on; nothing elsewhere offers it.
+        _sensitive = new ToggleSwitch { OnContent = "", OffContent = "", MinWidth = 0, Width = 48 };
+        AutomationProperties.SetName(_sensitive, "Blur sensitive pictures");
+        _sensitive.Toggled += (_, _) =>
+        {
+            if (_updating) return;
+            Set("sensitive", _sensitive.IsOn ? "1" : "0");
+        };
+        _sensitiveDetail = _look.Text(SensitiveDetail(true), 12);
+        _sensitiveLevel = Combo();
+        foreach (string n in SensitivityNames) _sensitiveLevel.Items.Add(n);
+        AutomationProperties.SetName(_sensitiveLevel, "Sensitivity");
+        _sensitiveLevel.SelectionChanged += (_, _) =>
+        {
+            if (_updating || _sensitiveLevel.SelectedIndex < 0) return;
+            Set("sensitive_level", _sensitiveLevel.SelectedIndex.ToString());
+        };
+        StackPanel sensitive = Section("Sensitive content");
+        sensitive.Children.Add(Row("Blur sensitive pictures", _sensitiveDetail, _sensitive));
+        _sensitiveLevelRow = Row("Sensitivity",
+            "High blurs more, including some swimwear and art; Low blurs only what is clearly explicit.", _sensitiveLevel);
+        _sensitiveForgetRow = Row("Your choices", "Pictures you marked “This isn't sensitive” or “Blur this one”.",
+            _look.Button("Forget my choices", () => Set("sensitive_forget", "1")));
+        sensitive.Children.Add(_sensitiveLevelRow);
+        sensitive.Children.Add(_sensitiveForgetRow);
+
         // Indexed folders: one row each with a hairline between, then Add.
         StackPanel folders = Section("Indexed folders");
         _roots = new StackPanel();
@@ -523,6 +557,10 @@ internal sealed partial class ManagePanel
     /// <summary>Content inside a section, with a row's padding.</summary>
     private static Border Pad(UIElement child) => new() { Child = child, Padding = new Thickness(12) };
 
+    private static string SensitiveDetail(bool available) => available
+        ? "Blurs thumbnails of pictures that look like nudity or sexual content, and asks before showing one. Decided on this PC from what Local search already knows; nothing leaves it. It can be wrong both ways: right-click a picture to change it."
+        : "Needs the search model's latest version: update it above.";
+
     private FrameworkElement Row(string title, string detail, FrameworkElement control) =>
         Row(title, _look.Text(detail, 12), control);
 
@@ -650,6 +688,14 @@ internal sealed partial class ManagePanel
             _cloudSwitch.IsOn = r.TryGetProperty("cloud_files", out JsonElement cf) && cf.ValueKind == JsonValueKind.True;
             bool textAvailable = !r.TryGetProperty("text_available", out JsonElement ta) || ta.ValueKind != JsonValueKind.False;
             _readText.IsEnabled = textAvailable;
+            bool sensitiveOn = r.TryGetProperty("sensitive", out JsonElement so) && so.ValueKind == JsonValueKind.True;
+            bool sensitiveAvailable = r.TryGetProperty("sensitive_available", out JsonElement sa) && sa.ValueKind == JsonValueKind.True;
+            _sensitive.IsOn = sensitiveOn;
+            _sensitive.IsEnabled = sensitiveAvailable || sensitiveOn;
+            _sensitiveDetail.Text = SensitiveDetail(sensitiveAvailable);
+            _sensitiveLevel.SelectedIndex = r.TryGetProperty("sensitive_level", out JsonElement sl) ? (int)Math.Min(2u, sl.GetUInt32()) : 1;
+            _sensitiveLevelRow.Visibility = sensitiveOn ? Visibility.Visible : Visibility.Collapsed;
+            _sensitiveForgetRow.Visibility = sensitiveOn ? Visibility.Visible : Visibility.Collapsed;
             _readText.IsOn = textAvailable && (!r.TryGetProperty("read_text", out JsonElement rt) || rt.ValueKind != JsonValueKind.False);
             _readTextDetail.Text = ReadTextDetail(textAvailable);
             ShowCap(r.TryGetProperty("index_cap_bytes", out JsonElement ic) && ic.TryGetInt64(out long cap)

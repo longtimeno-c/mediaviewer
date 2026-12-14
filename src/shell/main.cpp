@@ -4577,6 +4577,29 @@ void reset_adjust_from_pane(app_state* app) {
   adjust_colour_changed(app);
 }
 
+// #833: the selected item is blurred now (mv_folder_item flag bit 3).
+bool selected_is_blurred(app_state* app, std::uint32_t* out_index = nullptr) {
+  std::uint32_t selected = 0;
+  mv_folder_item rec{};
+  if (!app || !app->session || mv_folder_selected(app->session, &selected) != MV_OK ||
+      mv_folder_item_at(app->session, selected, &rec) != MV_OK) {
+    return false;
+  }
+  if (out_index) *out_index = selected;
+  return (rec.flags & 8u) != 0;
+}
+
+// #833 Show: the selected blurred item shows until the app quits; opened
+// again, as itself. False when it is not blurred.
+bool sensitive_show_selected(app_state* app) {
+  std::uint32_t index = 0;
+  if (!selected_is_blurred(app, &index)) return false;
+  (void)mv_folder_item_reveal(app->session, index, 1);
+  app->chrome.show_hint({});
+  folder_select(app, index);
+  return true;
+}
+
 void folder_select(app_state* app, std::uint32_t index) {
   if (!app || !app->session) return;
   // Any navigation bumps the generation, which retires a Live Photo's motion.
@@ -4586,6 +4609,8 @@ void folder_select(app_state* app, std::uint32_t index) {
   }
   uint64_t job = 0;
   if (mv_folder_select(app->session, index, &job) == MV_OK) {
+    // #833: the canvas shows the blurred copy; the card says how to show it.
+    if (selected_is_blurred(app)) app->chrome.show_hint("This picture may be sensitive. Press Enter to show it.");
     refresh_item_info(app);
     refresh_mark_state(app);
     metadata_selection_changed(app);
@@ -12007,6 +12032,11 @@ bool handle_app_key(app_state* app, const MSG& msg) noexcept {
     return true;
   }
   if (handle_folder_find(app, event, is_down)) return true;
+  // #833: Enter on a blurred item in the viewer is its Show (until the app quits).
+  if (is_down && !event.repeat && event.k == mv::shell::key::enter && event.mods == mv::shell::mod_none &&
+      !app->gallery_visible && !app->settings_open && msg.hwnd == app->window && sensitive_show_selected(app)) {
+    return true;
+  }
   const auto routed = app->router.on_key(event, view_state_of(app));
   if (!routed.handled) return false;
   // S3: tool mode refused the key (blocked_in_tool): say why, once.

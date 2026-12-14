@@ -153,6 +153,17 @@ public sealed partial class MediaViewerSession : IDisposable
 
     public string FolderItemName(uint index) => ReadFolderString(NativeMethods.mv_folder_item_name, index);
     public string FolderItemPath(uint index) => ReadFolderString(NativeMethods.mv_folder_item_path, index);
+
+    // #833 sensitive content (ABI 0.48): Show / Hide again for the run, and
+    // the pack's set changed (MvAddonEvent.AiSensitive).
+    public void FolderItemReveal(uint index, bool reveal) =>
+        _ = NativeMethods.mv_folder_item_reveal(_handle, index, reveal ? 1 : 0);
+    public void SensitiveRefresh() => _ = NativeMethods.mv_sensitive_refresh(_handle);
+    /// <summary>0 not sensitive, 1 blurred now, 2 shown this run.</summary>
+    public static int PathSensitive(string path) =>
+        NativeMethods.mv_path_sensitive(path, out int state) == MvStatus.Ok ? state : 0;
+    public static void PathReveal(string path, bool reveal) => _ = NativeMethods.mv_path_reveal(path, reveal ? 1 : 0);
+    public static bool SensitiveEnabled => NativeMethods.mv_sensitive_enabled(out int on) == MvStatus.Ok && on != 0;
     public string FolderItemThumbPath(uint index) =>
         ReadFolderString(NativeMethods.mv_folder_item_thumb_path, index);
     /// <summary>The other half of a paired stop (RAW, or a Live Photo's MOV); empty if unpaired.</summary>

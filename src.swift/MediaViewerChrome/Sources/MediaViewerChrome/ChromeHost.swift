@@ -290,6 +290,16 @@ public final class MVChromeHost: NSObject {
     return hosting
   }
 
+  /// #833: the cover over a sensitive item on the canvas (SensitiveGateView.swift).
+  /// main_mac.mm pins it to the canvas; hidden until there is one to ask about.
+  @MainActor @objc public static func makeSensitiveGateView() -> NSView {
+    let hosting = NSHostingView(rootView: ThemedRoot(content: SensitiveGateView()))
+    hosting.translatesAutoresizingMaskIntoConstraints = false
+    hosting.isHidden = true
+    SensitiveGateStore.shared.host = hosting
+    return hosting
+  }
+
   /// The "Press T" filmstrip hint card (HintNoticeView.swift): sized like the
   /// resume notice, pinned by its bottom-right corner, hidden until shown.
   @MainActor @objc public static func makeHintNoticeView() -> NSView {

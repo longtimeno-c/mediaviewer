@@ -843,6 +843,13 @@ public static partial class IslandHost
     /// kind: 1–7 are Import's, 20 and up the AI pack's.</summary>
     private static void OnAddonCompletion(AddonCompletion e)
     {
+        if (e.Event == MvAddonEvent.AiSensitive)
+        {
+            // #833: the folder's tiles and the viewer's cover re-read (the core
+            // makes the blurred copies and pushes FOLDER_CHANGED).
+            _folderSession?.SensitiveRefresh();
+            return;
+        }
         if ((uint)e.Event >= (uint)MvAddonEvent.AiStatus)
         {
             if (AiSlot.Chrome is null) return;

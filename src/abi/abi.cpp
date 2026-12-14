@@ -2954,12 +2954,16 @@ mv_status MV_CALL mv_folder_item_reveal(mv_session_t session, uint32_t index, in
   return static_cast<mv_status>(guard("mv_folder_item_reveal", [&]() -> status {
     MV_REQUIRE(valid(session), "session must not be null");
     std::string path;
+    bool selected = false;
     {
       std::lock_guard lock(session->folder_mutex);
       MV_REQUIRE(index < session->folder_items.size(), "index out of range");
       path = session->folder_items[index].path;
+      selected = index == session->folder_selected;
     }
     mv::addon::reveal_sensitive(path, reveal != 0);
+    // The item on screen opens again: as itself, or as its blurred copy.
+    if (selected) (void)mv_folder_select(session, index, nullptr);
     session->sensitive_seen.store(mv::addon::sensitive_generation());
     // Hiding again needs the blurred copy, which a reveal never removed; a
     // tile that never had one gets it from its job.
@@ -3011,6 +3015,14 @@ mv_status MV_CALL mv_path_sensitive(const char* utf8_path, int32_t* out_state) {
   }));
 }
 
+mv_status MV_CALL mv_sensitive_enabled(int32_t* out_on) {
+  return static_cast<mv_status>(guard("mv_sensitive_enabled", [&]() -> status {
+    MV_REQUIRE(out_on != nullptr, "out_on must not be null");
+    *out_on = mv::addon::sensitive_enabled() ? 1 : 0;
+    return status::ok;
+  }));
+}
+
 mv_status MV_CALL mv_path_reveal(const char* utf8_path, int32_t reveal) {
   return static_cast<mv_status>(guard("mv_path_reveal", [&]() -> status {
     MV_REQUIRE(utf8_path != nullptr && utf8_path[0] != '\0', "utf8_path must not be empty");
@@ -3033,15 +3045,53 @@ mv_status MV_CALL mv_folder_select(mv_session_t session, uint32_t index, uint64_
   return static_cast<mv_status>(guard("mv_folder_select", [&]() -> status {
     MV_REQUIRE(valid(session), "session must not be null");
     std::string path;
+    mv_session::folder_item sensitive_item;
+    bool sensitive = false;
     {
       std::lock_guard lock(session->folder_mutex);
       MV_REQUIRE(index < session->folder_items.size(), "index out of range");
       session->folder_selected = index;
       path = session->folder_items[index].path;
+      // #833: a blurred item opens as its blurred copy, a still (a clip does
+      // not play): the viewer asks before it shows (mv_folder_item_reveal,
+      // then select again).
+      if (mv::addon::is_sensitive(path)) {
+        sensitive = true;
+        sensitive_item = session->folder_items[index];
+      }
     }
     const mv::generation gen = session->jobs.bump_generation();
     const auto correlation = mv::abi::current_correlation_id();
     push_folder_selected(session, index);
+    if (sensitive) {
+      if (out_job_id) *out_job_id = 0;
+      if (!sensitive_item.blur_path.empty()) {
+        submit_decode_to_lru(session, sensitive_item.blur_path, gen);
+      } else {
+        const std::uint32_t folder_gen = session->folder_generation.load(std::memory_order_relaxed);
+        (void)session->jobs.submit_at(gen, [session, item = std::move(sensitive_item), index, gen,
+                                            folder_gen](const mv::job_context& ctx) -> status {
+          auto thumb = cached_thumb_path(session, item.path, item.mtime_unix, item.size, ctx, folder_gen);
+          if (!thumb) return thumb.error();
+          auto blur = mv::image::blurred_thumb_file(session->thumbs, item.path, item.mtime_unix, item.size,
+                                                    item.moment_ms, thumb.value());
+          if (!blur) return blur.error();
+          {
+            std::lock_guard lock(session->folder_mutex);
+            if (index < session->folder_items.size() && session->folder_items[index].path == item.path) {
+              session->folder_items[index].thumb_path = thumb.value();
+              session->folder_items[index].blur_path = blur.value();
+            }
+          }
+          if (ctx.cancelled()) return status::cancelled;
+          submit_decode_to_lru(session, blur.value(), gen);
+          return status::ok;
+        });
+      }
+      wake_upload_gates(session);
+      submit_prefetch(session, index, gen);
+      return status::ok;
+    }
     if (lru_publish(session, path)) {
       mv_completion c{};
       c.kind = MV_COMPLETION_IMAGE_OPENED;

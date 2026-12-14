@@ -1184,9 +1184,11 @@ public static partial class IslandHost
     // A clip's gallery or filmstrip tile: a play glyph in a dark disc over the
     // centre, so videos read apart from stills without opening them. Like
     // WithBadge it is not hit-test visible, so taps and drags stay the tile's.
-    private static UIElement WithPlayBadge(UIElement thumb, bool clip, double diameter)
+    /// <summary>The play glyph over a clip's tile; #833: over a blurred tile, the
+    /// "hidden" glyph in its place (it names nothing about the picture).</summary>
+    private static UIElement WithPlayBadge(UIElement thumb, bool clip, double diameter, bool blurred = false)
     {
-        if (!clip) return thumb;
+        if (!clip && !blurred) return thumb;
         var grid = new Grid();
         grid.Children.Add(thumb);
         grid.Children.Add(new Border
@@ -1202,13 +1204,13 @@ public static partial class IslandHost
             IsHitTestVisible = false,
             Child = new FontIcon
             {
-                Glyph = "\uF5B0",  // PlaySolid
+                Glyph = blurred ? "\uED1A" : "\uF5B0",  // Hide / PlaySolid
                 FontFamily = new FontFamily("Segoe Fluent Icons,Segoe MDL2 Assets"),
                 FontSize = diameter * 0.4,
                 // The triangle's optical centre sits left of its box: the
                 // Mac's 0.04 offset (PlayBadge.swift). A left margin moves a
                 // centred glyph by half its width, so the margin is twice that.
-                Margin = new Thickness(diameter * 0.08, 0, 0, 0),
+                Margin = new Thickness(blurred ? 0 : diameter * 0.08, 0, 0, 0),
                 Foreground = new SolidColorBrush(Colors.White),
             },
         });
@@ -1244,7 +1246,7 @@ public static partial class IslandHost
             // docs/design/25 PR 59: the add-ons' badges, from a table (no add-on call per
             // tile). With no add-on contributing badges the tile is exactly the plain one:
             // no extra element, no subscription (the tiles are rebuilt when that changes).
-            UIElement badged = WithPlayBadge(WithBadge(image, vm.Badge), vm.IsClip, 40);
+            UIElement badged = WithPlayBadge(WithBadge(image, vm.Badge), vm.IsClip, 40, vm.Sensitive == 1);
             Action? unsubscribeBadges = null;
             if (_slotTileBadges)
             {
