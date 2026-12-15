@@ -10503,6 +10503,8 @@ TEST_CASE("clear-out piles, protections and decisions through clearout_json", "[
     return out;
   };
   const std::string named_shot = utf8(r.photos() / "Screenshot red one.png");
+  // The same key inside a request: a Windows path's backslashes escaped.
+  const std::string named_shot_json = mv::test::json_path(r.photos() / "Screenshot red one.png");
 
   mv::json::value sum = ask(R"("do":"summary","session":"s1")");
   CHECK(pile_count(sum, "old_screenshots") == 2);  // the named file and the library's flagged one
@@ -10540,7 +10542,7 @@ TEST_CASE("clear-out piles, protections and decisions through clearout_json", "[
   CHECK(ask(R"("do":"decide","session":"s1","pile":"old_screenshots","decision":"bin","key":"photos:red-shot")")
             .boolean("ok") == true);
   CHECK(ask(std::string(R"("do":"decide","session":"s1","pile":"old_screenshots","decision":"skip","key":")") +
-            named_shot + "\"")
+            named_shot_json + "\"")
             .boolean("ok") == true);
   sum = ask(R"("do":"summary","session":"s1")");
   CHECK(pile_count(sum, "old_screenshots") == 0);  // one staged, one skipped this session
@@ -10557,7 +10559,7 @@ TEST_CASE("clear-out piles, protections and decisions through clearout_json", "[
   CHECK(pile_count(ask(R"("do":"summary","session":"s1")"), "old_screenshots") == 2);
 
   // Keep: never asked again, and counted as protected.
-  CHECK(ask(std::string(R"("do":"decide","session":"s1","decision":"keep","key":")") + named_shot + "\"")
+  CHECK(ask(std::string(R"("do":"decide","session":"s1","decision":"keep","key":")") + named_shot_json + "\"")
             .boolean("ok") == true);
   sum = ask(R"("do":"summary","session":"s3")");
   CHECK(pile_count(sum, "old_screenshots") == 1);
