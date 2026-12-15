@@ -1422,6 +1422,18 @@ int32_t mv_backup_run(mv_backup* b, const char* folder_id, int32_t layout, mv_ca
       out.trashed = r.trashed;
       out.retrying = r.retrying;
       out.retried = r.retried;
+      out.by_other = r.by_other;
+      out.elsewhere = r.elsewhere;
+      out.unstamped = r.unstamped;
+      {
+        std::string names;
+        for (const auto& n : r.others) {
+          if (n.find('\n') != std::string::npos) continue;
+          if (names.size() + n.size() + 1 >= sizeof(out.others)) break;
+          names += (names.empty() ? "" : "\n") + n;
+        }
+        put(out.others, names);
+      }
       put(out.current, r.current);
       status_fn(ctx, &out);
     });

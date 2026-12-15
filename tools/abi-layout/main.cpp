@@ -190,6 +190,10 @@ int main() {
   MV_FIELD(mv_ai_api, phone_json);
   MV_FIELD(mv_ai_api, phone_link);
   MV_FIELD(mv_ai_api, phone_link_json);
+  MV_FIELD(mv_ai_api, timeline_json);
+  MV_FIELD(mv_ai_api, timeline_items_json);
+  MV_FIELD(mv_ai_api, moments_json);
+  MV_FIELD(mv_ai_api, asset_thumb);
   MV_FIELD(mv_ai_api, clearout_json);
   MV_END(mv_ai_api);
 

@@ -607,7 +607,8 @@ public static partial class IslandHost
     }
 
     /// <summary>The base chrome's services for an add-on (docs/design/18 IAddonHost; Milestone H IAddonHost2).</summary>
-    private sealed class AddonHost(AddonSlot slot) : IAddonHost3, IAddonThemeShape, IAddonPieces, IClearOutHost
+    private sealed class AddonHost(AddonSlot slot) : IAddonHost3, IAddonThemeShape, IAddonPieces, IAddonDatedList,
+                                                     IClearOutHost
     {
         public void Post(Action action) => DispatcherQueueControllerTryEnqueue(action);
 
@@ -672,6 +673,17 @@ public static partial class IslandHost
         public void SetIndexingPill(string? text, bool busy, double fraction, bool onBattery) =>
             OnUi(() => HostSetIndexingPill(text, busy, fraction, onBattery));
         public void ShowSettings() => OnUi(HostShowLocalSearchSettings);
+
+        // ---- IAddonDatedList (#814): All photos, grouped by date, with Memories ----
+        // No query to the other Local search providers: the title is not a search.
+        public void OpenDatedList(string title, IReadOnlyList<string> paths, IReadOnlyList<int> days, int group,
+                                  string memoriesJson)
+        {
+            // The caller's lists may change after it returns.
+            string[] p = paths.ToArray();
+            int[] d = days.ToArray();
+            OnUi(() => HostOpenDatedList(title, p, d, group, memoriesJson));
+        }
 
         // ---- IClearOutHost (#832 S2): mode::review while the pile is on the canvas ----
         public void StartClearoutReview() => OnUi(() => Send(Command.ClearoutReview, 1));

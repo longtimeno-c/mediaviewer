@@ -287,8 +287,17 @@ person's folder is backed up afresh.
   the same layout folders, made with `mkdir` as needed.
 - **The manifest stays on this Mac**: `~/Library/Application Support/MediaViewer/Photos Backup
   Servers/<hash of the key>/.mediaviewer-photos-backup/`, with `last-run.txt`. Nothing but the
-  photos is written to the server. A second Mac backing up the same library to the same folder has
-  its own manifest and sends its own copies (` (2)`).
+  photos is written to the server. Another device backing up the same iCloud library into the
+  same folder (the iPhone, a second Mac) keeps its own manifest or ledger, and the two share the
+  work through the server (below, "The Mac and the iPhone at once").
+- **Dated when taken (issue #817):** each send carries the asset's creation date, and the server
+  sets the copy's file time to it, as for the phone's. Before 2026-12-14 the Mac sent none, so
+  its copies on a server were dated the day they were uploaded.
+- **Date and place in the file (issue #817, owner 2026-12-14):** a plain JPEG without its own date
+  or place gets Photos' in its tags before it is sent, as a copy into a folder does
+  (`complete_from_library`), on a copy in the scratch folder: a file Photos keeps on this Mac is
+  copied there first, so the library is never written. The iPhone does the same with ImageIO
+  (docs/plans/mobile.md §10b.1).
 - A later run asks the server once per recorded file whether it is still there. Gone: sent
   again, as a file deleted from a folder is copied back. "Not there" is believed only from a folder that answers at that
   moment: a refused stat is never a deletion, and a server that drops away (or whose drive is
@@ -297,6 +306,43 @@ person's folder is backed up afresh.
 - **Not there for a server:** Check library, *Skip photos already in* and the Review of held files
   (Import's index knows folders on this machine, and a server's folder is not read back); a file
   is hashed once by the backup and once more by the upload.
+
+### The Mac and the iPhone at once (issue #818, 2026-12-14)
+
+A Mac and an iPhone signed in to one iCloud library, backing up into one server folder, used to
+each fetch every original from iCloud, hash it and offer it: nothing was overwritten (the service
+never replaces a file), but at the same moment both uploaded the same photos, and with each app's
+default layout (Mac `YYYY/YYYY-MM-DD`, phone `YYYY/MM`) every photo was stored twice
+(`docs/plans/backup-together-findings.md` has the measurements). Now the service is where they
+meet (`wire/serve_who_has.h`, the `claims` op, `serve::kClaimsOp`):
+
+- **Same photo on both:** iCloud's id for the asset (`PHCloudIdentifier`, the phone's ledger key;
+  the Mac asks Photos for it with `cloudIdentifierMappings`, only for files not backed up yet)
+  and the file's original name.
+- **Before fetching**, each asks the service about the next few files (8 photos ahead, at most 32
+  files a question): *mine* (fetch it; nobody else will for 5 minutes, renewed while its bytes
+  arrive), *done* (another device delivered it, and it is still there with those bytes: record it
+  in the manifest or ledger where it is, fetch nothing, even in another layout's folder), or
+  *busy* (another device has it now: put after every other file, asked again then; still busy
+  then, it is left for the next run). A fetch that fails gives the claim up at the next question.
+- **The register** of deliveries is the server's own file,
+  `<backup folder>/.mediaviewer-phone-backup/delivered.jsonl`, one line per delivery (asset, name,
+  place, size, hash, device). A delivered copy deleted from the folder, or changed, is no longer
+  *done*: copied back, as both backups promise.
+- **Reports** say what the other covered: the Mac's summary "N already backed up by iPhone",
+  "N being backed up by iPhone"; the phone's last run the same with the Mac's name.
+- **Dates:** a copy whose time the server could not set (a volume that refuses it) is counted;
+  the server tries again at every question and every delivery into that folder, and both reports
+  say "N copies on the server could not take the date the photo was taken; it tries again next
+  time". Every run asks once at its start, so a run with nothing new still dates them.
+- **The parity rules hold:** hidden items stay out (neither lists them), a copy deleted from the
+  backup is copied back (the register checks the file), and a photo deleted from Photos goes to
+  the folder's trash (each device's own deletion history, its own copies and the ones it recorded).
+- **An older service, or a folder on this Mac:** no `claims`; each backs up alone, as before.
+
+Measured with two clients against a loopback server (`tests/test_backup_together.cpp`, 60 photos,
+80 files, run at once): one copy of each file, 0 overwrites, each file's time set at most once,
+bytes sent about 1.01 x the library, iCloud downloads 80 in all (was 160), with either layout.
 
 **Windows** has no Photos library to back up: OneDrive and iCloud for Windows keep photos as
 ordinary folders of placeholders. Dropping such a folder onto a server's folder

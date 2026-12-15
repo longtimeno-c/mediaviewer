@@ -68,6 +68,11 @@ struct asset_file {
   double lat = 0, lon = 0;
   bool has_altitude = false;
   double altitude = 0;
+  // iCloud's id for the asset (PHCloudIdentifier), the same on every device signed in to the
+  // library: what the phone's backup keys a photo by. With the file's name, a server folder is
+  // asked whether another device has this file (server_folder::claims); source::cloud_ids fills it. "" when there is none
+  // (iCloud Photos off): backed up alone, as before.
+  std::string cloud{};
 };
 
 // What options::complete did to a copy.
@@ -101,6 +106,14 @@ class source {
   virtual void deleted_handled(const std::vector<std::string>& ids) { (void)ids; }
   [[nodiscard]] virtual expected fetch(const asset_file& file, const std::string& tmp_utf8,
                                        const std::atomic<bool>* cancel) = 0;
+  // [worker] asset_file::cloud for these asset ids, in their order ("" where Photos has none):
+  // asked only for files not backed up yet, before a server folder is asked who has them (issue
+  // #818), since Photos takes a while over a whole library. Empty: none known (then this
+  // computer backs up alone, as before).
+  [[nodiscard]] virtual std::vector<std::string> cloud_ids(const std::vector<std::string>& ids) {
+    (void)ids;
+    return {};
+  }
 };
 
 // The folders a new file is written into under the destination, from the
@@ -183,6 +196,38 @@ class library {
                       std::int64_t mtime, const io::content_hash& hash) = 0;
 };
 
+// What a server folder says of a file before it is fetched (issue #818: a phone backing up the
+// same library into the same folder at the same time). Shaped as the service's kClaimsOp answer.
+struct server_claim {
+  enum class kind : std::uint8_t { mine = 0, done = 1, busy = 2 };
+  kind k = kind::mine;
+  std::string place;        // done: where it is, '/'-separated under the folder
+  std::uint64_t size = 0;   // done: its size and hash as it was sent
+  std::string hash;
+  std::string by;           // done, busy: the device that sent it or has it now ("" unknown)
+  bool other = false;       // done: another device sent it
+};
+struct server_claims {
+  std::vector<server_claim> answers;  // one per ask, in order
+  std::uint64_t unstamped = 0;        // copies in the folder not dated yet (tried again)
+};
+// One file of an asset, as every device knows it: asset_file::cloud and its original name.
+struct asset_name {
+  std::string cloud{};
+  std::string name;
+};
+// What a send tells the service besides the bytes, and what it answers.
+struct put_about {
+  std::int64_t taken = 0;  // the asset's creation date (0: none): the copy's time
+  std::string cloud;       // asset_file::cloud: the delivery is recorded under it
+};
+struct put_done {
+  std::string name;      // the name it got
+  bool stamped = true;   // false: the server could not set its time (it tries again)
+};
+// The most files one claims call asks about (the service's kMaxClaimsAtOnce).
+inline constexpr std::size_t kClaimsAtOnce = 32;
+
 // A destination that is not a folder on this machine: a shared folder of a self-hosted
 // server this computer is paired with and may add files to (shell/photos_backup_server.h
 // over remote::library; a fake in the tests). Places are '/'-separated, under that folder.
@@ -198,10 +243,21 @@ class server_folder {
   virtual void stop() noexcept {}
   // Sends the file into `sub` ("" for the folder itself; made as needed) as `name`, or
   // " (2)" when that is taken: nothing there is replaced. The service checks the bytes
-  // against their hash before the file takes its name. Answers the name it got.
-  [[nodiscard]] virtual result<std::string> put(const std::string& local_utf8, const std::string& sub,
-                                                const std::string& name, const std::atomic<bool>* cancel,
-                                                const std::function<void(std::uint64_t delta)>& on_bytes) = 0;
+  // against their hash before the file takes its name, and dates it by `about.taken`.
+  [[nodiscard]] virtual result<put_done> put(const std::string& local_utf8, const std::string& sub,
+                                             const std::string& name, const put_about& about,
+                                             const std::atomic<bool>* cancel,
+                                             const std::function<void(std::uint64_t delta)>& on_bytes) = 0;
+  // Before fetching: per file (at most kClaimsAtOnce), whether another device has delivered it
+  // into this folder (done: record it, fetch nothing), has it now (busy: come back to it at the
+  // end), or not (mine: it is this computer's for a while). `drops`: files this computer asked for
+  // and gave up. status::unsupported_format: a service or folder without it: back up alone.
+  [[nodiscard]] virtual result<server_claims> claims(const std::vector<asset_name>& asks,
+                                                     const std::vector<asset_name>& drops) {
+    (void)asks;
+    (void)drops;
+    return err(status::unsupported_format);
+  }
   // Moves the file at `place` into the folder's trash on the server (its owner can restore it).
   // Gone already is done.
   [[nodiscard]] virtual expected trash(const std::string& place) { (void)place; return err(status::unsupported_format); }
@@ -248,6 +304,8 @@ struct options {
   // always fetched, however large. Files fetched again after a failure are not fetched ahead.
   std::size_t fetch_ahead = 3;
   std::uint64_t fetch_ahead_bytes = 2ull << 30;
+  // Sets a copy's time (io::set_file_times; the tests make it fail). Empty: io::set_file_times.
+  std::function<bool(const std::string& path_utf8, std::int64_t unix_seconds)> stamp{};
 };
 
 enum class run_state : std::uint8_t {
@@ -270,6 +328,15 @@ struct progress {
   std::uint64_t left_deleted = 0;  // someone chose Leave deleted for these bytes
   // Copies moved to the trash this run because their photo was deleted from Photos.
   std::uint64_t trashed = 0;
+  // A server folder a phone backs up into too (issue #818): files another device had already
+  // delivered (recorded, not fetched or sent), and files another device was delivering at the end
+  // of the run (they count on the next one). `others`: those devices' names, ", "-joined.
+  std::uint64_t by_other = 0;
+  std::uint64_t elsewhere = 0;
+  std::string others;
+  // Copies whose time could not be set to when their photo was taken (issue #817): in a folder,
+  // set again on the next run; on a server, by the server. Never silent.
+  std::uint64_t unstamped = 0;
   // The end-of-run pass that tries each failed file once more: how many it
   // holds (0 until it begins) and how many of them it has started.
   std::uint64_t retrying = 0;
