@@ -57,4 +57,22 @@ TEST_CASE("close goes to the background only for a live window something keeps",
   CHECK_FALSE(close_goes_to_background({true, false, false, true}));    // already closing
   CHECK_FALSE(close_goes_to_background({false, true, false, true}));    // the icon's Quit
   CHECK_FALSE(close_goes_to_background({false, false, true, true}));    // a soak, while hosting
+  // The render thread ended: hiding would keep a window that never draws again.
+  CHECK_FALSE(close_goes_to_background({false, false, false, true, true}));
+}
+
+// The renderer ended while Driftwire kept the process: before this, the close it
+// posts hid the window, and every later open showed a see-through, dead canvas.
+TEST_CASE("a stopped renderer under a kept process restarts the app, once it has run a while",
+          "[login-item]") {
+  using mv::shell::restart_after_renderer_stop;
+  constexpr double up = mv::shell::kRendererRestartMinUptimeSeconds;
+  CHECK(restart_after_renderer_stop({false, false, false, true, true}, up));
+  CHECK(restart_after_renderer_stop({false, false, false, true, true}, 3 * 3600.0));
+  CHECK_FALSE(restart_after_renderer_stop({false, false, false, true, true}, up - 1.0));  // failed at start
+  CHECK_FALSE(restart_after_renderer_stop({false, false, false, false, true}, up));       // nothing keeps it: quit
+  CHECK_FALSE(restart_after_renderer_stop({false, false, false, true, false}, up));       // a plain close
+  CHECK_FALSE(restart_after_renderer_stop({true, false, false, true, true}, up));         // already closing
+  CHECK_FALSE(restart_after_renderer_stop({false, true, false, true, true}, up));         // the icon's Quit
+  CHECK_FALSE(restart_after_renderer_stop({false, false, true, true, true}, up));         // a soak
 }

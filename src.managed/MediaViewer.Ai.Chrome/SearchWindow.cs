@@ -802,6 +802,9 @@ internal sealed class SearchWindow : Window, IDisposable
         });
     }
 
+    /// <summary>All photos (Ctrl+Shift+T) opens in the gallery: the panel steps aside.</summary>
+    internal void StepAside() => Hide();
+
     public void Dispose()
     {
         _disposing = true;

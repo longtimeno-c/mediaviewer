@@ -26,6 +26,10 @@ enum class sort_key : std::uint8_t { name = 0, modified, size, type, date_taken,
 struct sort_order {
   sort_key key = sort_key::name;
   bool descending = false;
+  // Date taken only (#814, the gallery's date groups): items with no capture day
+  // (calendar::capture_day) after every dated one, in either direction, instead of
+  // among them by mtime, so "No date" is one group at the end.
+  bool undated_last = false;
 };
 
 [[nodiscard]] const char* sort_key_label(sort_key k) noexcept;
@@ -37,7 +41,8 @@ using date_lookup_fn = std::function<std::optional<std::int64_t>(const io::dir_e
 void sort_entries(std::vector<io::dir_entry>& entries, sort_order order,
                   const date_lookup_fn& dates = {});
 
-// Settings persistence: one small int (key in the low 3 bits, descending in bit 3).
+// Settings persistence: one small int (key in the low 3 bits, descending in bit 3,
+// undated_last in bit 4).
 [[nodiscard]] std::int32_t pack_sort(sort_order o) noexcept;
 [[nodiscard]] sort_order unpack_sort(std::int32_t v) noexcept;
 

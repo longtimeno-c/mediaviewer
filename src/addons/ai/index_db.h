@@ -653,6 +653,17 @@ class index_db {
     std::vector<track_point> track;  // #606: its route, from tracks; empty for most
   };
   [[nodiscard]] result<std::vector<located>> located_assets(std::int64_t after_id, std::size_t limit);
+  // #814, #815: every photo and clip's capture-time facts for the Timeline, On this day and
+  // trips (docs/design/17 "Timeline"), in one SELECT that walks the `assets_taken` index newest
+  // first (undated rows last). `taken_at` as stored: timeline::capture_day decides what counts.
+  struct dated {
+    std::int64_t id = 0;
+    std::optional<std::int64_t> taken_at;
+    std::uint8_t kind = 0;
+    std::int32_t rating = 0;
+    std::optional<double> lat, lon;
+  };
+  [[nodiscard]] result<std::vector<dated>> dated_assets();
   // An FTS5 MATCH over asset_text (empty when the index has no FTS5). For a
   // reader that does not keep the text in memory. `words` is what was typed:
   // each word is matched as a quoted string (fts_phrases), never parsed as
