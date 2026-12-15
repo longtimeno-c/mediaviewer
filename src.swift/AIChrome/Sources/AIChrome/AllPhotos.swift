@@ -124,7 +124,12 @@ enum AllPhotos {
   /// Today on this Mac's calendar, as On this day means it.
   static func todayKey() -> Int32 {
     let c = Calendar.current.dateComponents([.year, .month, .day], from: Date())
-    return Int32((c.year ?? 1970) * 10000 + (c.month ?? 1) * 100 + (c.day ?? 1))
+    // One step at a time: as one expression the CI compiler gives up type-checking it.
+    let year: Int = c.year ?? 1970
+    let month: Int = c.month ?? 1
+    let day: Int = c.day ?? 1
+    let key: Int = year * 10000 + month * 100 + day
+    return Int32(key)
   }
 }
 
