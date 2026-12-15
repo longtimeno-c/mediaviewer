@@ -162,6 +162,9 @@ class server {
     std::function<bool(const std::array<std::uint8_t, 32>&)> may_write;
     // Tests: a volume's free bytes, instead of asking the OS.
     std::function<std::uint64_t(const std::string&)> free_bytes;
+    // Tests: sets a delivered file's time to when its photo was taken (io::set_file_times),
+    // so a volume that refuses it can be shown. Empty: io::set_file_times.
+    std::function<bool(const std::string& path, std::int64_t taken)> stamp_file;
     // Tests: a move between two named folders always copies, checks and removes, as one
     // across volumes does (serve_wire.h "changing"), so that path runs on one disk.
     bool copy_moves = false;

@@ -360,6 +360,8 @@ expected chrome_host::load_now() noexcept {
   // Optional the same way: file search (Ctrl+F without Local search, its Esc
   // and filter steps).
   gallery_search_ = get_entry(L"GallerySearch");
+  // #814, optional the same way: without it the arrow keys walk an ungrouped grid.
+  gallery_grid_ = get_entry(L"GalleryGrid");
 
   // Optional: a chrome without the updater still loads.
   update_restart_ = get_entry(L"UpdateRestart");
@@ -1233,6 +1235,45 @@ gallery_search_answer chrome_host::gallery_search(gallery_search_action action,
     case 0: return gallery_search_answer::took;
     case 2: return gallery_search_answer::needs_gallery;
     default: return gallery_search_answer::declined;
+  }
+}
+
+bool chrome_host::gallery_grid(gallery_grid_model& out, std::uint32_t capacity) noexcept {
+  out = {};
+  if (!attached_ || !gallery_attached_ || !gallery_grid_ || capacity == 0 ||
+      capacity > static_cast<std::uint32_t>(INT32_MAX)) {
+    return false;
+  }
+  try {
+    std::vector<std::int32_t> items(capacity);
+    std::vector<std::int32_t> starts(capacity);
+    chrome_gallery_grid_args args{};
+    args.capacity = static_cast<std::int32_t>(capacity);
+    args.items = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(items.data()));
+    args.starts = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(starts.data()));
+    // 0: filled; 1: no groups drawn; an HRESULT from a failed call: none either.
+    if (gallery_grid_(&args, static_cast<std::int32_t>(sizeof(args))) != 0) return false;
+    if (args.count <= 0 || args.count > args.capacity || args.start_count <= 0 ||
+        args.start_count > args.count) {
+      return false;
+    }
+    items.resize(static_cast<std::size_t>(args.count));
+    out.items = std::move(items);
+    out.starts.reserve(static_cast<std::size_t>(args.start_count));
+    for (std::int32_t i = 0; i < args.start_count; ++i) {
+      const std::int32_t s = starts[static_cast<std::size_t>(i)];
+      // Ascending from 0 and inside the shown photos, or the grid is not trusted.
+      if (s < 0 || s >= args.count || (i == 0 ? s != 0 : s <= starts[static_cast<std::size_t>(i) - 1])) {
+        out = {};
+        return false;
+      }
+      out.starts.push_back(static_cast<std::size_t>(s));
+    }
+    out.columns = std::max(0, args.columns);
+    return true;
+  } catch (...) {  // std::bad_alloc: the keys keep the uniform grid
+    out = {};
+    return false;
   }
 }
 

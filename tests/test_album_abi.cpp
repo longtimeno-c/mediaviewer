@@ -1,6 +1,6 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
-// mv_albums_call (mediaviewer.h 0.48, docs/plans/albums.md) over real files in a temporary
+// mv_albums_call (mediaviewer.h 0.49, docs/plans/albums.md) over real files in a temporary
 // folder: never writes a media file, an item in many albums, a missing file shown as missing,
 // a renamed file found again through the index's files of its size.
 #include <catch2/catch_test_macros.hpp>

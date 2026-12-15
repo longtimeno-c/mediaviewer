@@ -454,6 +454,9 @@ enum class command_id : std::uint16_t {
   folder_forward,  // Ctrl/Cmd+]
   new_folder,      // Ctrl/Cmd+Shift+N: a new folder in the one on screen
   paste_files,     // Ctrl/Cmd+V: copy the files on the clipboard into the folder on screen
+  // #814, #815 (docs/design/17 "Timeline"): Ctrl/Cmd+Shift+T, the Timeline (year, month, day,
+  // On this day, trips) over Local search's index. Appended; only while the AI pack is loaded.
+  timeline_open,
   // docs/plans/albums.md (#819): the Collections view and adding to an album. Appended.
   open_collections,   // Ctrl/Cmd+L: albums, kept collections and suggestions
   add_to_album,       // Ctrl/Cmd+Shift+L: the selection (or the item on screen) into an album

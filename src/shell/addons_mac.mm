@@ -167,6 +167,8 @@ struct addon_slot {
   // ⌘F started this load: the panel opens once it attaches (or file search
   // and the reason, if it does not).
   bool open_when_attached = false;
+  // What opens then: "search_open", or "timeline_open" when ⌘⇧T started it (#814).
+  const char* open_command = "search_open";
   // The first window's pack verified at launch and waits, unloaded, for the
   // first search or Settings (issue #292, docs/design/17 "Starting on
   // demand"): no runtime, no model sessions, no indexing threads until then.
@@ -849,6 +851,8 @@ bool start_ai_load(bool hold_models = false) {
       } on_settled;
       const bool asked = sm.ai.open_when_attached;
       sm.ai.open_when_attached = false;
+      // ⌘F falls back to file search; ⌘⇧T (Timeline) has no such stand-in.
+      const bool asked_search = asked && std::string_view(sm.ai.open_command) == "search_open";
       sm.ai.tried_at = std::chrono::steady_clock::now();
       sm.ai.empty = false;
       sm.ai.absent = false;
@@ -856,7 +860,7 @@ bool start_ai_load(bool hold_models = false) {
         if (reader && st == mv::status::invalid_arg) {
           // Not installed: ⌘F is what it is without Local search, silently.
           sm.ai.absent = true;
-          if (asked) mv_chrome_file_search();
+          if (asked_search) mv_chrome_file_search();
           return;
         }
         sm.ai.error = mv::status_name(st);
@@ -865,7 +869,7 @@ bool start_ai_load(bool hold_models = false) {
           sm.ai.empty = true;
           sm.ai.reason = kReaderEmptyText;
           if (asked) {
-            mv_chrome_file_search();  // as without Local search, and why
+            if (asked_search) mv_chrome_file_search();  // as without Local search, and why
             raise_alert("ai", kReaderEmptyTitle, kReaderEmptyText, false, true);
           }
           return;
@@ -881,7 +885,7 @@ bool start_ai_load(bool hold_models = false) {
           sm.ai.resume_on_attach = false;
           resume_held_roots();  // the launch notice's Resume (issue #299)
         }
-        if (asked) (void)MvAddonsRunCommand("search_open");
+        if (asked) (void)MvAddonsRunCommand(sm.ai.open_command);
         return;
       }
       sm.ai.reason = chrome_reason(sm.ai.error.c_str(), "Local search");
@@ -950,6 +954,11 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
 
 // {"title": String, "paths": [String], "moments": [Number] (ms, -1 none),
 //  "select": Number, "gallery": Bool}. Enter / Cmd+Enter in the search panel.
+// #814, all optional, for a date-ordered list (All photos, ⌘⇧T): "dated": Bool,
+// "days": [Number] (yyyymmdd, 0 No date; aligned with "paths"), "group": Number
+// (1-3: the Group setting when it is None), "memories": String (a JSON array of
+// {"title","detail","first","count","cover"}, positions in "paths");
+// mv_chrome_set_list_days.
 - (NSNumber*)openList:(NSDictionary*)request {
   NSArray* paths = [request[@"paths"] isKindOfClass:[NSArray class]] ? request[@"paths"] : nil;
   if (paths.count == 0) return @NO;
@@ -986,7 +995,21 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
   // (Places' "portugal"), on their workers; their rows show under the result
   // list's title when they arrive (CommandBarView ListTitleBar). A query with
   // place terms asks nobody: the pack intersected them already (#441).
-  if (ok) (void)mv::addon::default_slots().search(MV_SLOT_SCOPE_LOCAL, title.UTF8String ?: "", "");
+  const bool dated = [request[@"dated"] respondsToSelector:@selector(boolValue)] && [request[@"dated"] boolValue];
+  if (ok && dated) {
+    NSArray* days = [request[@"days"] isKindOfClass:[NSArray class]] ? request[@"days"] : nil;
+    std::vector<int32_t> day;
+    if (days.count == paths.count) {
+      day.reserve(days.count);
+      for (id d in days) day.push_back([d isKindOfClass:[NSNumber class]] ? [(NSNumber*)d intValue] : 0);
+    }
+    const int32_t group = [request[@"group"] respondsToSelector:@selector(intValue)] ? [request[@"group"] intValue] : 0;
+    NSString* memories = [request[@"memories"] isKindOfClass:[NSString class]] ? request[@"memories"] : @"";
+    (void)mv_chrome_set_list_days(ptrs.data(), day.empty() ? nullptr : day.data(), static_cast<int32_t>(ptrs.size()),
+                                  true, group, memories.UTF8String ?: "");
+  }
+  // A dated list is the library, not a query: nobody else is asked.
+  if (ok && !dated) (void)mv::addon::default_slots().search(MV_SLOT_SCOPE_LOCAL, title.UTF8String ?: "", "");
   return ok ? @YES : @NO;
 }
 
@@ -1186,6 +1209,7 @@ bool ai_begin() {
 bool MvAddonsSearchOnDemand() {
   mac_addons& s = state();
   if (s.ai.chrome) return false;
+  s.ai.open_command = "search_open";
   if (!s.reader) {
     if (!ai_begin()) return false;
     s.ai.open_when_attached = true;  // the panel once it attaches, else the reason
@@ -1198,6 +1222,14 @@ bool MvAddonsSearchOnDemand() {
   // Too soon to look again: file search, with the note in the bar if that is why.
   if (s.ai.empty && s.alert.addon != "ai") raise_alert("ai", kReaderEmptyTitle, kReaderEmptyText, false, false);
   return false;
+}
+
+bool MvAddonsTimelineOnDemand() {
+  mac_addons& s = state();
+  if (s.ai.chrome) return false;
+  const bool started = MvAddonsSearchOnDemand();
+  if (started) s.ai.open_command = "timeline_open";
+  return started;
 }
 
 void MvAddonsOpenImport(const std::vector<std::string>& marks) {

@@ -45,7 +45,7 @@ public sealed record SuggestionCard(string Id, string Kind, string Name, string 
                                     string Json);
 
 /// <summary>
-/// docs/plans/albums.md (#819): what mv_albums_call's answers (mediaviewer.h 0.48) read as in the
+/// docs/plans/albums.md (#819): what mv_albums_call's answers (mediaviewer.h 0.49) read as in the
 /// Collections sheet, the requests it sends, where a move puts a row, and its words. The twin of
 /// the Mac's CollectionsModel.swift.
 /// </summary>

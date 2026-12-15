@@ -1,6 +1,6 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
-// mv_albums_* (mediaviewer.h 0.48; docs/plans/albums.md): this computer's albums, over
+// mv_albums_* (mediaviewer.h 0.49; docs/plans/albums.md): this computer's albums, over
 // src/album. Never writes, moves or renames a media file; the only file written is the album
 // file in io::albums_dir().
 #include <mediaviewer/mediaviewer.h>

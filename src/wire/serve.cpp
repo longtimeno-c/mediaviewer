@@ -124,6 +124,8 @@ struct write_stream {
   std::string hash;
   bool meta = false;     // the device's ledger copy: replaces, under the meta folder
   std::int64_t taken = kNoTime;  // when the photo was taken: the file's time once it is whole
+  std::string asset;             // the photo's identity (kClaimsOp): its delivery is recorded under it
+  std::chrono::steady_clock::time_point alive{};  // its claim last renewed (bytes still coming)
   std::uint64_t size = 0;
   std::uint64_t next = 0;   // the offset the next byte must have
   std::uint64_t held = 0;   // still held against the limit, not yet written
@@ -899,6 +901,7 @@ class session_state {
     // The meta folder: only a backup folder's, only to a device that may write there.
     if (r.meta && (!root->backup || !may_write(*root))) return send_end(r.id, end_code::refused, why_json(kWhyNotAllowed));
     if (r.kind == op::write) return open_write(r, *root);
+    if (r.kind == op::claims) return open_claims(r, *root);
     if (r.kind == op::convert) return r.meta ? send_end(r.id, end_code::refused) : open_convert(r, *root);
     const std::string rel = r.meta ? (r.rel.empty() ? std::string(kBackupMetaFolder) : std::string(kBackupMetaFolder) + "/" + r.rel) : r.rel;
     if (r.kind == op::read_range && rel.empty()) return send_end(r.id, end_code::refused);
@@ -1064,15 +1067,40 @@ class session_state {
     return w.take();
   }
 
-  static std::string name_json(std::string_view rel_dir, std::string_view name, bool existing) {
+  static std::string name_json(std::string_view rel_dir, std::string_view name, bool existing, bool stamped = true) {
     json::writer w;
+    w.begin_object().key("name").string(rel_in(rel_dir, name));
+    if (existing) w.key("existing").boolean(true);
+    // Its time could not be set to when the photo was taken: kept and tried again (who_has).
+    if (!stamped) w.key("stamped").boolean(false);
+    w.end_object();
+    return w.take();
+  }
+  static std::string rel_in(std::string_view rel_dir, std::string_view name) {
     std::string rel(rel_dir);
     if (!rel.empty()) rel += '/';
     rel += name;
-    w.begin_object().key("name").string(rel);
-    if (existing) w.key("existing").boolean(true);
-    w.end_object();
-    return w.take();
+    return rel;
+  }
+  // This device's name for the other device's report ("" when the server has none for it).
+  [[nodiscard]] std::string own_label() const {
+    std::string label = book_ && book_->name_of ? book_->name_of(device_) : std::string();
+    if (label.size() > kMaxLabelBytes) label.resize(kMaxLabelBytes);
+    return label;
+  }
+  // Who has which photo (kClaimsOp): only in a backup folder, where phones back up.
+  [[nodiscard]] static bool tracks_photos(const root_config& root) { return root.backup; }
+
+  // kClaimsOp: what this device may fetch now, of the files it asks about (serve_who_has.h).
+  bool open_claims(const open_request& r, const root_config& root) {
+    if ((ops_ & kClaimsOp) == 0) return send_end(r.id, end_code::unsupported);
+    if (!may_write(root)) return send_end(r.id, end_code::refused, why_json(kWhyNotAllowed));
+    if (!tracks_photos(root)) return send_end(r.id, end_code::unsupported);
+    if (!root_online(root)) return send_end(r.id, end_code::not_found, why_json(kWhyOffline));
+    claims_reply out;
+    out.answers = book_->who.claim(root, device_, own_label(), r.asks, r.drops, book_);
+    out.unstamped = book_->who.retry_stamps(root);
+    return send_end(r.id, end_code::ok, claims_json(out));
   }
 
   // The pump's: checks a write, makes its folder, finds an identical file
@@ -1116,9 +1144,14 @@ class session_state {
           }
           book_->drop(part);
         }
-        // A copy from before the phone said when its photos were taken gets its time now.
-        if (r.taken != kNoTime) (void)io::set_file_times(io::join_path(*dir, *found), r.taken);
-        return send_end(r.id, end_code::ok, name_json(rel_dir, *found, true));
+        // A copy from before the phone said when its photos were taken gets its time now (and a
+        // copy another device sent without one). One that cannot take it is kept to try again.
+        const std::string rel = rel_in(rel_dir, *found);
+        const bool stamped = r.taken == kNoTime || book_->who.stamp_file(root, rel, r.taken);
+        if (!r.asset.empty() && tracks_photos(root)) {
+          book_->who.delivered(root, {r.asset, name}, rel, r.size, r.hash, device_, own_label());
+        }
+        return send_end(r.id, end_code::ok, name_json(rel_dir, *found, true, stamped));
       }
     }
     auto w = std::make_shared<write_stream>();
@@ -1131,6 +1164,7 @@ class session_state {
     w->hash = r.hash;
     w->meta = r.meta;
     w->taken = r.meta ? kNoTime : r.taken;
+    w->asset = r.meta || !tracks_photos(root) ? std::string() : r.asset;
     w->size = r.size;
     if (!book_->claim(w->part)) return send_end(r.id, end_code::refused, why_json(kWhyBusy));
     struct unclaim {
@@ -1185,6 +1219,10 @@ class session_state {
       if constexpr (io::kHasHiddenFlag) (void)io::set_hidden(w->part, true);
     }
     claimed.keep = true;
+    if (!w->asset.empty()) {
+      book_->who.alive(root, {w->asset, name}, device_, own_label());
+      w->alive = std::chrono::steady_clock::now();
+    }
     ++live_writes_;
     w->credit = static_cast<std::uint32_t>(std::min<std::uint64_t>(left, kWriteWindow));
     const std::uint32_t credit = w->credit;
@@ -1244,6 +1282,14 @@ class session_state {
       return send_end(d->id, end_code::error);
     }
     w->next += n;
+    if (!w->asset.empty()) {
+      // A big clip takes longer than a claim lasts: while its bytes come, it is this device's.
+      const auto t = std::chrono::steady_clock::now();
+      if (t - w->alive > std::chrono::seconds(30)) {
+        w->alive = t;
+        book_->who.alive(w->root, {w->asset, w->name}, device_, own_label());
+      }
+    }
     if (write_ctr_) write_ctr_->fetch_add(n, std::memory_order_relaxed);
     w->credit -= static_cast<std::uint32_t>(n);
     w->held -= n;
@@ -1786,13 +1832,18 @@ class session_state {
     }
     using kind = backup::commit_result::kind;
     // The photo's own time, not the day it was backed up: what a file manager dates it by.
-    // A volume that keeps no such time still has the photo, so a failure here is not one.
-    if (w.taken != kNoTime && (done.k == kind::placed || done.k == kind::existing)) {
-      (void)io::set_file_times(io::join_path(w.dir, done.name), w.taken);
+    // A volume that keeps no such time still has the photo, so a failure is not the write's:
+    // it is said (the answer's "stamped"), kept, and tried again (who_has, issue #817).
+    bool stamped = true;
+    if (!w.meta && (done.k == kind::placed || done.k == kind::existing)) {
+      const std::string rel = rel_in(w.rel_dir, done.name);
+      if (w.taken != kNoTime) stamped = book_->who.stamp_file(w.root, rel, w.taken);
+      if (!w.asset.empty()) book_->who.delivered(w.root, {w.asset, w.name}, rel, w.size, w.hash, device_, own_label());
+      (void)book_->who.retry_stamps(w.root);
     }
     switch (done.k) {
-      case kind::placed: return {end_code::ok, name_json(w.rel_dir, done.name, false)};
-      case kind::existing: return {end_code::ok, name_json(w.rel_dir, done.name, true)};
+      case kind::placed: return {end_code::ok, name_json(w.rel_dir, done.name, false, stamped)};
+      case kind::existing: return {end_code::ok, name_json(w.rel_dir, done.name, true, stamped)};
       case kind::bad_hash: return {end_code::error, why_json(kWhyHash)};
       case kind::failed: break;
     }
@@ -1985,7 +2036,7 @@ void server::state::session(conn& c, std::optional<message> first_message) {
       // (no end, every folder, not a guest), and behind the owner's passphrase: until its
       // session unlocks, admin() answers it nothing but the unlock steps.
       const bool may_admin = c.is_owner || may_admin_remotely(c);
-      ops = hello->ops & (kAllOps | (c.is_owner ? 0 : kWriteOp | kWritesAtOnceOp | kChangeOps) | (may_admin ? kAdminOp : 0) |
+      ops = hello->ops & (kAllOps | (c.is_owner ? 0 : kWriteOp | kWritesAtOnceOp | kChangeOps | kClaimsOp) | (may_admin ? kAdminOp : 0) |
                           (c.relayed && !punched && !lan_only ? kUpgradeOp : 0) |
                           (converter() ? kConvertOp : 0) | (albums.sync ? kAlbumsOp : 0));
     }
@@ -3916,6 +3967,30 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   st.may_write_override = o.may_write;
   st.book.may_write = [](const std::array<std::uint8_t, 32>&) { return true; };  // each session asks its grant
   st.book.free_bytes = o.free_bytes;
+  st.book.who.stamp = o.stamp_file;
+  {
+    // The paired list is read again at most every few seconds for a name (a claims answer and a
+    // delivery each want one).
+    struct names {
+      std::mutex m;
+      std::chrono::steady_clock::time_point read{};
+      std::vector<known::device> devices;
+    };
+    auto cache = std::make_shared<names>();
+    secrets::store* store = o.store;
+    st.book.name_of = [cache, store](const std::array<std::uint8_t, 32>& device) {
+      std::lock_guard lock(cache->m);
+      const auto t = std::chrono::steady_clock::now();
+      if (cache->read == std::chrono::steady_clock::time_point{} || t - cache->read > std::chrono::seconds(5)) {
+        cache->devices = known::load(*store);
+        cache->read = t;
+      }
+      for (const auto& d : cache->devices) {
+        if (d.key == device) return d.name;
+      }
+      return std::string();
+    };
+  }
   st.devices_lock = o.devices_lock;
   st.now_unix = o.now_unix;
   st.now_steady = o.now_steady;

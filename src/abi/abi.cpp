@@ -39,6 +39,7 @@
 #include "abi/video_session.h"
 #include "player/container_probe.h"
 #include "player/poster.h"
+#include "core/calendar.h"
 #include "core/job_system.h"
 #include "core/result.h"
 #include "core/sound_envelope.h"
@@ -2736,6 +2737,40 @@ mv_status MV_CALL mv_folder_tag_generation(mv_session_t session, uint64_t* out_g
     MV_REQUIRE(valid(session), "session must not be null");
     MV_REQUIRE(out_generation != nullptr, "out_generation must not be null");
     *out_generation = session->tag_generation.load(std::memory_order_relaxed);
+    return status::ok;
+  }));
+}
+
+// 0.48 (#814): each stop's capture day for the gallery's date groups. The stamps are
+// copied under the folder lock and looked up after it, as the sort does (sort_listed):
+// the tag index takes its own lock.
+mv_status MV_CALL mv_folder_item_days(mv_session_t session, int32_t* out_days, uint32_t cap,
+                                      uint32_t* out_count) {
+  return static_cast<mv_status>(guard("mv_folder_item_days", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    MV_REQUIRE(out_count != nullptr, "out_count must not be null");
+    MV_REQUIRE(out_days != nullptr || cap == 0, "out_days must not be null");
+    std::vector<mv::io::dir_entry> stamps;
+    bool is_list = false;
+    {
+      std::lock_guard lock(session->folder_mutex);
+      is_list = session->folder_is_list;
+      *out_count = static_cast<uint32_t>(session->folder_items.size());
+      const std::size_t n = std::min<std::size_t>(cap, session->folder_items.size());
+      if (!is_list) {
+        stamps.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+          const auto& it = session->folder_items[i];
+          stamps.push_back(mv::io::dir_entry{it.name, it.path, it.size, it.mtime_unix});
+        }
+      } else {
+        stamps.resize(n);
+      }
+    }
+    for (std::size_t i = 0; i < stamps.size(); ++i) {
+      out_days[i] = is_list ? 0
+                            : mv::calendar::capture_day(session->tags->date_key(stamps[i])).value_or(0);
+    }
     return status::ok;
   }));
 }

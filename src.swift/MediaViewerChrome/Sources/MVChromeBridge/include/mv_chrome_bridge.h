@@ -276,6 +276,39 @@ bool mv_chrome_item_is_video(int32_t index);
 // Values < 1 are clamped to 1. [main-thread]
 void mv_chrome_set_gallery_columns(int32_t columns);
 
+// #814 (docs/design/16 "Gallery"): the gallery's date groups. [main-thread] for all.
+//
+// The Group setting, io::date_group's value: 0 None, 1 Days, 2 Months, 3 Years
+// (NSUserDefaults mv.galleryGroup; out-of-range values are None). Setting 1-3 in a
+// folder not sorted by date taken sorts it so, newest first.
+int32_t mv_chrome_gallery_group(void);
+void mv_chrome_set_gallery_group(int32_t group);
+// The listing is in date order: a folder sorted by date taken (either way), or a
+// list opened with "dated" (All photos). Headers are drawn only then.
+bool mv_chrome_gallery_dated(void);
+// Whether the Group control shows: any folder, or a dated list (not search results).
+bool mv_chrome_gallery_groupable(void);
+// Moves whenever the values below may have changed: a new listing or re-sort, the
+// setting, the sort, a list's days. Read the days, the flags above and the memories
+// again when it does.
+uint64_t mv_chrome_item_days_generation(void);
+// Each listing item's capture day (yyyymmdd; 0 none or not known), index-aligned
+// with mv_chrome_listing. Fills up to `capacity` and returns the listing's count
+// (call with NULL, 0 for the size). A folder's days come from its tag pass and are
+// filled only while it is dated. Memory only: no file is read.
+int32_t mv_chrome_item_days(int32_t* out, int32_t capacity);
+// A dated list's Memories row: UTF-8 JSON
+// [{"title":"A year ago","detail":"Sat 14 Dec 2024 · 7","first":i,"count":n,"cover":i}],
+// `first` and `cover` listing indices; "" (0) for none. Length needed, as the tables.
+int32_t mv_chrome_list_memories_json(char* out, int32_t cap);
+// The AI chrome's openList: (addons_mac.mm), right after mv_chrome_open_list: makes
+// the list just opened dated. `days` (may be NULL) is aligned with `paths_utf8`
+// (yyyymmdd, 0 none); `group` 1-3 sets the Group setting when it is None (0 leaves
+// it); `memories_json` (NULL or "" none) is the array above with `first` and
+// `cover` positions in `paths_utf8`. False when no list is open.
+bool mv_chrome_set_list_days(const char* const* paths_utf8, const int32_t* days, int32_t count, bool dated,
+                             int32_t group, const char* memories_json);
+
 // PR 20 updates (docs/design/13). Phase: 0 idle, 1 checking, 2 downloading, 3 a
 // verified update is staged and waiting for the user; always 0 in the bare
 // lab. The version is the one being downloaded or staged (false if none yet).
@@ -625,6 +658,13 @@ typedef struct mv_chrome_photos_backup {
   uint64_t retrying;      // failed files the end-of-run pass tries once more (0 until it begins)
   uint64_t retried;       // of `retrying`, started so far
   uint64_t trashed;       // copies moved to the trash: their photo was deleted from Photos
+  // A server folder another device (the iPhone) backs up into too (issue #818): files it had
+  // delivered (recorded, nothing fetched or sent), files it was sending as the run ended (left to
+  // it), and its name(s), ", "-joined ("" when not known).
+  uint64_t by_other;
+  uint64_t elsewhere;
+  char others[96];
+  uint64_t unstamped;     // copies on the server not dated when the photo was taken yet (issue #817)
 } mv_chrome_photos_backup;
 // False when a run is going, the library is not available, or the folder is "".
 bool mv_chrome_photos_backup_start(const char* destination_utf8);
@@ -1034,7 +1074,7 @@ bool mv_chrome_list_open(void);
 
 // ---- docs/plans/albums.md (#819): the Collections view --------------------------------
 //
-// albums_call: one {"do":...} verb of mv_albums_call (mediaviewer.h 0.48), its JSON
+// albums_call: one {"do":...} verb of mv_albums_call (mediaviewer.h 0.49), its JSON
 // answer written into `buf`, or {"error":"<status name>"} when the core refuses it.
 // Returns the answer's length; a read longer than `size` is cut (call it again with
 // room: reads change nothing); an edit's answer is short and never cut. It reads and

@@ -9574,7 +9574,11 @@ std::string engine::compute_suggestions() {
   }
   suggest::mark_near_duplicates(photos, vec);
   if (stopping_) return {};
-  return suggest::to_json(suggest::suggest_all(std::move(photos), o), true);
+  // The timeline's trips and On this day first (their ids are the timeline's), then the rest.
+  std::vector<suggest::suggestion> all = moment_suggestions();
+  if (stopping_) return {};
+  for (auto& s : suggest::suggest_all(std::move(photos), o)) all.push_back(std::move(s));
+  return suggest::to_json(all, true);
 }
 
 std::string engine::person_faces_json(std::int64_t person) {

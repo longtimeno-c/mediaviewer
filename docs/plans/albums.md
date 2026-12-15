@@ -247,7 +247,7 @@ list with a key it does not know, so it refuses every limited device until the o
 | Wire | optional `albums` op by name | not offered by an older server; never asked by an older client |
 | Catalogue | one more `files[]` row, `albums.json` | copied, ignored |
 | Grants | optional `albums` key | as §5: a rollback past albums refuses limited devices |
-| ABI | `mv_albums_*` (mediaviewer.h 0.48), `mv_ai_api.suggest_*` appended | struct_size / NULL checks |
+| ABI | `mv_albums_*` (mediaviewer.h 0.49), `mv_ai_api.assets_of_size_json` and `album_suggestions_json` appended after the timeline's four | struct_size / NULL checks |
 
 ## 7. The phone
 

@@ -35,6 +35,8 @@
 #include <mediaviewer/mediaviewer_ai.h>
 
 #include "addons/ai/catalog.h"
+#include "addons/ai/suggest.h"
+#include "addons/ai/timeline.h"
 #include "addons/ai/faces.h"
 #include "addons/ai/fetch.h"
 #include "addons/ai/host.h"
@@ -457,6 +459,27 @@ class engine {
   // Named people for the word being typed (query.h suggest):
   // [{"id":1,"name":"Tristan","completion":"Tristan "}]  [worker-thread]
   [[nodiscard]] std::string suggest_json(const std::string& query);
+
+  // ---- timeline, on this day, trips (#814, #815; docs/design/17 "Timeline") -------
+  // Photos and clips in scope (as a search's; `kinds` 0: both) by the day they were taken:
+  // {"total":N,"undated":{"count":N,"cover":id},"days":[[20240614,12,1234],...]} newest first,
+  // each [day, count, cover asset]. Months and years are the chrome's sums. [worker-thread]
+  [[nodiscard]] result<std::string> timeline_json(const std::string& scope_dir, std::uint32_t scope,
+                                                  std::uint32_t kinds);
+  // The items of `ranges` (timeline::parse_ranges: "20240601-20240630,20230614", "none"), newest
+  // first, undated ones last by id: {"paths":[...],"ids":[...]}, every one (no result-list cap).
+  // invalid_arg for ranges that do not parse. [worker-thread]
+  [[nodiscard]] result<std::string> timeline_items_json(const std::string& ranges, const std::string& scope_dir,
+                                                        std::uint32_t scope, std::uint32_t kinds);
+  // On this day for `today` (yyyymmdd, the caller's local calendar) and trips:
+  // {"today":..,"places":true,"on_this_day":[{"day":..,"count":..,"cover":..}],
+  //  "trips":[{"first":..,"last":..,"days":..,"count":..,"cover":..,"name":"Lisbon"}]}
+  // "places" false: no add-on names places (trips are then named by their dates alone).
+  // Nothing leaves the machine: labels come from the Places add-on's own database. [worker-thread]
+  [[nodiscard]] result<std::string> moments_json(std::int32_t today, const std::string& scope_dir,
+                                                 std::uint32_t scope, std::uint32_t kinds);
+  // An asset's tile by id, as result_thumb's (a still's JPEG-512, a clip's poster). [worker-thread]
+  [[nodiscard]] result<std::string> asset_thumb(std::int64_t asset) const;
 
   // ---- people ------------------------------------------------------------------
   [[nodiscard]] expected faces_enable(bool enable);
@@ -986,6 +1009,31 @@ class engine {
   // second by path. A filter-only query, and a description the engine cannot
   // answer, list this rather than a score ranking or an empty page.
   void newest_first(search_state& st, const std::set<std::int64_t>& allowed);
+  // #814: the photos and clips in scope with their capture day (timeline::capture_day over
+  // taken_at, or a Photos item's creationDate while its tags are unread), from index_db's
+  // dated_assets. `paths` false leaves path empty.
+  struct dated_item {
+    std::int64_t id = 0;
+    std::optional<std::int32_t> day;
+    std::int64_t wall = 0;
+    std::int32_t preference = 0;
+    std::optional<double> lat, lon;
+    std::string path;
+  };
+  [[nodiscard]] result<std::vector<dated_item>> dated_in_scope(const std::string& scope_dir, std::uint32_t scope,
+                                                               std::uint32_t kinds, bool paths);
+  // On this day and trips (timeline::suggest) over the items in scope, which come back too (with
+  // paths when asked); `places`: the Places add-on named the trips. moments_json and the
+  // suggested albums (compute_suggestions) both read them from here.
+  struct moments {
+    std::vector<timeline::suggested> all;
+    bool places = false;
+    std::vector<dated_item> items;
+  };
+  [[nodiscard]] result<moments> find_moments(std::int32_t today, const std::string& scope_dir, std::uint32_t scope,
+                                             std::uint32_t kinds, bool paths);
+  // The suggested albums' trips and On this day, with their items (docs/plans/albums.md §8).
+  [[nodiscard]] std::vector<suggest::suggestion> moment_suggestions();
   std::vector<float> query_vector(const loaded_clip& answer, const std::string& text);
   // sharing an index
   struct transfer_job {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // docs/plans/albums.md (#819): the values behind the Collections view. Pure Foundation, no
 // bridge, so the test target compiles it through a symlink (CollectionsModelTests.swift):
-// what mv_albums_call's answers (mediaviewer.h 0.48) read as, the requests the view sends,
+// what mv_albums_call's answers (mediaviewer.h 0.49) read as, the requests the view sends,
 // and where a move puts a row. The Windows twin is src.managed/Shared/CollectionWords.cs.
 import Foundation
 

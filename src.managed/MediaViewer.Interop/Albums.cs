@@ -6,7 +6,7 @@ using System.Text;
 namespace MediaViewer.Interop;
 
 /// <summary>
-/// Albums and collections (ABI 0.48, docs/plans/albums.md): one <c>{"do":…}</c> verb of
+/// Albums and collections (ABI 0.49, docs/plans/albums.md): one <c>{"do":…}</c> verb of
 /// mv_albums_call, and the generation that moves on every change. <see cref="Call"/> reads and
 /// writes the albums file and reads media files: a worker only, never the UI thread.
 /// </summary>
@@ -22,7 +22,7 @@ public static partial class AlbumsNative
 
     /// <summary>
     /// The verb's JSON answer, or <c>{"error":"&lt;status&gt;"}</c> when the core refuses it (or is
-    /// older than 0.48). A read whose answer outgrows the buffer is asked again with room (reads
+    /// older than 0.49). A read whose answer outgrows the buffer is asked again with room (reads
     /// change nothing); an edit's answer is never cut by the core, so no edit runs twice. BLOCKS.
     /// </summary>
     public static unsafe string Call(string requestJson)

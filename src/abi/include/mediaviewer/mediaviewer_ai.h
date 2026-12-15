@@ -818,6 +818,38 @@ typedef struct mv_ai_api {
   mv_status(MV_CALL* phone_link)(void* ctx, const char* request_json);
   mv_status(MV_CALL* phone_link_json)(void* ctx, char* out, uint32_t cap, uint32_t* needed);
 
+  /* ---- timeline, on this day, trips (#814, #815; docs/design/17 "Timeline") ------- */
+  /* Appended after phone_link_json: read each only when `struct_size` covers it and the
+   * pointer is non-NULL. Photos and clips only (`kinds` MV_AI_KIND_PHOTOS / _VIDEOS; 0: both),
+   * scoped as search_text's. A day is the capture time's own calendar day (the camera's wall
+   * clock; no time-zone conversion), `yyyymmdd`; an item with no trustworthy capture time is in
+   * "undated", never on the day it was indexed.
+   * timeline_json: {"total":N,"undated":{"count":N,"cover":id},
+   *                 "days":[[20240614,12,1234],...]}  newest first, [day, count, cover id];
+   *                 months and years are the caller's sums. [worker-thread] */
+  mv_status(MV_CALL* timeline_json)(void* ctx, const char* scope_dir_utf8, uint32_t scope, uint32_t kinds,
+                                    char* out, uint32_t cap, uint32_t* needed);
+  /* The items of some days, newest first (undated ones last), every one of them:
+   * {"paths":["..."],"ids":[..],"days":[yyyymmdd or 0 for No date, ..]}, to open as a list. `ranges_utf8`: "20240601-20240630,20230614"
+   * (inclusive; a lone day stands for itself), "none" for the undated. MV_ERR_INVALID_ARG for
+   * ranges that do not parse. [worker-thread] */
+  mv_status(MV_CALL* timeline_items_json)(void* ctx, const char* ranges_utf8, const char* scope_dir_utf8,
+                                          uint32_t scope, uint32_t kinds, char* out, uint32_t cap,
+                                          uint32_t* needed);
+  /* On this day and trips, computed here from the index (nothing is sent anywhere):
+   * {"today":20261214,"places":true,
+   *  "on_this_day":[{"day":20251214,"count":3,"cover":id}],          newest year first
+   *  "trips":[{"first":20240601,"last":20240607,"days":7,"count":80,"cover":id,
+   *            "name":"Lisbon"}]}                                    newest first
+   * `today` is the caller's local calendar day. A trip's name comes from the Places add-on's
+   * labels; "" when it has none or Places is not installed ("places" false), and the chrome
+   * names the trip by its dates. MV_ERR_INVALID_ARG for a `today` that is not a day.
+   * [worker-thread] */
+  mv_status(MV_CALL* moments_json)(void* ctx, int32_t today, const char* scope_dir_utf8, uint32_t scope,
+                                   uint32_t kinds, char* out, uint32_t cap, uint32_t* needed);
+  /* An item's tile by asset id (timeline_json's covers), as result_thumb's: the JPEG in the
+   * viewer's cache, made on a miss. MV_ERR_NOT_FOUND for an id no longer indexed. [worker-thread] */
+  mv_status(MV_CALL* asset_thumb)(void* ctx, int64_t asset_id, char* out_utf8, uint32_t cap);
   /* ---- albums (docs/plans/albums.md §1) --------------------------------------------- */
   /* Appended: read only when `struct_size` covers it and it is non-NULL. The indexed files of
    * exactly `size` bytes, so an album finds a file again after a rename or a move:
