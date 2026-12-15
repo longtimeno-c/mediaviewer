@@ -111,11 +111,22 @@ NSSet<NSString*>* assets_in_albums() {
   return out;
 }
 
+// PHAssetMediaSubtypeVideoScreenRecording is bit 19 on every macOS since
+// 10.15 (API_AVAILABLE(macos(10.15))), but only the macOS 26 SDK and later
+// name it: an older SDK (Xcode 16's, CI's) builds with the value itself, and
+// both read the same bit at run time.
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+constexpr PHAssetMediaSubtype kScreenRecordingSubtype = PHAssetMediaSubtypeVideoScreenRecording;
+static_assert(kScreenRecordingSubtype == (1UL << 19), "the SDK's value is the one older SDKs use");
+#else
+constexpr PHAssetMediaSubtype kScreenRecordingSubtype = static_cast<PHAssetMediaSubtype>(1UL << 19);
+#endif
+
 std::uint32_t flags_of(PHAsset* a, NSSet<NSString*>* in_albums) {
   std::uint32_t f = 0;
   const PHAssetMediaSubtype sub = a.mediaSubtypes;
   if (sub & PHAssetMediaSubtypePhotoScreenshot) f |= kPhotosScreenshot;
-  if (sub & PHAssetMediaSubtypeVideoScreenRecording) f |= kPhotosScreenRecording;
+  if (sub & kScreenRecordingSubtype) f |= kPhotosScreenRecording;
   if (sub & PHAssetMediaSubtypePhotoLive) f |= kPhotosLive;
   if (a.favorite) f |= kPhotosFavorite;
   if (a.burstIdentifier.length) f |= kPhotosBurst;

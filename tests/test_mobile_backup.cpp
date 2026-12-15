@@ -601,8 +601,8 @@ struct no_trash final : bk::target {
   mv::result<serve::client::write_done> write(const std::string& r, const std::string& rel, std::uint64_t size,
                                               const std::string& hash, std::uint64_t at, const serve::client::read_fn& read,
                                               const std::function<void(std::uint64_t)>& progress, const mob::cancel_flag* cancel,
-                                              serve::client::write_refused* why, bool meta, std::int64_t taken) override {
-    return t.write(r, rel, size, hash, at, read, progress, cancel, why, meta, taken);
+                                              serve::client::write_refused* why, bool meta, std::int64_t taken, const std::string& asset) override {
+    return t.write(r, rel, size, hash, at, read, progress, cancel, why, meta, taken, asset);
   }
   mv::result<std::vector<std::string>> ledger_ids(const std::string& r) override { return t.ledger_ids(r); }
   mv::result<std::string> read_ledger(const std::string& r, const std::string& id) override { return t.read_ledger(r, id); }
@@ -862,8 +862,8 @@ TEST_CASE("backup: a file another photo relies on stays, a refused one does not 
       mv::result<serve::client::write_done> write(const std::string& r, const std::string& rel, std::uint64_t size,
                                                   const std::string& hash, std::uint64_t at, const serve::client::read_fn& read,
                                                   const std::function<void(std::uint64_t)>& progress, const mob::cancel_flag* cancel,
-                                                  serve::client::write_refused* why, bool meta, std::int64_t taken) override {
-        return t.write(r, rel, size, hash, at, read, progress, cancel, why, meta, taken);
+                                                  serve::client::write_refused* why, bool meta, std::int64_t taken, const std::string& asset) override {
+        return t.write(r, rel, size, hash, at, read, progress, cancel, why, meta, taken, asset);
       }
       mv::result<std::vector<std::string>> ledger_ids(const std::string& r) override { return t.ledger_ids(r); }
       mv::result<std::string> read_ledger(const std::string& r, const std::string& id) override { return t.read_ledger(r, id); }
@@ -1502,7 +1502,7 @@ struct counting_target final : bk::target {
                                               const serve::client::read_fn& read,
                                               const std::function<void(std::uint64_t)>& progress,
                                               const mob::cancel_flag* cancel, serve::client::write_refused* why,
-                                              bool meta, std::int64_t taken) override {
+                                              bool meta, std::int64_t taken, const std::string& asset) override {
     {
       std::unique_lock lock(m);
       most = std::max(most, ++now);
@@ -1513,7 +1513,7 @@ struct counting_target final : bk::target {
       cv.notify_all();
       if (hold_first && first) cv.wait_for(lock, std::chrono::seconds(10), [&] { return now >= 2; });
     }
-    auto r = t.write(root, rel, size, hash, at, read, progress, cancel, why, meta, taken);
+    auto r = t.write(root, rel, size, hash, at, read, progress, cancel, why, meta, taken, asset);
     std::lock_guard lock(m);
     --now;
     --at_once_by_rel[rel + "#" + std::to_string(meta)];

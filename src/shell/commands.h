@@ -460,6 +460,9 @@ enum class command_id : std::uint16_t {
   folder_forward,  // Ctrl/Cmd+]
   new_folder,      // Ctrl/Cmd+Shift+N: a new folder in the one on screen
   paste_files,     // Ctrl/Cmd+V: copy the files on the clipboard into the folder on screen
+  // #814, #815 (docs/design/17 "Timeline"): Ctrl/Cmd+Shift+T, the Timeline (year, month, day,
+  // On this day, trips) over Local search's index. Appended; only while the AI pack is loaded.
+  timeline_open,
   // #832 S2: the AI pack's Clear-out review (unbound; the palette, Settings and the menus),
   // and its keys in mode::review (X / ← bin, K / → keep, ↓ / S skip, Ctrl+Z undo,
   // Shift+K keep all like this). The AI chrome does the work.
