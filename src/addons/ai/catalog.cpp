@@ -600,9 +600,9 @@ expected write_thumb_files(const build_options& o, const std::string& catalogue,
       for (const auto& [at, length] : h->second) {
         f.seekp(static_cast<std::streamoff>(at));
         for (std::uint64_t left = length; left > 0;) {
-          const auto n = static_cast<std::streamsize>(std::min<std::uint64_t>(left, zeros.size()));
-          f.write(zeros.data(), n);
-          left -= static_cast<std::uint64_t>(n);
+          const auto chunk = static_cast<std::streamsize>(std::min<std::uint64_t>(left, zeros.size()));
+          f.write(zeros.data(), chunk);
+          left -= static_cast<std::uint64_t>(chunk);
         }
       }
       f.flush();

@@ -316,7 +316,7 @@ set; keymap packs native applies).
   answer one JSON line (`remote::admin_line`), MV_OK even when cut since a request may have changed
   something; they block, so the chrome calls them on a worker. The passphrase arrives already NFC
   (the C# chrome normalises it) and the core wipes its copy.
-- **Sensitive content** (0.48, #833, [design](17-local-ai-search.md#sensitive-content)):
+- **Sensitive content** (0.50, after albums' 0.49; #833, [design](17-local-ai-search.md#sensitive-content)):
   - `mv_folder_item.flags` bit 3 (8) means blurred now; bit 4 (16) means in the set but shown
     this run.
   - While an item is blurred, its thumbnail path is the blurred copy, `""` until that copy is
@@ -328,7 +328,7 @@ set; keymap packs native applies).
   - `mv_path_sensitive` and `mv_path_reveal` do the same for paths outside the folder: People
     covers and the Mac's own model.
   - `mv_sensitive_enabled`: whether to offer the menu items at all.
-  - Pack table: `each_sensitive` and `sensitive_generation`. Host table: `jpeg_sensitive_blur`,
+  - Pack table: `each_sensitive` and `sensitive_generation`, after albums' `album_suggestions_json`. Host table: `jpeg_sensitive_blur`,
     for the phone's shared tiles.
 - **`mv_host_tray_start` / `_stop`**: the server's menu while `driftwire host` runs (the base app's
   shell keep), started by the first window's process; `_stop` at quit never waits on a `host` verb.

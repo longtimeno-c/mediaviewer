@@ -805,7 +805,7 @@ bool lru_publish(mv_session* session, const std::string& path) {
   return true;
 }
 
-// #833 sensitive content: ABI 0.48 flag bits of a folder item.
+// #833 sensitive content: ABI 0.50 flag bits of a folder item.
 constexpr uint32_t kItemSensitive = 8u;   // blurred now: its tile is blur_path
 constexpr uint32_t kItemRevealed = 16u;   // in the set, shown this run ("Show")
 
@@ -3099,6 +3099,10 @@ mv_status MV_CALL mv_folder_item_pair_path(mv_session_t session, uint32_t index,
   }));
 }
 
+}  // extern "C"
+
+// Outside the extern "C" block: declared above (in the file's anonymous
+// namespace) with C++ linkage, and MSVC refuses a second linkage (C2732).
 namespace {
 // #833: decodes the selected item for the canvas: itself, or while it is in
 // the sensitive set and not shown, its blurred copy (made first when the tile
@@ -3143,6 +3147,8 @@ void submit_selected_decode(mv_session* session, uint32_t index, mv::generation 
   });
 }
 }  // namespace
+
+extern "C" {
 
 mv_status MV_CALL mv_folder_select(mv_session_t session, uint32_t index, uint64_t* out_job_id) {
   return static_cast<mv_status>(guard("mv_folder_select", [&]() -> status {

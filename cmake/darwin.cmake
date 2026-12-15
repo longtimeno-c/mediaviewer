@@ -1081,7 +1081,7 @@ if(MV_BUILD_TESTS)
     tests/test_os_integration.cpp
     tests/test_thumb_pixels.cpp
     tests/test_thumb_store.cpp
-    tests/test_sensitive_set.cpp
+    tests/test_sensitive_blur.cpp
     # #612: Settings -> Storage.
     tests/test_storage.cpp
     # PR 15: the Explorer handler's portable half (the COM DLL is Windows-only).
@@ -1166,6 +1166,7 @@ if(MV_BUILD_TESTS)
     tests/test_content_hash.cpp
     tests/test_verified_copy.cpp
     tests/test_addon_manifest.cpp
+    tests/test_sensitive_set.cpp  # #833: mv_addon's set (as on Windows, where mv_tests has no mv_addon)
     tests/test_open_addons.cpp
     tests/test_addon_contributions.cpp
     tests/test_addon_screens.cpp

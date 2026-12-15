@@ -283,7 +283,7 @@ typedef struct mv_folder_item {
                            bit 2 = primary is a video, by extension (0.15);
                            bit 3 = sensitive, blurred now: its thumbnail is the
                            blurred copy ("" until made), and the viewer asks
-                           before it shows (0.48, #833); bit 4 = sensitive but
+                           before it shows (0.50, #833); bit 4 = sensitive but
                            shown this run (mv_folder_item_reveal) */
   uint64_t size_bytes;  /* of the primary */
   int64_t  mtime_unix;  /* of the primary */
@@ -739,7 +739,7 @@ MV_API mv_status MV_CALL mv_folder_entries(mv_session_t session, mv_folder_entry
                                            uint32_t string_cap, uint32_t* out_count,
                                            uint32_t* out_string_bytes);
 
-/* 0.48 (#833) sensitive content. Local search (the AI pack) decides which
+/* 0.50 (#833) sensitive content. Local search (the AI pack) decides which
  * pictures are blurred: Settings -> Local search -> Sensitive content, off by
  * default. The app holds no list of its own; these calls ask the pack's set.
  *
