@@ -121,6 +121,8 @@ final class CoreMediaList: MediaList, @unchecked Sendable {
   private let generation: Generation
   let count: Int
   let months: [MonthRange]
+  /// #814: a timeline's days (MV_MOBILE_SCOPE_TIMELINE, _DAYS); empty for other scopes.
+  let days: [DayRange]
 
   init(generation: Generation, scope: UInt32, key: String?) throws {
     self.generation = generation
@@ -139,6 +141,20 @@ final class CoreMediaList: MediaList, @unchecked Sendable {
                                range: Int(month.first)..<Int(month.first + month.count)))
     }
     months = ranges
+    // Each day's cover is one row of the core's (mv_mobile_library_row, [no-block]): a few
+    // thousand days of a large library cost a few thousand lookups here, off the main thread.
+    let dayTotal = Int(mv_mobile_list_day_count(opened))
+    var days: [DayRange] = []
+    days.reserveCapacity(dayTotal)
+    for i in 0..<dayTotal {
+      var day = mv_mobile_day()
+      guard mv_mobile_list_day_at(opened, UInt32(i), &day) == MV_MOBILE_OK else { continue }
+      var row = mv_mobile_row()
+      let cover = mv_mobile_library_row(generation.raw, day.cover_asset_id, &row) == MV_MOBILE_OK
+        ? mediaItem(row, in: generation) : nil
+      days.append(DayRange(key: Int(day.key), range: Int(day.first)..<Int(day.first + day.count), cover: cover))
+    }
+    self.days = days
   }
 
   deinit { mv_mobile_list_close(raw) }

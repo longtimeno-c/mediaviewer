@@ -219,6 +219,16 @@ click selects a tile, a double-click or `Enter` opens it, `/` finds one. Opening
 a clip; closing resumes it. Folder path sits in the command bar left of `?`, with Back, Forward, Up
 and Root.
 
+**Date groups (#814).** A Group control (None / Days / Months / Years; Mac `mv.galleryGroup`,
+Windows `gallery-group.txt`) puts a header over each run of photos sharing a day, month or year
+("December 2024 · 291", "No date · 12"), with each group starting a row. It applies to a
+date-ordered listing only: a folder sorted by date taken (picking a group in another folder sorts
+it so, newest first) or a list opened dated (All photos, ⌘⇧T / Ctrl+Shift+T, with Memories above;
+docs/design/17 "Timeline"). Days come from `calendar::capture_day`, the one accessor the index and
+the phone use; while grouped, No date sorts last. The arrow keys step by the drawn rows
+(`io/gallery_groups.h`: `section_starts`, `step_row`) over the photos shown after a file-search
+filter; folder tiles keep their block above.
+
 #### Folder navigation
 
 Finder's and Explorer's model on both hosts (`shell/browse_history.h`, beside `browse_path.h`):
@@ -491,6 +501,7 @@ that clashes with a built-in or earlier row is dropped and Settings says why (`s
 | `Ctrl+F` | Viewing | **With Local search:** its panel, focused. **Without:** file search |
 | `Ctrl+Shift+F` | Viewing | Find similar to the still or paused frame (Local search) |
 | `Ctrl+Shift+P` | Viewing | Find this person: largest face in the still or paused frame (Local search, People on) |
+| `Ctrl+Shift+T` | Viewing | Timeline: the index by year, month and day, with On this day and trips (Local search; loads it on demand) |
 | `N` / `Shift+N` | video | On a clip opened from results: next / previous matching moment |
 
 Also from the search icon on the command bar's folder path. Local search field keys:
