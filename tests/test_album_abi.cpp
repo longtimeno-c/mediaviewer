@@ -182,14 +182,14 @@ TEST_CASE("mv_albums_call: create, add, list, items, rename, remove, delete and 
   CHECK(st == MV_ERR_INVALID_ARG);  // an album is the owner's, never a suggestion
   list = parsed(call("{\"do\":\"list\"}"));
   bool saw_trip = false;
-  for (const auto& c : list.find("albums")->a) {
-    if (*c.str("id") != trip_id) continue;
+  for (const auto& row : list.find("albums")->a) {
+    if (*row.str("id") != trip_id) continue;
     saw_trip = true;
-    CHECK(*c.str("kind") == "trip");
-    CHECK(*c.str("origin") == "app");
-    CHECK(c.integer("first") == 20260503);
-    CHECK(*c.str("place") == "Lisbon");
-    CHECK(*c.str("cover") == t2);
+    CHECK(*row.str("kind") == "trip");
+    CHECK(*row.str("origin") == "app");
+    CHECK(row.integer("first") == 20260503);
+    CHECK(*row.str("place") == "Lisbon");
+    CHECK(*row.str("cover") == t2);
   }
   CHECK(saw_trip);
   // Pin it: it lists first.
@@ -268,11 +268,11 @@ TEST_CASE("mv_albums_call: create, add, list, items, rename, remove, delete and 
   CHECK(items.find("items")->a.size() == 4);
   CHECK(parsed(call("{\"do\":\"items\",\"id\":\"" + snap_id + "\"}")).find("items")->a.size() == 2);  // snapshot unchanged
   list = parsed(call("{\"do\":\"list\"}"));
-  for (const auto& c : list.find("albums")->a) {
-    if (*c.str("id") == live_id) {
-      CHECK(c.integer("count") == 4);
-      CHECK(*c.str("folder") == hol.string());
-      CHECK(c.boolean("subfolders") == true);
+  for (const auto& row : list.find("albums")->a) {
+    if (*row.str("id") == live_id) {
+      CHECK(row.integer("count") == 4);
+      CHECK(*row.str("folder") == hol.string());
+      CHECK(row.boolean("subfolders") == true);
     }
   }
   (void)call("{\"do\":\"add\",\"id\":\"" + live_id + "\",\"items\":[" + quoted(t1) + "]}", &st);
