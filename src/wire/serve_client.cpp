@@ -23,6 +23,7 @@ namespace {
 
 constexpr int kAnswerMs = 8000;     // the caps
 constexpr int kRequestMs = 15000;   // a list, stat or roots
+constexpr int kClaimsMs = 60000;    // claims: the service may hash files to answer
 
 // How far a read may be consumed before more credit goes out: half a window.
 constexpr std::uint32_t kCreditRefill = 2;
@@ -493,7 +494,7 @@ result<client::write_done> client::write(const std::string& root, const std::str
                                          const std::string& hash_hex, std::uint64_t at, const read_fn& read,
                                          const std::function<void(std::uint64_t)>& progress,
                                          const std::atomic<bool>* cancel, write_refused* why, bool meta,
-                                         std::int64_t taken) {
+                                         std::int64_t taken, const std::string& asset) {
   if (why) *why = {};
   if ((st_->caps.ops & kWriteOp) == 0) return err(status::unsupported_format);
   open_request r;
@@ -505,6 +506,7 @@ result<client::write_done> client::write(const std::string& root, const std::str
   r.hash = hash_hex;
   r.meta = meta;
   r.taken = meta ? kNoTime : taken;
+  if (!meta && asset.size() <= kMaxAssetBytes) r.asset = asset;
   auto slot = st_->open_slot(r);
   if (auto s = st_->ch->send(msg::stream_open, encode_open(r)); !s) {
     st_->remove(r.id);
@@ -575,7 +577,7 @@ result<client::write_done> client::write(const std::string& root, const std::str
   if (*slot->ended == end_code::ok) {
     const std::string* name = doc ? doc->str("name") : nullptr;
     if (!name) return err(status::corrupt);
-    return write_done{*name, doc->boolean("existing").value_or(false)};
+    return write_done{*name, doc->boolean("existing").value_or(false), doc->boolean("stamped").value_or(true)};
   }
   if (why && doc) {
     if (const std::string* w = doc->str("why")) why->why = *w;
@@ -649,15 +651,16 @@ status refusal_status(end_code code, std::string_view json_text, client::change_
 result<client::change_done> client::add(const std::string& root, const std::string& rel, std::uint64_t size,
                                         const std::string& hash_hex, std::uint64_t at, const read_fn& read,
                                         const std::function<void(std::uint64_t)>& progress,
-                                        const std::atomic<bool>* cancel, change_refused* why) {
+                                        const std::atomic<bool>* cancel, change_refused* why,
+                                        std::int64_t taken, const std::string& asset) {
   if (why) *why = {};
   if (!changes_files() || (st_->caps.ops & kWriteOp) == 0) {
     if (why) why->why = change_why::unsupported;
     return err(status::unsupported_format);
   }
   write_refused refused;
-  auto done = write(root, rel, size, hash_hex, at, read, progress, cancel, &refused);
-  if (done) return change_done{done->name, done->existing};
+  auto done = write(root, rel, size, hash_hex, at, read, progress, cancel, &refused, false, taken, asset);
+  if (done) return change_done{done->name, done->existing, done->stamped};
   if (why) {
     why->word = refused.why;
     why->have = refused.have;
@@ -711,6 +714,52 @@ result<client::change_done> client::change(open_request& r, std::uint32_t needs,
     return err(status::corrupt);
   }
   return change_done{*where, doc->boolean("existing").value_or(false)};
+}
+
+bool client::claims_offered() const noexcept { return (st_->caps.ops & kClaimsOp) != 0; }
+
+result<claims_reply> client::claims(const std::string& root, const std::vector<asset_ref>& asks,
+                                    const std::vector<asset_ref>& drops) {
+  if (!claims_offered()) return err(status::unsupported_format);
+  if (asks.size() > kMaxClaimsAtOnce || drops.size() > kMaxClaimsAtOnce) return err(status::invalid_arg);
+  open_request r;
+  r.kind = op::claims;
+  r.root = root;
+  r.asks = asks;
+  r.drops = drops;
+  // One request is at most kMaxRequestBytes (a longer one ends the session): drops go first, as
+  // they lapse by themselves (kClaimSeconds); asks that still do not fit are refused, and the
+  // caller goes on as if alone for them.
+  while (encode_open(r).size() > kMaxRequestBytes + 4 && !r.drops.empty()) r.drops.pop_back();
+  if (encode_open(r).size() > kMaxRequestBytes + 4) return err(status::invalid_arg);
+  auto slot = st_->open_slot(r);
+  struct removed {
+    const std::shared_ptr<state>& st;
+    std::uint32_t id;
+    ~removed() { st->remove(id); }
+  } on_exit{st_, r.id};
+  if (auto s = st_->ch->send(msg::stream_open, encode_open(r)); !s) return err(s.error());
+  std::unique_lock lock(slot->m);
+  // The service may hash a few files to answer (kHashBytesAtOnce at most): longer than a list.
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kClaimsMs);
+  while (!slot->ended) {
+    if (st_->closing.load() || st_->ch->closed()) return err(status::io);
+    if (std::chrono::steady_clock::now() >= until) return err(status::timeout);
+    slot->cv.wait_for(lock, std::chrono::milliseconds(200));
+  }
+  const end_code code = *slot->ended;
+  const std::string text = slot->end_json;
+  lock.unlock();
+  switch (code) {
+    case end_code::ok: break;
+    case end_code::unsupported: return err(status::unsupported_format);
+    case end_code::refused: return err(status::permission_denied);
+    case end_code::not_found: return err(status::not_found);
+    default: return err(status::io);
+  }
+  auto reply = parse_claims_json(text, asks.size());
+  if (!reply) return err(status::corrupt);
+  return std::move(*reply);
 }
 
 result<client::change_done> client::make_folder(const std::string& root, const std::string& rel, change_refused* why) {

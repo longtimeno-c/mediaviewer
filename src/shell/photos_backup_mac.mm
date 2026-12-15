@@ -9,6 +9,7 @@
 #import <IOKit/ps/IOPSKeys.h>
 #import <Photos/Photos.h>
 
+#include <string_view>
 #include <utility>
 
 // Photos' changes, coalesced: each one restarts a quiet timer, and the callback runs when it ends.
@@ -67,6 +68,35 @@ class photokit_source final : public source {
 
   expected fetch(const asset_file& file, const std::string& tmp_utf8, const std::atomic<bool>* cancel) override {
     return photos::fetch_file(file.id, static_cast<int>(file.kind), tmp_utf8, cancel);
+  }
+
+  // The phone's backup keys on the same id (LinkBackup.swift: PHCloudIdentifier.stringValue), so
+  // both name a photo alike to the server folder (issue #818).
+  std::vector<std::string> cloud_ids(const std::vector<std::string>& ids) override {
+    if (@available(macOS 12.0, *)) {
+      @autoreleasepool {
+        constexpr std::string_view kPrefix = "photos:";
+        NSMutableArray<NSString*>* locals = [NSMutableArray arrayWithCapacity:ids.size()];
+        for (const auto& id : ids) {
+          const std::string_view local = std::string_view(id).starts_with(kPrefix)
+                                             ? std::string_view(id).substr(kPrefix.size())
+                                             : std::string_view(id);
+          NSString* s = [[NSString alloc] initWithBytes:local.data() length:local.size() encoding:NSUTF8StringEncoding];
+          [locals addObject:s ? s : @""];
+        }
+        NSDictionary<NSString*, PHCloudIdentifierMapping*>* found =
+            [[PHPhotoLibrary sharedPhotoLibrary] cloudIdentifierMappingsForLocalIdentifiers:locals];
+        std::vector<std::string> out(ids.size());
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+          PHCloudIdentifierMapping* m = found[locals[i]];
+          if (m == nil || m.error != nil || m.cloudIdentifier == nil) continue;
+          NSString* v = m.cloudIdentifier.stringValue;
+          if (v.length > 0) out[i] = std::string(v.UTF8String);
+        }
+        return out;
+      }
+    }
+    return {};
   }
 };
 

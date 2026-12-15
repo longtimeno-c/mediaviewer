@@ -53,6 +53,24 @@ struct SampleChangesLibrary: LibraryStore {
     }
   }
 
+  /// #814, #815: the sample's catalogue answers (what the phone deleted in the sample stays out).
+  func timeline(days: String?) async throws -> any MediaList {
+    let list = try await base.timeline(days: days)
+    guard active else { return list }
+    return Self.without(deleted: book, list)
+  }
+
+  func moments(today: Int) async throws -> [Memory] { try await base.moments(today: today) }
+  var suggestions: SuggestedCollections? { base.suggestions }
+
+  /// The timeline as the core made it, or, once the phone deleted some of its items, those kept
+  /// regrouped (days then go by the phone's calendar, as a fixture's).
+  private static func without(deleted book: LocalChanges, _ list: any MediaList) -> any MediaList {
+    let all = items(of: list)
+    let kept = all.filter { !book.isDeleted($0.id.raw) }
+    return kept.count == all.count ? list : ArrayMediaList.timeline(kept)
+  }
+
   func folders(under parent: Folder?) async throws -> [Folder] {
     guard active, let parent else { return try await base.folders(under: parent) }
     let listed = book.isMade(parent.id) ? [] : try await base.folders(under: parent)

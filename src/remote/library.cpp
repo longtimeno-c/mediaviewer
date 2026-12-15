@@ -1225,7 +1225,8 @@ std::string key_in(const key_parts& folder, const std::string& rel, bool is_fold
 
 result<std::string> library::add_file(std::string_view folder_key, const std::string& local_path,
                                       const std::string& name, const mobile::cancel_flag* cancel,
-                                      const std::function<void(std::uint64_t)>& progress, change_refused* why) {
+                                      const std::function<void(std::uint64_t)>& progress, change_refused* why,
+                                      std::int64_t taken, const std::string& asset, bool* stamped) {
   auto k = parse_key(folder_key);
   if (!k || !k->folder || k->root.empty() || name.empty() || is_hidden(name) || name.find('/') != std::string::npos) {
     return err(status::invalid_arg);
@@ -1252,9 +1253,10 @@ result<std::string> library::add_file(std::string_view folder_key, const std::st
     auto s = live_server(*k, cancel);
     if (!s) return err(s.error());
     change_refused w;
-    auto r = s.value()->link->add(k->root, rel, size, hash, at, read, progress, cancel, &w);
+    auto r = s.value()->link->add(k->root, rel, size, hash, at, read, progress, cancel, &w, taken, asset);
     if (r) {
       forget_changed(k->server, folder_key, {});
+      if (stamped) *stamped = r->stamped;
       return key_in(*k, r->rel, false);
     }
     if (cancel && cancel->stopped()) return err(change_status(status::cancelled, w, why));
@@ -1268,6 +1270,15 @@ result<std::string> library::add_file(std::string_view folder_key, const std::st
     if (w.why == serve::client::change_why::not_allowed) recheck_rights(*s.value());
     return err(change_status(r.error(), w, why));
   }
+}
+
+result<serve::claims_reply> library::claims(std::string_view folder_key, const std::vector<serve::asset_ref>& asks,
+                                           const std::vector<serve::asset_ref>& drops) {
+  auto k = parse_key(folder_key);
+  if (!k || !k->folder || k->root.empty()) return err(status::invalid_arg);
+  auto s = live_server(*k, nullptr);
+  if (!s) return err(s.error());
+  return s.value()->link->claims(k->root, asks, drops);
 }
 
 result<std::string> library::make_folder(std::string_view parent_key, const std::string& name, change_refused* why) {
