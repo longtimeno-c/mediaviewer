@@ -9230,6 +9230,8 @@ void focus_canvas(app_state* app) noexcept {
   app->island_focus = mv::shell::focus_kind::command_bar;
 }
 
+bool set_level(app_state* app) noexcept;  // defined below; walk_back drops compare
+
 void walk_back(app_state* app, mv::shell::back_target target) noexcept {
   using mv::shell::back_target;
   switch (target) {
