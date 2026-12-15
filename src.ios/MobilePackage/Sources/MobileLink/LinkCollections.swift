@@ -229,10 +229,10 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
 
   /// As item(named:), and whether the server was out of reach (so a nil may not mean gone).
   private func lookup(named name: String, server: String?) async -> (item: MediaItem?, unreachable: Bool) {
-    guard name.hasPrefix("remote:"), let server else { return nil }
+    guard name.hasPrefix("remote:"), let server else { return (nil, false) }
     let body = name.dropFirst("remote:".count)
     let parts = body.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false)
-    guard parts.count == 3, parts[0] == server else { return nil }
+    guard parts.count == 3, parts[0] == server else { return (nil, false) }
     let root = String(parts[1]), rel = String(parts[2])
     if connection.current.fileMode || connection.current.catalogue == nil {
       return (await fileItem(FilePath(root: root, rel: rel)), false)
