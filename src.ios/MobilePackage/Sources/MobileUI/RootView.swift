@@ -72,6 +72,8 @@ struct MainTabs: View {
   /// What the slot says, held the same way. Only the line reads it: a backup's count changes many
   /// times a minute, and when the tabs redrew with it every screen lagged while the phone backed up.
   @State private var line = HeldTransfer()
+  /// Whether this library keeps collections on this phone (a paired library, or the sample).
+  @State private var hasCollections = false
 
   var body: some View {
     @Bindable var model = model
@@ -79,6 +81,12 @@ struct MainTabs: View {
     TabView(selection: $model.tab) {
       Tab("Library", systemImage: "photo.on.rectangle.angled", value: AppModel.Tab.library) {
         LibraryScreen().transferStrip()
+      }
+      // Albums and kept collections (docs/plans/albums.md §7), where this library has them.
+      if hasCollections {
+        Tab(CollectionCopy.title, systemImage: "rectangle.stack", value: AppModel.Tab.collections) {
+          CollectionsScreen().transferStrip()
+        }
       }
       Tab("Search", systemImage: "magnifyingglass", value: AppModel.Tab.search, role: .search) {
         SearchScreen().transferStrip()
@@ -96,6 +104,7 @@ struct MainTabs: View {
     .modifier(TabBarShrinks(searching: model.tab == .search))
     .modifier(TransferAccessory(isRunning: shown.isRunning, line: line, fromModel: held == nil))
     .background(KeyboardHold(held: $held, line: line))
+    .task(id: model.connection.libraryID) { hasCollections = await model.services.collections.isAvailable() }
     .environment(\.viewerNamespace, viewerNamespace)
     .fullScreenCover(item: $model.viewer) { request in
       ViewerScreen(request: request, namespace: viewerNamespace)

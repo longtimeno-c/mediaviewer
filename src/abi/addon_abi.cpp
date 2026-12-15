@@ -928,6 +928,8 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
       mv::addon::publish_ai_eyes(mv::addon::ai_eyes(ai));  // edit-adjust slice 6
       mv::addon::publish_ai_faces(mv::addon::ai_faces(ai));  // edit-refresh S10: Restore faces
       mv::addon::publish_ai_person_faces(mv::addon::ai_person_faces(ai));  // Faces donors (2026-11-07)
+      mv::addon::publish_ai_same_size(mv::addon::ai_same_size(ai));  // albums: a moved file
+      mv::addon::publish_ai_suggestions(mv::addon::ai_suggestions(ai));  // suggested albums
       // The phone's catalogue for the Phone access add-on (host table catalogue_*,
       // docs/plans/phone-access-addon.md §2): the writer only.
       if (!reader) mv::addon::catalogue::set_provider(mv::addon::catalogue::from_ai(ai));

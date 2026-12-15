@@ -40,6 +40,9 @@ struct ViewerScreen: View {
   @State private var confirmingDelete = false
   @State private var deleting = false
   @State private var deleteFailure: String?
+  /// Add to Album (docs/plans/albums.md §7): the item on screen, while its sheet shows.
+  @State private var addingTo: [MediaItem]?
+  @State private var hasCollections = false
   /// #833: bumped when something is shown or blurred again, so the Show bar reads again.
   @State private var sensitiveTurn = 0
   @AppStorage(Preferences.sensitiveCheck) private var showNeedsCheck = false
@@ -109,6 +112,10 @@ struct ViewerScreen: View {
     .navigationTransition(.zoom(sourceID: "\(request.context)/\(index)", in: namespace))
     .interactiveDismissDisabled(zoomed)
     .sharesOriginals(transfer)
+    .sheet(isPresented: Binding(get: { addingTo != nil }, set: { if !$0 { addingTo = nil } })) {
+      AddToCollectionSheet(items: addingTo ?? []).environment(model).preferredColorScheme(.dark)
+    }
+    .task { hasCollections = await model.services.collections.isAvailable() }
     .presentationBackground(.black)
   }
 
@@ -224,6 +231,12 @@ struct ViewerScreen: View {
             .accessibilityLabel("Close")
             .accessibilityIdentifier(zoomed ? "viewer-close-zoomed" : "viewer-close")
           ShareOriginalButton(item: current.item, transfer: transfer)
+          if hasCollections {
+            Button { addingTo = [current.item] } label: { Image(systemName: "rectangle.stack.badge.plus") }
+              .buttonStyle(ChromeIconStyle())
+              .accessibilityLabel("Add to Album")
+              .accessibilityIdentifier("viewer-add-to-album")
+          }
           Spacer(minLength: 0)
           // There for every photo once this library has let one be deleted, so it does not come
           // and go (pushing Save under a finger) as photos are swiped; one this phone may not
@@ -263,7 +276,7 @@ struct ViewerScreen: View {
           .dynamicTypeSize(...DynamicTypeSize.xxLarge)
           .padding(.top, 7)
           // Clear of the buttons at each end: a third on the right when Delete is there.
-          .padding(.leading, 96)
+          .padding(.leading, hasCollections ? 148 : 96)
           .padding(.trailing, showsDelete ? 148 : 96)
       }
       .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { headerBottom = $0 }

@@ -57,6 +57,8 @@ enum MvMenuCmd : int32_t {
   kMenuHome,
   // docs/design/16 "Folder navigation" / "Drag and drop into folders".
   kMenuBack, kMenuForward, kMenuEnclosing, kMenuNewFolder, kMenuPasteFiles,
+  // docs/plans/albums.md (#819): File > Collections, Add to Album…, New Album from Folder….
+  kMenuCollections, kMenuAddToAlbum, kMenuAlbumFromFolder,
 };
 typedef enum MvMenuCmd MvMenuCmd;
 
@@ -1085,6 +1087,30 @@ bool mv_chrome_open_list(const char* title_utf8, const char* const* paths_utf8,
                          const int64_t* moments_ms, int32_t count, int32_t select_index,
                          bool gallery);
 bool mv_chrome_list_open(void);
+
+// ---- docs/plans/albums.md (#819): the Collections view --------------------------------
+//
+// albums_call: one {"do":...} verb of mv_albums_call (mediaviewer.h 0.49), its JSON
+// answer written into `buf`, or {"error":"<status name>"} when the core refuses it.
+// Returns the answer's length; a read longer than `size` is cut (call it again with
+// room: reads change nothing); an edit's answer is short and never cut. It reads and
+// writes the album file and reads media files: [worker-thread], never the main actor.
+// albums_generation moves on every change to the albums. [any-thread][no-block]
+int32_t mv_chrome_albums_call(const char* request_json, char* buf, int32_t size);
+uint64_t mv_chrome_albums_generation(void);
+// What the view was opened for: {"mode":"browse|add|folder","paths":[the selection, for
+// add],"folder":"<the folder on screen on this computer, or ''>"}. Length needed, as
+// the tables. close takes the view away (Esc on its top level, Done). [main-thread]
+int32_t mv_chrome_collections_request(char* buf, int32_t size);
+void mv_chrome_collections_close(void);
+// The window's notice line says `text` (the view has closed: "Added 3 items to Beach"). [main-thread]
+void mv_chrome_collections_notice(const char* text_utf8);
+// Opens a collection in the viewer as a list titled `title` (mv_chrome_open_list's
+// rules: Back to folder returns, a file that is gone is left out), the view closing:
+// how 0 the canvas on `select_index`, 1 the gallery, 2 a slideshow once it has loaded.
+// [main-thread]
+bool mv_chrome_open_collection(const char* title_utf8, const char* const* paths_utf8, int32_t count,
+                               int32_t select_index, int32_t how);
 // The list's title; "" when a directory is open. Length needed, as the tables.
 int32_t mv_chrome_list_title(char* buf, int32_t size);
 // Back to the folder the list replaced (the path row's "Back to folder").

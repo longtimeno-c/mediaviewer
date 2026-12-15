@@ -222,6 +222,13 @@ public final class LocalCatalogue: @unchecked Sendable {
     CatalogueInfo(source: .synology, updatedAt: Date(timeIntervalSince1970: TimeInterval(g.createdUnix)), itemCount: g.itemCount)
   }
 
+  /// One photo or clip of the generation in force by its catalogue id, as the library lists it; nil
+  /// when there is none (an album's item that is gone, docs/plans/albums.md §7).
+  public func item(asset: Int64) async -> MediaItem? {
+    guard let g = try? await generation() else { return nil }
+    return try? itemFor(g, asset: asset)
+  }
+
   public var library: LibraryStore { CoreLibrary(catalogue: self) }
   public var images: ImageLadder { CoreImages(catalogue: self) }
 

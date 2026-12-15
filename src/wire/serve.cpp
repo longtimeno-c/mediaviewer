@@ -412,6 +412,7 @@ struct server::state {
   std::function<result<std::unique_ptr<link>>(const std::string&, std::uint16_t, int)> relay_connect;
   std::function<void()> before_gather;  // the tests
   std::function<bool(const root_config&)> root_present;  // the host's (options::root_present)
+  server::options::album_hooks albums;                    // the host's (options::albums)
   bool copy_moves = false;                                // the tests (options::copy_moves)
   std::function<void()> during_copy;                      // the tests (options::during_copy)
   std::function<std::string()> storage;  // options::storage
@@ -541,6 +542,8 @@ namespace {
 
 class session_state {
  public:
+  using albums_fn = std::function<result<std::pair<std::int64_t, std::string>>(std::int64_t since, std::string_view put)>;
+  using album_file_fn = std::function<bool(std::string_view root, std::string_view rel)>;
   using send_fn = std::function<bool(msg, std::span<const std::uint8_t>)>;
   using config_fn = std::function<std::shared_ptr<const config>()>;
   using admin_fn = std::function<std::pair<end_code, std::string>(std::string_view)>;
@@ -884,7 +887,15 @@ class session_state {
     }
     // Changing the folders: answered from the worker, with its own checks.
     if (r.kind == op::mkdir || r.kind == op::move || r.kind == op::remove) return open_change(r, cfg);
+    if (r.kind == op::albums) return open_albums(r);
     const root_config* root = find_root(*cfg, r.root);
+    // A guest scoped to albums reads an item its albums hold, in a folder it cannot list (§5).
+    std::shared_ptr<const config> all;
+    if (!root && (r.kind == op::stat || r.kind == op::read_range) && !r.meta && album_file_ && all_cfg_ &&
+        !r.rel.empty() && safe_relative(r.rel) && album_file_(r.root, r.rel)) {
+      all = all_cfg_();
+      root = find_root(*all, r.root);
+    }
     // Before any file is looked at.
     if (!root || (!r.rel.empty() && !safe_relative(r.rel))) return send_end(r.id, end_code::refused);
     // The meta folder: only a backup folder's, only to a device that may write there.
@@ -944,6 +955,37 @@ class session_state {
       std::lock_guard lock(m_);
       opening_ = 0;
       if (opening_cancelled_) return true;  // cancelled while it was being opened
+      s->credit = static_cast<std::uint32_t>(
+          std::min<std::uint64_t>(std::uint64_t{s->credit} + opening_credit_, kMaxStreamCredit));
+      duplicate = std::any_of(streams_.begin(), streams_.end(), [&](const auto& t) { return t->id == r.id; });
+      if (!duplicate) {
+        streams_.push_back(std::move(s));
+        cv_.notify_all();
+      }
+    }
+    return duplicate ? send_end(r.id, end_code::bad_request) : true;
+  }
+
+  // ---- albums (docs/plans/albums.md §3) -------------------------------------------------------
+
+  bool open_albums(const open_request& r) {
+    if (!albums_) return send_end(r.id, end_code::unsupported);
+    auto a = albums_(r.since, r.put);
+    if (!a) {
+      if (a.error() == status::permission_denied) return send_end(r.id, end_code::refused, why_json(kWhyNotAllowed));
+      return send_end(r.id, end_code::bad_request);
+    }
+    auto s = std::make_unique<stream>();
+    s->id = r.id;
+    s->kind = op::albums;
+    s->credit = r.credit;
+    s->count = static_cast<std::uint64_t>(a->first);  // the end's "count": the service's revision
+    s->body = std::move(a->second);
+    bool duplicate = false;
+    {
+      std::lock_guard lock(m_);
+      opening_ = 0;
+      if (opening_cancelled_) return true;
       s->credit = static_cast<std::uint32_t>(
           std::min<std::uint64_t>(std::uint64_t{s->credit} + opening_credit_, kMaxStreamCredit));
       duplicate = std::any_of(streams_.begin(), streams_.end(), [&](const auto& t) { return t->id == r.id; });
@@ -1919,6 +1961,8 @@ class session_state {
   bool copy_moves_ = false;                            // the tests: a move between folders copies
   std::function<void()> during_copy_;                  // the tests: before each file a move copies
   config_fn all_cfg_;                                  // every named folder, not only this device's
+  albums_fn albums_;
+  album_file_fn album_file_;
 
  public:
   // The tests (server::options::copy_moves): every move between two folders takes the copy
@@ -1927,6 +1971,12 @@ class session_state {
   void set_during_copy(std::function<void()> fn) { during_copy_ = std::move(fn); }
   // Every named folder (a scoped device's view leaves some out), for the nested-folder check.
   void set_all_config(config_fn fn) { all_cfg_ = std::move(fn); }
+  // Albums (docs/plans/albums.md §3): this session's sync, and whether a file outside its folders
+  // is one its albums hold (a guest scoped to albums).
+  void set_albums(albums_fn sync, album_file_fn file) {
+    albums_ = std::move(sync);
+    album_file_ = std::move(file);
+  }
 };
 
 }  // namespace
@@ -1988,7 +2038,7 @@ void server::state::session(conn& c, std::optional<message> first_message) {
       const bool may_admin = c.is_owner || may_admin_remotely(c);
       ops = hello->ops & (kAllOps | (c.is_owner ? 0 : kWriteOp | kWritesAtOnceOp | kChangeOps | kClaimsOp) | (may_admin ? kAdminOp : 0) |
                           (c.relayed && !punched && !lan_only ? kUpgradeOp : 0) |
-                          (converter() ? kConvertOp : 0));
+                          (converter() ? kConvertOp : 0) | (albums.sync ? kAlbumsOp : 0));
     }
   }
   std::string extra = (ops & kAdminOp) != 0 ? owner_fields() : std::string();
@@ -2085,6 +2135,20 @@ void server::state::session(conn& c, std::optional<message> first_message) {
   s.set_copy_moves(copy_moves);
   s.set_during_copy(during_copy);
   s.set_all_config([this] { return cfg(); });
+  if (albums.sync) {
+    // What this device sees (§5): the owner and unlimited devices all, and edit; a grant with
+    // albums only those; one with folders and no albums none; any other limited one all, read-only.
+    std::optional<std::set<std::string>> only;
+    if (c.grant && c.grant->albums) only = std::set<std::string>(c.grant->albums->begin(), c.grant->albums->end());
+    else if (c.grant && c.grant->roots) only = std::set<std::string>{};
+    const bool edit = c.is_owner || !c.grant;
+    session_state::album_file_fn file;
+    if (only && !only->empty() && albums.allows) {
+      file = [this, only](std::string_view root, std::string_view rel) { return albums.allows(*only, root, rel); };
+    }
+    s.set_albums([this, only, edit](std::int64_t since, std::string_view put) { return albums.sync(since, put, edit, only); },
+                 std::move(file));
+  }
   s.count_into(&c.bytes_read, &c.bytes_written);
   // Out of memory (a huge folder listed on a small NAS) ends this session, never the service.
   std::thread pump([&s, &ch] {
@@ -3029,6 +3093,7 @@ server::state::redeemed server::state::redeem(channel& ch, const std::array<std:
     const auto t = now();
     x.expires = gives->for_s != 0 ? t + gives->for_s : 0;
     x.roots = gives->roots;
+    x.albums = gives->albums;
     x.guest = !plain_code;
     x.created = t;
     x.backup = gives->backup;
@@ -3495,6 +3560,20 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
       }
       gives.roots = std::move(ids);
     }
+    // Albums (docs/plans/albums.md §5): a guest who sees only these albums' items. Always given
+    // with `roots` (none when the card chose none), so an older service gives no folders.
+    if (const json::value* r = doc->find("albums")) {
+      if (r->k != json::kind::array || r->a.empty() || r->a.size() > grants::kMaxAlbumIds) return {end_code::bad_request, {}};
+      std::vector<std::string> ids;
+      for (const auto& e : r->a) {
+        if (e.k != json::kind::string || e.s.size() < 16 || !lower_hex(e.s, e.s.size()) || e.s.size() > 32) {
+          return {end_code::bad_request, {}};
+        }
+        ids.push_back(e.s);
+      }
+      gives.albums = std::move(ids);
+      if (!gives.roots) gives.roots = std::vector<std::string>{};
+    }
     std::lock_guard lock(codes_m);
     codes.clear();  // one code at a time, as pair_code
     codes.push_back({code_hash(code), clock::now() + std::chrono::milliseconds(*ttl), std::move(gives)});
@@ -3816,7 +3895,9 @@ const char* server::state::verdict(const lists& l, const conn& c, std::int64_t t
   // Its limit changed (an extension, other folders, or a limit on an unlimited
   // phone): it reconnects and is told the one it has now. "folders-changed" is
   // what every app already answers by reconnecting.
-  if (!c.grant || g->roots != c.grant->roots || g->expires != c.grant->expires) return "folders-changed";
+  if (!c.grant || g->roots != c.grant->roots || g->albums != c.grant->albums || g->expires != c.grant->expires) {
+    return "folders-changed";
+  }
   return nullptr;
 }
 
@@ -3963,6 +4044,7 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   st.relay_connect = o.relay_connect;
   st.before_gather = o.before_gather;
   st.root_present = o.root_present;
+  st.albums = o.albums;
   st.copy_moves = o.copy_moves;
   st.during_copy = o.during_copy;
   st.storage = o.storage;

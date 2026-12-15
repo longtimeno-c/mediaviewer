@@ -850,6 +850,19 @@ typedef struct mv_ai_api {
   /* An item's tile by asset id (timeline_json's covers), as result_thumb's: the JPEG in the
    * viewer's cache, made on a miss. MV_ERR_NOT_FOUND for an id no longer indexed. [worker-thread] */
   mv_status(MV_CALL* asset_thumb)(void* ctx, int64_t asset_id, char* out_utf8, uint32_t cap);
+  /* ---- albums (docs/plans/albums.md §1) --------------------------------------------- */
+  /* Appended: read only when `struct_size` covers it and it is non-NULL. The indexed files of
+   * exactly `size` bytes, so an album finds a file again after a rename or a move:
+   * {"files":[{"path":"...","taken":wall_seconds or 0}]}, at most 4096. [worker-thread] */
+  mv_status(MV_CALL* assets_of_size_json)(void* ctx, uint64_t size, char* out, uint32_t cap, uint32_t* needed);
+  /* Appended, as above. Suggested albums (docs/plans/albums.md §8): the people, places, events and
+   * recent highlights the index suggests, computed in the background (never on the caller's
+   * thread; the first call starts it and answers "computing"). Every one is offered, answered or
+   * not; mv_albums_call filters out the answered ones.
+   * {"state":"ready|computing","suggestions":[{"kind","first","last","place","people":[..],
+   *  "name","reason","items":[openable paths],"cover":index}]}. [worker-thread][no-block] */
+  mv_status(MV_CALL* album_suggestions_json)(void* ctx, char* out, uint32_t cap, uint32_t* needed);
+
 
   /* ---- sensitive content (#833) ----------------------------------------------------- */
   /* The pictures to blur now (Settings "sensitive" on; the answering tower's
@@ -863,7 +876,7 @@ typedef struct mv_ai_api {
    * while the setting is off (the app offers no sensitive commands then). The set
    * never leaves the machine and is never counted on screen. Marks go
    * through set_setting: "sensitive_mark" {"path", "state": 1 blur, 0 not
-   * sensitive, -1 forget} and "sensitive_forget" (every mark). Appended after asset_thumb:
+   * sensitive, -1 forget} and "sensitive_forget" (every mark). Appended after album_suggestions_json:
    * read each only when `struct_size` covers it and it is non-NULL.
    * [any-thread][no-block] */
   mv_status(MV_CALL* each_sensitive)(void* ctx, mv_addon_path_fn visit, void* user, uint64_t* out_generation);

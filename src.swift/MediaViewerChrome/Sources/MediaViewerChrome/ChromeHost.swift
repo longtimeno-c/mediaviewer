@@ -241,6 +241,12 @@ public final class MVChromeHost: NSObject {
     host(ExportView())
   }
 
+  /// docs/plans/albums.md (#819): the Collections view, a full-window screen built fresh per
+  /// open like the export sheet; it reads what it was opened for itself.
+  @objc public static func makeCollectionsView() -> NSView {
+    host(CollectionsView())
+  }
+
   /// PR 13 / 14: the Jobs pane, on the metadata / adjust pane's edge.
   @objc public static func makeJobsView() -> NSView {
     lazyHost { JobsView() }
