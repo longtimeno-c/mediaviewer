@@ -13303,6 +13303,17 @@ void quit_for_update_when_idle(app_state* app) {
   ::PostMessageW(app->window, WM_CLOSE, 0, 0);
 }
 
+// Seconds since this process started; 0 if Windows cannot say.
+double process_uptime_seconds() noexcept {
+  FILETIME created{}, exited{}, kernel{}, user{}, now{};
+  if (!::GetProcessTimes(::GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0.0;
+  ::GetSystemTimeAsFileTime(&now);
+  const auto ticks = [](const FILETIME& f) {
+    return (static_cast<std::uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime;
+  };
+  return ticks(now) > ticks(created) ? static_cast<double>(ticks(now) - ticks(created)) / 1e7 : 0.0;
+}
+
 void enter_background(app_state* app) {
   if (app->in_background) return;
   if (app->editor.open) set_editor_open(app, false);  // PR 30: the canvas comes home first
@@ -14256,10 +14267,21 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 
     case WM_CLOSE: {
       // #452: an add-on keeps the process: hide, do not close (never a harness run).
-      if (mv::shell::close_goes_to_background({app->closing, app->quit_for_real, app->harness_run,
-                                               !kept_alive().empty()})) {
+      // The render thread posts this close when it ends: never hide then, or the
+      // window comes back see-through and opens nothing until the next sign-in.
+      const mv::shell::close_state close{app->closing, app->quit_for_real, app->harness_run,
+                                         !kept_alive().empty(), app->lab.finished()};
+      if (mv::shell::close_goes_to_background(close)) {
         enter_background(app);
         return 0;
+      }
+      if (mv::shell::restart_after_renderer_stop(close, process_uptime_seconds())) {
+        // Start again, hidden if it was, so the add-on that kept it comes back.
+        MV_LOG_WARN("present_lab: the renderer stopped (exit %d); restarting MediaViewer",
+                    app->lab.exit_code());
+        app->relaunch = app->in_background ? std::vector<std::wstring>{L"--background"}
+                                           : std::vector<std::wstring>{};
+        app->quit_for_real = true;
       }
       // PR 3-era exit fail-fast (0xC0000602 in CoreUIComponents.dll, about 1
       // exit in 6 on main): the islands were disposed from WM_DESTROY, while
