@@ -754,7 +754,9 @@ public static partial class IslandHost
                 try { SearchChrome?.OnShowDocumentsChanged(!documentsWere); }
                 catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
             }
+            int sortBefore = _sortPacked;
             _sortPacked = args.Sort & 0xFF;
+            OnSortForGroups(sortBefore);  // #814: date taken or not, the groups follow
             _kindFilter = (args.Sort >> 8) & 15;
             UpdateChannelApplied();
             RefreshSettingsScreen();

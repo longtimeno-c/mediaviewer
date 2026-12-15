@@ -45,6 +45,9 @@ struct FolderScreen: View {
   let page: FolderPage
   @Environment(AppModel.self) private var model
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  /// The timeline and Memories are the whole library's: on All media only, and not in file mode,
+  /// where the phone lists a server's folders and has no catalogue to group.
+  private var offersTimeline: Bool { page.path.isEmpty && !model.connection.fileMode }
 
   var body: some View {
     content
@@ -53,6 +56,8 @@ struct FolderScreen: View {
       // Its title, and Add, Select and the bar under what is chosen where this phone may change files.
       .modifier(FolderEditing(page: page))
       .environment(\.shownPage, page)
+      // Owner, 2026-12-14: the bar steps aside while the photos scroll; Select mode keeps it.
+      .environment(\.barHidesOnScroll, !page.selecting)
       .toolbar {
         if let chip = model.routeChip, !page.selecting {
           // Under the folder's name, in the bar's middle: beside Add and Select on the trailing
@@ -110,6 +115,16 @@ struct FolderScreen: View {
         .scrollBounceBehavior(.basedOnSize)
       }
       .background(Theme.ground)
+      .transition(.opacity)
+    } else if offersTimeline {
+      LibraryTimeline(page: page) {
+        noticeSlot
+        if !page.subfolders.isEmpty { FolderShelf(folders: page.subfolders) }
+        MemoryShelf()
+        if !page.others.isEmpty {
+          FileList(files: page.others, collapsedTo: Self.filesAbovePhotos)
+        }
+      }
       .transition(.opacity)
     } else {
       MediaGrid(sections: page.sections, entries: page.entries, context: page.context) {
