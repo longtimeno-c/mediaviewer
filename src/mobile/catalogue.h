@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "addons/ai/timeline.h"
 #include "core/result.h"
 
 struct sqlite3;
@@ -54,6 +55,10 @@ struct row {
   std::uint32_t folder = 0;
   std::uint16_t name_length = 0;
   std::uint8_t kind = 0;  // 1 photo, 2 clip: the only kinds a phone's grid shows
+  // #814: the day it was taken (yyyymmdd), from timeline::capture_day over the catalogue's
+  // capture-time field; 0: no trustworthy one ("No date"). wall_seconds may still hold the
+  // file's time for such a row; the Timeline never groups by it.
+  std::int32_t day = 0;
 };
 
 struct folder {
@@ -74,11 +79,26 @@ struct month {
   std::uint32_t count = 0;
 };
 
+// #814: a day of a timeline listing; key 0 is No date.
+struct day_span {
+  std::int32_t key = 0;  // yyyymmdd
+  std::uint32_t first = 0;
+  std::uint32_t count = 0;
+  std::int64_t cover = 0;  // the asset that stands for the day
+};
+
 // A library's order, or a part of it: indices into catalogue::rows().
 struct listing {
   std::vector<std::uint32_t> indices;
   std::vector<month> months;
+  // Only a timeline listing (catalogue::timeline, on_days) has days; its months are capture
+  // months, with a last one of key 0 for No date.
+  std::vector<day_span> days;
 };
+
+// #815: On this day and trips over the catalogue (timeline.h's rules, the desktop's), as the
+// suggested collections the albums model takes (timeline::suggested, one id on every device).
+using moment = ai::timeline::suggested;
 
 struct person {
   std::string key, name;
@@ -132,6 +152,15 @@ class catalogue {
   [[nodiscard]] std::shared_ptr<const listing> everything() const noexcept { return all_; }
   [[nodiscard]] result<std::shared_ptr<const listing>> in_folder(std::string_view key) const;
   [[nodiscard]] result<std::shared_ptr<const listing>> of_person(std::string_view key) const;
+  // #814: every row by the day it was taken, newest first, then the No date rows; with days.
+  [[nodiscard]] std::shared_ptr<const listing> timeline() const;
+  // #814, #815: the rows of some days (timeline::parse_ranges: "20240601-20240630,none"), as
+  // timeline() orders them. invalid_arg for ranges that do not parse.
+  [[nodiscard]] result<std::shared_ptr<const listing>> on_days(std::string_view ranges) const;
+  // #815: the same day in earlier years for `today` (the phone's local calendar day), then
+  // trips, newest first. Reads the catalogue's positions and place labels. invalid_arg for a
+  // `today` that is not a day.
+  [[nodiscard]] result<std::vector<moment>> moments(std::int32_t today) const;
 
   // Children of `parent` (empty: the top level), in name order.
   [[nodiscard]] result<std::vector<folder>> folders_under(std::string_view parent) const;
@@ -166,6 +195,7 @@ class catalogue {
   catalogue() = default;
   [[nodiscard]] expected read_rows();
   [[nodiscard]] listing list_of(std::vector<std::uint32_t> indices) const;
+  [[nodiscard]] listing timeline_of(std::vector<std::uint32_t> indices) const;
   // nullopt past kMaxPath bytes or kMaxDepth folders: the generation is refused.
   [[nodiscard]] std::optional<std::uint32_t> folder_of_dir(std::string_view dir);
 
@@ -181,6 +211,7 @@ class catalogue {
   std::vector<folder> folders_;
   std::unordered_map<std::string, std::uint32_t> folder_by_key_;
   std::shared_ptr<const listing> all_;
+  std::shared_ptr<const listing> timeline_;
   std::unique_ptr<file_map> tiny_;
   std::unique_ptr<std::atomic<std::uint32_t>[]> aspects_;  // width << 16 | height, by row
   std::atomic<bool> aspects_filled_{false};

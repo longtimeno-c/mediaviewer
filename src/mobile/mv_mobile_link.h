@@ -537,6 +537,13 @@ typedef struct mv_backup_status {
   uint64_t trashed;         /* files moved into the folder's trash this run (photos deleted from Photos) */
   uint64_t retrying;        /* the end-of-run pass: failed photos tried once more (0 until it begins) */
   uint64_t retried;         /* of those, started so far */
+  /* Another device backing up to the same folder (issue #818): photos it had delivered (recorded,
+   * nothing copied), photos it was sending as this run ended (left to it), and those devices'
+   * names, '\n'-separated (truncated whole names only). */
+  uint64_t by_other;
+  uint64_t elsewhere;
+  char others[128];
+  uint64_t unstamped;       /* copies on the server not dated when the photo was taken yet (issue #817) */
 } mv_backup_status;
 typedef void (*mv_backup_status_fn)(void* ctx, const mv_backup_status* status);
 
