@@ -201,6 +201,7 @@ TEST_CASE("mv_albums_call: create, add, list, items, rename, remove, delete and 
 
   // ---- suggested albums from Local search (slice 3) ----
   CHECK(*parsed(call("{\"do\":\"suggestions\"}")).str("state") == "unavailable");  // no Local search
+#if defined(__APPLE__)  // the producer is published inside the core: Windows tests reach only its exports
   const std::string sa = write_file(dir / "media" / "s1.jpg", 's'), sb = write_file(dir / "media" / "s2.jpg", 't');
   std::string offered = "{\"state\":\"ready\",\"suggestions\":["
                         "{\"kind\":\"event\",\"first\":20261101,\"last\":20261101,\"place\":\"51,-1@18\","
@@ -236,6 +237,7 @@ TEST_CASE("mv_albums_call: create, add, list, items, rename, remove, delete and 
   offered = "{\"state\":\"computing\",\"suggestions\":[]}";
   CHECK(*parsed(call("{\"do\":\"suggestions\"}")).str("state") == "computing");
   mv::addon::publish_ai_suggestions(nullptr);
+#endif
 
   // ---- a folder as an album (owner, 2026-12-14) ----
   const fs::path hol = dir / "Holiday";

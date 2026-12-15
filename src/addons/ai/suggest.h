@@ -88,4 +88,23 @@ void mark_near_duplicates(std::vector<photo>& photos,
 // {"state":"ready","suggestions":[...]} in the shape mv_ai_api.album_suggestions_json documents.
 [[nodiscard]] std::string to_json(const std::vector<suggestion>& s, bool ready);
 
+// The timeline's trips and On this day (timeline::suggest, #814) as suggested albums: its ids'
+// fields as they are (kind "trip" / "on-this-day", days, place cell), the items of those days in
+// capture order, the cover the timeline chose. One with no items here is left out.
+struct moment {
+  std::string kind;                 // "trip", "on-this-day"
+  std::int32_t first = 0, last = 0;
+  std::string place;                // a trip's place cell ("38,-10"), else ""
+  std::string name;                 // a trip's place name; "" names it by its dates
+  std::int64_t cover = 0;           // an item id
+};
+struct moment_item {
+  std::int64_t id = 0;
+  std::int32_t day = 0;             // 0: no day
+  std::int64_t wall = 0;
+  std::string path;
+};
+[[nodiscard]] std::vector<suggestion> from_moments(const std::vector<moment>& moments,
+                                                   const std::vector<moment_item>& items, std::int32_t today);
+
 }  // namespace mv::ai::suggest

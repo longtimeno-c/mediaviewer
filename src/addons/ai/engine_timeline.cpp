@@ -254,36 +254,23 @@ std::vector<suggest::suggestion> engine::moment_suggestions() {
 #endif
   const std::int32_t today = (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
   if (!timeline::valid(today)) return out;
-  auto found = find_moments(today, std::string(), 0, 0, true);
+  auto found = find_moments(today, std::string(), MV_AI_SCOPE_ALL, 0, true);
   if (!found) return out;
+  std::vector<suggest::moment> moments;
   for (const timeline::suggested& m : found->all) {
-    std::vector<const dated_item*> in;
-    for (const dated_item& d : found->items) {
-      if (d.day && *d.day >= m.first && *d.day <= m.last && !d.path.empty()) in.push_back(&d);
-    }
-    if (in.empty()) continue;
-    std::stable_sort(in.begin(), in.end(), [](const dated_item* a, const dated_item* b) { return a->wall < b->wall; });
-    suggest::suggestion s;
-    s.kind = std::string(timeline::kind_name(m.kind));
-    s.first = m.first;
-    s.last = m.last;
-    if (m.place) s.place = timeline::place_cell(*m.place);
-    s.shown_first = m.first;
-    s.shown_last = m.last;
-    if (m.kind == timeline::collection_kind::trip) {
-      s.name = m.name.empty() ? suggest::day_range_text(m.first, m.last) : m.name;
-      s.reason = "A trip away from home, " + suggest::day_range_text(m.first, m.last);
-    } else {
-      const int years = today / 10000 - m.first / 10000;
-      s.name = "On this day, " + std::to_string(m.first / 10000);
-      s.reason = years == 1 ? std::string("A year ago today") : std::to_string(years) + " years ago today";
-    }
-    for (std::size_t i = 0; i < in.size(); ++i) {
-      if (in[i]->id == m.cover) s.cover = i;
-      s.items.push_back(in[i]->path);
-    }
-    out.push_back(std::move(s));
+    suggest::moment x;
+    x.kind = std::string(timeline::kind_name(m.kind));
+    x.first = m.first;
+    x.last = m.last;
+    if (m.place) x.place = timeline::place_cell(*m.place);
+    x.name = m.name;
+    x.cover = m.cover;
+    moments.push_back(std::move(x));
   }
+  std::vector<suggest::moment_item> items;
+  items.reserve(found->items.size());
+  for (const dated_item& d : found->items) items.push_back({d.id, d.day.value_or(0), d.wall, d.path});
+  out = suggest::from_moments(moments, items, today);
   return out;
 }
 

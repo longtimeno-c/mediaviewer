@@ -263,3 +263,43 @@ TEST_CASE("suggest: identities hold as the library grows, and the json is the do
   // The same input gives the same answer.
   CHECK(sg::to_json(sg::suggest_all(lib, at(kMay3 + 400 * kDay)), true) == sg::to_json(after, true));
 }
+
+TEST_CASE("suggest: the timeline's trips and On this day become suggested albums with their days' items",
+          "[ai][suggest]") {
+  std::vector<sg::moment> m(3);
+  m[0].kind = "on-this-day";
+  m[0].first = m[0].last = 20241214;
+  m[0].cover = 3;
+  m[1].kind = "trip";
+  m[1].first = 20250501;
+  m[1].last = 20250507;
+  m[1].place = "38,-10";
+  m[1].name = "Lisbon";
+  m[1].cover = 6;
+  m[2].kind = "trip";  // no item of its days here: left out
+  m[2].first = 20200101;
+  m[2].last = 20200103;
+  const std::vector<sg::moment_item> items = {
+      {1, 20241214, 300, "/p/b.jpg"}, {2, 20241213, 100, "/p/x.jpg"}, {3, 20241214, 200, "/p/a.jpg"},
+      {4, 20250502, 500, "/p/t2.jpg"}, {5, 0, 0, "/p/undated.jpg"}, {6, 20250506, 900, "/p/t6.jpg"},
+      {7, 20250501, 400, "/p/t1.jpg"},
+  };
+  const auto out = sg::from_moments(m, items, 20261214);
+  REQUIRE(out.size() == 2);
+  CHECK(out[0].kind == "on-this-day");
+  CHECK(out[0].first == 20241214);
+  CHECK(out[0].last == 20241214);
+  CHECK(out[0].place.empty());
+  CHECK(out[0].items == std::vector<std::string>{"/p/a.jpg", "/p/b.jpg"});  // capture order
+  CHECK(out[0].cover == 0);
+  CHECK(out[0].name == "On this day, 2024");
+  CHECK(out[0].reason == "2 years ago today");
+  CHECK(out[1].kind == "trip");
+  CHECK(out[1].place == "38,-10");  // what the timeline's id keys on (test_album pins it)
+  CHECK(out[1].name == "Lisbon");
+  CHECK(out[1].items == std::vector<std::string>{"/p/t1.jpg", "/p/t2.jpg", "/p/t6.jpg"});
+  CHECK(out[1].cover == 2);
+  // Unnamed (no Places): named by its dates.
+  m[1].name.clear();
+  CHECK(sg::from_moments(m, items, 20261214)[1].name == sg::day_range_text(20250501, 20250507));
+}

@@ -705,7 +705,7 @@ MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out
       std::vector<album::item_ref> snap;
       if (!follow && files) {
         for (const auto& f : *files) {
-          if (auto r = ref_of(f)) snap.push_back(std::move(*r));
+          if (auto ref = ref_of(f)) snap.push_back(std::move(*ref));
         }
       }
       std::string title = name;

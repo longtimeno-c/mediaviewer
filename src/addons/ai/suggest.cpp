@@ -416,4 +416,38 @@ std::string to_json(const std::vector<suggestion>& list, bool ready) {
   return w.str();
 }
 
+std::vector<suggestion> from_moments(const std::vector<moment>& moments, const std::vector<moment_item>& items,
+                                     std::int32_t today) {
+  std::vector<suggestion> out;
+  for (const moment& m : moments) {
+    std::vector<const moment_item*> in;
+    for (const moment_item& d : items) {
+      if (d.day != 0 && d.day >= m.first && d.day <= m.last && !d.path.empty()) in.push_back(&d);
+    }
+    if (in.empty()) continue;
+    std::stable_sort(in.begin(), in.end(), [](const moment_item* a, const moment_item* b) { return a->wall < b->wall; });
+    suggestion s;
+    s.kind = m.kind;
+    s.first = m.first;
+    s.last = m.last;
+    s.place = m.place;
+    s.shown_first = m.first;
+    s.shown_last = m.last;
+    if (m.kind == "trip") {
+      s.name = m.name.empty() ? day_range_text(m.first, m.last) : m.name;
+      s.reason = "Away from home, " + day_range_text(m.first, m.last);
+    } else {
+      const int years = today / 10000 - m.first / 10000;
+      s.name = "On this day, " + std::to_string(m.first / 10000);
+      s.reason = years == 1 ? std::string("A year ago today") : std::to_string(years) + " years ago today";
+    }
+    for (std::size_t i = 0; i < in.size(); ++i) {
+      if (in[i]->id == m.cover) s.cover = i;
+      s.items.push_back(in[i]->path);
+    }
+    out.push_back(std::move(s));
+  }
+  return out;
+}
+
 }  // namespace mv::ai::suggest
