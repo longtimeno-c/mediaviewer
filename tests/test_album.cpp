@@ -428,9 +428,11 @@ TEST_CASE("album store: saves every edit, survives reload, never overwrites a ba
     CHECK(st.read_only());
     CHECK_FALSE(st.edit(2000, [&](album::editor& e) { return !e.create("x").empty(); }));
   }
-  std::ifstream in(path);
-  std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  CHECK(text == "{not json");
+  {
+    std::ifstream in(path);  // closed before the folder goes (Windows will not remove an open file)
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(text == "{not json");
+  }
   fs::remove_all(dir);
 }
 

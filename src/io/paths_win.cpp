@@ -153,8 +153,17 @@ result<std::string> albums_dir() {
     std::lock_guard lock(g_mu);
     if (!g_albums_override.empty()) return g_albums_override;
   }
-  // Tests: the core DLL has its own copy of the override above.
-  if (std::string dev = dev_override(L"MV_DEV_ALBUMS_DIR"); !dev.empty()) return dev;
+  // Tests: the core DLL has its own copy of the override above, so mv_tests names the folder in
+  // MV_DEV_ALBUMS_DIR, read in every build (CI's are not developer builds): it moves only where
+  // this user's own album file is kept, and keeps a test run off a real profile's albums.
+  {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = ::GetEnvironmentVariableW(L"MV_DEV_ALBUMS_DIR", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+      ::CreateDirectoryW(buf, nullptr);
+      return utf8_from_wide(buf);
+    }
+  }
   wchar_t local[MAX_PATH]{};
   if (FAILED(::SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local))) {
     return err(status::io);
