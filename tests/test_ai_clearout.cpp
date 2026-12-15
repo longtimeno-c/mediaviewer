@@ -22,6 +22,27 @@ using mv::test::utf8;
 namespace {
 
 constexpr std::int64_t kDay = 86400;
+
+// The 25 k timing is the optimised build's budget: a Debug or sanitised build
+// measures the debug CRT and the checks, not the rules (as tests/test_tiles.cpp
+// scales its frame budget). CI's msvc-asan Debug took 10 s.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+constexpr bool kSanitised = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+constexpr bool kSanitised = true;
+#else
+constexpr bool kSanitised = false;
+#endif
+#else
+constexpr bool kSanitised = false;
+#endif
+#if defined(NDEBUG)
+constexpr bool kOptimised = !kSanitised;
+#else
+constexpr bool kOptimised = false;
+#endif
+constexpr double k25kBudgetMs = kOptimised ? 2000.0 : 60000.0;
 constexpr std::int64_t kNow = 1'800'000'000;  // 2027-01-15
 
 policy now_policy() {
@@ -460,5 +481,5 @@ TEST_CASE("clear-out: 25,000 items are read and judged in under two seconds", "[
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
   INFO(ms << " ms");
   CHECK(in_piles == 1'250);  // the screenshot-named stills (every other one is a clip)
-  CHECK(ms < 2000.0);
+  CHECK(ms < k25kBudgetMs);
 }

@@ -877,6 +877,28 @@ public interface IAddonPieces
     void InstallPieces(IReadOnlyList<string> pieceIds);
 }
 
+/// <summary>
+/// #814 (docs/design/16 "Gallery"): All photos (Ctrl+Shift+T) as a dated list the
+/// gallery groups by date, with the Memories row over it. A new interface, never new
+/// members on <see cref="IAddonHost2"/>: an installed pack's chrome was compiled
+/// against that as it is. A chrome compiled against this reaches it only from a
+/// method that can fail to load on an older host (AiChrome.ReportPill's pattern);
+/// without it the list opens as a plain one.
+/// </summary>
+public interface IAddonDatedList
+{
+    /// <summary>
+    /// <see cref="IAddonHost2.OpenList"/> in the gallery, for a list in date order:
+    /// <paramref name="days"/> is each path's capture day (yyyymmdd, 0 No date), the
+    /// gallery's Group becomes <paramref name="group"/> (1 Days, 2 Months, 3 Years) when
+    /// it is None, and <paramref name="memoriesJson"/> is the Memories row, a JSON array
+    /// of {"title","detail","first","count","cover"} whose numbers are positions in
+    /// <paramref name="paths"/> ("" or "[]" for none). UI thread or any (posted).
+    /// </summary>
+    void OpenDatedList(string title, IReadOnlyList<string> paths, IReadOnlyList<int> days, int group,
+                       string memoriesJson);
+}
+
 /// <summary>The search commands the native router forwards (ShowAddon kinds).</summary>
 public static class SearchCommand
 {
@@ -886,14 +908,15 @@ public static class SearchCommand
     public const int PrevMatch = 3;   // Shift+N
     public const int IndexAnyway = 4; // the pill's menu, on battery (#200); an older chrome returns false
     public const int ThisPerson = 5;  // Ctrl+Shift+P: the person whose face is on screen; an older chrome returns false
-    public const int ClearOut = 6;    // Clear out… (#832): the review of likely junk; an older chrome returns false
+    public const int Timeline = 6;    // Ctrl+Shift+T (#814): All photos in the gallery, by date, with Memories; an older chrome returns false
+    public const int ClearOut = 7;    // Clear out… (#832): the review of likely junk; an older chrome returns false
     // #832 S2: the review's keys in mode::review, and Esc leaving it (the host already left the mode).
-    public const int ClearOutBin = 7;
-    public const int ClearOutKeep = 8;
-    public const int ClearOutSkip = 9;
-    public const int ClearOutUndo = 10;
-    public const int ClearOutKeepLike = 11;
-    public const int ClearOutLeave = 12;
+    public const int ClearOutBin = 8;
+    public const int ClearOutKeep = 9;
+    public const int ClearOutSkip = 10;
+    public const int ClearOutUndo = 11;
+    public const int ClearOutKeepLike = 12;
+    public const int ClearOutLeave = 13;
 }
 
 /// <summary>
