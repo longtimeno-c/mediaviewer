@@ -454,6 +454,9 @@ enum class command_id : std::uint16_t {
   folder_forward,  // Ctrl/Cmd+]
   new_folder,      // Ctrl/Cmd+Shift+N: a new folder in the one on screen
   paste_files,     // Ctrl/Cmd+V: copy the files on the clipboard into the folder on screen
+  // #814, #815 (docs/design/17 "Timeline"): Ctrl/Cmd+Shift+T, the Timeline (year, month, day,
+  // On this day, trips) over Local search's index. Appended; only while the AI pack is loaded.
+  timeline_open,
   // The culling set (issues #578, #579, #581, #582, #602), one appended block.
   // Issue #578 (docs/design/16 "View"): P pins the still on screen as two-up
   // compare's left half, so a burst walks against one fixed pick; again unpins.

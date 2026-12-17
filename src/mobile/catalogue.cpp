@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -14,6 +15,7 @@
 
 #include "addons/ai/catalog.h"
 #include "addons/ai/index_db.h"
+#include "addons/ai/timeline.h"
 #include "core/json.h"
 #include "mobile/file_map.h"
 
@@ -41,6 +43,7 @@ class stmt {
   }
   [[nodiscard]] bool next() noexcept { return s_ && sqlite3_step(s_) == SQLITE_ROW; }
   [[nodiscard]] std::int64_t i64(int c) const noexcept { return sqlite3_column_int64(s_, c); }
+  [[nodiscard]] double real(int c) const noexcept { return sqlite3_column_double(s_, c); }
   [[nodiscard]] std::string text(int c) const {
     const auto* t = reinterpret_cast<const char*>(sqlite3_column_text(s_, c));
     return t ? std::string(t, static_cast<std::size_t>(sqlite3_column_bytes(s_, c))) : std::string();
@@ -242,8 +245,9 @@ std::optional<std::uint32_t> catalogue::folder_of_dir(std::string_view dir) {
 }
 
 expected catalogue::read_rows() {
-  stmt q(db_, "SELECT id, path, kind, COALESCE(taken_at, mtime), duration_ms FROM assets WHERE kind IN (1, 2)");
+  stmt q(db_, "SELECT id, path, kind, COALESCE(taken_at, mtime), duration_ms, taken_at FROM assets WHERE kind IN (1, 2)");
   if (!q.ok()) return err(status::corrupt);
+  const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
   while (q.next()) {
     row r;
     r.id = q.i64(0);
@@ -251,6 +255,10 @@ expected catalogue::read_rows() {
     r.kind = static_cast<std::uint8_t>(q.i64(2));
     r.wall_seconds = q.i64(3);
     r.duration_ms = q.i64(4);
+    // #814: the Timeline's one accessor (timeline::capture_day): the capture time alone.
+    if (const auto d = ai::timeline::capture_day(q.null(5) ? std::nullopt : std::optional<std::int64_t>(q.i64(5)), now)) {
+      r.day = *d;
+    }
     const std::string_view name = leaf(path);
     r.name_offset = static_cast<std::uint32_t>(names_.size());
     r.name_length = static_cast<std::uint16_t>(std::min<std::size_t>(name.size(), 0xFFFF));
@@ -288,6 +296,7 @@ expected catalogue::read_rows() {
   }
   std::vector<std::uint32_t> all(rows_.size());
   for (std::size_t i = 0; i < all.size(); ++i) all[i] = static_cast<std::uint32_t>(i);
+  timeline_ = std::make_shared<listing>(timeline_of(all));
   all_ = std::make_shared<listing>(list_of(std::move(all)));
   aspects_ = std::make_unique<std::atomic<std::uint32_t>[]>(rows_.size());
   return {};
@@ -303,6 +312,92 @@ listing catalogue::list_of(std::vector<std::uint32_t> indices) const {
     ++out.months.back().count;
   }
   return out;
+}
+
+// #814: by capture day, newest first, then the No date rows (newest indexed first); months by
+// capture month with a last one of key 0, and days with the row that stands for each.
+listing catalogue::timeline_of(std::vector<std::uint32_t> indices) const {
+  listing out;
+  std::stable_sort(indices.begin(), indices.end(), [this](std::uint32_t a, std::uint32_t b) {
+    const row& x = rows_[a];
+    const row& y = rows_[b];
+    if ((x.day != 0) != (y.day != 0)) return x.day != 0;
+    if (x.day != y.day) return x.day > y.day;
+    if (x.day != 0 && x.wall_seconds != y.wall_seconds) return x.wall_seconds > y.wall_seconds;
+    return x.id > y.id;
+  });
+  out.indices = std::move(indices);
+  std::vector<ai::timeline::item> items;
+  items.reserve(out.indices.size());
+  for (std::uint32_t i = 0; i < out.indices.size(); ++i) {
+    const row& r = rows_[out.indices[i]];
+    if (out.days.empty() || out.days.back().key != r.day) out.days.push_back(day_span{r.day, i, 0, 0});
+    ++out.days.back().count;
+    const std::int32_t mkey = r.day / 100;
+    if (out.months.empty() || out.months.back().key != mkey) {
+      out.months.push_back(month{mkey, r.day != 0 ? r.wall_seconds : 0, i, 0});
+    }
+    ++out.months.back().count;
+    items.push_back(ai::timeline::item{r.id, r.day != 0 ? std::optional<std::int32_t>(r.day) : std::nullopt,
+                                       r.day != 0 ? r.wall_seconds : 0, r.kind == 1 ? 1 : 0});
+  }
+  // Covers by timeline.h's rule, so the phone and the desktop pick alike.
+  const ai::timeline::buckets b = ai::timeline::bucket_days(items);
+  std::size_t next = 0;
+  for (day_span& d : out.days) {
+    if (d.key == 0) {
+      d.cover = b.undated.cover;
+      continue;
+    }
+    while (next < b.days.size() && b.days[next].key > d.key) ++next;
+    if (next < b.days.size() && b.days[next].key == d.key) d.cover = b.days[next].cover;
+  }
+  return out;
+}
+
+std::shared_ptr<const listing> catalogue::timeline() const { return timeline_; }
+
+result<std::shared_ptr<const listing>> catalogue::on_days(std::string_view ranges) const {
+  const auto want = ai::timeline::parse_ranges(ranges);
+  if (!want) return err(status::invalid_arg);
+  std::vector<std::uint32_t> keep;
+  for (std::uint32_t i = 0; i < rows_.size(); ++i) {
+    const std::int32_t d = rows_[i].day;
+    if (want->contains(d != 0 ? std::optional<std::int32_t>(d) : std::nullopt)) keep.push_back(i);
+  }
+  return std::shared_ptr<const listing>(std::make_shared<listing>(timeline_of(std::move(keep))));
+}
+
+result<std::vector<moment>> catalogue::moments(std::int32_t today) const {
+  namespace tl = ai::timeline;
+  if (!tl::valid(today)) return err(status::invalid_arg);
+  std::vector<tl::bucket> days;
+  for (const day_span& d : timeline_->days) {
+    if (d.key != 0) days.push_back(tl::bucket{d.key, d.count, d.cover, 0});
+  }
+  // Positions and place labels: the publisher wrote `place` from the Places add-on; a desktop
+  // without it left them NULL and trips go by their dates.
+  std::vector<tl::located> where;
+  std::vector<std::pair<std::int32_t, std::string>> labels;  // day, label
+  stmt q(db_, "SELECT id, lat, lon, place FROM assets WHERE kind IN (1, 2) AND lat IS NOT NULL AND lon IS NOT NULL");
+  if (q.ok()) {
+    while (q.next()) {
+      const row* r = row_of(q.i64(0));
+      if (!r || r->day == 0) continue;
+      where.push_back(tl::located{r->day, q.real(1), q.real(2)});
+      labels.emplace_back(r->day, q.null(3) ? std::string() : q.text(3));
+    }
+  }
+  const tl::trips_result tr = tl::find_trips(where);
+  std::vector<std::string> names;
+  for (const tl::trip& t : tr.trips) {
+    std::vector<std::string> mine;
+    for (const auto& [day, label] : labels) {
+      if (day >= t.first && day <= t.last) mine.push_back(label);
+    }
+    names.push_back(tl::trip_name(mine));
+  }
+  return tl::suggest(days, today, tr.trips, names);
 }
 
 const row* catalogue::row_of(std::int64_t id) const noexcept {

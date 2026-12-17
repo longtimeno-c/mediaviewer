@@ -74,7 +74,18 @@ class target {
       const std::string& root, const std::string& rel, std::uint64_t size, const std::string& hash_hex,
       std::uint64_t at, const driftwire::serve::client::read_fn& read, const std::function<void(std::uint64_t)>& progress,
       const cancel_flag* cancel, driftwire::serve::client::write_refused* why, bool meta,
-      std::int64_t taken = driftwire::serve::kNoTime) = 0;
+      std::int64_t taken = driftwire::serve::kNoTime, const std::string& asset = {}) = 0;
+  // Before exporting photos: which the folder has from another device already, or another device
+  // is sending now (serve::kClaimsOp; issue #818). status::unsupported_format: a target without
+  // it: this phone backs up alone, as before.
+  [[nodiscard]] virtual result<driftwire::serve::claims_reply> claims(
+      const std::string& root, const std::vector<driftwire::serve::asset_ref>& asks,
+      const std::vector<driftwire::serve::asset_ref>& drops) {
+    (void)root;
+    (void)asks;
+    (void)drops;
+    return err(status::unsupported_format);
+  }
   // The meta folder: each device's folder id, and a ledger copy's text.
   [[nodiscard]] virtual result<std::vector<std::string>> ledger_ids(const std::string& root) = 0;
   [[nodiscard]] virtual result<std::string> read_ledger(const std::string& root, const std::string& id) = 0;
@@ -250,6 +261,15 @@ struct status_report {
   // holds (0 until it begins) and how many it has started.
   std::uint64_t retrying = 0;
   std::uint64_t retried = 0;
+  // Working with another device backing up to the same folder (issue #818): photos it had
+  // delivered already (this phone recorded them, copied nothing), and photos it was sending while
+  // this run ended (left to it). `others`: those devices' names, as the service gave them.
+  std::uint64_t by_other = 0;
+  std::uint64_t elsewhere = 0;
+  std::vector<std::string> others;
+  // Copies in the folder whose file time could not be set to when the photo was taken (issue
+  // #817): the service tries again at every run.
+  std::uint64_t unstamped = 0;
 };
 
 struct options {

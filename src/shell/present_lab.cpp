@@ -1738,10 +1738,14 @@ void present_lab::render_thread_main() noexcept {
     }
 
     if (FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET) {
+      MV_LOG_ERROR("present_lab: Present failed (0x%08lx)", static_cast<unsigned long>(hr));
       exit_code_ = 2;
       break;
     }
   }
+  // The window closes (or the app restarts) behind this: say why, or a
+  // renderer that ended leaves no trace at all.
+  if (exit_code_ == 2) MV_LOG_ERROR("present_lab: the render thread stopped");
   if (warmed_up_) {
     idle_stats_.elapsed_seconds = qpc_seconds(qpc_now() - measurement_start_qpc_);
     const double end_cpu = process_cpu_seconds();
