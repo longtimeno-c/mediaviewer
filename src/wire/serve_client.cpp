@@ -820,6 +820,18 @@ result<client::change_done> client::remove(const std::string& root, const std::s
   return change(r, kDeleteOp, why);
 }
 
+result<client::change_done> client::restore(const std::string& root, const std::string& trash_rel,
+                                            const std::string& to_rel, change_refused* why) {
+  open_request r;
+  r.kind = op::restore;
+  r.root = root;
+  r.rel = trash_rel;
+  r.to_rel = to_rel;
+  return change(r, kRestoreOp, why);
+}
+
+bool client::restores_files() const noexcept { return (st_->caps.ops & kRestoreOp) != 0; }
+
 result<std::string> client::admin(const std::string& request_json, end_code* code, std::string* refusal) {
   open_request r;
   auto slot = st_->open_slot(r);

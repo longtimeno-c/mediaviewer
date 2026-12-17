@@ -64,6 +64,7 @@ enum class op : std::uint8_t {
   writes_at_once = 11,
   claims = 12,
   albums = 13,  // docs/plans/albums.md §3.2
+  restore = 14,  // #832 S3: back out of the folder's trash
 };
 // What a phone can use to read. `admin` is apart: granted only to the owner's session.
 inline constexpr std::uint32_t kAllOps = (1u << 4) - 1;
@@ -141,6 +142,10 @@ struct claims_reply {
 // device that may not edit is refused {"why":"not-allowed"}. Listed only by a service that keeps
 // albums; an older one leaves it out of serve_caps, and a client then shows no server albums.
 inline constexpr std::uint32_t kAlbumsOp = 1u << 13;
+// `restore` (#832 S3, Clear-out's Put back): a `delete` undone. Apart from kChangeOps so that
+// a service from before it still changes files; a client offers Put back only when it is listed.
+// Granted with kChangeOps, and checked against the device's role like them.
+inline constexpr std::uint32_t kRestoreOp = 1u << 14;
 inline constexpr std::size_t kMaxCandidates = 8;
 inline constexpr int kPunchMs = 10000;
 struct candidate {
@@ -211,6 +216,10 @@ inline constexpr std::size_t kMaxWriteName = 200;              // bytes of the l
 //       folder's hidden trash on the same volume, as `<kTrashFolder>/<YYYY-MM-DD>/<rel>`
 //       (numbered " (2)" when that is taken), so its old place is kept in its name. Nothing
 //       empties the trash; its owner does, on the host. ok {"trash":"<YYYY-MM-DD>/<rel>"}.
+//   {"op":"restore","root","rel","to_rel"}: `rel` is a delete's "trash" answer, in `root`'s
+//       trash; it is moved back to `to_rel` in the same folder (the folders above it made).
+//       Never replaces: a taken `to_rel` is {"why":"exists"}. Only a rename on the trash's
+//       own volume. ok {"name":to_rel}.
 // Refusals: refused with {"why"} (kWhyNotAllowed: not "change", or a folder never changed
 // (the Catalogue); kWhyPath: the folder itself, a hidden or unsafe name, a folder moved into
 // itself; kWhyExists; kWhyBusy: another request is on that name now; kWhyName; kWhyLimit and

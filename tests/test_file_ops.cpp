@@ -92,6 +92,35 @@ TEST_CASE("a real file goes to the Recycle Bin", "[.recycle]") {
   REQUIRE_FALSE(fs::exists(p));
 }
 
+// Hidden, as above: #832 S3's Put back, through the real Recycle Bin.
+TEST_CASE("a recycled file is put back, never over a file there now", "[.recycle]") {
+  const fs::path p = fs::temp_directory_path() /
+                     ("mv_putback_" + std::to_string(::GetCurrentProcessId()) + "_" +
+                      std::to_string(::GetTickCount64()) + ".txt");
+  { std::ofstream(p, std::ios::binary) << "MediaViewer [.recycle] put back"; }
+  std::string at;
+  auto r = mv::io::recycle_file(utf8(p), &at);
+  REQUIRE(r);
+  REQUIRE(r.value() == mv::io::recycle_outcome::recycled);
+  REQUIRE_FALSE(at.empty());
+  auto back = mv::io::put_back_recycled(at, utf8(p));
+  REQUIRE(back);
+  CHECK(*back);
+  CHECK(fs::exists(p));
+  CHECK_FALSE(mv::io::put_back_recycled(at, utf8(p)));  // the bin no longer has it
+  r = mv::io::recycle_file(utf8(p), &at);
+  REQUIRE(r);
+  { std::ofstream(p, std::ios::binary) << "a new one"; }
+  back = mv::io::put_back_recycled(at, utf8(p));
+  REQUIRE(back);
+  CHECK_FALSE(*back);  // taken: both kept
+  fs::remove(p);
+  // The test's own scratch file out of the bin, record and all.
+  const fs::path in_bin = fs::path(std::u8string(at.begin(), at.end()));
+  fs::remove(in_bin);
+  fs::remove(in_bin.parent_path() / (L"$I" + in_bin.filename().wstring().substr(2)));
+}
+
 TEST_CASE("copy never overwrites and never touches the original", "[io][files]") {
   scratch s;
   const fs::path src = s.write("IMG_0001.JPG", "original");

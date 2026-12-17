@@ -1382,6 +1382,25 @@ result<driftwire::serve::client::albums_answer> library::albums(std::string_view
   return s.value()->link->albums(since, put);
 }
 
+result<bool> library::restore(std::string_view key, const std::string& trash_rel, change_refused* why) {
+  auto k = parse_key(key);
+  if (!k || k->root.empty() || k->rel.empty() || trash_rel.empty()) return err(status::invalid_arg);
+  auto s = live_server(*k, nullptr);
+  if (!s) return err(s.error());
+  change_refused w;
+  auto r = s.value()->link->restore(k->root, trash_rel, k->rel, &w);
+  if (!r && w.why == serve::client::change_why::exists) {
+    if (why) *why = w;
+    return false;  // a file of that name is there now: both kept
+  }
+  if (!r) {
+    if (w.why == serve::client::change_why::not_allowed) recheck_rights(*s.value());
+    return err(change_status(r.error(), w, why));
+  }
+  forget_changed(k->server, parent_key(key), {});
+  return true;
+}
+
 result<bool> library::exists(std::string_view key) {
   auto k = parse_key(key);
   if (!k || k->root.empty()) return err(status::invalid_arg);

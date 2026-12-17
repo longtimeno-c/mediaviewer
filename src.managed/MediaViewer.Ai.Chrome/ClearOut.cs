@@ -8,8 +8,12 @@
 // Esc leave; all rebindable). The keys come back as SearchCommand kinds. A
 // panel over the canvas that never takes focus shows the reasons and progress.
 //
-// Nothing here moves, bins or writes a file: a bin is staged in the pack's
-// clearout.db; moving it is S3. Every ClearoutJson call runs on the thread pool.
+// A bin is only staged in the pack's clearout.db until the final summary's
+// "Move to the Recycle Bin" (S3), confirmed in place: files go to the Recycle
+// Bin (refused on a drive with none: never deleted outright), a paired
+// server's to its folder's trash, both through the pack and the host. "Put
+// back" returns the last move's files. Every ClearoutJson call runs on the
+// thread pool.
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -75,6 +79,12 @@ internal sealed class ClearOutModel
     internal IEnumerable<Pile> ShownPiles => Piles.Where(p => !SkippedPiles.Contains(p.Id));
     internal IEnumerable<Staged> Movable => StagedItems.Where(s => !s.Gone && !s.Changed && s.ProtectedBy.Count == 0);
 
+    // The final summary's move, and the last move's Put back (S3).
+    internal bool ConfirmingMove { get; private set; }
+    internal bool Committing { get; private set; }
+    internal string? Outcome { get; private set; }
+    internal int LastRunFiles { get; private set; }
+
     // ---- the pack, off the UI thread ----------------------------------------------------
 
     private void Ask(string op, JsonObject? extra, Action<JsonObject?> done)
@@ -116,6 +126,7 @@ internal sealed class ClearOutModel
 
     internal void Opened()
     {
+        LoadLastRun();
         Session = Guid.NewGuid().ToString();
         _steps.Clear();
         SkippedPiles.Clear();
@@ -445,6 +456,114 @@ internal sealed class ClearOutModel
         Refresh();
     }
 
+    // ---- Move to the Recycle Bin, and Put back (S3) ----------------------------------------
+
+    internal void AskMove(bool on)
+    {
+        ConfirmingMove = on && Movable.Any() && !Committing;
+        Changed?.Invoke();
+    }
+
+    internal void Commit()
+    {
+        ConfirmingMove = false;
+        if (Busy || Committing) return;
+        List<Staged> items = Movable.ToList();
+        if (items.Count == 0) return;
+        Committing = true;
+        Outcome = null;
+        Changed?.Invoke();
+        Dictionary<string, long> size = items.GroupBy(i => i.Key).ToDictionary(g => g.Key, g => g.First().Bytes);
+        List<string> keys = items.Select(i => i.Key).ToList();
+        long run = 0;
+        int moved = 0;
+        long movedBytes = 0;
+        var kept = new SortedDictionary<string, int>(StringComparer.Ordinal);
+        // In chunks, so a long move shows its progress and a slow server holds no summary up.
+        void Next(int start)
+        {
+            if (start >= keys.Count)
+            {
+                Committing = false;
+                string text = $"Moved {ClearOutText.Count(moved)} items, {ClearOutText.Bytes(movedBytes)} freed when emptied.";
+                foreach (KeyValuePair<string, int> k in kept) text += $" {ClearOutText.Count(k.Value)} stayed: {ClearOutText.Kept(k.Key)}.";
+                Outcome = text;
+                OpenStaged();
+                LoadLastRun();
+                return;
+            }
+            List<string> chunk = keys.Skip(start).Take(25).ToList();
+            var extra = new JsonObject { ["keys"] = new JsonArray(chunk.Select(k => (JsonNode?)JsonValue.Create(k)).ToArray()) };
+            if (run > 0) extra["run"] = run;
+            Ask("commit", extra, j =>
+            {
+                if (j is null)
+                {
+                    kept["failed"] = kept.GetValueOrDefault("failed") + chunk.Count;
+                }
+                else
+                {
+                    run = L(j["run"]);
+                    if (j["items"] is JsonArray a)
+                    {
+                        foreach (JsonNode? it in a)
+                        {
+                            string key = S(it?["key"]);
+                            if (B(it?["ok"]))
+                            {
+                                moved++;
+                                movedBytes += size.GetValueOrDefault(key);
+                            }
+                            else
+                            {
+                                // A Photos item (photos: true) has no library on Windows: kept.
+                                string why = B(it?["photos"]) ? "photos" : S(it?["why"]);
+                                kept[why] = kept.GetValueOrDefault(why) + 1;
+                            }
+                        }
+                    }
+                }
+                Outcome = $"Moved {ClearOutText.Count(moved)} of {ClearOutText.Count(keys.Count)}…";
+                Changed?.Invoke();
+                Next(start + 25);
+            });
+        }
+        Next(0);
+    }
+
+    internal void LoadLastRun() =>
+        Ask("last_run", null, j =>
+        {
+            LastRunFiles = j?["items"] is JsonArray a
+                ? a.Count(i => S(i?["place"]) != "photos" && !B(i?["put_back"]))
+                : 0;
+            Changed?.Invoke();
+        });
+
+    /// <summary>The last move's files back where they were, never over a file there now.</summary>
+    internal void PutBack()
+    {
+        if (Committing || LastRunFiles == 0) return;
+        Committing = true;
+        Changed?.Invoke();
+        Ask("put_back", null, j =>
+        {
+            Committing = false;
+            JsonArray items = j?["items"] as JsonArray ?? new JsonArray();
+            int back = items.Count(i => B(i?["ok"]));
+            int taken = items.Count(i => S(i?["why"]) == "taken");
+            int gone = items.Count(i => S(i?["why"]) == "gone");
+            string text = $"Put back {ClearOutText.Count(back)} items.";
+            if (taken > 0) text += $" {ClearOutText.Count(taken)} stayed in the Recycle Bin: a file of that name is there now.";
+            if (gone > 0) text += $" {ClearOutText.Count(gone)} were no longer in the Recycle Bin.";
+            int failed = items.Count - back - taken - gone;
+            if (failed > 0) text += $" {ClearOutText.Count(failed)} could not be put back: use the Recycle Bin's Restore.";
+            Outcome = j is null ? "Clear out could not put them back." : text;
+            LoadLastRun();
+            Refresh();
+        });
+    }
+
     internal void Unstage(string key) =>
         Ask("forget", new JsonObject { ["keys"] = new JsonArray(key) }, ok =>
         {
@@ -549,7 +668,21 @@ internal static class ClearOutText
     }
 
     internal static string PlaceLine(string place) =>
-        $"{place}: moved to the Recycle Bin. Restore it from there.";
+        place.StartsWith("remote:", StringComparison.Ordinal)
+            ? "On a paired computer: moved to that folder's trash there. Put back returns them."
+            : $"{place}: moved to the Recycle Bin. Put back here, or the Recycle Bin's Restore, returns them.";
+
+    /// <summary>Why an item stayed where it was after the move.</summary>
+    internal static string Kept(string why) => why switch
+    {
+        "no_trash" => "on a drive with no Recycle Bin (never deleted outright)",
+        "changed" => "changed since you reviewed it",
+        "protected" => "protected now",
+        "gone" => "already gone",
+        "not_staged" => "no longer staged",
+        "photos" => "in a Mac's Photos library: clear those out on the Mac",
+        _ => "could not be moved",
+    };
 
     internal static string Count(long n) => n.ToString("N0", CultureInfo.CurrentCulture);
 
@@ -716,10 +849,13 @@ internal sealed class ClearOutWindow : Window
             : "Nothing staged yet", 12);
         staged.VerticalAlignment = VerticalAlignment.Center;
         foot.Children.Add(staged);
+        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        if (_model.LastRunFiles > 0) right.Children.Add(PutBackButton());
         Button final = _look.Button("Final summary…", _model.OpenStaged, accent: true);
         final.IsEnabled = _model.StagedCount > 0;
-        Grid.SetColumn(final, 1);
-        foot.Children.Add(final);
+        right.Children.Add(final);
+        Grid.SetColumn(right, 1);
+        foot.Children.Add(right);
         Put(foot, 2);
     }
 
@@ -805,15 +941,38 @@ internal sealed class ClearOutWindow : Window
         var foot = new Grid { ColumnSpacing = 8 };
         foot.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         foot.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        TextBlock note = _look.Text("Moving items arrives in the next update. Until then nothing leaves its place.", 12);
+        int n = _model.Movable.Count();
+        long bytes = _model.Movable.Sum(s => s.Bytes);
+        TextBlock note = _look.Text(_model.ConfirmingMove
+            ? $"Move {ClearOutText.Count(n)} items ({ClearOutText.Bytes(bytes)}) to the Recycle Bin? A drive with no Recycle Bin keeps its files."
+            : _model.Outcome ?? "Nothing leaves its place until you move it.", 12);
         note.VerticalAlignment = VerticalAlignment.Center;
         foot.Children.Add(note);
-        Button move = _look.Button($"Move {ClearOutText.Count(_model.Movable.Count())} items to the Recycle Bin", () => { }, accent: true);
-        move.IsEnabled = false;
-        ToolTipService.SetToolTip(move, "Comes with Clear out's next step (#832 S3)");
-        Grid.SetColumn(move, 1);
-        foot.Children.Add(move);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        if (_model.ConfirmingMove)
+        {
+            Button yes = _look.Button("Move to the Recycle Bin", _model.Commit, accent: true);
+            actions.Children.Add(yes);
+            actions.Children.Add(_look.Button("Cancel", () => _model.AskMove(false)));
+            yes.Loaded += (_, _) => yes.Focus(FocusState.Programmatic);
+        }
+        else
+        {
+            if (_model.LastRunFiles > 0) actions.Children.Add(PutBackButton());
+            Button move = _look.Button($"Move {ClearOutText.Count(n)} items to the Recycle Bin", () => _model.AskMove(true), accent: true);
+            move.IsEnabled = n > 0 && !_model.Committing && !_model.Busy;
+            actions.Children.Add(move);
+        }
+        Grid.SetColumn(actions, 1);
+        foot.Children.Add(actions);
         Put(foot, 2);
+    }
+
+    private Button PutBackButton()
+    {
+        Button b = _look.Button($"Put back last clear-out ({ClearOutText.Count(_model.LastRunFiles)})", _model.PutBack);
+        b.IsEnabled = !_model.Committing;
+        return b;
     }
 
     private StackPanel StagedTile(ClearOutModel.Staged item)

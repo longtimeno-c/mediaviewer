@@ -1189,6 +1189,26 @@ typedef struct mv_host_api {
    * non-NULL. */
   mv_status(MV_CALL* face_hints)(void* host, const char* path_utf8, mv_addon_face_hint* out, uint32_t capacity,
                                  uint32_t* out_count);
+  /* ---- Clear-out (#832 S3) ---------------------------------------------------- */
+  /* [worker-thread] One item to its own place's bin, never a permanent
+   * delete: a file to the Trash (the Recycle Bin on Windows), a paired
+   * server's file (a remote key) to that folder's hidden trash on the server.
+   * `*out_refused` = 1 when the place has none (a network share, some
+   * removable drives) and nothing was removed. `out_at` gets where it went (a
+   * path in the Trash, or the server trash's own name) for put_back_item:
+   * `*out_size` is always the bytes needed with its NUL, and when `cap` is
+   * smaller the item is still binned and the answer MV_ERR_INVALID_ARG; ask
+   * with room (4096). A Photos item is MV_ERR_UNSUPPORTED_FORMAT: only
+   * PhotoKit, with the system's own prompt, deletes from Photos. The add-on
+   * has already asked the person. Appended after face_hints: read only when
+   * `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* trash_item)(void* host, const char* key_utf8, uint32_t* out_refused, char* out_at, uint32_t cap,
+                                 uint32_t* out_size);
+  /* [worker-thread] trash_item undone: the item from `at_utf8` back to its
+   * key, its folders made again, never replacing: `*out_taken` = 1 when a
+   * file of that name is there now (both kept). MV_ERR_NOT_FOUND when the bin
+   * no longer has it (emptied, or put back already). Appended with trash_item. */
+  mv_status(MV_CALL* put_back_item)(void* host, const char* key_utf8, const char* at_utf8, uint32_t* out_taken);
 } mv_host_api;
 
 #define MV_ADDON_TREE_SUBTREE 1u

@@ -21,7 +21,7 @@ namespace mv::driftwire::serve {
 
 namespace {
 
-constexpr std::array<std::pair<op, const char*>, 14> kOps = {{{op::roots, "roots"},
+constexpr std::array<std::pair<op, const char*>, 15> kOps = {{{op::roots, "roots"},
                                                              {op::list, "list"},
                                                              {op::stat, "stat"},
                                                              {op::read_range, "read_range"},
@@ -34,7 +34,8 @@ constexpr std::array<std::pair<op, const char*>, 14> kOps = {{{op::roots, "roots
                                                              {op::remove, "delete"},
                                                              {op::writes_at_once, "writes_at_once"},
                                                              {op::claims, "claims"},
-                                                             {op::albums, "albums"}}};
+                                                             {op::albums, "albums"},
+                                                             {op::restore, "restore"}}};
 
 void write_refs(json::writer& w, const char* key, const std::vector<asset_ref>& refs) {
   if (refs.empty()) return;
@@ -259,6 +260,7 @@ std::vector<std::uint8_t> encode_open(const open_request& r) {
     w.key("since").integer(r.since);
     if (!r.put.empty()) w.key("put").string(r.put);
   }
+  if (r.kind == op::restore) w.key("to_rel").string(r.to_rel);
   if (r.meta) w.key("meta").boolean(true);
   if (r.credit != 0) w.key("credit").integer(static_cast<std::int64_t>(r.credit));
   w.end_object();
@@ -350,6 +352,11 @@ std::optional<open_request> parse_open(std::span<const std::uint8_t> body, bool&
       if (p->k != json::kind::string) return std::nullopt;
       r.put = p->s;
     }
+  }
+  if (r.kind == op::restore) {
+    const std::string* to_rel = doc->str("to_rel");
+    if (!to_rel) return std::nullopt;
+    r.to_rel = *to_rel;
   }
   if (const json::value* m = doc->find("meta")) {
     if (m->k != json::kind::boolean) return std::nullopt;

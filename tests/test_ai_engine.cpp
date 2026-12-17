@@ -852,6 +852,7 @@ struct rig {
   std::vector<std::vector<std::pair<double, double>>> label_batches;  // every place_labels batch
   bool places_answer = true;
   std::vector<std::array<float, 4>> face_crops;  // every jpeg_face_crop's box
+  std::atomic<int> trashed{0};  // #832 S3: items the fake Trash took
   std::atomic<bool> busy{false};
   std::atomic<bool> on_battery{false};  // the fake power source
   std::atomic<int> battery_percent{100};
@@ -1198,6 +1199,31 @@ struct rig {
       if (name.rfind("apple_", 0) == 0) out.push_back({0.45f, 0.45f, 0.1f, 0.1333f, 10.0f});
       if (name.rfind("anna_hinted", 0) == 0) out.push_back({0.25f, 0.2f, 0.3f, 0.4f, 0.0f});
       return out;
+    };
+    // #832 S3: a Trash in the scratch folder; "notrash" names are on a
+    // volume with none.
+    svc.trash_item = [this](const std::string& key) -> mv::result<mv::addon::host_services::trashed> {
+      mv::addon::host_services::trashed out;
+      const fs::path from = fs::path(std::u8string(key.begin(), key.end()));
+      if (utf8(from.filename()).find("notrash") != std::string::npos) {
+        out.refused = true;
+        return out;
+      }
+      if (!fs::exists(from)) return mv::err(mv::status::not_found);
+      const fs::path bin = dir / "Trash";
+      fs::create_directories(bin);
+      const fs::path to = bin / (std::to_string(trashed.fetch_add(1)) + " " + utf8(from.filename()));
+      fs::rename(from, to);
+      out.at = utf8(to);
+      return out;
+    };
+    svc.put_back_item = [](const std::string& key, const std::string& at) -> mv::result<bool> {
+      const fs::path from = fs::path(std::u8string(at.begin(), at.end()));
+      const fs::path to = fs::path(std::u8string(key.begin(), key.end()));
+      if (!fs::exists(from)) return mv::err(mv::status::not_found);
+      if (fs::exists(to)) return false;
+      fs::rename(from, to);
+      return true;
     };
     svc.place_labels = [this](std::span<const std::pair<double, double>> at)
         -> mv::result<std::vector<std::string>> {
@@ -10490,6 +10516,125 @@ TEST_CASE("the tag and pixel backfills leave out roots that cannot be read now",
   const auto stats = (*d)->assets_needing_pixel_stats(10, skip);
   REQUIRE(stats.size() == 1);
   CHECK(stats.front().path == "/here/a.jpg");
+}
+
+// #832 Clear-out (S3): Move to the Trash on the final summary, and Put back,
+// on a made-up folder and library: only a bin still staged, unchanged and
+// unprotected goes; a volume with no Trash keeps its file; Photos is the
+// chrome's; Put back never replaces a file there now.
+TEST_CASE("clear-out moves the staged bins to the Trash and puts them back", "[ai][engine][clearout]") {
+  using namespace mv::ai;
+  rig r;
+  r.file("Screenshot red one.png");
+  r.file("Screenshot red two.png");
+  r.file("Screenshot red notrash.png");
+  r.file("Screenshot red changed.png");
+  r.file("Screenshot red unticked.png");
+  photos_lib::item shot{"red-shot", 1, asset_kind::photo, true, ""};
+  shot.flags = kPhotosScreenshot;
+  shot.name = "IMG_4410.PNG";
+  shot.width = 1179;
+  shot.height = 2556;
+  r.library->items = {shot};
+  r.start();
+  REQUIRE(r.eng->index_folder(utf8(r.photos()), false));
+  REQUIRE(r.eng->index_photos_library());
+  REQUIRE(r.idle());
+  const std::string when = std::to_string(static_cast<std::int64_t>(std::time(nullptr)) + 400 * 86400);
+  const auto ask = [&](const std::string& body) {
+    auto v = mv::json::parse(r.eng->clearout_json("{" + body + ",\"now\":" + when + "}"));
+    REQUIRE(v);
+    return *v;
+  };
+  const auto key = [&](const char* name) { return utf8(r.photos() / name); };
+  const auto jkey = [&](const char* name) { return mv::test::json_path(r.photos() / name); };
+  for (const char* n : {"Screenshot red one.png", "Screenshot red two.png", "Screenshot red notrash.png",
+                        "Screenshot red changed.png", "Screenshot red unticked.png"}) {
+    REQUIRE(ask(std::string(R"("do":"decide","session":"s","pile":"old_screenshots","decision":"bin","key":")") +
+                mv::test::json_path(r.photos() / n) + "\"")
+                .boolean("ok") == true);
+  }
+  REQUIRE(ask(R"("do":"decide","session":"s","pile":"old_screenshots","decision":"bin","key":"photos:red-shot")")
+              .boolean("ok") == true);
+  // Not staged: refused whatever the request says.
+  REQUIRE(ask(std::string(R"("do":"decide","session":"s","pile":"old_screenshots","decision":"keep","key":")") +
+              jkey("Screenshot red two.png") + "\"")
+              .boolean("ok") == true);
+  // Changed since it was decided: as if the bin had been decided on an older
+  // version of the file (the index's stamp is newer than the decision's).
+  {
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(utf8(r.dir / "data" / "clearout.db").c_str(), &db) == SQLITE_OK);
+    const std::string sql = "UPDATE decisions SET size = size + 1 WHERE key = '" + key("Screenshot red changed.png") + "';";
+    CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_changes(db) == 1);
+    sqlite3_close(db);
+  }
+
+  // Edited after the last index pass: the file as it is now is compared, not the index.
+  REQUIRE(ask(std::string(R"("do":"decide","session":"s","pile":"old_screenshots","decision":"bin","key":")") +
+              jkey("Screenshot red unticked.png") + "\"")
+              .boolean("ok") == true);
+  { std::ofstream(r.photos() / "Screenshot red unticked.png", std::ios::app) << "edited"; }
+  CHECK(*ask(R"("do":"commit","keys":[")" + jkey("Screenshot red unticked.png") + "\"]")
+             .find("items")->a[0].str("why") == "changed");
+  CHECK(fs::exists(r.photos() / "Screenshot red unticked.png"));
+  const std::string ticked = "[\"" + jkey("Screenshot red one.png") + "\",\"" + jkey("Screenshot red two.png") +
+                             "\",\"" + jkey("Screenshot red notrash.png") + "\",\"" +
+                             jkey("Screenshot red changed.png") + "\",\"photos:red-shot\"]";
+  const mv::json::value done = ask(R"("do":"commit","keys":)" + ticked);
+  const std::int64_t run = *done.integer("run");
+  CHECK(run > 0);
+  std::map<std::string, const mv::json::value*> by;
+  for (const mv::json::value& it : done.find("items")->a) by[*it.str("key")] = &it;
+  REQUIRE(by.size() == 5);
+  CHECK(by[key("Screenshot red one.png")]->boolean("ok") == true);
+  CHECK(*by[key("Screenshot red two.png")]->str("why") == "not_staged");
+  CHECK(*by[key("Screenshot red notrash.png")]->str("why") == "no_trash");
+  CHECK(*by[key("Screenshot red changed.png")]->str("why") == "changed");
+  CHECK(by["photos:red-shot"]->boolean("photos") == true);
+  CHECK_FALSE(fs::exists(r.photos() / "Screenshot red one.png"));
+  CHECK(fs::exists(r.photos() / "Screenshot red two.png"));
+  CHECK(fs::exists(r.photos() / "Screenshot red notrash.png"));  // never deleted for want of a Trash
+  CHECK(fs::exists(r.photos() / "Screenshot red changed.png"));
+  CHECK(fs::exists(r.photos() / "Screenshot red unticked.png"));  // not ticked: not asked
+  CHECK(r.trashed.load() == 1);
+
+  // The chrome's PhotoKit delete went through: recorded; it holds no run open.
+  CHECK(ask(R"("do":"photos_binned","run":)" + std::to_string(run) + R"(,"keys":["photos:red-shot"])")
+            .boolean("ok") == true);
+  const mv::json::value staged = ask(R"("do":"staged")");
+  std::set<std::string> still;
+  for (const mv::json::value& it : staged.find("items")->a) still.insert(*it.str("key"));
+  CHECK(still == std::set<std::string>{key("Screenshot red notrash.png"), key("Screenshot red changed.png"),
+                                       key("Screenshot red unticked.png")});
+  mv::json::value last = ask(R"("do":"last_run")");
+  CHECK(*last.integer("run") == run);
+  REQUIRE(last.find("items")->a.size() == 2);
+
+  // Put back: home again; a second time finds nothing left to do.
+  mv::json::value back = ask(R"("do":"put_back")");
+  REQUIRE(back.find("items")->a.size() == 1);
+  CHECK(back.find("items")->a[0].boolean("ok") == true);
+  CHECK(fs::exists(r.photos() / "Screenshot red one.png"));
+  // The run stays the last one (never an earlier run), with nothing left to put back.
+  last = ask(R"("do":"last_run")");
+  CHECK(*last.integer("run") == run);
+  for (const mv::json::value& it : last.find("items")->a) {
+    if (*it.str("place") != "photos") CHECK(it.boolean("put_back") == true);  // Photos recovers its own
+  }
+
+  // A file of the name came back meanwhile: refused, both kept, still offered.
+  REQUIRE(ask(std::string(R"("do":"decide","session":"t","pile":"old_screenshots","decision":"bin","key":")") +
+              jkey("Screenshot red one.png") + "\"")
+              .boolean("ok") == true);
+  REQUIRE(ask(R"("do":"commit","keys":[")" + jkey("Screenshot red one.png") + "\"]").find("items")->a[0].boolean(
+              "ok") == true);
+  { std::ofstream(r.photos() / "Screenshot red one.png") << "new"; }
+  back = ask(R"("do":"put_back")");
+  REQUIRE(back.find("items")->a.size() == 1);
+  CHECK(*back.find("items")->a[0].str("why") == "taken");
+  CHECK(ask(R"("do":"last_run")").find("items")->a.size() == 1);
 }
 
 // #832 Clear-out (S1): the piles through the engine's one request, on a

@@ -29,6 +29,8 @@
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
 
+#include "remote/key.h"
+#include "remote/library.h"
 #include "addon/catalogue_port.h"
 #include "shell/addons_mac.h"
 
@@ -696,6 +698,66 @@ mv::addon::host_services ai_services() {
   svc.jpeg_face_crop = &mv::addon::media::jpeg_face_crop;  // its People covers
   svc.face_hints = &mv::addon::media::face_hints;          // People: faces the camera marked
   svc.thumbnail_make = &mv::addon::media::make_thumbnail_jpeg;
+  // #832 S3, Clear-out: the Trash (refused on a volume with none, nothing
+  // removed), and a paired server's file into its folder's trash; each one
+  // put back. Called on the pack's worker. Photos is PhotoKit's, in the chrome.
+  svc.trash_item = [](const std::string& key) -> mv::result<mv::addon::host_services::trashed> {
+    mv::addon::host_services::trashed out;
+    if (mv::remote::is_key(key)) {
+      mv::remote::library* lib = mv::remote::library::shared();
+      if (!lib) return mv::err(mv::status::not_found);
+      auto r = lib->remove(key);
+      if (!r) return mv::err(r.error());
+      out.at = *r;
+      return out;
+    }
+    @autoreleasepool {
+      NSString* ns = [NSString stringWithUTF8String:key.c_str()];
+      if (!ns || ![ns hasPrefix:@"/"]) return mv::err(mv::status::invalid_arg);
+      NSURL* url = [NSURL fileURLWithPath:ns];
+      NSURL* at = nil;
+      NSError* error = nil;
+      if ([[[NSFileManager alloc] init] trashItemAtURL:url resultingItemURL:&at error:&error]) {
+        out.at = at.path.UTF8String ?: "";
+        return out;
+      }
+      if (error && [error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSFeatureUnsupportedError) {
+        out.refused = true;
+        return out;
+      }
+      if (error && [error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSFileNoSuchFileError) {
+        return mv::err(mv::status::not_found);
+      }
+      return mv::err(mv::status::io);
+    }
+  };
+  svc.put_back_item = [](const std::string& key, const std::string& at) -> mv::result<bool> {
+    if (mv::remote::is_key(key)) {
+      mv::remote::library* lib = mv::remote::library::shared();
+      if (!lib) return mv::err(mv::status::not_found);
+      return lib->restore(key, at);
+    }
+    @autoreleasepool {
+      NSString* from = [NSString stringWithUTF8String:at.c_str()];
+      NSString* to = [NSString stringWithUTF8String:key.c_str()];
+      if (!from || !to || ![from hasPrefix:@"/"] || ![to hasPrefix:@"/"]) return mv::err(mv::status::invalid_arg);
+      // Only out of a Trash: the home one, or a volume's .Trashes/<uid>.
+      NSArray<NSString*>* parts = from.pathComponents;
+      if (![parts containsObject:@".Trash"] && ![parts containsObject:@".Trashes"]) {
+        return mv::err(mv::status::invalid_arg);
+      }
+      NSFileManager* fm = [[NSFileManager alloc] init];
+      if (![fm fileExistsAtPath:from]) return mv::err(mv::status::not_found);
+      if (![fm createDirectoryAtPath:to.stringByDeletingLastPathComponent withIntermediateDirectories:YES
+                          attributes:nil error:nil]) {
+        return mv::err(mv::status::io);
+      }
+      // A rename on the Trash's own volume (each volume's Trash is on it), never replacing.
+      auto renamed = mv::io::rename_no_replace(at, key);
+      if (!renamed) return mv::err(renamed.error());
+      return *renamed == mv::io::rename_outcome::renamed;
+    }
+  };
   // piece_dir is left empty: loaded_addon::load serves the family's own
   // verified pieces from the store.
   return svc;

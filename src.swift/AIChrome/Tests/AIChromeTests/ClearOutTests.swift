@@ -7,6 +7,8 @@ import XCTest
 @testable import AIChrome
 
 final class ClearOutTests: XCTestCase {
+  private static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
   /// Every pile and reason the pack can send, as clearout.cpp names them.
   private static func packIDs(_ table: String) throws -> [String] {
     let here = URL(fileURLWithPath: #filePath)
@@ -90,5 +92,20 @@ final class ClearOutTests: XCTestCase {
     XCTAssertEqual(ClearOutText.age(2_000_000_000 - 100 * 86_400, now: now), "3 months old")
     XCTAssertEqual(ClearOutText.age(2_000_000_000 - 400 * 86_400, now: now), "1 year old")
     XCTAssertEqual(ClearOutText.age(2_000_000_000 - 1_000 * 86_400, now: now), "2 years old")
+  }
+
+  /// #832 S3: every reason the pack's commit gives for keeping an item has words.
+  func testEveryCommitRefusalHasWords() throws {
+    let engine = try String(contentsOf: Self.repo.appendingPathComponent("src/addons/ai/engine.cpp"), encoding: .utf8)
+    let start = try XCTUnwrap(engine.range(of: "if (op == \"commit\") {"))
+    let body = String(engine[start.upperBound...].prefix(6000))
+    let regex = try NSRegularExpression(pattern: #"why = "([a-z_]+)""#)
+    let ids = Set(regex.matches(in: body, range: NSRange(body.startIndex..., in: body)).compactMap {
+      Range($0.range(at: 1), in: body).map { String(body[$0]) }
+    })
+    XCTAssertTrue(ids.contains("no_trash"))
+    for id in ids where id != "unrecorded" {
+      XCTAssertNotEqual(ClearOutText.kept(id), "could not be moved", id)
+    }
   }
 }
