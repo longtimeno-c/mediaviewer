@@ -428,7 +428,12 @@ public unsafe struct MvAiApi
     public delegate* unmanaged[Cdecl]<IntPtr, int, byte*, uint, uint, byte*, uint, uint*, MvStatus> MomentsJson;
     public delegate* unmanaged[Cdecl]<IntPtr, long, byte*, uint, MvStatus> AssetThumb;
 
-    // Clear-out (#832): appended after AssetThumb. Read only when StructSize covers it and it is non-null (AiApi.HasClearout).
+    // Albums (docs/plans/albums.md §1, §8): appended after the timeline's. The core calls them
+    // (album_abi.cpp); the chrome reads none, but the struct's size must match the pack's.
+    public delegate* unmanaged[Cdecl]<IntPtr, ulong, byte*, uint, uint*, MvStatus> AssetsOfSizeJson;
+    public delegate* unmanaged[Cdecl]<IntPtr, byte*, uint, uint*, MvStatus> AlbumSuggestionsJson;
+
+    // Clear-out (#832): appended after AlbumSuggestionsJson. Read only when StructSize covers it and it is non-null (AiApi.HasClearout).
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, byte*, uint, uint*, MvStatus> ClearoutJson;
 }
 

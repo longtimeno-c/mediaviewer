@@ -47,20 +47,24 @@ final class FolderCard: ObservableObject {
   /// The big tile's two small photos (one big, two small), after `cover`.
   @Published fileprivate(set) var smallCovers: [CGImage?] = [nil, nil]
   @Published fileprivate(set) var loaded = false
+  /// The folder holds files that are not media (an installer, a PDF).
+  @Published fileprivate(set) var otherFiles = false
 
   var status: String {
-    if !loaded { return "" }
-    if searchStopped { return "Search stopped" }
-    if mediaCount > 0 {
-      let items = mediaCount == 1 ? "1 item" : "\(mediaCount) items"
-      if subfolderCount == 0 { return items }
-      let folders = subfolderCount == 1 ? "1 folder" : "\(subfolderCount) folders"
-      return "\(items), \(folders)"
-    }
-    if photosInside { return "Photos inside" }
-    if subfolderCount > 0 { return "Folders only" }
-    return "Empty"
+    FolderWords.status(loaded: loaded, searchStopped: searchStopped, media: mediaCount,
+                       subfolders: subfolderCount, photosInside: photosInside, otherFiles: otherFiles)
   }
+}
+
+/// One of the open folder's other files (docs/design/10 "Other files"): neither
+/// media nor a folder. The gallery lists them under the photos; the viewer
+/// never opens them, their own app does.
+struct OtherFile: Identifiable, Equatable {
+  let path: String
+  let name: String
+  let size: Int64
+  let modified: Date
+  var id: String { path }
 }
 
 /// The selection, apart from the listing (issue #179). Arrow keys move only
@@ -122,6 +126,8 @@ final class FolderStore: ObservableObject {
   @Published private(set) var galleryCellSize: CGFloat = 152
   /// Child folders of the open folder, as full paths (natural order).
   @Published private(set) var folders: [String] = []
+  /// The open folder's other files, re-read with the folder tiles.
+  @Published private(set) var otherFiles: [OtherFile] = []
   /// Each tile's name from the host, by path (set with `folders`, before it).
   private var folderNames: [String: String] = [:]
   /// Breadcrumb from the highest folder reached down to the one on screen.
@@ -447,6 +453,17 @@ final class FolderStore: ObservableObject {
         requestFolderSummaryIfNeeded(at: index)
       }
     }
+    var freshFiles: [OtherFile] = []
+    for i in 0..<Int(mv_chrome_file_count()) {
+      guard let path = Self.string({ mv_chrome_file_path(Int32(i), $0, $1) }) else { continue }
+      var size: Int64 = 0
+      var mtime: Int64 = 0
+      _ = mv_chrome_file_info(Int32(i), &size, &mtime)
+      let name = Self.string({ mv_chrome_file_name(Int32(i), $0, $1) }) ?? URL(fileURLWithPath: path).lastPathComponent
+      freshFiles.append(OtherFile(path: path, name: name, size: size,
+                                  modified: Date(timeIntervalSince1970: TimeInterval(mtime))))
+    }
+    if freshFiles != otherFiles { otherFiles = freshFiles }
     var freshCrumbs: [Crumb] = []
     for i in 0..<Int(mv_chrome_crumb_count()) {
       guard let path = Self.string({ mv_chrome_crumb_path(Int32(i), $0, $1) }) else { continue }
@@ -531,6 +548,7 @@ final class FolderStore: ObservableObject {
     card.subfolderCount = subfolders
     card.photosInside = (flags & 1) != 0
     card.searchStopped = (flags & 2) != 0
+    card.otherFiles = (flags & 4) != 0
     card.loaded = true
     guard let coverThumbPath else { return }
     Self.decodeQueue.async {

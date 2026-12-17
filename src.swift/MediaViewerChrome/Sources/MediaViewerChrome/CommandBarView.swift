@@ -216,6 +216,14 @@ public struct CommandBarView: View {
             FlyoutRule()
             FlyoutItem(title: "Media…", shortcut: key("Open media…")) { close(); mv_chrome_menu(kMenuOpen) }
             FlyoutItem(title: "Folder…", shortcut: key("Open folder…")) { close(); mv_chrome_menu(kMenuOpenFolder) }
+            // docs/plans/albums.md: albums and collections, as the Windows Open.
+            FlyoutItem(title: "Collections", shortcut: key("Collections")) { close(); mv_chrome_menu(kMenuCollections) }
+            FlyoutItem(title: "Add to album…", shortcut: key("Add to album…"), enabled: hasFolder) {
+              close(); mv_chrome_menu(kMenuAddToAlbum)
+            }
+            FlyoutItem(title: "Album from folder…", shortcut: key("Album from folder…"), enabled: hasFolder) {
+              close(); mv_chrome_menu(kMenuAlbumFromFolder)
+            }
             // kMenuReveal reveals the file in Finder; it does not open it (issue #187).
             // A Photos library item opens in Photos, selected (issue #412).
             FlyoutItem(title: SettingsStore.displayName(SettingsStore.revealName),
