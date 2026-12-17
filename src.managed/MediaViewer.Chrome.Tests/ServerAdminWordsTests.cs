@@ -161,4 +161,28 @@ public class ServerAdminWordsTests
         Assert.Contains("That isn't the admin passphrase.", swift);
         Assert.Contains("Too many wrong passphrases. Try again later.", swift);
     }
+
+    [Fact]
+    public void RefusalWordsSayWhyAndWhatToDoOnTheServer()
+    {
+        string phone = ServerAdminWords.RefusalWords("not-computer", "FamilyNas");
+        Assert.Contains("knows this PC as a phone", phone);
+        Assert.Contains("0.1.48", phone);
+        Assert.Contains("This is a computer", phone);
+        Assert.Contains("No time limit", ServerAdminWords.RefusalWords("limited", "FamilyNas"));
+        Assert.Contains("guest code", ServerAdminWords.RefusalWords("guest", "FamilyNas"));
+        // An older server gives no reason: said so, never guessed.
+        Assert.Equal(ServerAdminWords.RefusalWords("", "FamilyNas"), ServerAdminWords.RefusalWords("older", "FamilyNas"));
+        Assert.Contains("latest update", ServerAdminWords.RefusalWords("older", "FamilyNas"));
+    }
+
+    [Fact]
+    public void ServerRowDetailNamesStateRoleAndAdmin()
+    {
+        Assert.Equal("Online · Can change files · Known there as a phone",
+                     ServerAdminWords.ServerRowDetail("online", "change", "not-computer"));
+        Assert.Equal("Online · Can change files · Can be administered from here",
+                     ServerAdminWords.ServerRowDetail("online", "change", "offered"));
+        Assert.Equal("Not answering", ServerAdminWords.ServerRowDetail("unreachable", "", ""));
+    }
 }
