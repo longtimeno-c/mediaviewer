@@ -11,7 +11,12 @@
 #include <string>
 #include <vector>
 
+#include "abi/addon_media.h"
+#include "addon/sensitive_set.h"
 #include "addons/ai/sensitive.h"
+#include "import_fixture.h"
+#include "io/file.h"
+#include "io/paths.h"
 
 using namespace mv::ai;
 
@@ -254,4 +259,83 @@ TEST_CASE("sensitive: scores and marks in the index", "[sensitive]") {
   auto r = index_db::open_read_only((t.dir / "index.db").string());
   REQUIRE(r);
   CHECK((*r)->sensitive_scored(spec) == 2);
+}
+
+// ---- a flagged clip's moment tiles (the host side) -------------------------
+
+namespace {
+
+struct moment_pack {
+  std::vector<std::string> paths;
+};
+
+mv_status MV_CALL moment_each(void* ctx, mv_addon_path_fn visit, void* user, uint64_t* out_gen) {
+  if (out_gen) *out_gen = 1;
+  for (const auto& s : static_cast<moment_pack*>(ctx)->paths) {
+    if (visit(user, s.c_str()) == 0) return MV_ERR_CANCELLED;
+  }
+  return MV_OK;
+}
+uint64_t MV_CALL moment_generation(void*) { return 1; }
+
+std::vector<std::uint8_t> bytes_of(const std::string& path) {
+  auto b = mv::io::read_all(path);
+  return b ? std::move(b).value() : std::vector<std::uint8_t>{};
+}
+
+}  // namespace
+
+TEST_CASE("sensitive: a flagged clip's moment tiles are its blurred copies", "[ai][sensitive][moment]") {
+  // Clips are scored (sensitive_pending: kinds 1 and 2), so a search hit at a
+  // clip's moment is a tile of a flagged file: both desktops draw it from
+  // host table moment_thumbnail (addon_media.cpp), which blurs it as the
+  // folder's poster is blurred.
+  mv::test::scratch_dir dir("ai-moment-blur");
+  const auto utf8 = [](const std::filesystem::path& p) {
+    const auto u = p.u8string();
+    return std::string(u.begin(), u.end());
+  };
+  std::filesystem::create_directories(dir / "thumbs");
+  mv::io::set_thumb_cache_dir_override(utf8(dir / "thumbs"));
+  mv::test::write_bytes(dir / "clip.mov", std::vector<std::uint8_t>(64, 1));
+  const std::string clip = utf8(dir / "clip.mov");
+  mv::addon::rgb_image frame;
+  frame.width = 64;
+  frame.height = 48;
+  frame.rgb.resize(64u * 48u * 3u);
+  for (std::size_t i = 0; i < frame.rgb.size(); ++i) frame.rgb[i] = static_cast<std::uint8_t>((i * 37) % 251);
+
+  mv::addon::reset_sensitive_for_tests();
+  auto plain = mv::addon::media::moment_thumbnail(clip, 1500, &frame);
+  REQUIRE(plain);
+  REQUIRE(mv::addon::media::moment_thumbnail(clip, 1500, nullptr).value() == plain.value());
+
+  moment_pack pack{{clip}};
+  mv_ai_api api{};
+  api.struct_size = sizeof(api);
+  api.ctx = &pack;
+  api.each_sensitive = &moment_each;
+  api.sensitive_generation = &moment_generation;
+  mv::addon::publish_sensitive(mv::addon::ai_sensitive(&api));
+
+  auto looked = mv::addon::media::moment_thumbnail(clip, 1500, nullptr);
+  REQUIRE(looked);
+  CHECK(looked.value() != plain.value());
+  CHECK(bytes_of(looked.value()) != bytes_of(plain.value()));
+  CHECK(bytes_of(looked.value()).size() > 4);
+  // Made again from a frame: the same blurred copy.
+  auto made = mv::addon::media::moment_thumbnail(clip, 1500, &frame);
+  REQUIRE(made);
+  CHECK(made.value() == looked.value());
+  // Another moment of the same clip has its own blurred copy.
+  auto other = mv::addon::media::moment_thumbnail(clip, 4000, &frame);
+  REQUIRE(other);
+  CHECK(other.value() != looked.value());
+
+  // Show: the real tile for the run.
+  mv::addon::reveal_sensitive(clip);
+  CHECK(mv::addon::media::moment_thumbnail(clip, 1500, nullptr).value() == plain.value());
+
+  mv::addon::reset_sensitive_for_tests();
+  mv::io::set_thumb_cache_dir_override({});
 }
