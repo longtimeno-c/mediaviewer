@@ -1468,6 +1468,13 @@ void link::run(const std::string& request) {
     refresh();
     return;
   }
+  if (what == "set_computer") {
+    json::writer w;
+    w.begin_object().key("key").string(text("key")).end_object();
+    if (auto r = route("set_computer", w.str()); !r) return fail_status(r.error());
+    refresh();
+    return;
+  }
   if (what == "rename") {
     json::writer w;
     w.begin_object().key("key").string(text("key")).key("name").string(text("name")).end_object();

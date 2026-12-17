@@ -163,6 +163,8 @@ public static partial class IslandHost
         view.Children.Add(SettingsSection("Updates and privacy"));
         AddUpdateSettingsRow(view);
         AddTelemetrySettingsRow(view);
+        // Each paired server: Administer… and Forget… (IslandHost.ServerSettings.cs).
+        AddServerSettings(view);
         // #612: what MediaViewer keeps on disk, the thumbnail cache's limit and Clear.
         AddStorageSettings(view);
         // #510: Add-ons is a list of rows; each add-on's install, update,
@@ -702,6 +704,7 @@ public static partial class IslandHost
             if (_aiBadgeToggle is not null) _aiBadgeToggle.IsOn = !HasFlag(SettingFlag.HideAiBadge);
             RefreshUpdateSettingsRow();
             RefreshTelemetrySettingsRow();
+            RefreshServerSettings();
             if (_sortKey is not null) _sortKey.SelectedIndex = Math.Clamp(_sortPacked & 7, 0, SortNames.Length - 1);
             if (_sortDescending is not null) _sortDescending.IsOn = (_sortPacked & 8) != 0;
             if (_thumbCap is not null) _thumbCap.SelectedIndex = Math.Max(0, Array.IndexOf(ThumbCapChoices, _thumbCapBytes));
