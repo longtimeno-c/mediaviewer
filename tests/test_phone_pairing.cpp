@@ -10,7 +10,10 @@
 #include "addons/vpn/tunnel.h"
 
 #include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <random>
+#include <thread>
 #include <tuple>
 #include <cstdio>
 #include <chrono>
@@ -85,6 +88,9 @@ struct nas {
   std::atomic<std::int64_t> fake_now{0};  // unix seconds the service sees (0: the clock)
   std::atomic<std::int64_t> steady_skew_s{0};  // added to the service's steady clock
   int answer_gap_ms = 0;
+  // The trash's automatic emptying (#834): the setting it starts with, and how often it looks.
+  std::int64_t trash_days = 0;
+  int trash_check_ms = 0;
   std::vector<serve::config> saved;
   std::mutex saved_m;
   std::unique_ptr<serve::server> srv;
@@ -137,6 +143,8 @@ struct nas {
     };
     o.now_steady = [this] { return std::chrono::steady_clock::now() + std::chrono::seconds(steady_skew_s.load()); };
     o.min_answer_gap_ms = answer_gap_ms;
+    o.cfg.trash_days = trash_days;
+    o.trash_check_ms = trash_check_ms;
     o.save_config = [this](const serve::config& c) {
       std::lock_guard lock(saved_m);
       saved.push_back(c);
@@ -1540,6 +1548,406 @@ TEST_CASE("phone pairing: a guest or a timed device is never offered admin", "[p
   REQUIRE(c);
   CHECK(((*c)->caps().ops & serve::kAdminOp) == 0);
   auto refused = (*c)->admin("{\"do\":\"challenge\"}");
+  REQUIRE_FALSE(refused);
+  CHECK(refused.error() == mv::status::permission_denied);
+}
+
+// ---- a named folder's trash (#834, wire/serve_trash.h) -----------------------------------
+
+namespace {
+
+constexpr const char* kShareId = "a1a1a1a1a1a1a1a1";
+
+std::string trash_verb(std::string_view verb, std::string_view more = {}) {
+  return "{\"do\":\"" + std::string(verb) + "\",\"root\":\"" + kShareId + "\"" + std::string(more) + "}";
+}
+
+std::string restore_verb(std::string_view day, std::string_view rel) {
+  mv::json::writer w;
+  w.begin_object().key("do").string("trash_restore").key("root").string(kShareId);
+  w.key("day").string(day).key("rel").string(rel).end_object();
+  return w.take();
+}
+
+std::string file_text(const fs::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+// The day a delete files under now (UTC), as the service names it.
+std::string today_utc() {
+  using namespace std::chrono;
+  const year_month_day d{floor<days>(system_clock::now())};
+  char buf[16];
+  std::snprintf(buf, sizeof buf, "%04d-%02u-%02u", static_cast<int>(d.year()), static_cast<unsigned>(d.month()),
+                static_cast<unsigned>(d.day()));
+  return buf;
+}
+
+// A phone paired for good with `code`, asking to change files (it deletes as the viewer does).
+std::unique_ptr<serve::client> change_phone(nas& n, const std::string& code) {
+  serve::client::options o;
+  o.access_key = n.access;
+  o.device_key = random_key();
+  o.service_key = n.identity;
+  o.id = "dddddddddddddddd";
+  o.device_name = "iPhone";
+  o.pair_code = code;
+  o.ops = serve::kAllOps | serve::kWriteOp | serve::kChangeOps | serve::kAdminOp;
+  auto c = serve::client::open(n.connect(), o);
+  REQUIRE(c);
+  return std::move(*c);
+}
+
+struct trash_owner {
+  nas n;
+  claimer m{n};
+  serve::claim_passphrase pass = with_passphrase(kPass);
+  std::unique_ptr<serve::client> s;
+  trash_owner() {
+    REQUIRE(m.claim(&pass));
+    auto c = m.session();
+    REQUIRE(c);
+    s = std::move(*c);
+  }
+  void unlock() { REQUIRE(s->unlock(pass.sign, nullptr, owner::kMinOps, owner::kMinMem)); }
+  std::optional<mv::json::value> ask(const std::string& request, std::string* refusal = nullptr,
+                                     serve::end_code* code = nullptr) {
+    auto a = s->admin(request, code, refusal);
+    if (!a) return std::nullopt;
+    auto doc = mv::json::parse(*a, 6);
+    REQUIRE(doc);
+    return doc;
+  }
+  fs::path trash() const { return n.share / serve::kTrashFolder; }
+};
+
+}  // namespace
+
+TEST_CASE("serve trash: the owner sees what was deleted by day, and puts it back where it was",
+          "[phone-pairing][serve-trash]") {
+  trash_owner o;
+  put_file(o.n.share / "Trips" / "2026" / "beach.jpg", "beach");
+  put_file(o.n.share / "top.jpg", "top");
+  o.unlock();
+  REQUIRE(o.s->admin("{\"do\":\"pair_code\",\"code\":\"" + std::string(32, 'c') + "\",\"ttl_ms\":60000}"));
+  {
+    auto phone = change_phone(o.n, std::string(32, 'c'));
+    serve::client::change_refused why;
+    REQUIRE(phone->remove(kShareId, "Trips/2026/beach.jpg", &why));
+    REQUIRE(phone->remove(kShareId, "top.jpg", &why));
+    // The phone is never offered the owner's verbs, so it never sees the trash.
+    CHECK((phone->caps().ops & serve::kAdminOp) == 0);
+    CHECK_FALSE(phone->admin(trash_verb("trash_list")));
+  }
+  const std::string day = today_utc();
+  REQUIRE_FALSE(fs::exists(o.n.share / "top.jpg"));
+
+  // Listing: by day, with each file's sub-path where it was, its size and time.
+  auto listed = o.ask(trash_verb("trash_list"));
+  REQUIRE(listed);
+  CHECK(listed->integer("count") == 2);
+  CHECK(listed->integer("bytes") == 8);
+  CHECK(listed->boolean("capped") == false);
+  CHECK_FALSE(listed->find("next"));
+  const auto* days = listed->find("days");
+  REQUIRE(days);
+  REQUIRE(days->a.size() == 1);
+  CHECK(*days->a[0].str("day") == day);
+  CHECK(days->a[0].integer("count") == 2);
+  const auto* entries = listed->find("entries");
+  REQUIRE(entries);
+  REQUIRE(entries->a.size() == 2);
+  CHECK(*entries->a[0].str("rel") == "Trips/2026/beach.jpg");
+  CHECK(entries->a[0].integer("size") == 5);
+  CHECK(entries->a[0].integer("mtime").value_or(0) > 0);
+  CHECK(*entries->a[1].str("rel") == "top.jpg");
+  CHECK(*entries->a[1].str("day") == day);
+  // The server's folder report counts it.
+  auto roots = o.ask("{\"do\":\"roots\"}");
+  REQUIRE(roots);
+  const auto* trash_size = roots->find("roots")->a[0].find("trash");
+  REQUIRE(trash_size);
+  CHECK(trash_size->integer("bytes") == 8);
+  CHECK(trash_size->integer("files") == 2);
+  // Pages: one entry at a time, "next" says where the next begins.
+  auto first = o.ask(trash_verb("trash_list", ",\"limit\":1"));
+  REQUIRE(first);
+  CHECK(first->find("entries")->a.size() == 1);
+  CHECK(first->integer("next") == 1);
+  auto second = o.ask(trash_verb("trash_list", ",\"offset\":1,\"limit\":1"));
+  REQUIRE(second);
+  CHECK(*second->find("entries")->a[0].str("rel") == "top.jpg");
+  CHECK_FALSE(second->find("next"));
+
+  // Back to where it was, its folders made again.
+  fs::remove_all(o.n.share / "Trips");
+  auto back = o.ask(restore_verb(day, "Trips/2026/beach.jpg"));
+  REQUIRE(back);
+  CHECK(*back->str("rel") == "Trips/2026/beach.jpg");
+  CHECK(file_text(o.n.share / "Trips" / "2026" / "beach.jpg") == "beach");
+  CHECK_FALSE(fs::exists(o.trash() / day / "Trips"));  // its empty folders in the trash go
+  // Not there any more: not found.
+  serve::end_code code{};
+  std::string refusal;
+  CHECK_FALSE(o.ask(restore_verb(day, "Trips/2026/beach.jpg"), &refusal, &code));
+  CHECK(code == serve::end_code::not_found);
+
+  // A name taken since: " (2)", and the file there is never replaced.
+  put_file(o.n.share / "top.jpg", "a new top");
+  back = o.ask(restore_verb(day, "top.jpg"));
+  REQUIRE(back);
+  CHECK(*back->str("rel") == "top (2).jpg");
+  CHECK(file_text(o.n.share / "top.jpg") == "a new top");
+  CHECK(file_text(o.n.share / "top (2).jpg") == "top");
+  // The day is empty now, so it goes; the list says nothing is there.
+  CHECK_FALSE(fs::exists(o.trash() / day));
+  listed = o.ask(trash_verb("trash_list"));
+  REQUIRE(listed);
+  CHECK(listed->integer("count") == 0);
+  CHECK(listed->find("entries")->a.empty());
+  roots = o.ask("{\"do\":\"roots\"}");
+  REQUIRE(roots);
+  CHECK_FALSE(roots->find("roots")->a[0].find("trash"));
+}
+
+TEST_CASE("serve trash: a restore never reaches outside the folder or its trash", "[phone-pairing][serve-trash]") {
+  trash_owner o;
+  o.unlock();
+  const std::string day = "2026-12-01";
+  put_file(o.trash() / day / "Album" / "a.jpg", "a");
+  const fs::path outside = o.n.dir.root() / "outside";
+  put_file(outside / "secret.txt", "secret");
+  serve::end_code code{};
+  std::string refusal;
+  for (const auto& [d, rel] : std::vector<std::pair<std::string, std::string>>{
+           {day, "../../outside/secret.txt"},
+           {day, "/etc/hosts"},
+           {day, "Album\\a.jpg"},
+           {day, ".hidden/a.jpg"},
+           {day, ""},
+           {"../outside", "secret.txt"},
+           {"2026-13-40", "Album/a.jpg"},
+           {"2026-12-1", "Album/a.jpg"},
+           {"", "Album/a.jpg"}}) {
+    INFO(d << " " << rel);
+    CHECK_FALSE(o.ask(restore_verb(d, rel), &refusal, &code));
+    CHECK(code == serve::end_code::refused);
+    CHECK(why_in(refusal) == serve::kWhyPath);
+  }
+  // A folder is not a file: only what the list offers comes back.
+  CHECK_FALSE(o.ask(restore_verb(day, "Album"), &refusal, &code));
+  CHECK(code == serve::end_code::refused);
+  // Another folder's id, or none: not found.
+  CHECK_FALSE(o.ask("{\"do\":\"trash_restore\",\"root\":\"ffffffffffffffff\",\"day\":\"2026-12-01\",\"rel\":\"Album/a.jpg\"}",
+                    &refusal, &code));
+  CHECK(code == serve::end_code::not_found);
+#if !defined(_WIN32)
+  // A link in the trash is never listed nor followed; nor is one in the folder on the way back.
+  fs::create_symlink(outside / "secret.txt", o.trash() / day / "link.txt");
+  auto listed = o.ask(trash_verb("trash_list"));
+  REQUIRE(listed);
+  REQUIRE(listed->find("entries")->a.size() == 1);
+  CHECK(*listed->find("entries")->a[0].str("rel") == "Album/a.jpg");
+  CHECK_FALSE(o.ask(restore_verb(day, "link.txt"), &refusal, &code));
+  CHECK(code == serve::end_code::refused);
+  CHECK(file_text(outside / "secret.txt") == "secret");
+  fs::create_directory_symlink(outside, o.n.share / "Album");
+  CHECK_FALSE(o.ask(restore_verb(day, "Album/a.jpg"), &refusal, &code));
+  CHECK(code == serve::end_code::refused);
+  CHECK(why_in(refusal) == serve::kWhyPath);
+  CHECK_FALSE(fs::exists(outside / "a.jpg"));
+  CHECK(file_text(o.trash() / day / "Album" / "a.jpg") == "a");  // still in the trash
+  fs::remove(o.n.share / "Album");
+#endif
+  // And the plain case still works.
+  auto back = o.ask(restore_verb(day, "Album/a.jpg"));
+  REQUIRE(back);
+  CHECK(file_text(o.n.share / "Album" / "a.jpg") == "a");
+}
+
+TEST_CASE("serve trash: emptying deletes whole days for good, all of them or only older ones",
+          "[phone-pairing][serve-trash]") {
+  trash_owner o;
+  o.unlock();
+  // 2026-12-14 12:00 UTC on the service's clock.
+  o.n.fake_now = 1797249600;
+  put_file(o.trash() / "2026-12-14" / "today.jpg", "1234");
+  put_file(o.trash() / "2026-12-01" / "Trip" / "a.jpg", "12345");
+  put_file(o.trash() / "2026-12-01" / "Trip" / "b.jpg", "123");
+  put_file(o.trash() / "2026-11-01" / "old.jpg", "12");
+  put_file(o.trash() / "notes" / "keep.txt", "not a day");  // not the trash's: left alone
+  put_file(o.n.share / "kept.jpg", "kept");
+
+  serve::end_code code{};
+  std::string refusal;
+  CHECK_FALSE(o.ask(trash_verb("trash_empty", ",\"older_than_days\":-1"), &refusal, &code));
+  CHECK(code == serve::end_code::bad_request);
+  CHECK_FALSE(o.ask(trash_verb("trash_empty", ",\"older_than_days\":\"ten\""), &refusal, &code));
+  CHECK(code == serve::end_code::bad_request);
+
+  // Ten days or older: the 1st of December (13 days) and November.
+  auto gone = o.ask(trash_verb("trash_empty", ",\"older_than_days\":10"));
+  REQUIRE(gone);
+  CHECK(gone->integer("count") == 3);
+  CHECK(gone->integer("bytes") == 10);
+  CHECK(gone->integer("days") == 2);
+  CHECK(gone->integer("left") == 0);
+  CHECK_FALSE(fs::exists(o.trash() / "2026-12-01"));
+  CHECK_FALSE(fs::exists(o.trash() / "2026-11-01"));
+  CHECK(file_text(o.trash() / "2026-12-14" / "today.jpg") == "1234");
+  auto listed = o.ask(trash_verb("trash_list"));
+  REQUIRE(listed);
+  CHECK(listed->integer("count") == 1);
+
+  // Everything else.
+  gone = o.ask(trash_verb("trash_empty"));
+  REQUIRE(gone);
+  CHECK(gone->integer("count") == 1);
+  CHECK(gone->integer("bytes") == 4);
+  CHECK_FALSE(fs::exists(o.trash() / "2026-12-14"));
+  CHECK(file_text(o.trash() / "notes" / "keep.txt") == "not a day");
+  CHECK(file_text(o.n.share / "kept.jpg") == "kept");  // the folder itself: never
+  // Nothing left: nothing to do.
+  gone = o.ask(trash_verb("trash_empty"));
+  REQUIRE(gone);
+  CHECK(gone->integer("count") == 0);
+  CHECK(gone->integer("days") == 0);
+  // A folder with no trash at all lists none.
+  fs::remove_all(o.trash());
+  listed = o.ask(trash_verb("trash_list"));
+  REQUIRE(listed);
+  CHECK(listed->integer("count") == 0);
+}
+
+TEST_CASE("serve trash: serve.json keeps the automatic emptying, off when left out", "[phone-pairing][serve-trash]") {
+  serve::config c;
+  c.port = 7878;
+  c.roots = {{"0123456789abcdef", "Photos", "/photos"}};
+  CHECK(serve::config_json(c).find("trash_days") == std::string::npos);  // off: left out, as before it existed
+  CHECK(serve::parse_config(serve::config_json(c))->trash_days == 0);
+  c.trash_days = 365;
+  const auto back = serve::parse_config(serve::config_json(c));
+  REQUIRE(back);
+  CHECK(back->trash_days == 365);
+  CHECK_FALSE(serve::parse_config(R"({"port":1,"roots":[{"id":"0123456789abcdef","label":"a","path":"/a"}],"trash_days":-1})"));
+  CHECK_FALSE(serve::parse_config(R"({"port":1,"roots":[{"id":"0123456789abcdef","label":"a","path":"/a"}],"trash_days":"30"})"));
+}
+
+TEST_CASE("serve trash: the owner's automatic emptying deletes old days at start and once a day, never when off",
+          "[phone-pairing][serve-trash]") {
+  trash_owner o;
+  constexpr std::int64_t kDay = 86400;
+  o.n.fake_now = 1797249600;  // 2026-12-14 12:00 UTC on the service's clock
+  const auto gone_soon = [](const fs::path& p) {
+    for (int i = 0; i < 500 && fs::exists(p); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    return !fs::exists(p);
+  };
+  put_file(o.trash() / "2026-12-14" / "today.jpg", "t");
+  put_file(o.trash() / "2026-11-20" / "recent.jpg", "r");  // 24 days
+  put_file(o.trash() / "2026-09-01" / "old.jpg", "o");     // 104 days
+  put_file(o.trash() / "2025-10-01" / "older.jpg", "o");   // 439 days
+  auto roots = o.ask("{\"do\":\"roots\"}");
+  REQUIRE(roots);
+  CHECK(roots->integer("trash_days") == 0);  // off by default
+
+  // Turning it on needs the unlock, and only the owner's choices are taken.
+  std::string refusal;
+  serve::end_code code{};
+  CHECK_FALSE(o.ask("{\"do\":\"set_trash_days\",\"days\":90}", &refusal));
+  CHECK(why_in(refusal) == "needs-unlock");
+  o.unlock();
+  for (const char* bad : {"7", "-30", "\"90\"", "null"}) {
+    CHECK_FALSE(o.ask(std::string("{\"do\":\"set_trash_days\",\"days\":") + bad + "}", &refusal, &code));
+    CHECK(code == serve::end_code::bad_request);
+  }
+  REQUIRE(o.ask("{\"do\":\"set_trash_days\",\"days\":90}"));
+  {
+    std::lock_guard lock(o.n.saved_m);
+    REQUIRE_FALSE(o.n.saved.empty());
+    CHECK(o.n.saved.back().trash_days == 90);  // into serve.json
+  }
+  roots = o.ask("{\"do\":\"roots\"}");
+  REQUIRE(roots);
+  CHECK(roots->integer("trash_days") == 90);
+  // Applied at once: the days 90 or more old go, the newer ones stay.
+  CHECK(gone_soon(o.trash() / "2026-09-01"));
+  CHECK(gone_soon(o.trash() / "2025-10-01"));
+  CHECK(fs::exists(o.trash() / "2026-11-20" / "recent.jpg"));
+  CHECK(fs::exists(o.trash() / "2026-12-14" / "today.jpg"));
+
+  // At the service's start, with the setting it keeps.
+  o.s.reset();
+  o.n.srv.reset();
+  put_file(o.trash() / "2026-09-10" / "a.jpg", "a");
+  o.n.trash_days = 90;
+  o.n.trash_check_ms = 20;
+  o.n.start();
+  CHECK(gone_soon(o.trash() / "2026-09-10"));
+  // Then at most once a day: an old day put there the same day waits for the next.
+  put_file(o.trash() / "2026-09-11" / "b.jpg", "b");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  CHECK(fs::exists(o.trash() / "2026-09-11" / "b.jpg"));
+  o.n.fake_now = 1797249600 + kDay;
+  CHECK(gone_soon(o.trash() / "2026-09-11"));
+  CHECK(fs::exists(o.trash() / "2026-11-20" / "recent.jpg"));  // 25 days: kept
+
+  // Off: nothing goes, however old.
+  auto c = o.m.session();
+  REQUIRE(c);
+  o.s = std::move(*c);
+  o.unlock();
+  REQUIRE(o.ask("{\"do\":\"set_trash_days\",\"days\":0}"));
+  put_file(o.trash() / "2025-01-01" / "c.jpg", "c");
+  o.n.fake_now = 1797249600 + 2 * kDay;
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  CHECK(fs::exists(o.trash() / "2025-01-01" / "c.jpg"));
+}
+
+TEST_CASE("serve trash: the owner's session behind the passphrase, or an unlocked computer; nobody else",
+          "[phone-pairing][serve-trash][remote-admin]") {
+  trash_owner o;
+  put_file(o.trash() / "2026-12-01" / "a.jpg", "a");
+  // The owner's own session, not unlocked: it may look, but not put back or empty.
+  std::string refusal;
+  CHECK(o.ask(trash_verb("trash_list")));
+  CHECK_FALSE(o.ask(restore_verb("2026-12-01", "a.jpg"), &refusal));
+  CHECK(why_in(refusal) == "needs-unlock");
+  CHECK_FALSE(o.ask(trash_verb("trash_empty"), &refusal));
+  CHECK(why_in(refusal) == "needs-unlock");
+  CHECK(file_text(o.trash() / "2026-12-01" / "a.jpg") == "a");
+
+  // A computer paired for good: nothing until it unlocks, reading included.
+  o.unlock();
+  REQUIRE(o.s->admin("{\"do\":\"pair_code\",\"code\":\"" + std::string(32, 'd') + "\",\"ttl_ms\":60000}"));
+  serve::client::options co;
+  co.access_key = o.n.access;
+  co.device_key = random_key();
+  co.service_key = o.n.identity;
+  co.id = "cccccccccccccccc";
+  co.device_name = "MacBook";
+  co.device_kind = serve::kDeviceDesktop;
+  co.pair_code = std::string(32, 'd');
+  co.ops = serve::kAllOps | serve::kChangeOps | serve::kAdminOp;
+  auto mac = serve::client::open(o.n.connect(), co);
+  REQUIRE(mac);
+  CHECK(((*mac)->caps().ops & serve::kAdminOp) != 0);
+  CHECK((*mac)->caps().role != "admin");
+  for (const auto& r : {trash_verb("trash_list"), restore_verb("2026-12-01", "a.jpg"), trash_verb("trash_empty")}) {
+    CHECK_FALSE((*mac)->admin(r, nullptr, &refusal));
+    CHECK(why_in(refusal) == "needs-unlock");
+  }
+  CHECK(file_text(o.trash() / "2026-12-01" / "a.jpg") == "a");
+  REQUIRE((*mac)->unlock(o.pass.sign, nullptr, owner::kMinOps, owner::kMinMem));
+  CHECK((*mac)->admin(trash_verb("trash_list")));
+  CHECK((*mac)->admin(restore_verb("2026-12-01", "a.jpg")));
+  CHECK(file_text(o.n.share / "a.jpg") == "a");
+
+  // A phone that changes files: never offered the verbs, so refused outright.
+  REQUIRE(o.s->admin("{\"do\":\"pair_code\",\"code\":\"" + std::string(32, 'e') + "\",\"ttl_ms\":60000}"));
+  auto phone = change_phone(o.n, std::string(32, 'e'));
+  CHECK((phone->caps().ops & serve::kAdminOp) == 0);
+  auto refused = phone->admin(trash_verb("trash_empty"));
   REQUIRE_FALSE(refused);
   CHECK(refused.error() == mv::status::permission_denied);
 }

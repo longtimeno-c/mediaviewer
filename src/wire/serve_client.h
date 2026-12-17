@@ -214,7 +214,7 @@ class client {
   [[nodiscard]] result<change_done> move(const std::string& root, const std::string& rel, const std::string& to_root,
                                          const std::string& to_rel, change_refused* why = nullptr);
   // Deletes a file or folder: it goes to the folder's hidden trash on the server, from which
-  // only its owner removes it (on the host). No listing shows it after.
+  // only its owner restores or empties it (serve_trash.h). No listing shows it after.
   [[nodiscard]] result<change_done> remove(const std::string& root, const std::string& rel,
                                            change_refused* why = nullptr);
 
