@@ -304,10 +304,13 @@ struct mv_session {
     bool loaded = false;
     bool photos_inside = false;
     bool search_incomplete = false;
+    bool has_other_files = false;
     // Up to io::kFolderCovers JPEG-512 paths, the tile's big photo first.
     std::vector<std::string> cover_thumbs;
   };
   std::vector<folder_card> folder_subdirs;
+  // 0.48: folder_dir's files that are neither media nor folders, natural order.
+  std::vector<mv::io::dir_entry> folder_files;
   std::string folder_dir;
   // Milestone H: a result listing instead of a directory (mv_folder_open_list).
   bool folder_is_list = false;
@@ -1350,6 +1353,13 @@ void submit_prefetch(mv_session* session, uint32_t index, mv::generation gen) {
 void apply_folder_list(mv_session* session, std::vector<mv::io::listed_item> listed,
                        bool changed);
 
+// 0.48: the folder's other files, published before the listing's FOLDER_READY
+// so a host reading them on that completion sees this pass's set.
+void set_folder_files(mv_session* session, std::vector<mv::io::dir_entry> files) {
+  std::lock_guard lock(session->folder_mutex);
+  session->folder_files = std::move(files);
+}
+
 // Child folders for gallery tiles. Additive: a failed subdir scan leaves the
 // previous tiles rather than wiping a listing that still has files.
 void refresh_subdirs(mv_session* session) {
@@ -1375,6 +1385,7 @@ void refresh_subdirs(mv_session* session) {
         card.subdir_count = old.subdir_count;
         card.requested = old.requested;
         card.loaded = old.loaded;
+        card.has_other_files = old.has_other_files;
         card.cover_thumbs = old.cover_thumbs;
         break;
       }
@@ -1469,6 +1480,7 @@ void submit_folder_summary(mv_session* session, uint32_t index) {
             card.subdir_count = value.subdir_count;
             card.photos_inside = value.photos_inside;
             card.search_incomplete = value.search_incomplete;
+            card.has_other_files = value.has_other_files;
             card.loaded = true;
             card.cover_thumbs = std::move(thumbs);
             break;
@@ -1888,8 +1900,10 @@ void on_folder_watch(void* user) {
     }
     if (dir.empty()) return status::ok;
     session->folder_generation.fetch_add(1, std::memory_order_relaxed);
-    auto listed = mv::io::list_still_files(dir);
+    std::vector<mv::io::dir_entry> others;
+    auto listed = mv::io::list_still_files(dir, &others);
     if (!listed) return listed.error();
+    set_folder_files(session, std::move(others));
     apply_folder_list(session, mv::io::pair_listing(std::move(listed).value()), true);
     return status::ok;
   });
@@ -1913,6 +1927,7 @@ status open_remote_folder(mv_session* session, std::string key, uint64_t* out_jo
     session->folder_listing.clear();
     session->folder_items.clear();
     session->folder_subdirs.clear();
+    session->folder_files.clear();
     session->folder_selected = 0;
   }
   if (!session->thumbs.is_open()) {
@@ -2327,6 +2342,7 @@ mv_status MV_CALL mv_folder_open(mv_session_t session, const char* utf8_dir,
       session->folder_listing.clear();
       session->folder_items.clear();
       session->folder_subdirs.clear();
+      session->folder_files.clear();
       session->folder_selected = 0;
     }
     if (!session->thumbs.is_open()) {
@@ -2342,8 +2358,10 @@ mv_status MV_CALL mv_folder_open(mv_session_t session, const char* utf8_dir,
           // and a later start() was never seen. A change during the scan now
           // costs one extra refresh instead.
           (void)session->watcher.start(dir, &on_folder_watch, session);
-          auto listed = mv::io::list_still_files(dir);
+          std::vector<mv::io::dir_entry> others;
+          auto listed = mv::io::list_still_files(dir, &others);
           if (!listed) return listed.error();
+          set_folder_files(session, std::move(others));
           apply_folder_list(session, mv::io::pair_listing(std::move(listed).value()), false);
           return status::ok;
         },
@@ -2415,6 +2433,7 @@ mv_status MV_CALL mv_folder_open_list(mv_session_t session, const char* title_ut
       session->folder_listing.clear();
       session->folder_items.clear();
       session->folder_subdirs.clear();
+      session->folder_files.clear();
       session->folder_selected = 0;
     }
     if (!session->thumbs.is_open()) {
@@ -3195,6 +3214,7 @@ mv_status MV_CALL mv_folder_close(mv_session_t session) {
       session->folder_select_path.clear();
       session->folder_items.clear();
       session->folder_subdirs.clear();
+      session->folder_files.clear();
       session->folder_selected = 0;
     }
     // A host showing the listing learns it is empty (a result list closed
@@ -3247,6 +3267,49 @@ mv_status MV_CALL mv_folder_subfolder_path(mv_session_t session, uint32_t index,
   }));
 }
 
+mv_status MV_CALL mv_folder_file_count(mv_session_t session, uint32_t* out_count) {
+  return static_cast<mv_status>(guard("mv_folder_file_count", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    MV_REQUIRE(out_count != nullptr, "out_count must not be null");
+    std::lock_guard lock(session->folder_mutex);
+    *out_count = static_cast<uint32_t>(session->folder_files.size());
+    return status::ok;
+  }));
+}
+
+mv_status MV_CALL mv_folder_file_at(mv_session_t session, uint32_t index, mv_folder_file* out_file) {
+  return static_cast<mv_status>(guard("mv_folder_file_at", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    MV_REQUIRE(out_file != nullptr, "out_file must not be null");
+    std::lock_guard lock(session->folder_mutex);
+    MV_REQUIRE(index < session->folder_files.size(), "index out of range");
+    const auto& e = session->folder_files[index];
+    out_file->size = e.size;
+    out_file->mtime_unix = e.mtime_unix;
+    return status::ok;
+  }));
+}
+
+mv_status MV_CALL mv_folder_file_name(mv_session_t session, uint32_t index, char* utf8,
+                                      uint32_t cap, uint32_t* out_bytes) {
+  return static_cast<mv_status>(guard("mv_folder_file_name", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    std::lock_guard lock(session->folder_mutex);
+    MV_REQUIRE(index < session->folder_files.size(), "index out of range");
+    return copy_utf8(session->folder_files[index].name_utf8, utf8, cap, out_bytes);
+  }));
+}
+
+mv_status MV_CALL mv_folder_file_path(mv_session_t session, uint32_t index, char* utf8,
+                                      uint32_t cap, uint32_t* out_bytes) {
+  return static_cast<mv_status>(guard("mv_folder_file_path", [&]() -> status {
+    MV_REQUIRE(valid(session), "session must not be null");
+    std::lock_guard lock(session->folder_mutex);
+    MV_REQUIRE(index < session->folder_files.size(), "index out of range");
+    return copy_utf8(session->folder_files[index].path_utf8, utf8, cap, out_bytes);
+  }));
+}
+
 mv_status MV_CALL mv_folder_summary_at(mv_session_t session, uint32_t index,
                                        mv_folder_summary* out_summary) {
   return static_cast<mv_status>(guard("mv_folder_summary_at", [&]() -> status {
@@ -3262,6 +3325,7 @@ mv_status MV_CALL mv_folder_summary_at(mv_session_t session, uint32_t index,
     if (!card.cover_thumbs.empty()) s.flags |= 2u;
     if (card.photos_inside) s.flags |= 4u;
     if (card.search_incomplete) s.flags |= 8u;
+    if (card.has_other_files) s.flags |= 16u;
     s.cover_count = static_cast<uint32_t>(card.cover_thumbs.size());
     *out_summary = s;
     return status::ok;

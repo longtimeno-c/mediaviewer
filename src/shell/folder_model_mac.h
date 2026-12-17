@@ -88,6 +88,9 @@ class folder_model {
   struct listing {
     std::vector<io::dir_entry> items;
     std::vector<io::subdir_entry> subdirs;
+    // The directory's files that are neither media nor folders (installers,
+    // documents), natural order; empty for a list. The gallery's Files section.
+    std::vector<io::dir_entry> files;
     std::vector<std::int64_t> moments;
     std::string title;
     std::string dir;
@@ -199,6 +202,7 @@ class folder_model {
     std::string dir;
     std::vector<io::dir_entry> items;
     std::vector<io::subdir_entry> subdirs;
+    std::vector<io::dir_entry> files;  // listing::files
     // Milestone H result lists: parallel to `items`, and the list's title.
     std::vector<std::int64_t> moments;
     std::string list_title;

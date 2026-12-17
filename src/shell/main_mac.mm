@@ -894,6 +894,9 @@ struct MvListMemory {
 - (BOOL)subfolderNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (void)openSubfolderAtIndex:(NSInteger)index;
 - (void)requestFolderSummaryAtIndex:(NSInteger)index;
+- (NSInteger)otherFileCount;
+- (const mv::io::dir_entry*)otherFileAtIndex:(NSInteger)index;
+- (BOOL)otherFileText:(NSInteger)index name:(BOOL)name into:(char*)buf size:(int32_t)size;
 - (NSInteger)crumbCount;
 - (BOOL)crumbPathAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (void)openCrumbAtIndex:(NSInteger)index;
@@ -1542,6 +1545,25 @@ extern "C" bool mv_chrome_subfolder_path(int32_t index, char* out_buf, int32_t o
 extern "C" bool mv_chrome_subfolder_name(int32_t index, char* out_buf, int32_t out_buf_size) {
   if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
   return [g_chrome_app subfolderNameAtIndex:index into:out_buf size:out_buf_size] == YES;
+}
+extern "C" int32_t mv_chrome_file_count(void) {
+  return g_chrome_app ? static_cast<int32_t>([g_chrome_app otherFileCount]) : 0;
+}
+extern "C" bool mv_chrome_file_path(int32_t index, char* out_buf, int32_t out_buf_size) {
+  if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
+  return [g_chrome_app otherFileText:index name:NO into:out_buf size:out_buf_size] == YES;
+}
+extern "C" bool mv_chrome_file_name(int32_t index, char* out_buf, int32_t out_buf_size) {
+  if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
+  return [g_chrome_app otherFileText:index name:YES into:out_buf size:out_buf_size] == YES;
+}
+extern "C" bool mv_chrome_file_info(int32_t index, int64_t* out_size, int64_t* out_mtime_unix) {
+  if (!g_chrome_app) return false;
+  const mv::io::dir_entry* e = [g_chrome_app otherFileAtIndex:index];
+  if (!e) return false;
+  if (out_size) *out_size = static_cast<int64_t>(e->size);
+  if (out_mtime_unix) *out_mtime_unix = e->mtime_unix;
+  return true;
 }
 extern "C" void mv_chrome_open_subfolder(int32_t index) {
   if (g_chrome_app) [g_chrome_app openSubfolderAtIndex:index];
@@ -4119,6 +4141,9 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // breadcrumb trail through the tree, and the gallery's keyboard position
   // while it is on a folder tile (-1 = on the images).
   std::vector<mv::io::subdir_entry> _subdirs;
+  // The open folder's other files (folder_model::listing::files), the
+  // gallery's Files section.
+  std::vector<mv::io::dir_entry> _otherFiles;
   mv::shell::browse_path _browsePath;
   NSInteger _folderCursor;
   // Child folder we just left. Applied once, when that parent's listing arrives,
@@ -6341,6 +6366,7 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
     }
   }
   _subdirs = std::move(listing.subdirs);
+  _otherFiles = std::move(listing.files);
   if (_folderCursor >= static_cast<NSInteger>(_subdirs.size())) {
     _folderCursor = static_cast<NSInteger>(_subdirs.size()) - 1;
   }
@@ -7983,6 +8009,21 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
   return MvCopyUtf8(_subdirs[static_cast<std::size_t>(index)].path_utf8, buf, size);
 }
 
+- (NSInteger)otherFileCount {
+  return static_cast<NSInteger>(_otherFiles.size());
+}
+
+- (const mv::io::dir_entry*)otherFileAtIndex:(NSInteger)index {
+  if (index < 0 || static_cast<std::size_t>(index) >= _otherFiles.size()) return nullptr;
+  return &_otherFiles[static_cast<std::size_t>(index)];
+}
+
+- (BOOL)otherFileText:(NSInteger)index name:(BOOL)name into:(char*)buf size:(int32_t)size {
+  const mv::io::dir_entry* e = [self otherFileAtIndex:index];
+  if (!e) return NO;
+  return MvCopyUtf8(name ? e->name_utf8 : e->path_utf8, buf, size);
+}
+
 // A tile's name: a remote folder's key names nothing a person knows.
 - (BOOL)subfolderNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size {
   if (index < 0 || static_cast<std::size_t>(index) >= _subdirs.size()) return NO;
@@ -8024,6 +8065,7 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
         int32_t flags = 0;
         if (summary.photos_inside) flags |= 1;
         if (summary.search_incomplete) flags |= 2;
+        if (summary.has_other_files) flags |= 4;
         if (!summary.has_cover) {
           deliver(dir_path, true, summary.media_count, summary.subdir_count, flags, {});
           return;
@@ -10247,8 +10289,23 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
           mv::shell::photos::is_key(_items[_index.current()].path_utf8)) {
         return mv::shell::photos::show_in_photos(_items[_index.current()].path_utf8) ? YES : NO;
       }
+      // In the gallery the outlined folder tile is what is shown; with no file
+      // selected at all, the open folder itself opens in Finder.
+      if (_galleryVisible && _folderCursor >= 0 && static_cast<std::size_t>(_folderCursor) < _subdirs.size()) {
+        const std::string& dir = _subdirs[static_cast<std::size_t>(_folderCursor)].path_utf8;
+        if (!mv::remote::is_key(dir)) {
+          NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dir.c_str()] isDirectory:YES];
+          [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ url ]];
+          return YES;
+        }
+      }
       NSString* path = [self currentItemPathForDrag];
-      if (!path) return NO;
+      if (!path) {
+        if (_currentDir.empty() || mv::remote::is_key(_currentDir)) return NO;
+        NSString* dir = [NSString stringWithUTF8String:_currentDir.c_str()];
+        if (!dir) return NO;
+        return [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:dir isDirectory:YES]] ? YES : NO;
+      }
       [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:path] ]];
       return YES;
     }
