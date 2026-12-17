@@ -854,6 +854,8 @@ bool attach_ai(std::unique_ptr<mv::addon::loaded_addon>& loaded) {
   mv::addon::publish_ai_eyes(mv::addon::ai_eyes(static_cast<const mv_ai_api*>(table)));  // edit-adjust slice 6
   mv::addon::publish_ai_faces(mv::addon::ai_faces(static_cast<const mv_ai_api*>(table)));  // edit-refresh S10
   mv::addon::publish_ai_person_faces(mv::addon::ai_person_faces(static_cast<const mv_ai_api*>(table)));  // Faces donors
+  mv::addon::publish_ai_same_size(mv::addon::ai_same_size(static_cast<const mv_ai_api*>(table)));  // albums: a moved file
+  mv::addon::publish_ai_suggestions(mv::addon::ai_suggestions(static_cast<const mv_ai_api*>(table)));  // suggested albums
   // The phone's catalogue for the Phone access add-on (host table catalogue_*,
   // docs/plans/phone-access-addon.md §2): the writer only.
   if (!s.reader) mv::addon::catalogue::set_provider(mv::addon::catalogue::from_ai(static_cast<const mv_ai_api*>(table)));

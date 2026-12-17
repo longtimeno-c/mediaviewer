@@ -10178,6 +10178,42 @@ TEST_CASE("a phone's reader ranks a description the gate holds back by closeness
   CHECK(ranked(*phone, "photo", MV_AI_KIND_ALL, false).size() == 3);
 }
 
+TEST_CASE("suggested albums: a pass runs in the background over the index and leaves screenshots out",
+          "[ai][engine][suggest]") {
+  rig r;
+  for (int i = 0; i < 30; ++i) r.file("party_" + std::to_string(100 + i) + ".jpg", 16 + static_cast<std::size_t>(i));
+  r.file("Screenshot 2026-12-14.png", 99);
+  r.start();
+  REQUIRE(r.eng->index_folder(utf8(r.photos()), false));
+  REQUIRE(r.idle());
+  // The first call starts the pass and answers at once.
+  auto first = r.eng->album_suggestions_json();
+  REQUIRE(first);
+  std::optional<mv::json::value> doc;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kSettleMs);
+  for (;;) {
+    auto now = r.eng->album_suggestions_json();
+    REQUIRE(now);
+    doc = mv::json::parse(*now);
+    REQUIRE(doc);
+    if (*doc->str("state") == "ready" || std::chrono::steady_clock::now() > until) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  REQUIRE(*doc->str("state") == "ready");
+  const auto* list = doc->find("suggestions");
+  REQUIRE(list);
+  // 31 files written within seconds of each other: one event of the 30 photos, not the screenshot.
+  std::size_t events = 0;
+  for (const auto& s : list->a) {
+    if (*s.str("kind") != "event") continue;
+    ++events;
+    const auto& items = s.find("items")->a;
+    CHECK(items.size() == 30);
+    for (const auto& it : items) CHECK(it.s.find("Screenshot") == std::string::npos);
+  }
+  CHECK(events == 1);
+}
+
 // ---- #832 Clear-out, S0: the signals the piles will be built from -------------------------
 
 TEST_CASE("pixel statistics tell a black frame, a flat grey and a sharp pattern apart", "[ai][clearout]") {

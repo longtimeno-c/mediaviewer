@@ -112,6 +112,9 @@ include("${MV_ROOT}/cmake/enhance.cmake")
 # Driftwire (docs/design/28): the engine, the add-on and the relay tool, and
 # their suites, on Linux.
 include("${MV_ROOT}/cmake/driftwire.cmake")
+# Albums (docs/plans/albums.md): the model and store, and the server's albums the Driftwire
+# service keeps (linked into mv_driftwire_cli_core, so its serve tests run here).
+include("${MV_ROOT}/cmake/album.cmake")
 include("${MV_ROOT}/cmake/phone.cmake")
 
 # ---- tests ----------------------------------------------------------------------

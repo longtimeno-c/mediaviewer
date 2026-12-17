@@ -27,7 +27,13 @@ struct dir_entry {
 // video containers. The listing filters by extension; decode still probes
 // magic bytes. Sorted by name, case-insensitive. Pairing (RAW+JPEG, Live
 // Photo) and companion hiding happen after the scan (docs/design/04).
-[[nodiscard]] result<std::vector<dir_entry>> list_still_files(std::string_view utf8_dir);
+//
+// `other`, when given, receives the folder's remaining files from the same pass
+// (anything not in the listing set: installers, documents, archives), sorted the
+// same way, so the gallery can show a folder's whole contents as Explorer and
+// Finder do. Hidden, system and OS junk files (Thumbs.db, .DS_Store) go to neither.
+[[nodiscard]] result<std::vector<dir_entry>> list_still_files(std::string_view utf8_dir,
+                                                              std::vector<dir_entry>* other = nullptr);
 
 // A direct child directory (docs/design/10 PR 26, multi-folder browsing).
 struct subdir_entry {
@@ -74,6 +80,9 @@ struct folder_summary {
   // The bounded walk stopped before it could decide. No cover in that case
   // means "not fully looked", not "folders only".
   bool search_incomplete = false;
+  // The folder itself holds files that are not media (an installer, a PDF): a
+  // tile with no photos then says so rather than "Empty".
+  bool has_other_files = false;
   dir_entry cover;                  // first media file, here or in a descendant
   // `cover` first, then up to kFolderCovers - 1 more; empty when !has_cover.
   std::vector<dir_entry> covers;

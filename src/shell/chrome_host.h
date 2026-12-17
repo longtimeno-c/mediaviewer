@@ -486,7 +486,7 @@ static_assert(static_cast<int>(command_id::kind_filter_set) == 174);
 // Issue #614: the Open flyout's Print… (IslandHost.Command.Print).
 static_assert(static_cast<int>(command_id::print) == 184);
 // #832 S2: Clear out… (IslandHost.Command.ClearoutOpen).
-static_assert(static_cast<int>(command_id::clearout_open) == 233);
+static_assert(static_cast<int>(command_id::clearout_open) == 236);
 // docs/plans/edit-refresh.md S1 / S2 (IslandHost.cs Command.PaneWider .. AutoEnhance); 212 is
 // search_this_person (#642), appended first.
 static_assert(static_cast<int>(command_id::pane_wider) == 213 &&
@@ -1322,6 +1322,11 @@ class chrome_host {
   // with the last preset (kind 1, Ctrl+Shift+F7). Optional entry point: a
   // chrome without it ignores the call.
   void show_import(std::int32_t kind, const std::string& paths_json) noexcept;
+  // docs/plans/albums.md (#819): the Collections sheet (IslandHost.Collections.cs), opened for
+  // the view (kind 0), adding the selection to an album (1) or the folder on screen as an
+  // album (2). `json` is {"paths":[the selection, for 1],"folder":"<the folder on screen on
+  // this computer, or ''>"}. False when the chrome has no such entry or did not open it.
+  [[nodiscard]] bool show_collections(std::int32_t kind, const std::string& json) noexcept;
   // Issue #444 (docs/design/16 "Share"): the one share command's files are
   // gathered. `target` and `from` are shell::share_target / share_from: the
   // menu (Driftwire, Windows Share) anchored where it was asked, or the entry
@@ -1463,6 +1468,7 @@ class chrome_host {
   chrome_entry_fn apply_audio_ = nullptr;
   chrome_entry_fn set_command_table_ = nullptr;
   chrome_entry_fn show_import_ = nullptr;
+  chrome_entry_fn show_collections_ = nullptr;  // optional: the Collections sheet
   chrome_entry_fn share_menu_ = nullptr;
   chrome_entry_fn recognize_text_ = nullptr;  // text in images, optional
   chrome_entry_fn show_addon_ = nullptr;  // Milestone H
