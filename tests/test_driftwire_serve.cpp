@@ -21,6 +21,8 @@
 #include "wire/known.h"
 #include "wire/noise.h"
 #include "wire/serve.h"
+#include "addons/driftwire/serve_albums.h"
+#include "album/album.h"
 #include "wire/serve_backup.h"
 #include "wire/serve_client.h"
 #include "wire/udp_hub.h"
@@ -113,6 +115,7 @@ struct service_fixture {
   std::function<std::unique_ptr<sp::net::listener>()> make_listener;
   std::function<std::string()> storage;  // options::storage (the host's drives keeper)
   std::shared_ptr<serve::convert::service> converter;  // options::converter
+  bool albums = false;                                  // options::albums: the library's albums
 
   explicit service_fixture(int per_minute = 10000, int pending_per_source = 2, int pending_all = 16, int sessions = 8,
                            std::function<std::unique_ptr<sp::net::listener>()> listener_maker = {})
@@ -184,6 +187,7 @@ struct service_fixture {
     o.make_listener = make_listener;
     o.storage = storage;
     o.converter = converter;
+    if (albums) o.albums = serve::album_hooks_for(std::make_shared<serve::album_book>(utf8(data)));
     auto started = serve::server::start(o);
     REQUIRE(started);
     srv = std::move(*started);
@@ -3526,4 +3530,203 @@ TEST_CASE("serve change: a device made view-only during a long copy stops it at 
   CHECK_FALSE(fs::exists(s.backup / "Album"));
   CHECK(leftovers_under(s.backup) == 0);
   for (int i = 0; i < 4; ++i) CHECK(slurp(s.library / "Album" / ("p" + std::to_string(i) + ".jpg")) == marker(i, 40000));
+}
+
+
+// ---- albums on the server (docs/plans/albums.md §3–§5, issue #819 slice 2) ---------------------
+
+namespace {
+
+struct album_device {
+  mv::album::state s;
+  mv::album::clock c;
+  int n = 0;
+  char tag;
+  std::int64_t now = 1'000'000;
+  album_device(const char* name, char t) : c(name), tag(t) {}
+  mv::album::editor ed() {
+    now += 1000;
+    return mv::album::editor{s, c, now, [this](std::size_t digits) {
+                               std::string h = std::string(1, tag) + std::to_string(++n);
+                               std::string out;
+                               for (char ch : h) {
+                                 static constexpr char k[] = "0123456789abcdef";
+                                 out.push_back(k[(ch >> 4) & 0xF]);
+                                 out.push_back(k[ch & 0xF]);
+                               }
+                               out.resize(digits, '0');
+                               return out;
+                             }};
+  }
+  void take(const std::string& json) {
+    auto in = mv::album::decode(json);
+    REQUIRE(in);
+    mv::album::merge(s, *in);
+    c.observe(mv::album::newest(*in));
+  }
+};
+
+mv::album::item_ref server_item(const std::string& root, const std::string& rel) {
+  mv::album::item_ref r;
+  r.src = mv::album::source::server;
+  r.library = "1234567890abcdef";
+  r.path = mv::album::server_path(root, rel);
+  return r;
+}
+
+}  // namespace
+
+TEST_CASE("serve albums: the book merges, numbers its changes and shows a guest only its albums",
+          "[driftwire-serve][album]") {
+  scratch_dir dir{"serve_albums_book"};
+  serve::album_book book(utf8(dir.root()));
+  album_device mac("mac", 'a');
+  const std::string trip = mac.ed().create("Trip");
+  const std::string home = mac.ed().create("Home");
+  const auto entries = mac.ed().add(trip, {server_item(kRootA, "a.jpg"), server_item(kRootA, "b.jpg")});
+  REQUIRE(entries.size() == 2);
+  REQUIRE_FALSE(mac.ed().add(home, {server_item(kRootA, "c.jpg")}).empty());
+  serve::album_view owner;
+  owner.edit = true;
+  auto a = book.sync(0, mv::album::encode(mac.s), owner, 0);
+  REQUIRE(a);
+  CHECK(a->rev == 1);
+  // Since 1: nothing new. Since 0: both.
+  CHECK(mv::album::decode(book.sync(1, "", owner, 0)->body)->collections.empty());
+  CHECK(mv::album::decode(book.sync(0, "", owner, 0)->body)->collections.size() == 2);
+  // A change to one album: only it comes back after rev 1.
+  REQUIRE(mac.ed().rename(home, "At home"));
+  REQUIRE(book.sync(0, mv::album::encode(mac.s), owner, 0)->rev == 2);
+  auto changed = mv::album::decode(book.sync(1, "", owner, 0)->body);
+  REQUIRE(changed->collections.size() == 1);
+  CHECK(changed->collections.begin()->first == home);
+  // The same put again changes nothing: no new revision.
+  CHECK(book.sync(0, mv::album::encode(mac.s), owner, 0)->rev == 2);
+  // A guest of the trip: only it, only its present entries, read-only.
+  REQUIRE(mac.ed().remove(trip, {entries[1]}));
+  REQUIRE(book.sync(0, mv::album::encode(mac.s), owner, 0));
+  serve::album_view guest;
+  guest.only = std::set<std::string>{trip};
+  auto seen = mv::album::decode(book.sync(0, "", guest, 0)->body);
+  REQUIRE(seen->collections.size() == 1);
+  CHECK(seen->collections.at(trip).entries.size() == 1);
+  CHECK(book.sync(0, mv::album::encode(mac.s), guest, 0).error() == mv::status::permission_denied);
+  CHECK(book.allows_file({trip}, kRootA, "a.jpg"));
+  CHECK_FALSE(book.allows_file({trip}, kRootA, "b.jpg"));  // removed from the album
+  CHECK_FALSE(book.allows_file({trip}, kRootA, "c.jpg"));  // in another album
+  CHECK_FALSE(book.allows_file({home}, kRootA, "a.jpg"));
+  // Folder-scoped, no albums: none.
+  serve::album_view folders;
+  folders.only = std::set<std::string>{};
+  CHECK(mv::album::decode(book.sync(0, "", folders, 0)->body)->collections.empty());
+  // A Mac file in a server album is refused (O2): nothing on a Mac is ever a guest's.
+  album_device pc("pc", 'b');
+  const std::string mixed = pc.ed().create("Mixed");
+  mv::album::item_ref mine;
+  mine.path = "/Users/me/x.jpg";
+  REQUIRE_FALSE(pc.ed().add(mixed, {mine}).empty());
+  CHECK(book.sync(0, mv::album::encode(pc.s), owner, 0).error() == mv::status::invalid_arg);
+  // The revisions survive a restart.
+  serve::album_book again(utf8(dir.root()));
+  CHECK(again.rev() == 3);
+  CHECK(mv::album::decode(again.sync(2, "", owner, 0)->body)->collections.size() == 1);
+}
+
+TEST_CASE("serve albums: two devices edit offline and converge through the service; a guest sees its album",
+          "[driftwire-serve][album]") {
+  service_fixture s;
+  s.srv.reset();
+  s.albums = true;
+  s.start(10000);
+  write_file(s.library / "a.jpg", std::string(64, 'a'));
+  write_file(s.library / "b.jpg", std::string(64, 'b'));
+  write_file(s.library / "secret.jpg", std::string(64, 's'));
+  auto opts = s.client_options();
+  opts.ops |= serve::kAlbumsOp;
+  auto mac_link = serve::client::open(s.connect(), opts);
+  REQUIRE(mac_link);
+  REQUIRE((*mac_link)->has_albums());
+  const key32 pc_key = random_key();
+  REQUIRE(s.pair(pc_key, "PC"));
+  auto pc_opts = s.client_options(pc_key);
+  pc_opts.ops |= serve::kAlbumsOp;
+  auto pc_link = serve::client::open(s.connect(), pc_opts);
+  REQUIRE(pc_link);
+
+  album_device mac("mac", 'a'), pc("pc", 'b');
+  const std::string trip = mac.ed().create("Trip");
+  REQUIRE_FALSE(mac.ed().add(trip, {server_item(kRootA, "a.jpg")}).empty());
+  auto up = (*mac_link)->albums(0, mv::album::encode(mac.s));
+  REQUIRE(up);
+  const std::int64_t r1 = up->rev;
+  auto down = (*pc_link)->albums(0, "");
+  REQUIRE(down);
+  pc.take(down->state);
+  REQUIRE(mv::album::find(pc.s, trip));
+  // Offline, both rename and both add; the PC's rename is the later one.
+  REQUIRE(mac.ed().rename(trip, "Lisbon"));
+  REQUIRE_FALSE(mac.ed().add(trip, {server_item(kRootA, "b.jpg")}).empty());
+  pc.now = mac.now + 5000;
+  REQUIRE(pc.ed().rename(trip, "Lisbon 2026"));
+  REQUIRE_FALSE(pc.ed().add(trip, {server_item(kRootA, "secret.jpg")}).empty());
+  REQUIRE((*pc_link)->albums(r1, mv::album::encode(mv::album::changed_since(pc.s, {}))));
+  auto back = (*mac_link)->albums(r1, mv::album::encode(mac.s));
+  REQUIRE(back);
+  mac.take(back->state);
+  pc.take((*pc_link)->albums(r1, "")->state);
+  CHECK(mv::album::encode(mac.s) == mv::album::encode(pc.s));
+  CHECK(mv::album::find(mac.s, trip)->name.v == "Lisbon 2026");
+  CHECK(mv::album::ordered(*mv::album::find(mac.s, trip)).size() == 3);  // every add survived
+  // The PC takes secret.jpg out again: the guest below must not read it.
+  for (const mv::album::entry* e : mv::album::ordered(*mv::album::find(pc.s, trip))) {
+    if (e->ref.path == mv::album::server_path(kRootA, "secret.jpg")) REQUIRE(pc.ed().remove(trip, {e->id}));
+  }
+  REQUIRE((*pc_link)->albums(0, mv::album::encode(pc.s)));
+
+  // A guest scoped to the trip: sees it alone, reads its files though it may list no folder.
+  const key32 guest_key = random_key();
+  {
+    std::vector<serve::grants::grant> list;
+    REQUIRE(serve::grants::load(*s.store, list));
+    serve::grants::grant g;
+    g.name = "Guest";
+    g.key = public_of(guest_key);
+    g.guest = true;
+    g.backup = false;
+    g.roots = std::vector<std::string>{};
+    g.albums = std::vector<std::string>{trip};
+    g.created = 1;
+    list.push_back(g);
+    REQUIRE(serve::grants::save(*s.store, list));
+  }
+  auto g_opts = s.client_options(guest_key);
+  g_opts.ops |= serve::kAlbumsOp;
+  auto guest = serve::client::open(s.connect(), g_opts);
+  REQUIRE(guest);
+  auto theirs = (*guest)->albums(0, "");
+  REQUIRE(theirs);
+  auto st = mv::album::decode(theirs->state);
+  REQUIRE(st->collections.size() == 1);
+  CHECK(st->collections.begin()->second.entries.size() == 2);  // present ones only
+  CHECK((*guest)->albums(0, mv::album::encode(pc.s)).error() == mv::status::permission_denied);
+  auto roots = (*guest)->roots();
+  REQUIRE(roots);
+  CHECK(root_of(*roots, kRootA) == nullptr);           // no folder to browse
+  CHECK((*guest)->stat(kRootA, "a.jpg"));              // but its album's photos
+  CHECK((*guest)->stat(kRootA, "b.jpg"));
+  CHECK_FALSE((*guest)->stat(kRootA, "secret.jpg"));   // taken out of the album
+  CHECK_FALSE((*guest)->list(kRootA, ""));
+  auto rs = (*guest)->read_range(kRootA, "a.jpg", 0, UINT64_MAX);
+  REQUIRE(rs);
+  CHECK(read_all(**rs).size() == 64);
+}
+
+TEST_CASE("serve albums: a service without albums does not offer them", "[driftwire-serve][album]") {
+  service_fixture s;
+  auto opts = s.client_options();
+  opts.ops |= serve::kAlbumsOp;
+  auto c = serve::client::open(s.connect(), opts);
+  REQUIRE(c);
+  CHECK_FALSE((*c)->has_albums());
+  CHECK((*c)->albums(0, "").error() == mv::status::unsupported_format);
 }

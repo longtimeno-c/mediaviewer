@@ -54,7 +54,7 @@ serve::client::options options_for(const service_config& c) {
   // Changing the shared folders (docs/design/28 "Changing files"): asked for always; a
   // service older than them, or a "view" device, leaves them out or refuses each request.
   o.ops = serve::kAllOps | serve::kWriteOp | serve::kWritesAtOnceOp | serve::kConvertOp | serve::kChangeOps |
-          serve::kClaimsOp;
+          serve::kClaimsOp | serve::kAlbumsOp;
   if (c.upgrade) o.ops |= serve::kUpgradeOp;  // granted only on a relayed link
   if (c.admin) o.ops |= serve::kAdminOp;  // granted to a device paired for good, behind the passphrase
   return o;
@@ -963,6 +963,16 @@ result<serve::stat_info> link_session::stat(const std::string& root, const std::
   auto c = client(nullptr);
   if (!c) return err(c.error());
   auto r = (*c)->stat(root, rel);
+  if (!r && r.error() == status::io) dropped(*c);
+  return r;
+}
+
+result<serve::client::albums_answer> link_session::albums(std::int64_t since, const std::string& put) {
+  stream_slot slot(*this, nullptr);
+  if (!slot.held()) return err(status::cancelled);
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  auto r = (*c)->albums(since, put);
   if (!r && r.error() == status::io) dropped(*c);
   return r;
 }

@@ -531,6 +531,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/driftwire.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/phone.cmake")
 # Another desktop opens the host's drives (docs/plans/desktop-client.md): part of the app.
 include("${CMAKE_CURRENT_LIST_DIR}/remote.cmake")
+# Albums (docs/plans/albums.md): part of the app.
+include("${CMAKE_CURRENT_LIST_DIR}/album.cmake")
 
 # Milestone H: host table v2's pixels (src/abi/addon_media.h) over the still
 # pipeline, the clip sampler and the JPEG-512 cache. In the app; knows no
@@ -762,6 +764,8 @@ set(MV_MAC_HOST_SOURCES
   # docs/plans/desktop-client.md §6a: a paired server's SMB shares in the Finder (NetFS).
   src/shell/lan_share_mac.mm
   src/shell/lan_share_mac.h
+  # Albums (docs/plans/albums.md): mv_albums_*, portable, the same file as Windows' core.
+  src/abi/album_abi.cpp
 )
 set_source_files_properties(
   src/shell/main_mac.mm
@@ -787,6 +791,7 @@ function(mv_mac_host target)
     # Phone access is the add-on's.
     mv_phone
     mv_remote
+    mv_album_store
     mv_io
     mv_player
     imgui::imgui
@@ -937,6 +942,10 @@ if(MV_BUILD_TESTS)
   add_executable(mv_tests
     tests/test_result.cpp
     tests/test_gallery_groups.cpp  # #814: the gallery's date groups, capture_day
+    # docs/plans/albums.md: the album model, its merge and conflict rule, the store.
+    tests/test_album.cpp
+    tests/test_album_abi.cpp
+    src/abi/album_abi.cpp
     tests/test_spsc_ring.cpp
     tests/test_job_system.cpp
     tests/test_boot_timeline.cpp
@@ -1096,7 +1105,7 @@ if(MV_BUILD_TESTS)
     # Issue #344 slice 3: the Places add-on's map, Place section and search.
     tests/test_places.cpp
   )
-  target_link_libraries(mv_tests PRIVATE
+  target_link_libraries(mv_tests PRIVATE mv_album_store mv_serve_albums
     mv_remote
     mv_wire
     mv_core
@@ -1218,10 +1227,11 @@ if(MV_BUILD_TESTS)
   # MV_AI_EVAL_DIR) point at staged files. arm64 only, like the pack.
   if(TARGET mv_ai)
     include("${CMAKE_CURRENT_LIST_DIR}/mobile-link.cmake")
-    add_executable(mv_mobile_link_tests tests/test_mobile_link.cpp tests/test_mobile_backup.cpp src/addons/driftwire/bt_none.cpp
+    add_executable(mv_mobile_link_tests tests/test_mobile_link.cpp tests/test_mobile_backup.cpp tests/test_mobile_albums.cpp
+      src/addons/driftwire/bt_none.cpp
       # The Mac's Photos backup and the iPhone's into one server folder at once (portable engine).
       tests/test_backup_together.cpp src/shell/photos_backup.cpp)
-    target_link_libraries(mv_mobile_link_tests PRIVATE mv_mobile_link mv_driftwire_engine mv_ai_engine mv_io mv_infer
+    target_link_libraries(mv_mobile_link_tests PRIVATE mv_mobile_link mv_mobile_albums mv_driftwire_engine mv_ai_engine mv_io mv_infer
                           Catch2::Catch2WithMain ${MV_SODIUM_TARGET} ${MV_SQLITE_TARGET})
     target_include_directories(mv_mobile_link_tests PRIVATE src tests)
     set_target_properties(mv_mobile_link_tests PROPERTIES OSX_ARCHITECTURES "arm64")
@@ -1238,6 +1248,7 @@ if(MV_BUILD_TESTS)
       tests/test_phone_chain.cpp
       tests/test_catalogue_packed.cpp
       tests/test_ai_face_refine.cpp
+      tests/test_ai_suggest.cpp  # suggested albums (docs/plans/albums.md §8)
       tests/test_ai_infer.cpp
       tests/test_ai_audio.cpp
       tests/test_ai_query.cpp

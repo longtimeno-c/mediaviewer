@@ -332,6 +332,8 @@ expected chrome_host::load_now() noexcept {
 
   // Optional (Milestone G): a chrome without the Import hand-off still loads.
   show_import_ = get_entry(L"ShowImport");
+  // Optional the same way (docs/plans/albums.md): without it there is no Collections sheet.
+  show_collections_ = get_entry(L"ShowCollections");
   // Issue #444, optional the same way: without it the share menu does not open.
   share_menu_ = get_entry(L"ShareMenu");
   // Optional the same way: without it Copy Text in Image says OCR is not available.
@@ -1140,6 +1142,18 @@ void chrome_host::show_import(std::int32_t kind, const std::string& paths_json) 
   std::memcpy(buf.data() + 4, &len, 4);
   if (!paths_json.empty()) std::memcpy(buf.data() + 8, paths_json.data(), paths_json.size());
   (void)show_import_(buf.data(), static_cast<std::int32_t>(buf.size()));
+}
+
+bool chrome_host::show_collections(std::int32_t kind, const std::string& json) noexcept {
+  if (!attached_ || !show_collections_) return false;
+  // { int32 kind; int32 byte count; UTF-8 JSON }, mirrored by IslandHost.ShowCollections.
+  // 0 back: the sheet opened.
+  std::vector<std::uint8_t> buf(8 + json.size());
+  const auto len = static_cast<std::int32_t>(json.size());
+  std::memcpy(buf.data(), &kind, 4);
+  std::memcpy(buf.data() + 4, &len, 4);
+  if (!json.empty()) std::memcpy(buf.data() + 8, json.data(), json.size());
+  return show_collections_(buf.data(), static_cast<std::int32_t>(buf.size())) == 0;
 }
 
 bool chrome_host::show_addon(std::int32_t family, std::int32_t kind,
