@@ -209,11 +209,23 @@ typedef struct mv_addon_tag_facts {
    * 0 for a still, or when the header does not say. A host that knows it
    * returns a struct_size of MV_ADDON_TAG_FACTS_V3_SIZE. */
   int64_t duration_ms;
+  /* #832 (appended, Clear-out): the picture's size as shown (after a still's
+   * EXIF orientation or a clip's display matrix), 0 when the head does not
+   * say; whether a clip has a sound track (1) or none (0), -1 for a still or
+   * when nothing says; the software or encoder that wrote the file ("Lavf60.3.100",
+   * "Instagram"), empty when none. Never part of fields_utf8. A host that
+   * knows them returns a struct_size of MV_ADDON_TAG_FACTS_V4_SIZE. */
+  uint32_t width;
+  uint32_t height;
+  int32_t audio;
+  uint32_t reserved2;
+  char software_utf8[128];
 } mv_addon_tag_facts;
 /* The size before #405's fields: what an older host or add-on passes. */
 #define MV_ADDON_TAG_FACTS_V1_SIZE ((uint32_t)offsetof(mv_addon_tag_facts, rating))
 #define MV_ADDON_TAG_FACTS_V2_SIZE ((uint32_t)offsetof(mv_addon_tag_facts, duration_ms))
-#define MV_ADDON_TAG_FACTS_V3_SIZE ((uint32_t)sizeof(mv_addon_tag_facts))
+#define MV_ADDON_TAG_FACTS_V3_SIZE ((uint32_t)offsetof(mv_addon_tag_facts, width))
+#define MV_ADDON_TAG_FACTS_V4_SIZE ((uint32_t)sizeof(mv_addon_tag_facts))
 
 /* A face the camera marked in a still's metadata (host face_hints). */
 typedef struct mv_addon_face_hint {

@@ -30,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <mediaviewer/mediaviewer_ai.h>
@@ -41,6 +42,7 @@
 #include "addons/ai/fetch.h"
 #include "addons/ai/host.h"
 #include "addons/ai/index_db.h"
+#include "addons/ai/pixel_stats.h"
 #include "addons/ai/cloud_files.h"
 #include "wire/secrets.h"
 #include "addons/ai/pdf_reader.h"
@@ -856,6 +858,16 @@ class engine {
   // bookmark. True while more remain.
   bool backfill_tags();
   void adopt_tags(const asset_tags& t);
+  // #832 (Clear-out): photos indexed before their pixel statistics, measured
+  // while the picture pass is idle. Returns false (never skips the wait).
+  bool backfill_pixel_stats();
+  [[nodiscard]] std::vector<std::int64_t> unreadable_roots() const;
+  static pixel_stats_row stats_row(const asset_row& a, const pixel_measure& m);
+  // Set at start and whenever a walk adds or changes a still; cleared when
+  // the backfill finds nothing left.
+  std::atomic<bool> pixel_stats_pending_{true};
+  // Stills the backfill could not read since the last walk (control thread).
+  std::unordered_set<std::int64_t> stats_skipped_;
   // Pixels and files for an asset path: a file goes to the host, a Photos
   // library key ("photos:...") to the Photos source.
   [[nodiscard]] result<rgb_frame> still_of(const std::string& path, std::uint32_t edge) const;
@@ -941,6 +953,10 @@ class engine {
     bool has_location = false;
     double lat = 0, lon = 0;
     std::int64_t created = 0;
+    // #832: PhotoKit's size, the name as shot and photos_flag bits.
+    std::uint32_t width = 0, height = 0;
+    std::string name;
+    std::uint32_t flags = 0;
   };
   std::mutex photos_tags_m_;
   std::unordered_map<std::string, photos_tag> photos_tags_;

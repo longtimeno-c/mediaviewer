@@ -30,6 +30,7 @@
 #include <sstream>
 
 #include "addons/ai/passages.h"
+#include "addons/ai/pixel_stats.h"
 #include "addons/ai/platform.h"
 #include "addons/ai/query.h"
 #include "addons/ai/suggest.h"
@@ -120,46 +121,6 @@ constexpr std::size_t kPhotoBatch = 4;
 // the clip's own size by the host).
 constexpr std::uint32_t kTextEdge = 2048;
 
-// Box filter fitting the long edge (never enlarging): the host's decode_still
-// fit, on pixels already decoded. The picture pass decodes a photo owed its
-// text once at kTextEdge and shrinks it to its own edge with this.
-void fit_long_edge(rgb_frame& img, std::uint32_t edge) {
-  const std::uint32_t w = img.width, h = img.height;
-  const std::uint32_t long_edge = std::max(w, h);
-  if (edge == 0 || long_edge <= edge || w == 0 || h == 0) return;
-  const std::uint32_t dw = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::uint64_t{w} * edge / long_edge));
-  const std::uint32_t dh = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::uint64_t{h} * edge / long_edge));
-  std::vector<std::uint8_t> out(static_cast<std::size_t>(dw) * dh * 3);
-  const std::uint8_t* src = img.rgb.data();
-  for (std::uint32_t y = 0; y < dh; ++y) {
-    const std::uint32_t y0 = static_cast<std::uint32_t>(std::uint64_t{y} * h / dh);
-    std::uint32_t y1 = static_cast<std::uint32_t>((std::uint64_t{y + 1} * h + dh - 1) / dh);
-    if (y1 <= y0) y1 = y0 + 1;
-    for (std::uint32_t x = 0; x < dw; ++x) {
-      const std::uint32_t x0 = static_cast<std::uint32_t>(std::uint64_t{x} * w / dw);
-      std::uint32_t x1 = static_cast<std::uint32_t>((std::uint64_t{x + 1} * w + dw - 1) / dw);
-      if (x1 <= x0) x1 = x0 + 1;
-      std::uint32_t r = 0, g = 0, b = 0, n = 0;
-      for (std::uint32_t sy = y0; sy < y1 && sy < h; ++sy) {
-        const std::uint8_t* row = src + static_cast<std::size_t>(sy) * w * 3;
-        for (std::uint32_t sx = x0; sx < x1 && sx < w; ++sx) {
-          r += row[sx * 3];
-          g += row[sx * 3 + 1];
-          b += row[sx * 3 + 2];
-          ++n;
-        }
-      }
-      if (n == 0) n = 1;
-      std::uint8_t* p = out.data() + (static_cast<std::size_t>(y) * dw + x) * 3;
-      p[0] = static_cast<std::uint8_t>(r / n);
-      p[1] = static_cast<std::uint8_t>(g / n);
-      p[2] = static_cast<std::uint8_t>(b / n);
-    }
-  }
-  img.width = dw;
-  img.height = dh;
-  img.rgb = std::move(out);
-}
 // #354 D3: passages embedded per run of the text model, between wait_turns.
 constexpr std::size_t kMeaningBatch = 16;
 constexpr std::size_t kFrameBatch = 8;
@@ -424,6 +385,86 @@ void engine::adopt_tags(const asset_tags& t) {
   m.folded = folded_fields(m.fields);
 }
 
+// #832 review: the roots whose files cannot be read now, which the backfills
+// leave for later: held ones, the Photos library without access, and those
+// whose last walk failed (a drive unplugged, a share offline).
+std::vector<std::int64_t> engine::unreadable_roots() const {
+  std::vector<std::int64_t> out = held_list();
+  out.push_back(skip_root());
+  std::lock_guard lock(status_m_);
+  out.insert(out.end(), root_errors_.begin(), root_errors_.end());
+  return out;
+}
+
+// #832 (Clear-out): one measurement as an index row.
+pixel_stats_row engine::stats_row(const asset_row& a, const pixel_measure& m) {
+  pixel_stats_row r;
+  r.asset = a.id;
+  r.mtime = a.mtime;
+  r.size = a.size;
+  r.edge = m.edge;
+  r.mean = m.mean;
+  r.spread = m.spread;
+  r.sharp = m.sharp;
+  r.dark = m.dark;
+  r.bright = m.bright;
+  return r;
+}
+
+// #832 (Clear-out): photos indexed before the statistics existed are measured
+// here, once each, on a kStatsEdge decode. Only when the picture pass itself
+// would run (not paused, not full, not clearing or transferring, no reason to
+// yield such as the battery) and has nothing to do (it measures what it
+// decodes itself), never in a held root; about a second per control-loop turn. A still that cannot be read here
+// (only in iCloud, damaged) is stored as measured with nothing (edge 0), so
+// it is not asked again until it changes.
+bool engine::backfill_pixel_stats() {
+  if (!pixel_stats_pending_.load()) return false;
+  if (paused_ || index_full_ || clearing_ || transferring_ || yield_reason() != MV_AI_YIELD_NONE) return false;
+  {
+    std::lock_guard wl(work_m_);
+    if (!queue_exhausted_ || busy_workers_ != 0) return false;
+  }
+  const std::vector<std::int64_t> skip = unreadable_roots();
+  const auto started = std::chrono::steady_clock::now();
+  while (!stopping_ && std::chrono::steady_clock::now() - started < std::chrono::seconds(1)) {
+    // Assets that could not be read this run (control thread only) are passed
+    // over, so the same few never hold back the rest.
+    std::vector<asset_row> todo;
+    for (asset_row& a : db_->assets_needing_pixel_stats(16 + stats_skipped_.size(), skip)) {
+      if (!stats_skipped_.count(a.id)) todo.push_back(std::move(a));
+      if (todo.size() >= 16) break;
+    }
+    if (todo.empty()) {
+      pixel_stats_pending_ = false;
+      return false;
+    }
+    std::vector<pixel_stats_row> rows;
+    bool denied = false;
+    for (const asset_row& a : todo) {
+      if (stopping_ || host_.should_yield()) break;
+      auto img = still_of(a.path, kStatsEdge);
+      if (img) {
+        rows.push_back(stats_row(a, measure_pixels(*img)));
+      } else if (img.error() == status::corrupt || img.error() == status::unsupported_format) {
+        // It will not decode as it is: measured with nothing, until it changes.
+        rows.push_back(stats_row(a, pixel_measure{}));
+      } else if (img.error() == status::permission_denied && is_photos_key(a.path)) {
+        photos_readable_ = false;  // as the picture pass: the library waits for access
+        denied = true;
+        break;
+      } else {
+        // Unplugged, gone, only in iCloud: not now, and not stored, so it is
+        // measured when it can be read.
+        stats_skipped_.insert(a.id);
+      }
+    }
+    if (!rows.empty() && !db_->commit_pixel_stats(rows)) return false;
+    if (denied || host_.should_yield()) return false;
+  }
+  return false;
+}
+
 bool engine::backfill_tags() {
   if (!tags_pending_.load()) return false;
   const bool facts = host_.has_tag_facts();
@@ -438,11 +479,15 @@ bool engine::backfill_tags() {
   // so the first host that has it reads the clips' routes.
   if (!host_.has_route_of() && tags_level_.load() > 2) tags_level_ = 2;
   const auto started = std::chrono::steady_clock::now();
+  // #832 review: roots whose files cannot be read now (held, the Photos library
+  // without access, a walk that failed: a drive unplugged) wait. Read now, a
+  // row already at a lower level would be overwritten with nothing.
+  const std::vector<std::int64_t> skip = unreadable_roots();
   // A few seconds at most per control-loop turn: a scan or a model load waits
   // no longer than that behind it.
   while (!stopping_ && std::chrono::steady_clock::now() - started < std::chrono::seconds(2)) {
     const int level = tags_level_.load();
-    std::vector<asset_row> todo = db_->assets_needing_tags(128, level);
+    std::vector<asset_row> todo = db_->assets_needing_tags(128, level, skip);
     if (todo.empty()) {
       tags_pending_ = false;
       return false;
@@ -450,6 +495,7 @@ bool engine::backfill_tags() {
     std::vector<asset_tags> rows;
     rows.reserve(todo.size());
     bool yielded = false;
+    bool unlisted = false;  // a Photos asset the library's walk has not listed yet
     for (const asset_row& a : todo) {
       if (stopping_) return true;
       // The viewer is presenting (panning, playing, loading): it goes first.
@@ -467,11 +513,25 @@ bool engine::backfill_tags() {
       t.level = level;
       if (is_photos_key(a.path)) {
         std::lock_guard lock(photos_tags_m_);
+        // Not listed this session yet: wait for the walk, rather than write a
+        // row with nothing (#832 review: a re-read for a new level would erase
+        // the date and place it has).
+        if (!photos_tags_.count(a.path)) {
+          unlisted = true;
+          continue;
+        }
         if (auto p = photos_tags_.find(a.path); p != photos_tags_.end()) {
           t.has_where = p->second.has_location;
           t.lat = p->second.lat;
           t.lon = p->second.lon;
           if (p->second.created != 0) t.taken_at = p->second.created;
+          // #832 (level 5): PhotoKit's size, the name as shot and its flags.
+          if (level >= 5) {
+            t.width = p->second.width;
+            t.height = p->second.height;
+            t.name = p->second.name;
+            t.photos_flags = p->second.flags;
+          }
         }
       } else {
         if (auto f = host_.tag_facts(a.path)) {
@@ -506,6 +566,18 @@ bool engine::backfill_tags() {
             // phone's catalogue has it before the content pass opens the clip.
             if (f->struct_size >= MV_ADDON_TAG_FACTS_V3_SIZE) {
               t.duration_ms = f->duration_ms;
+              // #832 (level 5): the size as shown, the sound track and the
+              // writing software, from the same read.
+              if (f->struct_size >= MV_ADDON_TAG_FACTS_V4_SIZE) {
+                t.width = f->width;
+                t.height = f->height;
+                t.audio = f->audio;
+                t.software.assign(f->software_utf8, strnlen(f->software_utf8, sizeof(f->software_utf8)));
+              } else if (level > 4) {
+                // A host from before them: level 4, and no more asked of it this run.
+                t.level = 4;
+                tags_level_ = 4;
+              }
             } else if (level > 3) {
               // A host from before it: level 3, and no more asked of it this run.
               t.level = 3;
@@ -530,7 +602,8 @@ bool engine::backfill_tags() {
       for (const asset_tags& t : rows) adopt_tags(t);
     }
     // The usual wait, not "more": that would spin this thread while the viewer is busy.
-    if (yielded) return false;
+    // Unlisted Photos assets wait for the library's walk the same way.
+    if (yielded || unlisted) return false;
   }
   return true;
 }
@@ -996,6 +1069,7 @@ bool engine::unhold(std::int64_t root) {
     }
   }
   if (freed.empty()) return false;
+  pixel_stats_pending_ = true;  // #832: its photos may be measured now
   {
     // Its startup walk was skipped: files added meanwhile are found first.
     std::lock_guard lock(control_m_);
@@ -2662,11 +2736,20 @@ void engine::control_loop() {
     refresh_counts();
     scanning_ = false;
     // The walk is over even when it found nothing new: the rows stop saying so.
-    if (walked) post(MV_ADDON_EVENT_AI_ROOTS);
+    if (walked) {
+      post(MV_ADDON_EVENT_AI_ROOTS);
+      // #832 review: a root that could not be read (held, unplugged, no
+      // access) may be readable after this walk; the backfills look again.
+      tags_pending_ = true;
+      pixel_stats_pending_ = true;
+      stats_skipped_.clear();
+    }
     // #291: what the walk found (and an index migrated from schema 3) gets
     // its tags, a few seconds' worth per turn; the wait below is skipped
     // while more remain.
     const bool more_tags = backfill_tags();
+    // #832: photos indexed before the pixel statistics, while nothing else runs.
+    (void)backfill_pixel_stats();
     if (walked || t - last_resume_write >= kResumeWriteSeconds) {
       // What a quit or a kill now would leave unfinished (issue #299): kept
       // current so the next launch can ask without loading the pack.
@@ -3094,6 +3177,7 @@ bool engine::see_batch(const root_row& root, std::vector<index_db::seen_file>& b
       m.taken_at.reset();  // dated by mtime until then (#404)
       m.exposure = query::exposure_facts{};  // #405: no values until read again
       tags_pending_ = true;
+      pixel_stats_pending_ = true;  // #832: measured again (or first) once the picture pass is idle
     }
     m.path = batch[i].path;
     std::string key = path_key(m.path);
@@ -3355,6 +3439,7 @@ void engine::scan_photos(const root_row& root) {
   photos_root_ = root.id;
   const photos_access access = photos_ ? photos_->access() : photos_access::unsupported;
   const bool was_readable = photos_readable_.exchange(readable(access));
+  if (!was_readable && readable(access)) pixel_stats_pending_ = true;  // #832: the library's photos may be measured again
   if (!readable(access)) {
     // Access off (or never granted): keep the rows, like an unreachable
     // drive, and leave the root out of the work until it comes back.
@@ -3411,14 +3496,19 @@ void engine::scan_photos(const root_row& root) {
   // The library's first walk adds everything; only later walks add news.
   photos_note_new_ = db_->assets_in_root(root.id) > 0;
   std::uint64_t listed = 0;  // what the enumeration saw
+  // #832: what Photos says of each asset now (a favourite, an album), written
+  // after the walk where it changed; the tag backfill writes new assets'.
+  std::vector<std::pair<std::string, std::uint32_t>> flags_seen;
   const expected walked = photos_->enumerate([&](const photos_item& it) {
     if (stopping_ || failed) return false;
     ++listed;
     batch.push_back(index_db::seen_file{photos_key(it.id), it.mtime, it.size, it.kind});
     {
       std::lock_guard lock(photos_tags_m_);
-      photos_tags_[batch.back().path] = photos_tag{it.has_location, it.lat, it.lon, it.created};
+      photos_tags_[batch.back().path] =
+          photos_tag{it.has_location, it.lat, it.lon, it.created, it.width, it.height, it.name, it.flags};
     }
+    flags_seen.emplace_back(batch.back().path, it.flags);
     if (batch.size() >= 512 && !see_batch(root, batch, gen, changed)) failed = true;
     return !failed;
   });
@@ -3451,6 +3541,10 @@ void engine::scan_photos(const root_row& root) {
     std::lock_guard lock(status_m_);
     if (root_errors_.erase(root.id) != 0) post(MV_ADDON_EVENT_AI_ROOTS, static_cast<std::uint64_t>(root.id));
   }
+  // #832: a favourite or an album added in Photos changes no modification
+  // date the walk would see; the flags are written where they moved. A
+  // failure leaves the old flags until the next walk.
+  (void)db_->update_photos_flags(flags_seen);
   end_root_scan(root, gen, changed);
 }
 
@@ -4876,6 +4970,16 @@ void engine::process_photos(std::vector<work_item>& items, const loaded_clip& cl
   }
   if (!text_owed.empty()) text_counts_due_ = true;  // read, failed or not: the text counts moved
   if (imgs.empty()) return;
+  // #832 (Clear-out): a still's pixel statistics from the decode already in
+  // hand (at least kStatsEdge here), so no photo is read twice for them.
+  if (!faces_only) {
+    std::vector<pixel_stats_row> stats;
+    for (std::size_t i = 0; i < ok.size(); ++i) {
+      if (ok[i]->asset.kind != asset_kind::photo || imgs[i].width == 0) continue;
+      stats.push_back(stats_row(ok[i]->asset, measure_pixels(imgs[i])));
+    }
+    (void)db_->commit_pixel_stats(stats);
+  }
   if (!faces_only) {
     // A still whose movie alone is owed (#407: partial) is in the index already.
     std::vector<infer::rgb_view> views;
