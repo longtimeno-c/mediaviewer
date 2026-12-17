@@ -36,6 +36,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -163,6 +165,9 @@ class server {
     std::function<bool(const std::array<std::uint8_t, 32>&)> may_write;
     // Tests: a volume's free bytes, instead of asking the OS.
     std::function<std::uint64_t(const std::string&)> free_bytes;
+    // Tests: sets a delivered file's time to when its photo was taken (io::set_file_times),
+    // so a volume that refuses it can be shown. Empty: io::set_file_times.
+    std::function<bool(const std::string& path, std::int64_t taken)> stamp_file;
     // Tests: a move between two named folders always copies, checks and removes, as one
     // across volumes does (serve_wire.h "changing"), so that path runs on one disk.
     bool copy_moves = false;
@@ -204,6 +209,17 @@ class server {
     bool vpn = false;
     // The tests: that relay's options before it starts (loopback, a private site).
     std::function<void(relay::server::options&)> vpn_tweak;
+    // The library's albums (docs/plans/albums.md §3, addons/driftwire/serve_albums.h). Empty: no `albums` op is
+    // offered. `sync(since, put, may_edit, only)` answers {revision, album state JSON}; `only`
+    // is the albums a limited device may see (nullopt: all). `allows(only, root, rel)`: a file
+    // a guest may read because an album it sees holds it. Any thread.
+    struct album_hooks {
+      std::function<result<std::pair<std::int64_t, std::string>>(
+          std::int64_t since, std::string_view put, bool may_edit, const std::optional<std::set<std::string>>& only)>
+          sync;
+      std::function<bool(const std::set<std::string>& only, std::string_view root, std::string_view rel)> allows;
+    };
+    album_hooks albums;
   };
 
   // Listens and returns. status::not_found when the store has no usable

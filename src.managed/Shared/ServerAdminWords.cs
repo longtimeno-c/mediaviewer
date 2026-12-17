@@ -151,6 +151,52 @@ public static class ServerAdminWords
 
     public static string RoleWords(string role) => role == "change" ? "Can change files" : "Can view files";
 
+    /// <summary>Why a server does not offer its admin to this PC, and what to do (the Mac's
+    /// ServerAdminRefusal.words): <paramref name="why"/> is mv_remote_servers_json's "admin".</summary>
+    public static string RefusalWords(string why, string server, string computer = "this PC") => why switch
+    {
+        "not-computer" => $"{server} knows {computer} as a phone, not a computer: it was paired before {server} "
+                          + "kept a list of its computers (version 0.1.48). On " + server + "'s own computer, open "
+                          + $"MediaViewer → Phone access, find {computer} under the devices and choose This is a "
+                          + "computer (it asks for your passphrase). Then choose Administer again here.",
+        "limited" => $"{server} gave {computer} access with an end date or to only some folders, and only a computer "
+                     + $"with no limit may administer it. On {server}'s own computer, open MediaViewer → Phone "
+                     + $"access and give {computer} No time limit and every folder.",
+        "guest" => $"{computer} was paired with a guest code, which never administers a server. Pair it again "
+                   + $"with an ordinary code from {server}'s Phone access → Pair a device.",
+        _ => $"{server} can't be administered from {computer}. It may need the latest update (0.1.53 or later "
+             + "says why), or it may be offline.",
+    };
+
+    /// <summary>The line under a server in Settings → Servers (the Mac's ServerAdminRefusal.rowDetail).</summary>
+    public static string ServerRowDetail(string state, string role, string admin)
+    {
+        var parts = new List<string>
+        {
+            state switch
+            {
+                "online" => "Online",
+                "unreachable" => "Not answering",
+                "access_ended" => "Access ended",
+                "wrong_service" => "Not the paired server",
+                "too_old" => "Needs an update",
+                _ => "Not asked yet",
+            },
+        };
+        string can = role switch { "admin" => "Admin", "change" => "Can change files", "view" => "Can view files", _ => "" };
+        if (can.Length > 0) parts.Add(can);
+        string adm = admin switch
+        {
+            "offered" => "Can be administered from here",
+            "not-computer" => "Known there as a phone",
+            "limited" => "Limited access",
+            "guest" => "Guest",
+            _ => "",
+        };
+        if (adm.Length > 0) parts.Add(adm);
+        return string.Join(" · ", parts);
+    }
+
     public static string DevicesWords(int n) => n == 1 ? "1 device" : $"{n} devices";
 
     /// <summary>The line under a device's name, or "" (the Mac's deviceNote). `time` writes an

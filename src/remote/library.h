@@ -71,6 +71,10 @@ struct server_info {
   // The server's LAN "host:port" as last kept (servers.json), "" without one: where its SMB
   // shares are at home (remote/lan_share.h), also when it has not answered this run.
   std::string local;
+  // Administering it from here (remote-admin.md): "offered", or why not: "not-computer" (it knows
+  // this computer as a phone: paired before it kept its computers), "limited" (an end or only some
+  // folders), "guest", "older" (a service that gives no reason); "" until it has answered this run.
+  std::string admin;
 };
 
 struct folder {
@@ -258,7 +262,15 @@ class library {
   [[nodiscard]] result<std::string> add_file(std::string_view folder_key, const std::string& local_path,
                                              const std::string& name, const mobile::cancel_flag* cancel = nullptr,
                                              const std::function<void(std::uint64_t sent)>& progress = {},
-                                             change_refused* why = nullptr);
+                                             change_refused* why = nullptr,
+                                             std::int64_t taken = driftwire::serve::kNoTime,
+                                             const std::string& asset = {}, bool* stamped = nullptr);
+  // A Photos backup into `folder_key`, before it fetches: what another device (a phone backing up
+  // the same library) has delivered there or is delivering now (serve::kClaimsOp; issue #818).
+  // status::unsupported_format: an older service, or a folder that is not a backup folder.
+  [[nodiscard]] result<driftwire::serve::claims_reply> claims(std::string_view folder_key,
+                                                              const std::vector<driftwire::serve::asset_ref>& asks,
+                                                              const std::vector<driftwire::serve::asset_ref>& drops);
   [[nodiscard]] result<std::string> make_folder(std::string_view parent_key, const std::string& name,
                                                 change_refused* why = nullptr);
   // A file or folder to `name` in `to_folder_key` (the same server): a rename when the folder
@@ -269,6 +281,10 @@ class library {
   [[nodiscard]] result<std::string> remove(std::string_view key, change_refused* why = nullptr);
   // BLOCKS: one stat. Whether something is at `key` now.
   [[nodiscard]] result<bool> exists(std::string_view key);
+  // The server's albums (docs/plans/albums.md §3.2): merges `put` there and returns what changed
+  // after `since`. Connects when there is no link. [worker-thread]
+  [[nodiscard]] result<driftwire::serve::client::albums_answer> albums(std::string_view server_id, std::int64_t since,
+                                                                       const std::string& put);
 
   [[nodiscard]] disk_cache& cache() noexcept { return cache_; }
 

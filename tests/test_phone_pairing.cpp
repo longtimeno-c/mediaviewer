@@ -3741,6 +3741,74 @@ TEST_CASE("phone pairing: a person's role is every device of theirs' role", "[ph
   CHECK(listed->find("\"devices\":[]") != std::string::npos);
 }
 
+// Owner report 2026-12-14: a Mac paired the day before the service kept its computers (0.1.48)
+// was refused Administer with no reason. The service now says why when a device asks for the
+// admin op and is not given it, and the owner can mark such a device a computer from the host.
+TEST_CASE("phone pairing: a computer listed as a phone is told why it may not administer, and can be marked one",
+          "[phone-pairing][remote-admin]") {
+  nas n;
+  desktop mac;
+  REQUIRE(mac.d->claim(utf8(n.share), n.local(), ""));
+  const key32 laptop = random_key();
+  // Paired as a phone: what a desktop paired before 0.1.48 is to the service (no "kind" kept).
+  {
+    auto p = mac.d->start_pairing();
+    REQUIRE(p);
+    serve::client::options o;
+    o.access_key = n.access;
+    o.device_key = laptop;
+    o.service_key = n.identity;
+    o.id = "dddddddddddddddd";
+    o.name = "device";
+    o.pair_code = p->code;
+    o.device_name = "MacBook Pro";
+    REQUIRE(serve::client::open(n.connect(), o));
+  }
+  const auto hello = [&](bool ask_admin) {
+    serve::client::options o;
+    o.access_key = n.access;
+    o.device_key = laptop;
+    o.service_key = n.identity;
+    o.id = "dddddddddddddddd";
+    o.name = "device";
+    o.ops = serve::kAllOps | (ask_admin ? serve::kAdminOp : 0u);
+    auto c = serve::client::open(n.connect(), o);
+    REQUIRE(c);
+    return (*c)->caps();
+  };
+  const auto row_of = [&](const key32& k) {
+    auto list = mac.d->refresh_devices();
+    REQUIRE(list);
+    const auto it = std::find_if(list->begin(), list->end(), [&](const desk::device_row& r) { return r.key == public_of(k); });
+    REQUIRE(it != list->end());
+    return *it;
+  };
+  CHECK_FALSE(row_of(laptop).desktop);
+  auto caps = hello(true);
+  CHECK((caps.ops & serve::kAdminOp) == 0);
+  CHECK(caps.admin_refused == "not-computer");
+  CHECK(caps.role == "change");  // the owner's "can change files": not the reason
+  // A client that does not ask (an older one, a phone) is told nothing new.
+  CHECK(hello(false).admin_refused.empty());
+
+  // The owner marks it a computer on the host: it keeps its access and is offered admin.
+  REQUIRE(mac.d->set_computer(public_of(laptop)));
+  CHECK(row_of(laptop).desktop);
+  CHECK(row_of(laptop).backup);  // still "can change files"
+  caps = hello(true);
+  CHECK((caps.ops & serve::kAdminOp) != 0);
+  CHECK(caps.admin_refused.empty());
+  REQUIRE(mac.d->set_computer(public_of(laptop)));  // again: nothing changes
+  // An unknown device is not found.
+  CHECK_FALSE(mac.d->set_computer(public_of(random_key())));
+
+  // A limit (an end date) takes the offer away again, and says so.
+  REQUIRE(mac.d->grant(public_of(laptop), 3600));
+  caps = hello(true);
+  CHECK((caps.ops & serve::kAdminOp) == 0);
+  CHECK(caps.admin_refused == "limited");
+}
+
 TEST_CASE("phone pairing: a computer whose time ran out waits for its account to be taken away", "[phone-pairing]") {
   namespace ds = mv::driftwire::serve::device_shares;
   namespace grants = mv::driftwire::serve::grants;

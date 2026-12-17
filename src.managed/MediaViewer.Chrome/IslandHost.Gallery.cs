@@ -91,13 +91,20 @@ public static partial class IslandHost
         try
         {
             if (arg == IntPtr.Zero || sizeBytes < 8) return unchecked((int)0x80070057);
-            if (!_galleryVisible || _galleryRepeater?.Layout is not UniformGridLayout layout) return 1;
+            // #814: the uniform layout, or the date groups' (IslandHost.GalleryGroups.cs).
+            if (!_galleryVisible || _galleryRepeater is null ||
+                (_galleryRepeater.Layout is not UniformGridLayout && !GroupsDrawn)) return 1;
             ChromeGalleryNavigationArgs args = Marshal.PtrToStructure<ChromeGalleryNavigationArgs>(arg);
             double next = Math.Clamp(GalleryTile + Math.Sign(args.Direction) * 24, 80, 344);
             if (next == GalleryTile) return 0;
             GalleryTile = next;
-            layout.MinItemWidth = GalleryTile;
-            layout.MinItemHeight = GalleryTile + 24;
+            foreach (UniformGridLayout layout in new[] { _galleryRepeater.Layout as UniformGridLayout, _galleryUniform }
+                         .OfType<UniformGridLayout>().Distinct())
+            {
+                layout.MinItemWidth = GalleryTile;
+                layout.MinItemHeight = GalleryTile + 24;
+            }
+            _groupLayout?.SetTile(GalleryTile);
             if (GalleryFolders.Count > 0 && GalleryItems.Count == 0 &&
                 _folderRepeater?.Layout is UniformGridLayout folderLayout)
             {
@@ -311,9 +318,11 @@ public static partial class IslandHost
             RenderEditBarButton();
             UpdateBarShareButton();  // a folder tile is no longer under the cursor
             GallerySearchHidden();
+            ReleaseGroupedPhotos();  // #814: the headers, the Group control, Memories
             ReleaseRepeater(ref _galleryRepeater);
             ReleaseRepeater(ref _folderRepeater);
             ReleaseRepeater(ref _folderChipRepeater);
+            ReleaseFilesSection();
             _galleryRoot = null;
             _galleryScroll = null;
             _galleryCount = null;
@@ -353,6 +362,7 @@ public static partial class IslandHost
         {
             UnhookFocus();
             GallerySearchHidden();
+            ReleaseGroupedPhotos();
             ReleaseRepeater(ref _galleryRepeater);
             ReleaseRepeater(ref _folderRepeater);
             ReleaseRepeater(ref _folderChipRepeater);
@@ -485,6 +495,14 @@ public static partial class IslandHost
         // most one row, and the next realised BringIntoView corrects it.
         int columns = GalleryColumns;
         double y = at / columns * GalleryRowStride - _galleryScroll.ViewportHeight * 0.5;
+        // #814: with date groups, the grouped layout knows the row (bands included).
+        if (GroupedTileTop(at, out double grouped) && _galleryRepeater is not null && _galleryStack is not null)
+        {
+            double top = 0;
+            try { top = _galleryRepeater.TransformToVisual(_galleryStack).TransformPoint(default).Y; }
+            catch (Exception ex) when (ex is ArgumentException or COMException) { }
+            y = top + grouped - _galleryScroll.ViewportHeight * 0.5;
+        }
         _galleryScroll.ChangeView(null, Math.Max(0, y), null, disableAnimation: true);
     }
 
@@ -553,6 +571,8 @@ public static partial class IslandHost
 
         _galleryStack = new StackPanel { Padding = new Thickness(12, 8, 12, 12) };  // the grid's gutter (GalleryColumns)
         _galleryStack.Children.Add(BuildGallerySearchNote());
+        // #814: Group (None / Days / Months / Years), over everything the grid shows.
+        _galleryStack.Children.Add(BuildGroupStrip());
         _galleryStack.Children.Add(_folderFindLabel);
         _galleryStack.Children.Add(_folderStrip);
         _galleryStack.Children.Add(_folderRepeater);
@@ -567,9 +587,13 @@ public static partial class IslandHost
         };
         photosRow.Children.Add(_photosHeader);
         _photosRow = photosRow;
+        // #814: All photos' Memories row, over the groups.
+        _galleryStack.Children.Add(BuildMemoriesRow());
         _galleryStack.Children.Add(photosRow);
-        _galleryStack.Children.Add(_galleryRepeater);
+        // The tiles, with the date groups' headers over their bands (IslandHost.GalleryGroups.cs).
+        _galleryStack.Children.Add(BuildGroupedPhotos(_galleryRepeater));
         _galleryStack.Children.Add(_galleryEmpty);
+        AddFilesSection(_galleryStack);
 
         _galleryScroll = new ScrollViewer
         {
@@ -587,8 +611,13 @@ public static partial class IslandHost
         {
             ReportGalleryColumns();
             QueueThumbFlush();
+            QueueGroupHeaders();
         };
-        _galleryScroll.ViewChanged += (_, _) => QueueThumbFlush();
+        _galleryScroll.ViewChanged += (_, _) =>
+        {
+            QueueThumbFlush();
+            PlaceGroupHeaders();
+        };
         _galleryScroll.KeyDown += (_, e) =>
         {
             switch (e.Key)
@@ -1042,10 +1071,12 @@ public static partial class IslandHost
         SyncPhotosRow();
         if (_galleryRepeater is not null)
             _galleryRepeater.Visibility = photos ? Visibility.Visible : Visibility.Collapsed;
+        bool files = UpdateFilesSection();
         if (_galleryEmpty is not null)
-            _galleryEmpty.Visibility = !folders && !photos && !_gsFiltering ? Visibility.Visible : Visibility.Collapsed;
+            _galleryEmpty.Visibility = !folders && !photos && !files && !_gsFiltering ? Visibility.Visible : Visibility.Collapsed;
         if (_galleryCount is not null)
             _galleryCount.Text = Items.Count == 1 ? "1 item" : $"{Items.Count} items";
+        RefreshGalleryGroups();  // #814: the date groups of what the grid shows
     }
 
     private static void ApplyFolderCursor()
@@ -1103,6 +1134,7 @@ public static partial class IslandHost
                 Cursor = (int)i == _folderCursor,
             }, summary, i));
         }
+        ReloadOtherFiles();
         UpdateGallerySections();
     }
 
@@ -1120,6 +1152,7 @@ public static partial class IslandHost
         card.MediaCount = (int)summary.MediaCount;
         card.SubfolderCount = (int)summary.SubdirCount;
         card.PhotosInside = (summary.Flags & MvFolderSummary.FlagPhotosInside) != 0;
+        card.OtherFiles = (summary.Flags & MvFolderSummary.FlagOtherFiles) != 0;
         card.SearchStopped = (summary.Flags & MvFolderSummary.FlagSearchIncomplete) != 0;
         card.Loaded = (summary.Flags & MvFolderSummary.FlagLoaded) != 0;
         card.CoverPath = (summary.Flags & MvFolderSummary.FlagHasCover) != 0
@@ -1458,7 +1491,8 @@ public static partial class IslandHost
                     SetCover();
                 if (e.PropertyName is nameof(FolderCardVm.Loaded) or nameof(FolderCardVm.MediaCount)
                     or nameof(FolderCardVm.SubfolderCount) or nameof(FolderCardVm.PhotosInside)
-                    or nameof(FolderCardVm.SearchStopped) or nameof(FolderCardVm.Status) or null)
+                    or nameof(FolderCardVm.SearchStopped) or nameof(FolderCardVm.OtherFiles)
+                    or nameof(FolderCardVm.Status) or null)
                     SetCount();
                 if (e.PropertyName is nameof(FolderCardVm.Cursor) or null) ShowLayer(outline, vm.Cursor);
             }
@@ -1562,6 +1596,7 @@ public static partial class IslandHost
                 if (e.PropertyName is nameof(FolderCardVm.Name) or nameof(FolderCardVm.Loaded)
                     or nameof(FolderCardVm.MediaCount) or nameof(FolderCardVm.SubfolderCount)
                     or nameof(FolderCardVm.PhotosInside) or nameof(FolderCardVm.SearchStopped)
+                    or nameof(FolderCardVm.OtherFiles)
                     or nameof(FolderCardVm.Status) or null)
                     SetText();
                 if (e.PropertyName is nameof(FolderCardVm.Cursor) or null) ShowLayer(ring, vm.Cursor);
@@ -1659,24 +1694,14 @@ internal sealed class FolderCardVm : INotifyPropertyChanged
         }
     }
     private string[] _coverPaths = [];
-    public string Status
+    public bool OtherFiles
     {
-        get
-        {
-            if (!_loaded) return "";
-            if (_searchStopped) return "Search stopped";
-            if (_media > 0)
-            {
-                string items = _media == 1 ? "1 item" : $"{_media} items";
-                if (_subs == 0) return items;
-                string folders = _subs == 1 ? "1 folder" : $"{_subs} folders";
-                return $"{items}, {folders}";
-            }
-            if (_photosInside) return "Photos inside";
-            if (_subs > 0) return "Folders only";
-            return "Empty";
-        }
+        get => _otherFiles;
+        set { if (_otherFiles == value) return; _otherFiles = value; Changed(nameof(OtherFiles)); }
     }
+    private bool _otherFiles;
+    public string Status =>
+        MediaViewer.Shared.FolderWords.Status(_loaded, _searchStopped, _media, _subs, _photosInside, _otherFiles);
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed(string name) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));

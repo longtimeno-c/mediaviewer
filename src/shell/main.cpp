@@ -100,6 +100,7 @@
 #include "image/linear.h"
 #include "io/file.h"
 #include "io/file_port.h"
+#include "io/gallery_groups.h"
 #include "io/pairing.h"
 #include "io/rename_stop.h"
 #include "io/sort_order.h"
@@ -1525,9 +1526,28 @@ std::vector<std::string> expand_pair_targets(app_state* app, std::vector<std::st
 
 // docs/design/16 Ctrl+E: open the containing folder with this file selected, so a
 // culling pass can jump to Explorer without copying the path.
+//
+// In the gallery, the outlined folder tile is what is shown (selected in its
+// parent), and with no file selected at all, the open folder itself opens, so
+// a folder of folders or of other files is one key from Explorer too.
 void reveal_current_in_explorer(app_state* app) noexcept {
   if (!app) return;
-  const std::string utf8 = current_item_path(app);
+  std::string utf8;
+  if (app->gallery_visible && app->folder_cursor >= 0) {
+    utf8 = subfolder_path_at(app, static_cast<std::uint32_t>(app->folder_cursor));
+  }
+  if (utf8.empty()) utf8 = current_item_path(app);
+  if (utf8.empty() && app->list_title.empty() && !mv::remote::is_key(app->current_dir) &&
+      !app->current_dir.empty()) {
+    const std::wstring dir = wide_from_utf8(app->current_dir);
+    if (!dir.empty() &&
+        reinterpret_cast<INT_PTR>(::ShellExecuteW(app->window, L"explore", dir.c_str(), nullptr,
+                                                  nullptr, SW_SHOWNORMAL)) > 32) {
+      return;
+    }
+    ::MessageBeep(MB_ICONWARNING);
+    return;
+  }
   if (utf8.empty()) {
     ::MessageBeep(MB_ICONWARNING);
     return;
@@ -6660,6 +6680,47 @@ bool navigate_sibling(app_state* app, int delta) {
   return true;
 }
 
+// #814 (docs/design/16 "Gallery"): Up / Down while the island draws date groups.
+// The photos are the grid as shown (file search narrows it), each group starting a
+// row of its own; io::step_row walks it with the island's own section starts, so
+// the keys land where the rows are drawn. The folders keep their block above:
+// Down from the strip lands on the first photo row, same column; Up from the first
+// photo row goes to the strip. No I/O: the grid is the island's memory.
+void gallery_move_rows_grouped(app_state* app, int rows, int cols, int folders,
+                               const mv::shell::gallery_grid_model& grid) {
+  const std::size_t count = grid.items.size();
+  const auto ucols = static_cast<std::size_t>(cols);
+  if (count == 0) return;
+  if (app->folder_cursor >= 0) {
+    if (rows < 0) return;
+    const std::size_t first_end = grid.starts.size() > 1 ? grid.starts[1] : count;
+    const std::size_t col = static_cast<std::size_t>(std::min(app->folder_cursor, cols - 1));
+    app->folder_cursor = -1;
+    folder_select(app, static_cast<std::uint32_t>(grid.items[std::min(col, first_end - 1)]));
+    push_browse_state(app);
+    return;
+  }
+  std::uint32_t selected = 0;
+  if (mv_folder_selected(app->session, &selected) != MV_OK) selected = 0;
+  const auto at = std::find(grid.items.begin(), grid.items.end(), static_cast<std::int32_t>(selected));
+  if (at == grid.items.end()) {
+    // The selection is filtered out: the first match, as a Down into the grid would.
+    folder_select(app, static_cast<std::uint32_t>(grid.items.front()));
+    return;
+  }
+  const auto pos = static_cast<std::size_t>(at - grid.items.begin());
+  const std::size_t next = mv::io::move_rows(pos, rows, ucols, grid.starts, count);
+  if (next == pos) {
+    // Up from the first photo row: the folder strip, in the column it left.
+    if (rows < 0 && folders > 0) {
+      app->folder_cursor = std::min(static_cast<int>(pos % ucols), folders - 1);
+      push_browse_state(app);
+    }
+    return;
+  }
+  folder_select(app, static_cast<std::uint32_t>(grid.items[next]));
+}
+
 // Mac's galleryMoveRows: a mixed folder keeps folders in one strip; a
 // folders-only view shares a column count with nothing, so Up/Down stay in
 // the same column. Mixed Up/Down cross the strip in one step.
@@ -6668,6 +6729,14 @@ void gallery_move_rows(app_state* app, int rows) {
   const int cols = std::max(1, app->gallery_columns);
   const int folders = static_cast<int>(subfolder_count(app));
   const int items = static_cast<int>(folder_count(app));
+  // #814: date groups on screen: the island's grid and io::step_row.
+  if (items > 0) {
+    mv::shell::gallery_grid_model grid;
+    if (app->chrome.gallery_grid(grid, static_cast<std::uint32_t>(items))) {
+      gallery_move_rows_grouped(app, rows, grid.columns > 0 ? grid.columns : cols, folders, grid);
+      return;
+    }
+  }
   if (folders > 0 && items > 0) {
     if (app->folder_cursor >= 0) {
       if (rows < 0) return;
@@ -11586,12 +11655,50 @@ bool run_edit_command_area(app_state* app, mv::shell::command_id command) noexce
   }
 }
 
+// docs/plans/albums.md (#819): the folder on screen when it is one on this computer (a folder
+// album follows only those, §1.1); "" for a result list or another computer's folder.
+std::string album_folder(const app_state* app) {
+  if (!app || !app->list_title.empty() || app->current_dir.empty()) return {};
+  if (mv::remote::is_key(app->current_dir)) return {};
+  return app->current_dir;
+}
+
+// Opens the Collections sheet for open_collections, add_to_album (the selection: a gallery
+// range, the marks, else the item on screen, pairs expanded) or album_from_folder. False when
+// there is nothing to add, no folder here, or no sheet in this chrome.
+bool show_collections(app_state* app, mv::shell::command_id command) noexcept {
+  using enum mv::shell::command_id;
+  try {
+    const std::string folder = album_folder(app);
+    std::vector<std::string> paths;
+    if (command == add_to_album) {
+      paths = expand_pair_targets(app, selection_targets(app));
+      if (paths.empty()) return false;
+    }
+    if (command == album_from_folder && folder.empty()) return false;
+    mv::json::writer w;
+    w.begin_object().key("paths").begin_array();
+    for (const std::string& p : paths) w.string(p);
+    w.end_array().key("folder").string(folder).end_object();
+    const std::int32_t kind = command == add_to_album ? 1 : command == album_from_folder ? 2 : 0;
+    return app->chrome.show_collections(kind, w.str());
+  } catch (...) {
+    return false;  // out of memory: the command does nothing
+  }
+}
+
 bool run_session_command(app_state* app, mv::shell::command_id command) noexcept {
   using enum mv::shell::command_id;
   switch (command) {
     case open_settings:
       set_settings_open(app, !app->settings_open);
       return true;
+    // docs/plans/albums.md (#819): the Collections sheet does the work (IslandHost.Collections.cs):
+    // the view, the selection into an album, or the folder on screen as one.
+    case open_collections:
+    case add_to_album:
+    case album_from_folder:
+      return show_collections(app, command);
     // Milestone G: Import's commands exist only while it is installed; with
     // it absent the key falls through as if unbound (docs/design/18).
     // docs/design/25: a row an add-on's manifest contributed. The payload it asked
@@ -11665,8 +11772,14 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
     case search_similar:
     case search_next_match:
     case search_prev_match:
-    case search_this_person: {
+    case search_this_person:
+    case timeline_open: {
       if (!mv::shell::addon_command_available(command)) {
+        // #814: Ctrl+Shift+T starts a pack waiting since launch; its Timeline opens on attach.
+        if (command == timeline_open) {
+          return app->chrome.gallery_search(mv::shell::gallery_search_action::timeline) ==
+                 mv::shell::gallery_search_answer::took;
+        }
         // Ctrl+F without the pack (docs/design/16 "File search", 2026-09-28): the
         // island opens Local search's panel once a starting pack attaches,
         // or file search, which may need the gallery shown first.
@@ -11684,6 +11797,7 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
                                 : command == search_similar     ? 1
                                 : command == search_next_match  ? 2
                                 : command == search_prev_match  ? 3
+                                : command == timeline_open      ? 6
                                                                 : 5;
       const bool video = video_mode(app);
       std::uint32_t state = MV_PLAY_STOPPED;
@@ -13246,6 +13360,17 @@ void quit_for_update_when_idle(app_state* app) {
   ::PostMessageW(app->window, WM_CLOSE, 0, 0);
 }
 
+// Seconds since this process started; 0 if Windows cannot say.
+double process_uptime_seconds() noexcept {
+  FILETIME created{}, exited{}, kernel{}, user{}, now{};
+  if (!::GetProcessTimes(::GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0.0;
+  ::GetSystemTimeAsFileTime(&now);
+  const auto ticks = [](const FILETIME& f) {
+    return (static_cast<std::uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime;
+  };
+  return ticks(now) > ticks(created) ? static_cast<double>(ticks(now) - ticks(created)) / 1e7 : 0.0;
+}
+
 void enter_background(app_state* app) {
   if (app->in_background) return;
   if (app->editor.open) set_editor_open(app, false);  // PR 30: the canvas comes home first
@@ -14199,10 +14324,21 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 
     case WM_CLOSE: {
       // #452: an add-on keeps the process: hide, do not close (never a harness run).
-      if (mv::shell::close_goes_to_background({app->closing, app->quit_for_real, app->harness_run,
-                                               !kept_alive().empty()})) {
+      // The render thread posts this close when it ends: never hide then, or the
+      // window comes back see-through and opens nothing until the next sign-in.
+      const mv::shell::close_state close{app->closing, app->quit_for_real, app->harness_run,
+                                         !kept_alive().empty(), app->lab.finished()};
+      if (mv::shell::close_goes_to_background(close)) {
         enter_background(app);
         return 0;
+      }
+      if (mv::shell::restart_after_renderer_stop(close, process_uptime_seconds())) {
+        // Start again, hidden if it was, so the add-on that kept it comes back.
+        MV_LOG_WARN("present_lab: the renderer stopped (exit %d); restarting MediaViewer",
+                    app->lab.exit_code());
+        app->relaunch = app->in_background ? std::vector<std::wstring>{L"--background"}
+                                           : std::vector<std::wstring>{};
+        app->quit_for_real = true;
       }
       // PR 3-era exit fail-fast (0xC0000602 in CoreUIComponents.dll, about 1
       // exit in 6 on main): the islands were disposed from WM_DESTROY, while

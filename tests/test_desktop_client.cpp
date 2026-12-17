@@ -48,6 +48,8 @@
 #include "wire/owner_pass.h"
 #include "wire/secrets.h"
 #include "wire/serve.h"
+#include "addons/driftwire/serve_albums.h"
+#include "album/album.h"
 
 namespace fs = std::filesystem;
 namespace rm = mv::remote;
@@ -136,6 +138,7 @@ struct host {
     o.cfg.public_name = said_public;
     o.cfg.roots.push_back({"a1a1a1a1a1a1a1a1", "Photos", photos.string()});
     o.cfg.roots.push_back({"c2c2c2c2c2c2c2c2", serve::kCatalogueLabel, catalogue.string()});
+    o.albums = serve::album_hooks_for(std::make_shared<serve::album_book>(data.string()));
     o.make_listener = [want_port] {
       auto l = dw::net::listen_internet(want_port, true, 64);
       REQUIRE(l);
@@ -1240,22 +1243,22 @@ TEST_CASE("a Photos backup's server folder: refused for a view desktop, made, fi
   put_file(local / "two.jpg", photo(32, 24, 8));
   std::uint64_t sent = 0;
   const auto count = [&](std::uint64_t delta) { sent += delta; };
-  auto name = far->put(utf8(local / "one.jpg"), "2024/2024-05-17", "IMG_1.jpg", nullptr, count);
+  auto name = far->put(utf8(local / "one.jpg"), "2024/2024-05-17", "IMG_1.jpg", {}, nullptr, count);
   REQUIRE(name);
-  CHECK(*name == "IMG_1.jpg");
+  CHECK(name->name == "IMG_1.jpg");
   CHECK(sent == fs::file_size(local / "one.jpg"));
   CHECK(fs::file_size(h.photos / "2024" / "2024-05-17" / "IMG_1.jpg") == fs::file_size(local / "one.jpg"));
   // The same day again (its folders are there already), the same name: both kept.
-  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_1.jpg", nullptr, {});
+  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_1.jpg", {}, nullptr, {});
   REQUIRE(name);
-  CHECK(*name == "IMG_1 (2).jpg");
+  CHECK(name->name == "IMG_1 (2).jpg");
   // A new run of the app meets the folders already there.
   d.relaunch();
   far = bk::make_server_folder(*d.lib, photos);
-  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_2.jpg", nullptr, {});
+  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_2.jpg", {}, nullptr, {});
   REQUIRE(name);
   // The folder itself (the flat layout).
-  name = far->put(utf8(local / "one.jpg"), "", "flat.jpg", nullptr, {});
+  name = far->put(utf8(local / "one.jpg"), "", "flat.jpg", {}, nullptr, {});
   REQUIRE(name);
   CHECK(fs::exists(h.photos / "flat.jpg"));
 
@@ -1268,7 +1271,7 @@ TEST_CASE("a Photos backup's server folder: refused for a view desktop, made, fi
 
   // A stop asked before the send: nothing goes.
   std::atomic<bool> stop{true};
-  CHECK_FALSE(far->put(utf8(local / "one.jpg"), "", "stopped.jpg", &stop, {}));
+  CHECK_FALSE(far->put(utf8(local / "one.jpg"), "", "stopped.jpg", {}, &stop, {}));
   CHECK_FALSE(fs::exists(h.photos / "stopped.jpg"));
 
   // The host stops answering: it cannot say, which is not "gone".
@@ -1483,4 +1486,45 @@ TEST_CASE("a desktop says when a server answers, and by which route", "[desktop-
   h.start(port);
   REQUIRE(lib->list(rm::server_key(*id)));
   CHECK(online.load() == 3);
+}
+
+
+TEST_CASE("a desktop puts its server's albums there and reads them back after a restart", "[desktop-client][album]") {
+  host h;
+  desktop d;
+  auto id = d.lib->pair(h.code(), std::time(nullptr));
+  REQUIRE(id);
+  mv::album::state mine;
+  mv::album::clock c("desk");
+  int n = 0;
+  mv::album::editor ed{mine, c, 5000, [&](std::size_t digits) {
+                         std::string out = std::to_string(++n);
+                         out.resize(digits, '0');
+                         return out;
+                       }};
+  const std::string trip = ed.create("Trip");
+  mv::album::item_ref r;
+  r.src = mv::album::source::server;
+  r.library = *id;
+  r.path = mv::album::server_path("a1a1a1a1a1a1a1a1", "2024/a.jpg");
+  REQUIRE_FALSE(ed.add(trip, {r}).empty());
+  // A desktop paired with a plain code views (owner call 1): it reads the albums, edits none.
+  auto viewed = d.lib->albums(*id, 0, mv::album::encode(mine));
+  REQUIRE_FALSE(viewed);
+  CHECK(viewed.error() == mv::status::permission_denied);
+  CHECK(d.lib->albums(*id, 0, "")->rev == 0);
+  allow_changes(h, true);
+  d.relaunch();
+  auto put = d.lib->albums(*id, 0, mv::album::encode(mine));
+  REQUIRE(put);
+  CHECK(put->rev == 1);
+  h.stop();
+  h.start(h.port);
+  auto got = d.lib->albums(*id, 0, "");
+  REQUIRE(got);
+  CHECK(got->rev == 1);
+  auto st = mv::album::decode(got->state);
+  REQUIRE(st);
+  REQUIRE(mv::album::find(*st, trip));
+  CHECK(mv::album::find(*st, trip)->name.v == "Trip");
 }

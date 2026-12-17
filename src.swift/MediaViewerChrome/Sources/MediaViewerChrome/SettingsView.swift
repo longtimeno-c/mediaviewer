@@ -443,6 +443,13 @@ private struct ServerSharesSection: View {
   @ObservedObject var settings = SettingsStore.shared
   @State private var paired = ServerSharesSection.hasServers()
   @State private var auto = mv_chrome_lan_share_auto()
+  // Each paired server, with Administer… (the folder tree's right-click has the same).
+  @State private var servers: [RemoteServer.Plain] = []
+  @State private var administering: RemoteServer.Plain?
+  @State private var forgetting: RemoteServer.Plain?
+  // The rows follow the core's generation (a state, role or admin answer changed) while shown.
+  private let tick = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+  @State private var generation: UInt64 = 0
 
   var body: some View {
     // A view that is always there: an empty Group never appears, so it could not read again.
@@ -450,6 +457,19 @@ private struct ServerSharesSection: View {
       if paired {
         VStack(alignment: .leading, spacing: MVTheme.space(8)) {
           SettingsSectionTitle(title: "Servers")
+          ForEach(servers, id: \.key) { server in
+            SettingsRow(title: server.name,
+                        detail: ServerAdminRefusal.rowDetail(state: server.state, role: server.role, admin: server.admin),
+                        labelsContent: false) {
+              HStack(spacing: MVTheme.space(8)) {
+                SettingsButton(title: "Administer…") { administering = server }
+                  .disabled(server.state != "online")
+                  .accessibilityLabel("Administer \(server.name)")
+                SettingsButton(title: "Forget…") { forgetting = server }
+                  .accessibilityLabel("Forget \(server.name)")
+              }
+            }
+          }
           SettingsRow(title: "Mount shares in the Finder at home",
                       detail: "When a paired server answers on your home network, its shared folders appear in the Finder too, signed in with what your Keychain has. Never over the internet.") {
             Toggle("Mount shares in the Finder at home", isOn: Binding(
@@ -472,6 +492,34 @@ private struct ServerSharesSection: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .onAppear(perform: read)
     .onChange(of: settings.visible) { if $0 { read() } }
+    .onReceive(tick) { _ in
+      guard settings.visible else { return }
+      let gen = mv_chrome_remote_generation()
+      if gen != generation { read() }
+    }
+    .sheet(item: Binding(get: { administering.map { AdministeredServer(server: $0) } },
+                         set: { administering = $0?.server })) { item in
+      ServerAdminSheet(serverKey: item.server.key, serverName: item.server.name) {
+        administering = nil
+        read()
+      }
+    }
+    .alert("Forget \(forgetting?.name ?? "")?", isPresented: Binding(get: { forgetting != nil },
+                                                                     set: { if !$0 { forgetting = nil } })) {
+      Button("Forget", role: .destructive) {
+        if let key = forgetting?.key { key.withCString { mv_chrome_remote_forget($0) } }
+        forgetting = nil
+        read()
+      }
+      Button("Cancel", role: .cancel) { forgetting = nil }
+    } message: {
+      Text("This Mac forgets the server and its kept listings. Its folders stay on the server; pairing again needs a new code from it, and its owner removes this Mac there.")
+    }
+  }
+
+  private struct AdministeredServer: Identifiable {
+    let server: RemoteServer.Plain
+    var id: String { server.key }
   }
 
   private static func hasServers() -> Bool {
@@ -480,7 +528,9 @@ private struct ServerSharesSection: View {
   }
 
   private func read() {
-    paired = Self.hasServers()
+    generation = mv_chrome_remote_generation()
+    servers = RemoteServerList.read()
+    paired = !servers.isEmpty
     auto = mv_chrome_lan_share_auto()
   }
 }

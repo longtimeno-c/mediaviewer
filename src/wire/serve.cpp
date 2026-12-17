@@ -125,6 +125,8 @@ struct write_stream {
   std::string hash;
   bool meta = false;     // the device's ledger copy: replaces, under the meta folder
   std::int64_t taken = kNoTime;  // when the photo was taken: the file's time once it is whole
+  std::string asset;             // the photo's identity (kClaimsOp): its delivery is recorded under it
+  std::chrono::steady_clock::time_point alive{};  // its claim last renewed (bytes still coming)
   std::uint64_t size = 0;
   std::uint64_t next = 0;   // the offset the next byte must have
   std::uint64_t held = 0;   // still held against the limit, not yet written
@@ -343,7 +345,9 @@ struct server::state {
   // refusal to send.
   [[nodiscard]] std::optional<std::pair<end_code, std::string>> needs_unlock(conn& c);
   // remote-admin.md: whether this paired device may ask for the admin verbs (behind the unlock).
-  [[nodiscard]] bool may_admin_remotely(const conn& c);
+  [[nodiscard]] bool may_admin_remotely(const conn& c) { return admin_refusal(c) == nullptr; }
+  // Why may_admin_remotely says no (kCapsAdminRefused), nullptr when it says yes.
+  [[nodiscard]] const char* admin_refusal(const conn& c);
   void note_remote_unlock(conn& c);
   [[nodiscard]] bool remote_admin_now(const std::array<std::uint8_t, 32>& key);
   [[nodiscard]] std::string owner_fields();
@@ -421,6 +425,7 @@ struct server::state {
   std::function<result<std::unique_ptr<link>>(const std::string&, std::uint16_t, int)> relay_connect;
   std::function<void()> before_gather;  // the tests
   std::function<bool(const root_config&)> root_present;  // the host's (options::root_present)
+  server::options::album_hooks albums;                    // the host's (options::albums)
   bool copy_moves = false;                                // the tests (options::copy_moves)
   std::function<void()> during_copy;                      // the tests (options::during_copy)
   std::function<std::string()> storage;  // options::storage
@@ -550,6 +555,8 @@ namespace {
 
 class session_state {
  public:
+  using albums_fn = std::function<result<std::pair<std::int64_t, std::string>>(std::int64_t since, std::string_view put)>;
+  using album_file_fn = std::function<bool(std::string_view root, std::string_view rel)>;
   using send_fn = std::function<bool(msg, std::span<const std::uint8_t>)>;
   using config_fn = std::function<std::shared_ptr<const config>()>;
   using admin_fn = std::function<std::pair<end_code, std::string>(std::string_view)>;
@@ -893,12 +900,21 @@ class session_state {
     }
     // Changing the folders: answered from the worker, with its own checks.
     if (r.kind == op::mkdir || r.kind == op::move || r.kind == op::remove) return open_change(r, cfg);
+    if (r.kind == op::albums) return open_albums(r);
     const root_config* root = find_root(*cfg, r.root);
+    // A guest scoped to albums reads an item its albums hold, in a folder it cannot list (§5).
+    std::shared_ptr<const config> all;
+    if (!root && (r.kind == op::stat || r.kind == op::read_range) && !r.meta && album_file_ && all_cfg_ &&
+        !r.rel.empty() && safe_relative(r.rel) && album_file_(r.root, r.rel)) {
+      all = all_cfg_();
+      root = find_root(*all, r.root);
+    }
     // Before any file is looked at.
     if (!root || (!r.rel.empty() && !safe_relative(r.rel))) return send_end(r.id, end_code::refused);
     // The meta folder: only a backup folder's, only to a device that may write there.
     if (r.meta && (!root->backup || !may_write(*root))) return send_end(r.id, end_code::refused, why_json(kWhyNotAllowed));
     if (r.kind == op::write) return open_write(r, *root);
+    if (r.kind == op::claims) return open_claims(r, *root);
     if (r.kind == op::convert) return r.meta ? send_end(r.id, end_code::refused) : open_convert(r, *root);
     const std::string rel = r.meta ? (r.rel.empty() ? std::string(kBackupMetaFolder) : std::string(kBackupMetaFolder) + "/" + r.rel) : r.rel;
     if (r.kind == op::read_range && rel.empty()) return send_end(r.id, end_code::refused);
@@ -952,6 +968,37 @@ class session_state {
       std::lock_guard lock(m_);
       opening_ = 0;
       if (opening_cancelled_) return true;  // cancelled while it was being opened
+      s->credit = static_cast<std::uint32_t>(
+          std::min<std::uint64_t>(std::uint64_t{s->credit} + opening_credit_, kMaxStreamCredit));
+      duplicate = std::any_of(streams_.begin(), streams_.end(), [&](const auto& t) { return t->id == r.id; });
+      if (!duplicate) {
+        streams_.push_back(std::move(s));
+        cv_.notify_all();
+      }
+    }
+    return duplicate ? send_end(r.id, end_code::bad_request) : true;
+  }
+
+  // ---- albums (docs/plans/albums.md §3) -------------------------------------------------------
+
+  bool open_albums(const open_request& r) {
+    if (!albums_) return send_end(r.id, end_code::unsupported);
+    auto a = albums_(r.since, r.put);
+    if (!a) {
+      if (a.error() == status::permission_denied) return send_end(r.id, end_code::refused, why_json(kWhyNotAllowed));
+      return send_end(r.id, end_code::bad_request);
+    }
+    auto s = std::make_unique<stream>();
+    s->id = r.id;
+    s->kind = op::albums;
+    s->credit = r.credit;
+    s->count = static_cast<std::uint64_t>(a->first);  // the end's "count": the service's revision
+    s->body = std::move(a->second);
+    bool duplicate = false;
+    {
+      std::lock_guard lock(m_);
+      opening_ = 0;
+      if (opening_cancelled_) return true;
       s->credit = static_cast<std::uint32_t>(
           std::min<std::uint64_t>(std::uint64_t{s->credit} + opening_credit_, kMaxStreamCredit));
       duplicate = std::any_of(streams_.begin(), streams_.end(), [&](const auto& t) { return t->id == r.id; });
@@ -1033,15 +1080,40 @@ class session_state {
     return w.take();
   }
 
-  static std::string name_json(std::string_view rel_dir, std::string_view name, bool existing) {
+  static std::string name_json(std::string_view rel_dir, std::string_view name, bool existing, bool stamped = true) {
     json::writer w;
+    w.begin_object().key("name").string(rel_in(rel_dir, name));
+    if (existing) w.key("existing").boolean(true);
+    // Its time could not be set to when the photo was taken: kept and tried again (who_has).
+    if (!stamped) w.key("stamped").boolean(false);
+    w.end_object();
+    return w.take();
+  }
+  static std::string rel_in(std::string_view rel_dir, std::string_view name) {
     std::string rel(rel_dir);
     if (!rel.empty()) rel += '/';
     rel += name;
-    w.begin_object().key("name").string(rel);
-    if (existing) w.key("existing").boolean(true);
-    w.end_object();
-    return w.take();
+    return rel;
+  }
+  // This device's name for the other device's report ("" when the server has none for it).
+  [[nodiscard]] std::string own_label() const {
+    std::string label = book_ && book_->name_of ? book_->name_of(device_) : std::string();
+    if (label.size() > kMaxLabelBytes) label.resize(kMaxLabelBytes);
+    return label;
+  }
+  // Who has which photo (kClaimsOp): only in a backup folder, where phones back up.
+  [[nodiscard]] static bool tracks_photos(const root_config& root) { return root.backup; }
+
+  // kClaimsOp: what this device may fetch now, of the files it asks about (serve_who_has.h).
+  bool open_claims(const open_request& r, const root_config& root) {
+    if ((ops_ & kClaimsOp) == 0) return send_end(r.id, end_code::unsupported);
+    if (!may_write(root)) return send_end(r.id, end_code::refused, why_json(kWhyNotAllowed));
+    if (!tracks_photos(root)) return send_end(r.id, end_code::unsupported);
+    if (!root_online(root)) return send_end(r.id, end_code::not_found, why_json(kWhyOffline));
+    claims_reply out;
+    out.answers = book_->who.claim(root, device_, own_label(), r.asks, r.drops, book_);
+    out.unstamped = book_->who.retry_stamps(root);
+    return send_end(r.id, end_code::ok, claims_json(out));
   }
 
   // The pump's: checks a write, makes its folder, finds an identical file
@@ -1085,9 +1157,14 @@ class session_state {
           }
           book_->drop(part);
         }
-        // A copy from before the phone said when its photos were taken gets its time now.
-        if (r.taken != kNoTime) (void)io::set_file_times(io::join_path(*dir, *found), r.taken);
-        return send_end(r.id, end_code::ok, name_json(rel_dir, *found, true));
+        // A copy from before the phone said when its photos were taken gets its time now (and a
+        // copy another device sent without one). One that cannot take it is kept to try again.
+        const std::string rel = rel_in(rel_dir, *found);
+        const bool stamped = r.taken == kNoTime || book_->who.stamp_file(root, rel, r.taken);
+        if (!r.asset.empty() && tracks_photos(root)) {
+          book_->who.delivered(root, {r.asset, name}, rel, r.size, r.hash, device_, own_label());
+        }
+        return send_end(r.id, end_code::ok, name_json(rel_dir, *found, true, stamped));
       }
     }
     auto w = std::make_shared<write_stream>();
@@ -1100,6 +1177,7 @@ class session_state {
     w->hash = r.hash;
     w->meta = r.meta;
     w->taken = r.meta ? kNoTime : r.taken;
+    w->asset = r.meta || !tracks_photos(root) ? std::string() : r.asset;
     w->size = r.size;
     if (!book_->claim(w->part)) return send_end(r.id, end_code::refused, why_json(kWhyBusy));
     struct unclaim {
@@ -1154,6 +1232,10 @@ class session_state {
       if constexpr (io::kHasHiddenFlag) (void)io::set_hidden(w->part, true);
     }
     claimed.keep = true;
+    if (!w->asset.empty()) {
+      book_->who.alive(root, {w->asset, name}, device_, own_label());
+      w->alive = std::chrono::steady_clock::now();
+    }
     ++live_writes_;
     w->credit = static_cast<std::uint32_t>(std::min<std::uint64_t>(left, kWriteWindow));
     const std::uint32_t credit = w->credit;
@@ -1213,6 +1295,14 @@ class session_state {
       return send_end(d->id, end_code::error);
     }
     w->next += n;
+    if (!w->asset.empty()) {
+      // A big clip takes longer than a claim lasts: while its bytes come, it is this device's.
+      const auto t = std::chrono::steady_clock::now();
+      if (t - w->alive > std::chrono::seconds(30)) {
+        w->alive = t;
+        book_->who.alive(w->root, {w->asset, w->name}, device_, own_label());
+      }
+    }
     if (write_ctr_) write_ctr_->fetch_add(n, std::memory_order_relaxed);
     w->credit -= static_cast<std::uint32_t>(n);
     w->held -= n;
@@ -1755,13 +1845,18 @@ class session_state {
     }
     using kind = backup::commit_result::kind;
     // The photo's own time, not the day it was backed up: what a file manager dates it by.
-    // A volume that keeps no such time still has the photo, so a failure here is not one.
-    if (w.taken != kNoTime && (done.k == kind::placed || done.k == kind::existing)) {
-      (void)io::set_file_times(io::join_path(w.dir, done.name), w.taken);
+    // A volume that keeps no such time still has the photo, so a failure is not the write's:
+    // it is said (the answer's "stamped"), kept, and tried again (who_has, issue #817).
+    bool stamped = true;
+    if (!w.meta && (done.k == kind::placed || done.k == kind::existing)) {
+      const std::string rel = rel_in(w.rel_dir, done.name);
+      if (w.taken != kNoTime) stamped = book_->who.stamp_file(w.root, rel, w.taken);
+      if (!w.asset.empty()) book_->who.delivered(w.root, {w.asset, w.name}, rel, w.size, w.hash, device_, own_label());
+      (void)book_->who.retry_stamps(w.root);
     }
     switch (done.k) {
-      case kind::placed: return {end_code::ok, name_json(w.rel_dir, done.name, false)};
-      case kind::existing: return {end_code::ok, name_json(w.rel_dir, done.name, true)};
+      case kind::placed: return {end_code::ok, name_json(w.rel_dir, done.name, false, stamped)};
+      case kind::existing: return {end_code::ok, name_json(w.rel_dir, done.name, true, stamped)};
       case kind::bad_hash: return {end_code::error, why_json(kWhyHash)};
       case kind::failed: break;
     }
@@ -1879,6 +1974,8 @@ class session_state {
   bool copy_moves_ = false;                            // the tests: a move between folders copies
   std::function<void()> during_copy_;                  // the tests: before each file a move copies
   config_fn all_cfg_;                                  // every named folder, not only this device's
+  albums_fn albums_;
+  album_file_fn album_file_;
 
  public:
   // The tests (server::options::copy_moves): every move between two folders takes the copy
@@ -1887,6 +1984,12 @@ class session_state {
   void set_during_copy(std::function<void()> fn) { during_copy_ = std::move(fn); }
   // Every named folder (a scoped device's view leaves some out), for the nested-folder check.
   void set_all_config(config_fn fn) { all_cfg_ = std::move(fn); }
+  // Albums (docs/plans/albums.md §3): this session's sync, and whether a file outside its folders
+  // is one its albums hold (a guest scoped to albums).
+  void set_albums(albums_fn sync, album_file_fn file) {
+    albums_ = std::move(sync);
+    album_file_ = std::move(file);
+  }
 };
 
 }  // namespace
@@ -1946,12 +2049,17 @@ void server::state::session(conn& c, std::optional<message> first_message) {
       // (no end, every folder, not a guest), and behind the owner's passphrase: until its
       // session unlocks, admin() answers it nothing but the unlock steps.
       const bool may_admin = c.is_owner || may_admin_remotely(c);
-      ops = hello->ops & (kAllOps | (c.is_owner ? 0 : kWriteOp | kWritesAtOnceOp | kChangeOps) | (may_admin ? kAdminOp : 0) |
+      ops = hello->ops & (kAllOps | (c.is_owner ? 0 : kWriteOp | kWritesAtOnceOp | kChangeOps | kClaimsOp) | (may_admin ? kAdminOp : 0) |
                           (c.relayed && !punched && !lan_only ? kUpgradeOp : 0) |
-                          (converter() ? kConvertOp : 0));
+                          (converter() ? kConvertOp : 0) | (albums.sync ? kAlbumsOp : 0));
     }
   }
   std::string extra = (ops & kAdminOp) != 0 ? owner_fields() : std::string();
+  // Asked for admin and not given it: why, so the computer can say what to do (remote-admin.md).
+  const char* admin_refused = nullptr;
+  if (hello && ops != 0 && (hello->ops & kAdminOp) != 0 && (ops & kAdminOp) == 0 && !c.is_owner) {
+    admin_refused = admin_refusal(c);
+  }
   if (c.grant) {
     // A limited phone is told its limit, so it can say so, and say it ended even offline.
     json::writer w;
@@ -1966,7 +2074,9 @@ void server::state::session(conn& c, std::optional<message> first_message) {
     // "admin" is the owner's session. Clients show their commands by it.
     const char* role = c.is_owner ? "admin" : (!c.grant || c.grant->backup) ? "change" : "view";
     json::writer w;
-    w.begin_object().key(kCapsRole).string(role).end_object();
+    w.begin_object().key(kCapsRole).string(role);
+    if (admin_refused) w.key(kCapsAdminRefused).string(admin_refused);
+    w.end_object();
     const std::string r = w.take();
     extra += (extra.empty() ? "" : ",") + r.substr(1, r.size() - 2);
   }
@@ -2045,6 +2155,20 @@ void server::state::session(conn& c, std::optional<message> first_message) {
   s.set_copy_moves(copy_moves);
   s.set_during_copy(during_copy);
   s.set_all_config([this] { return cfg(); });
+  if (albums.sync) {
+    // What this device sees (§5): the owner and unlimited devices all, and edit; a grant with
+    // albums only those; one with folders and no albums none; any other limited one all, read-only.
+    std::optional<std::set<std::string>> only;
+    if (c.grant && c.grant->albums) only = std::set<std::string>(c.grant->albums->begin(), c.grant->albums->end());
+    else if (c.grant && c.grant->roots) only = std::set<std::string>{};
+    const bool edit = c.is_owner || !c.grant;
+    session_state::album_file_fn file;
+    if (only && !only->empty() && albums.allows) {
+      file = [this, only](std::string_view root, std::string_view rel) { return albums.allows(*only, root, rel); };
+    }
+    s.set_albums([this, only, edit](std::int64_t since, std::string_view put) { return albums.sync(since, put, edit, only); },
+                 std::move(file));
+  }
   s.count_into(&c.bytes_read, &c.bytes_written);
   // Out of memory (a huge folder listed on a small NAS) ends this session, never the service.
   std::thread pump([&s, &ch] {
@@ -2561,16 +2685,19 @@ std::optional<std::pair<end_code, std::string>> server::state::needs_unlock(conn
   return refusal_json("needs-unlock");
 }
 
-bool server::state::may_admin_remotely(const conn& c) {
+const char* server::state::admin_refusal(const conn& c) {
   // A computer (paired as a desktop: device_shares lists it), paired for good: no end, every
   // folder, not by a guest code. Never a phone: a phone is never told the salt, so a lost one
   // gives nothing to guess against. The owner's session is not this.
-  if (c.is_owner) return false;
-  if (c.grant && (c.grant->guest || c.grant->expires != 0 || c.grant->roots.has_value())) return false;
+  // The reasons name only what the device was already told of its own pairing (its grant in the
+  // caps) or could learn by asking (a phone is never offered this): nothing about anyone else.
+  if (c.is_owner) return "not-computer";
+  if (c.grant && c.grant->guest) return "guest";
+  if (c.grant && (c.grant->expires != 0 || c.grant->roots.has_value())) return "limited";
   std::vector<device_shares::desk> desks;
-  if (!device_shares::load(*store, desks)) return false;
+  if (!device_shares::load(*store, desks)) return "not-computer";
   const auto* d = device_shares::find(desks, c.device);
-  return d && !d->gone;
+  return d && !d->gone ? nullptr : "not-computer";
 }
 
 void server::state::note_remote_unlock(conn& c) {
@@ -2989,6 +3116,7 @@ server::state::redeemed server::state::redeem(channel& ch, const std::array<std:
     const auto t = now();
     x.expires = gives->for_s != 0 ? t + gives->for_s : 0;
     x.roots = gives->roots;
+    x.albums = gives->albums;
     x.guest = !plain_code;
     x.created = t;
     x.backup = gives->backup;
@@ -3286,6 +3414,27 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
     }
     return {end_code::ok, "{}"};
   }
+  if (*what == "set_computer") {
+    // {"key"}: a device paired before this service kept its computers (0.1.48, 2026-11-28) is
+    // listed as a phone, so it gets neither a share login at home (§12) nor the admin offer
+    // (remote-admin.md "Why a computer is refused"). The owner says it is a computer; it
+    // keeps the access it has (its role stays). It adds access: unlocked only.
+    // Its next hello has the new caps (the computer reconnects to ask).
+    const auto key = device_key();
+    if (!key) return {end_code::bad_request, {}};
+    if (auto refused = needs_unlock(c)) return *refused;
+    const auto acc = access_of(*key);
+    if (acc.a == access::none) return {end_code::not_found, {}};
+    if (acc.a == access::unreadable) return {end_code::error, {}};
+    if (acc.g && acc.g->guest) return {end_code::refused, {}};  // a guest is never a computer user
+    std::vector<device_shares::desk> desks;
+    if (!device_shares::load(*store, desks)) return {end_code::error, {}};
+    if (const auto* d = device_shares::find(desks, *key); d && !d->gone) return {end_code::ok, "{}"};
+    note_desk(*key, true);
+    if (!device_shares::load(*store, desks)) return {end_code::error, {}};
+    const auto* d = device_shares::find(desks, *key);
+    return d && !d->gone ? std::pair<end_code, std::string>{end_code::ok, "{}"} : std::pair<end_code, std::string>{end_code::too_many, {}};
+  }
   if (*what == "add_device") {
     const auto key = device_key();
     if (!key) return {end_code::bad_request, {}};
@@ -3456,6 +3605,20 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
         ids.push_back(e.s);
       }
       gives.roots = std::move(ids);
+    }
+    // Albums (docs/plans/albums.md §5): a guest who sees only these albums' items. Always given
+    // with `roots` (none when the card chose none), so an older service gives no folders.
+    if (const json::value* r = doc->find("albums")) {
+      if (r->k != json::kind::array || r->a.empty() || r->a.size() > grants::kMaxAlbumIds) return {end_code::bad_request, {}};
+      std::vector<std::string> ids;
+      for (const auto& e : r->a) {
+        if (e.k != json::kind::string || e.s.size() < 16 || !lower_hex(e.s, e.s.size()) || e.s.size() > 32) {
+          return {end_code::bad_request, {}};
+        }
+        ids.push_back(e.s);
+      }
+      gives.albums = std::move(ids);
+      if (!gives.roots) gives.roots = std::vector<std::string>{};
     }
     std::lock_guard lock(codes_m);
     codes.clear();  // one code at a time, as pair_code
@@ -3827,7 +3990,9 @@ const char* server::state::verdict(const lists& l, const conn& c, std::int64_t t
   // Its limit changed (an extension, other folders, or a limit on an unlimited
   // phone): it reconnects and is told the one it has now. "folders-changed" is
   // what every app already answers by reconnecting.
-  if (!c.grant || g->roots != c.grant->roots || g->expires != c.grant->expires) return "folders-changed";
+  if (!c.grant || g->roots != c.grant->roots || g->albums != c.grant->albums || g->expires != c.grant->expires) {
+    return "folders-changed";
+  }
   return nullptr;
 }
 
@@ -3930,6 +4095,30 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   st.may_write_override = o.may_write;
   st.book.may_write = [](const std::array<std::uint8_t, 32>&) { return true; };  // each session asks its grant
   st.book.free_bytes = o.free_bytes;
+  st.book.who.stamp = o.stamp_file;
+  {
+    // The paired list is read again at most every few seconds for a name (a claims answer and a
+    // delivery each want one).
+    struct names {
+      std::mutex m;
+      std::chrono::steady_clock::time_point read{};
+      std::vector<known::device> devices;
+    };
+    auto cache = std::make_shared<names>();
+    secrets::store* store = o.store;
+    st.book.name_of = [cache, store](const std::array<std::uint8_t, 32>& device) {
+      std::lock_guard lock(cache->m);
+      const auto t = std::chrono::steady_clock::now();
+      if (cache->read == std::chrono::steady_clock::time_point{} || t - cache->read > std::chrono::seconds(5)) {
+        cache->devices = known::load(*store);
+        cache->read = t;
+      }
+      for (const auto& d : cache->devices) {
+        if (d.key == device) return d.name;
+      }
+      return std::string();
+    };
+  }
   st.devices_lock = o.devices_lock;
   st.now_unix = o.now_unix;
   st.now_steady = o.now_steady;
@@ -3984,6 +4173,7 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   st.relay_connect = o.relay_connect;
   st.before_gather = o.before_gather;
   st.root_present = o.root_present;
+  st.albums = o.albums;
   st.copy_moves = o.copy_moves;
   st.during_copy = o.during_copy;
   st.storage = o.storage;
