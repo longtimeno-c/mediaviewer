@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "io/sort_order.h"
 
+#include "core/calendar.h"
+
 #include <algorithm>
 #include <tuple>
 
@@ -46,11 +48,14 @@ void sort_entries(std::vector<io::dir_entry>& entries, sort_order order,
   // lookup builds a key and takes the meta store's lock, which the background
   // date scan holds too; n log n of those was tens of ms on the UI thread.
   std::vector<std::int64_t> taken;
+  std::vector<std::uint8_t> undated;  // undated_last: 1 for an item with no capture day
   if (order.key == sort_key::date_taken) {
     taken.reserve(entries.size());
+    if (order.undated_last) undated.reserve(entries.size());
     for (const auto& e : entries) {
       const auto d = dates ? dates(e) : std::nullopt;
       taken.push_back(d.value_or(e.mtime_unix));
+      if (order.undated_last) undated.push_back(calendar::capture_day(d) ? 0 : 1);
     }
   }
   const auto primary = [&](std::size_t ia, std::size_t ib) -> int {
@@ -75,6 +80,8 @@ void sort_entries(std::vector<io::dir_entry>& entries, sort_order order,
   // Descending flips the primary key only; the tie-breakers stay ascending so
   // equal items do not reverse relative to each other.
   std::stable_sort(order_of.begin(), order_of.end(), [&](std::size_t ia, std::size_t ib) {
+    // Before the direction: No date stays last when the order is reversed.
+    if (!undated.empty() && undated[ia] != undated[ib]) return undated[ia] < undated[ib];
     int c = primary(ia, ib);
     if (order.descending) c = -c;
     if (c != 0) return c < 0;
@@ -91,7 +98,7 @@ void sort_entries(std::vector<io::dir_entry>& entries, sort_order order,
 }
 
 std::int32_t pack_sort(sort_order o) noexcept {
-  return static_cast<std::int32_t>(o.key) | (o.descending ? 8 : 0);
+  return static_cast<std::int32_t>(o.key) | (o.descending ? 8 : 0) | (o.undated_last ? 16 : 0);
 }
 
 sort_order unpack_sort(std::int32_t v) noexcept {
@@ -99,6 +106,7 @@ sort_order unpack_sort(std::int32_t v) noexcept {
   const std::int32_t k = v & 7;
   o.key = k < static_cast<std::int32_t>(sort_key::count) ? static_cast<sort_key>(k) : sort_key::name;
   o.descending = (v & 8) != 0;
+  o.undated_last = (v & 16) != 0;
   return o;
 }
 

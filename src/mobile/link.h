@@ -217,7 +217,13 @@ class link_session final : public remote_file {
       const std::string& root, const std::string& rel, std::uint64_t size, const std::string& hash_hex,
       std::uint64_t at, const driftwire::serve::client::read_fn& read, const std::function<void(std::uint64_t)>& progress,
       const cancel_flag* cancel, driftwire::serve::client::write_refused* why, bool meta = false,
-      std::int64_t taken = driftwire::serve::kNoTime);
+      std::int64_t taken = driftwire::serve::kNoTime, const std::string& asset = {});
+  // Before fetching photos for a backup: what another device has delivered into the folder, or is
+  // delivering now (serve::kClaimsOp; issue #818). status::unsupported_format: a service without
+  // it, or a folder that is not a backup folder: back up alone.
+  [[nodiscard]] result<driftwire::serve::claims_reply> claims(const std::string& root,
+                                                              const std::vector<driftwire::serve::asset_ref>& asks,
+                                                              const std::vector<driftwire::serve::asset_ref>& drops);
   // Changing the shared folders (serve_client.h "changing the shared folders"): plain
   // pass-throughs to the live client, each blocking (a worker). changes_files(): the
   // service has mkdir, move and delete; show New folder / Move / Rename / Delete only then,
@@ -227,7 +233,8 @@ class link_session final : public remote_file {
   [[nodiscard]] result<driftwire::serve::client::change_done> add(
       const std::string& root, const std::string& rel, std::uint64_t size, const std::string& hash_hex,
       std::uint64_t at, const driftwire::serve::client::read_fn& read, const std::function<void(std::uint64_t)>& progress,
-      const cancel_flag* cancel, driftwire::serve::client::change_refused* why = nullptr);
+      const cancel_flag* cancel, driftwire::serve::client::change_refused* why = nullptr,
+      std::int64_t taken = driftwire::serve::kNoTime, const std::string& asset = {});
   // The phone's Add: the file at `local_path`, hashed here, sent with add() and carried on after an
   // offset refusal (a cancel or a drop left this device's unfinished copy), once more from the start
   // after a hash refusal, and once more on a new link after a drop (waiting out "busy" while the
@@ -235,7 +242,8 @@ class link_session final : public remote_file {
   [[nodiscard]] result<driftwire::serve::client::change_done> add_file(
       const std::string& root, const std::string& rel, const std::string& local_path,
       const std::function<void(std::uint64_t done, std::uint64_t total)>& progress, const cancel_flag* cancel,
-      driftwire::serve::client::change_refused* why);
+      driftwire::serve::client::change_refused* why, std::int64_t taken = driftwire::serve::kNoTime,
+      const std::string& asset = {});
   [[nodiscard]] result<driftwire::serve::client::change_done> make_folder(
       const std::string& root, const std::string& rel, driftwire::serve::client::change_refused* why = nullptr);
   [[nodiscard]] result<driftwire::serve::client::change_done> move(

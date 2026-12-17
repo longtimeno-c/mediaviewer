@@ -201,6 +201,12 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
                 return WalkMatch(+1);
             case SearchCommand.PrevMatch:
                 return WalkMatch(-1);
+            case SearchCommand.Timeline:
+                // Ctrl+Shift+T (#814): All photos in the gallery, by date, with Memories.
+                // A pack from before the timeline says no, and the host says so.
+                if (!_api.HasTimeline) return false;
+                OpenAllPhotos();
+                return true;
             case SearchCommand.IndexAnyway:
                 // The command-bar pill's menu, while indexing waits on battery.
                 try { _api.IndexAnyway(); }
@@ -333,6 +339,57 @@ public sealed class AiChrome : IAddonChrome, ISearchChrome
         }
         _window.Present(similar);
         ReadStatus();
+    }
+
+    // Ctrl+Shift+T (#814): every indexed photo and clip as All photos in the gallery
+    // (AllPhotos.cs reads the pack on a worker); no search owns the list.
+    private int _allPhotosSeq;
+
+    private void OpenAllPhotos()
+    {
+        if (_api is null || _host is null) return;
+        _window?.StepAside();
+        int seq = ++_allPhotosSeq;
+        AiApi api = _api;
+        int today = AllPhotos.TodayKey();
+        _ = Task.Run(() =>
+        {
+            AllPhotos.Listing? list = AllPhotos.Read(api, today);
+            _queue?.TryEnqueue(() =>
+            {
+                if (seq != _allPhotosSeq || _host is null || list is null || list.Paths.Count == 0) return;
+                SetActiveSearch(0, Array.Empty<string>());
+                _host.SetScrubMarkers(Array.Empty<long>(), -1);
+                if (!OpenDated(_host, list))
+                {
+                    var moments = Enumerable.Repeat(-1L, list.Paths.Count).ToList();
+                    _host.OpenList(AllPhotos.Title, list.Paths, moments, 0, gallery: true);
+                }
+            });
+        });
+    }
+
+    // Its own method so that on a host whose Interop has no IAddonDatedList, only
+    // this call fails to load (caught here), and the list opens as a plain one.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static bool OpenDated(IAddonHost2 host, AllPhotos.Listing list)
+    {
+        try
+        {
+            return OpenDatedOn(host, list);
+        }
+        catch (TypeLoadException)
+        {
+            return false;
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static bool OpenDatedOn(IAddonHost2 host, AllPhotos.Listing list)
+    {
+        if (host is not IAddonDatedList dated) return false;
+        dated.OpenDatedList(AllPhotos.Title, list.Paths, list.Days, AllPhotos.Months, list.MemoriesJson);
+        return true;
     }
 
     /// <summary>
