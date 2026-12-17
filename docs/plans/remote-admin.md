@@ -32,6 +32,20 @@ Tests: `[remote-admin]` in `tests/test_phone_pairing.cpp` (a computer behind the
 phone never, a guest or timed computer never) and `tests/test_desktop_client.cpp` (the Mac's library
 unlocks, and again after the host restarts, with nothing typed).
 
+### Why a computer is refused (built, 2026-12-14)
+
+The owner's Mac was refused with no reason: it paired on 2026-11-27, the day before the service
+began keeping its computers (`device_shares`, 0.1.48), so to the service it is a phone, and a
+phone is never offered admin (nor a share login at home). A device that asks for `kAdminOp` and
+is not given it now gets `admin_refused` in its caps: `not-computer`, `limited` (an end date or
+only some folders) or `guest`. Each names only what the device already knows of its own pairing.
+Older clients ignore the field; from an older service the client says `older` and keeps the old
+words. The owner fixes `not-computer` on the host: Phone access → the device's row → **This is a
+computer** (`serve_admin set_computer`, behind the unlock), which adds it to `device_shares` with
+the access it has. The client asks afresh (a reconnect) when the sheet opens and admin was not
+offered, so the change shows without a relaunch. Settings → Servers on both desktops lists each
+paired server with its state, role and this answer, with Administer… and Forget….
+
 ## 2. The Mac's side (built: core only)
 
 - `mobile::service_config::admin` asks for `kAdminOp`; `remote::library`'s links always do.

@@ -1332,6 +1332,7 @@ std::string screen::build(std::string_view state_json, std::int64_t now) {
   else if (s.busy == "pair") busy_text = "Asking your server for a code";
   else if (s.busy == "refresh") busy_text = "Checking your server";
   else if (s.busy == "revoke") busy_text = "Removing the phone";
+  else if (s.busy == "set_computer") busy_text = "Marking it as a computer";
   else if (s.busy == "add_folder" || s.busy == "remove_folder") busy_text = "Changing the shared folders";
   else if (s.busy == "set_addresses") busy_text = "Checking the address";
   else if (s.busy == "folder") busy_text = "Setting up the folder";
@@ -1718,6 +1719,13 @@ std::string screen::build(std::string_view state_json, std::int64_t now) {
                {{"view", "Can view files"}, {"change", "Can change files"}}, p.backup ? "change" : "view", busy);
       } else if (s.has("backup")) {
         toggle(w, id + "_backup", "Backs up", p.backup, busy);
+      }
+      if (!p.desktop && !p.guest && !p.limited) {
+        // Paired before the service kept its computers (0.1.48): a Mac or PC listed here as a
+        // phone gets no share login and cannot administer this server until it is marked.
+        button(w, id + "_computer", "This is a computer", busy || !s.has("passphrase"), "plain",
+               "Mark " + p.name + " as a computer: it gets its own share login at home and may administer this "
+               "server behind your passphrase");
       }
       button(w, id + "_rename", "Rename\xE2\x80\xA6", busy, "plain", "Rename " + p.name);
       button(w, id + "_remove", "Remove", busy, "plain", "Remove " + p.name);
@@ -2699,6 +2707,8 @@ std::vector<std::string> screen::handle(std::string_view node, std::uint32_t kin
     } else if (find_row(node, "ph", phone_keys_, i, rest)) {
       if (rest == "_remove") {
         out.push_back(req("revoke").s("key", phone_keys_[i]).done());
+      } else if (rest == "_computer") {
+        out.push_back(req("set_computer").s("key", phone_keys_[i]).done());
       } else if (rest == "_rename") {
         renaming_ = renaming_ == phone_keys_[i] ? std::string() : phone_keys_[i];
         rename_text_.clear();

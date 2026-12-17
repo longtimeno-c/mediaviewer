@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 using MediaViewer.Interop;
 using MediaViewer.Shared;
+using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -30,6 +31,7 @@ public static partial class IslandHost
         public required StackPanel Root;
         public Flyout? Flyout;
         public bool? Offered;  // null while asking
+        public string Refusal = "";  // why not (ServerAdminWords.RefusalWords): "" unknown or an older server
         public bool Unlocked;
         public bool Busy;
         public bool Closed;
@@ -71,6 +73,25 @@ public static partial class IslandHost
             });
             e.Handled = true;
         };
+    }
+
+    /// <summary>One field of a server's row in mv_remote_servers_json ("" when not there). Never blocks.</summary>
+    private static string ServerAdminField(string key, string field)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(RemoteNative.ServersJson());
+            foreach (JsonElement e in doc.RootElement.EnumerateArray())
+            {
+                if (e.TryGetProperty("key", out JsonElement k) && k.GetString() == key &&
+                    e.TryGetProperty(field, out JsonElement v) && v.ValueKind == JsonValueKind.String)
+                {
+                    return v.GetString() ?? "";
+                }
+            }
+        }
+        catch (JsonException) { }
+        return "";
     }
 
     private static void OpenServerAdmin(string key, string name)
@@ -127,11 +148,13 @@ public static partial class IslandHost
             string own = RemoteNative.AdminOwnKey(key);
             bool offered = RemoteNative.AdminOffered(key);
             AdminAnswer? probe = offered ? AdminAnswer.Parse(RemoteNative.AdminRequest(key, ServerAdminWords.List("devices"))) : null;
-            return (own, offered, probe);
+            string refusal = offered ? "" : ServerAdminField(key, "admin");
+            return (own, offered, probe, refusal);
         }, got =>
         {
             sheet.OwnKey = got.own;
             sheet.Offered = got.offered;
+            sheet.Refusal = got.refusal;
             if (got.probe is { Ok: true })
             {
                 sheet.Unlocked = true;
@@ -294,8 +317,7 @@ public static partial class IslandHost
         }
         else if (sheet.Offered == false)
         {
-            r.Children.Add(Text("This server can't be administered from this PC. It may need the latest update, it may be "
-                                + "offline, or this PC may have been paired with a guest code.", Body, TypeSize(TypeNote)));
+            r.Children.Add(Text(ServerAdminWords.RefusalWords(sheet.Refusal, sheet.Name), Body, TypeSize(TypeNote)));
         }
         else if (!sheet.Unlocked)
         {

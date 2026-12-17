@@ -243,6 +243,11 @@ struct caps_msg {
   // The device's role (self-host-users-smb.md §9): "view", "change" or "admin"; "" from a
   // service older than roles (treat as "change" for a paired device: it could write).
   std::string role;
+  // Why this device was not given the admin op it asked for (kCapsAdminRefused; remote-admin.md
+  // "Why a computer is refused"): "not-computer" (paired as a phone, or before the service kept
+  // its computers), "limited" (an end date or only some folders), "guest" (a guest code). Only
+  // what the device knows of its own pairing. "" when given, not asked, or from an older service.
+  std::string admin_refused;
   // The server's combined drives, when they are not healthy (docs/plans/self-host-drives.md §4):
   // "degraded", "rebuilding", "offline" or "failing"; "" from a service with none, or from one
   // older than that.
@@ -271,6 +276,7 @@ struct caps_msg {
   caps_msg& operator=(caps_msg&&) = default;
 };
 inline constexpr const char* kCapsRole = "role";
+inline constexpr const char* kCapsAdminRefused = "admin_refused";
 inline constexpr const char* kCapsUdp = "udp";
 inline constexpr const char* kCapsLock = "lock";
 inline constexpr const char* kCapsShare = "share";  // {"user","password"}
