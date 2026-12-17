@@ -62,7 +62,9 @@ enum class op : std::uint8_t {
   roots = 0, list = 1, stat = 2, read_range = 3, admin = 4, upgrade = 5, write = 6, convert = 7,
   mkdir = 8, move = 9, remove = 10,  // remove's wire name is "delete"
   writes_at_once = 11,
-  claims = 12, thumb = 13,
+  claims = 12,
+  albums = 13,  // docs/plans/albums.md §3.2
+  thumb = 14,
 };
 // What a phone can use to read. `admin` is apart: granted only to the owner's session.
 inline constexpr std::uint32_t kAllOps = (1u << 4) - 1;
@@ -134,11 +136,17 @@ struct claims_reply {
 };
 [[nodiscard]] std::string claims_json(const claims_reply& r);
 [[nodiscard]] std::optional<claims_reply> parse_claims_json(std::string_view text, std::size_t asked);
+// `albums` (docs/plans/albums.md §3.2): the library's albums. Request {"since":rev,"put":"<an
+// mv::album state, as JSON text>"}; answered like `list`, the body being the album state changed
+// after `since` as this device may see it, the end's "count" the service's revision. A put from a
+// device that may not edit is refused {"why":"not-allowed"}. Listed only by a service that keeps
+// albums; an older one leaves it out of serve_caps, and a client then shows no server albums.
+inline constexpr std::uint32_t kAlbumsOp = 1u << 13;
 // `thumb` (issue #835): a picture's small JPEG made on the server, so a desktop's tile costs one
 // round trip of tens of KB instead of a whole original. Listed only when the service has a tile
 // maker (the host's clip helper, serve_thumb.h); an older service leaves it out, and a client
 // then reads the file as before. See "thumb" below.
-inline constexpr std::uint32_t kThumbOp = 1u << 13;
+inline constexpr std::uint32_t kThumbOp = 1u << 14;
 inline constexpr std::size_t kMaxCandidates = 8;
 inline constexpr int kPunchMs = 10000;
 struct candidate {
@@ -336,6 +344,9 @@ struct open_request {
   // move: where to
   std::string to_root;
   std::string to_rel;
+  // albums: the revision the device has, and its changes (an mv::album state's JSON text, "" none)
+  std::int64_t since = 0;
+  std::string put;
   // thumb: the longest edge wanted (kMinThumbEdge .. kMaxThumbEdge)
   std::uint32_t edge = 0;
 };

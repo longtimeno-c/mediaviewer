@@ -54,6 +54,7 @@ $allowed = [ordered]@{
     # maps a file through io/. Nothing in the app's own graph (meta, abi, shell)
     # may include it: places arrive through the Places add-on, never hard-wired.
     'geo'    = @('geo', 'io', 'core')
+    'album'  = @('album', 'io', 'core')
     # docs/design/17: infer/ is ONNX Runtime behind our own interface, linked
     # into the AI pack only. It needs nothing but core; the AI add-on
     # (addons/ai) is its one consumer.
@@ -75,8 +76,8 @@ $allowed = [ordered]@{
     # 2026-11-12: Phone access in the app (desk, the link, the app's one link):
     # over the protocol and the catalogue; a peer of addon, below abi and shell.
     'phone'  = @('phone', 'wire', 'catalogue', 'io', 'core')
-    'addons' = @('addons', 'wire', 'catalogue', 'geo', 'infer', 'io', 'core')
-    'abi'    = @('abi', 'addon', 'phone', 'canvas', 'edit', 'player', 'image', 'meta', 'codec', 'gfx', 'io', 'core')
+    'addons' = @('addons', 'album', 'wire', 'catalogue', 'geo', 'infer', 'io', 'core')
+    'abi'    = @('abi', 'album', 'addon', 'phone', 'canvas', 'edit', 'player', 'image', 'meta', 'codec', 'gfx', 'io', 'core')
     # docs/design/23: the Mac app's main() hands `--search-agent` to nle's agent.
     # Issue #610: shellext too, for the Quick Look extension (shell/quicklook_mac.mm,
     # its own executable, never the app) to share the Explorer handler's portable

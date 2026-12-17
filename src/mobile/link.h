@@ -46,6 +46,13 @@ class remote_file {
   [[nodiscard]] virtual result<std::vector<driftwire::serve::list_entry>> list(const std::string& root,
                                                                                const std::string& rel) = 0;
   [[nodiscard]] virtual result<driftwire::serve::stat_info> stat(const std::string& root, const std::string& rel) = 0;
+  // The library's albums (docs/plans/albums.md §3.2, serve_client.h albums). status::unsupported_format
+  // from a service without them, and from a port that has none (the default).
+  [[nodiscard]] virtual result<driftwire::serve::client::albums_answer> albums(std::int64_t since, const std::string& put) {
+    (void)since;
+    (void)put;
+    return err(status::unsupported_format);
+  }
   // Reads `length` bytes from `at` (or to the end of the file). status::not_found,
   // ::permission_denied (outside the named folders), ::io (the link went: the
   // caller asks again from where it got to), ::cancelled.
@@ -199,6 +206,7 @@ class link_session final : public remote_file {
   [[nodiscard]] result<std::vector<driftwire::serve::list_entry>> list(const std::string& root,
                                                                        const std::string& rel) override;
   [[nodiscard]] result<driftwire::serve::stat_info> stat(const std::string& root, const std::string& rel) override;
+  [[nodiscard]] result<driftwire::serve::client::albums_answer> albums(std::int64_t since, const std::string& put) override;
   [[nodiscard]] expected read_range(const std::string& root, const std::string& rel, std::uint64_t at,
                                     std::uint64_t length, const byte_sink& sink, const cancel_flag* cancel,
                                     bool bulk) override;

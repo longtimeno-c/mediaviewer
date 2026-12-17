@@ -63,6 +63,37 @@ bool read_roots(const json::value& v, std::optional<std::vector<std::string>>& o
   return true;
 }
 
+bool album_id(std::string_view s) {
+  return s.size() >= 16 && s.size() <= 32 &&
+         std::all_of(s.begin(), s.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+void write_albums(json::writer& w, const std::optional<std::vector<std::string>>& albums) {
+  if (!albums) return;
+  std::vector<std::string> ids = *albums;
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  w.key("albums").begin_array();
+  for (const auto& r : ids) w.string(r);
+  w.end_array();
+}
+
+bool read_albums(const json::value& v, std::optional<std::vector<std::string>>& out) {
+  out.reset();
+  const json::value* r = v.find("albums");
+  if (!r) return true;
+  if (r->k != json::kind::array || r->a.size() > kMaxAlbumIds) return false;
+  std::vector<std::string> ids;
+  for (const auto& e : r->a) {
+    if (e.k != json::kind::string || !album_id(e.s)) return false;
+    ids.push_back(e.s);
+  }
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  out = std::move(ids);
+  return true;
+}
+
 std::array<std::uint8_t, 32> code_hash(std::string_view code) {
   static constexpr char kLabel[] = "mv.serve.guest-code.v1";
   std::array<std::uint8_t, 32> h{};
@@ -84,6 +115,7 @@ std::string encode_codes(const std::vector<stored_code>& codes) {
     w.begin_object().key("hash").string(hex(c.hash)).key("valid_until").integer(c.valid_until).key("for_s").integer(c.gives.for_s);
     w.key("backup").boolean(c.gives.backup);
     write_roots(w, c.gives.roots);
+    write_albums(w, c.gives.albums);
     w.end_object();
   }
   w.end_array().end_object();
@@ -104,7 +136,10 @@ bool load_codes(secrets::store& store, std::vector<stored_code>& out) {
     const auto h = unhex<32>(e.str("hash"));
     const auto until = e.integer("valid_until");
     const auto for_s = e.integer("for_s");
-    if (!h || !until || !for_s || *for_s < 0 || *for_s > kMaxSeconds || !read_roots(e, c.gives.roots)) return false;
+    if (!h || !until || !for_s || *for_s < 0 || *for_s > kMaxSeconds || !read_roots(e, c.gives.roots) ||
+        !read_albums(e, c.gives.albums)) {
+      return false;
+    }
     c.hash = *h;
     c.valid_until = *until;
     c.gives.for_s = *for_s;
@@ -126,6 +161,11 @@ bool save_codes(secrets::store& store, const std::vector<stored_code>& codes) {
 
 }  // namespace
 
+bool grant::sees_album(std::string_view id) const {
+  if (albums) return std::find(albums->begin(), albums->end(), id) != albums->end();
+  return !roots;  // folder-scoped: none; otherwise every one
+}
+
 bool grant::allows(std::string_view id, bool catalogue) const {
   if (catalogue || !roots) return true;
   return std::find(roots->begin(), roots->end(), id) != roots->end();
@@ -140,6 +180,7 @@ std::string encode(const std::vector<grant>& list) {
     w.key("expires").integer(g.expires).key("guest").boolean(g.guest).key("created").integer(g.created);
     w.key("backup").boolean(g.backup);
     write_roots(w, g.roots);
+    write_albums(w, g.albums);
     w.end_object();
   }
   w.end_array().end_object();
@@ -162,7 +203,7 @@ std::optional<std::vector<grant>> decode(std::string_view text) {
     const auto guest = e.boolean("guest");
     const auto created = e.integer("created");
     if (!key || !name || name->size() > known::kMaxName || !expires || *expires < 0 || !guest || !created ||
-        !read_roots(e, g.roots)) {
+        !read_roots(e, g.roots) || !read_albums(e, g.albums)) {
       return std::nullopt;
     }
     // Kept before backup existed: a guest has it off, anyone else on (B2).

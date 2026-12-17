@@ -302,6 +302,10 @@ class library {
   [[nodiscard]] result<std::string> remove(std::string_view key, change_refused* why = nullptr);
   // BLOCKS: one stat. Whether something is at `key` now.
   [[nodiscard]] result<bool> exists(std::string_view key);
+  // The server's albums (docs/plans/albums.md §3.2): merges `put` there and returns what changed
+  // after `since`. Connects when there is no link. [worker-thread]
+  [[nodiscard]] result<driftwire::serve::client::albums_answer> albums(std::string_view server_id, std::int64_t since,
+                                                                       const std::string& put);
 
   [[nodiscard]] disk_cache& cache() noexcept { return cache_; }
 

@@ -41,6 +41,9 @@
 #include "wire/known.h"
 #include "wire/net.h"
 #include "wire/secrets.h"
+#if defined(MV_SERVE_ALBUMS)
+#include "addons/driftwire/serve_albums.h"
+#endif
 #include "wire/serve.h"
 #include "wire/splice.h"
 
@@ -662,6 +665,9 @@ struct host_service::state {
     so.claimable = true;
     so.devices_lock = o.where.serve + "/serve-devices.lock";
     so.save_config = [this](const serve::config& c) { return save_from_service(c); };
+#if defined(MV_SERVE_ALBUMS)
+    so.albums = serve::album_hooks_for(std::make_shared<serve::album_book>(o.where.serve));
+#endif
     so.root_present = o.present;
     so.storage = [this] {
       std::lock_guard g(storage_m);

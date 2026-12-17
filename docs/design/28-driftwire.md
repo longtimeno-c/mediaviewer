@@ -763,7 +763,7 @@ names the helper); state.json `"convert":{"on","available","encoder","busy"}`; `
 
 ### A desktop's tiles: `thumb` (2026-12-14, #835)
 
-`src/wire/serve_thumb.*`, `cli/convert_run.*` (`start_thumbs`). Op 13 `thumb` (bit `1u << 13`,
+`src/wire/serve_thumb.*`, `cli/convert_run.*` (`start_thumbs`). Op 14 `thumb` (bit `1u << 14`,
 `kThumbOp`, not in `kAllOps`): listed in `serve_caps` only while the server has a tile maker
 (`server::options::thumbs`, `set_thumbs`); afterwards a request is `unsupported {"why":"off"}`.
 `{"op":"thumb","root","rel","edge":512}` (`edge` 32..1024) streams a JPEG whose longest edge is
