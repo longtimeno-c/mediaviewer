@@ -36,15 +36,28 @@ endforeach()
 
 # iOS (docs/plans/mobile.md 8.1; cmake/ios.cmake): its own small manifest, and
 # the triplet that matches the SDK. Both are read when project() loads vcpkg.
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-  set(VCPKG_MANIFEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/ios" CACHE PATH "iOS vcpkg manifest")
-  set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "iOS: Apple silicon only")
+#
+# tvOS (docs/plans/apple-tv.md) is the same core for the Apple TV: the same
+# manifest and the same static, add-on-free shape, so the whole iOS path is
+# taken with IOS set, and MV_TVOS marks the few places it differs (no ONNX
+# Runtime: ONNX Runtime publishes no tvOS build, so the TV lists and shows but
+# does not search by meaning).
+if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+  set(MV_TVOS ON)
+  set(IOS 1)
+  set(_mv_apple_mobile_platform "tvos")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  set(_mv_apple_mobile_platform "ios")
+endif()
+if(_mv_apple_mobile_platform)
+  set(VCPKG_MANIFEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/ios" CACHE PATH "iOS and tvOS vcpkg manifest")
+  set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "iOS and tvOS: Apple silicon only")
   set(CMAKE_OSX_DEPLOYMENT_TARGET "18.0" CACHE STRING
-      "Keep in step with tools/vcpkg/triplets/arm64-ios*.cmake")
+      "Keep in step with tools/vcpkg/triplets/arm64-ios*.cmake and arm64-tvos*.cmake")
   if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
-    set(VCPKG_TARGET_TRIPLET "arm64-ios-simulator" CACHE STRING "vcpkg triplet")
+    set(VCPKG_TARGET_TRIPLET "arm64-${_mv_apple_mobile_platform}-simulator" CACHE STRING "vcpkg triplet")
   else()
-    set(VCPKG_TARGET_TRIPLET "arm64-ios" CACHE STRING "vcpkg triplet")
+    set(VCPKG_TARGET_TRIPLET "arm64-${_mv_apple_mobile_platform}" CACHE STRING "vcpkg triplet")
   endif()
 endif()
 
