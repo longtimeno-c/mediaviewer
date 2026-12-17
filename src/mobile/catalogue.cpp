@@ -344,8 +344,10 @@ listing catalogue::timeline_of(std::vector<std::uint32_t> indices) const {
       out.months.push_back(month{mkey, r.day != 0 ? r.wall_seconds : 0, i, 0});
     }
     ++out.months.back().count;
+    // #833: a picture the desktop blurs is a cover only when its day has nothing else.
+    const std::int32_t preference = (r.kind == 1 ? 1 : 0) + (sensitive(r.id) ? ai::timeline::kSensitivePreference : 0);
     items.push_back(ai::timeline::item{r.id, r.day != 0 ? std::optional<std::int32_t>(r.day) : std::nullopt,
-                                       r.day != 0 ? r.wall_seconds : 0, r.kind == 1 ? 1 : 0});
+                                       r.day != 0 ? r.wall_seconds : 0, preference});
   }
   // Covers by timeline.h's rule, so the phone and the desktop pick alike.
   const ai::timeline::buckets b = ai::timeline::bucket_days(items);

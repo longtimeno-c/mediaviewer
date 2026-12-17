@@ -452,14 +452,21 @@ mv::result<std::string> thumbnail(const std::string& path) {
   }
   MV_TRY(mv::io::file_stat st, mv::io::stat_path(path));
   const mv::image::thumb_key key{path, st.mtime_unix, st.size};
-  MV_TRY(std::string hit, s.thumbs.lookup(key));
-  if (!hit.empty()) return hit;
-  // Stills only: a clip's poster needs the player, and reading a whole clip
-  // to find that out would cost gigabytes (Windows' twin says the same).
-  if (mv::shell::is_video_name(path)) return mv::err(mv::status::unsupported_format);
-  MV_TRY(auto bytes, mv::io::read_all(path));
-  MV_TRY(auto jpeg, mv::image::make_thumb_jpeg(bytes));
-  return s.thumbs.store(key, jpeg);
+  MV_TRY(std::string tile, s.thumbs.lookup(key));
+  if (tile.empty()) {
+    // Stills only: a clip's poster needs the player, and reading a whole clip
+    // to find that out would cost gigabytes (Windows' twin says the same).
+    if (mv::shell::is_video_name(path)) return mv::err(mv::status::unsupported_format);
+    MV_TRY(auto bytes, mv::io::read_all(path));
+    MV_TRY(auto jpeg, mv::image::make_thumb_jpeg(bytes));
+    MV_TRY(std::string made, s.thumbs.store(key, jpeg));
+    tile = std::move(made);
+  }
+  // #833: a picture blurred now (addon/sensitive_set) gives its blurred copy, as
+  // the folder's tiles do: Local search's result tiles, Collections' covers and
+  // items, an add-on screen's grid (Windows' twin: addon_abi.cpp thumbnail()).
+  if (!mv::addon::is_sensitive(path)) return tile;
+  return mv::image::blurred_thumb_file(s.thumbs, path, st.mtime_unix, st.size, -1, tile);
 }
 
 bool import_installed_ok() {

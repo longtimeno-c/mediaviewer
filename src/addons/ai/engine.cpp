@@ -9733,9 +9733,12 @@ std::string engine::compute_suggestions() {
   std::vector<suggest::photo> photos;
   photos.reserve(rows->size());
   std::vector<std::int64_t> ids;
+  // #833: what is blurred now is never a cover or a Highlight (sorted; empty while off).
+  const std::vector<std::string> sensitive = sensitive_paths(nullptr);
   for (const index_db::album_row& r : *rows) {
     suggest::photo p;
     p.path = r.path;
+    p.sensitive = std::binary_search(sensitive.begin(), sensitive.end(), r.path);
     p.when = r.when;
     p.video = r.kind == asset_kind::video;
     p.lat = r.lat;

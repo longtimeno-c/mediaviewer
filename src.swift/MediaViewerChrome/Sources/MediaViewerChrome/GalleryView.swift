@@ -398,7 +398,8 @@ private struct MemoriesRow: View {
       ScrollView(.horizontal, showsIndicators: false) {
         LazyHStack(alignment: .top, spacing: 10) {
           ForEach(memories) { memory in
-            MemoryCard(memory: memory, slot: FolderStore.shared.slot(at: memory.cover))
+            MemoryCard(memory: memory, slot: FolderStore.shared.slot(at: memory.cover),
+                       isBlurred: FolderStore.shared.isBlurred(at: memory.cover))
           }
         }
         .padding(.horizontal, lead)
@@ -411,6 +412,9 @@ private struct MemoriesRow: View {
 private struct MemoryCard: View {
   let memory: GalleryMemory
   @ObservedObject var slot: ThumbSlot
+  /// #833: the cover is blurred (the core picks one that is not when the memory has one): the
+  /// gallery's "hidden" glyph over it, as on its tile.
+  var isBlurred = false
   private let width: CGFloat = 150
 
   var body: some View {
@@ -424,6 +428,7 @@ private struct MemoryCard: View {
             Rectangle().fill(.quaternary)
           }
         }
+        .overlay { if isBlurred { SensitiveBadge(diameter: 40) } }
         .clipShape(RoundedRectangle(cornerRadius: MVTheme.radius(6)))
       Text(memory.title)
         .font(MVTheme.font(12))

@@ -152,6 +152,10 @@ void mv_chrome_item_reveal(int32_t index, bool reveal);
 bool mv_chrome_item_sensitive_mark(int32_t index, int32_t mark);
 int32_t mv_chrome_path_sensitive(const char* path_utf8);
 void mv_chrome_path_reveal(const char* path_utf8, bool reveal);
+// Moves whenever the set, the setting or a Show / Hide again changes: tiles by
+// path (Collections, add-on screens) are asked for again, and Collections re-reads
+// its covers (a blurred picture is a cover only when chosen or alone). [any-thread]
+uint64_t mv_chrome_sensitive_generation(void);
 
 // Issue #226: the whole listing in one call, so a relist costs one bridge call
 // rather than three per item. For each of the mv_chrome_item_count() items in

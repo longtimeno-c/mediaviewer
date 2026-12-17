@@ -87,6 +87,44 @@ TEST_CASE("suggest: an event is a burst in one spot; a walk, a trickle or a smal
   CHECK(ev[0]->cover == 17);  // the sharpest
 }
 
+// #833: a picture blurred for sensitive content is never the cover while there is another, and
+// never a Highlight.
+TEST_CASE("suggest: a sensitive picture is no cover and no Highlight", "[ai][suggest][sensitive]") {
+  std::vector<sg::photo> lib;
+  for (int i = 0; i < 30; ++i) {
+    sg::photo p = shot(kMay3 + 9 * 3600 + i * 120);
+    p.sharp = i == 12 ? 0.99f : i == 20 ? 0.9f : 0.5f;
+    p.sensitive = i == 12;  // the sharpest is blurred: the next sharpest is the cover
+    lib.push_back(p);
+  }
+  auto ev = of_kind(sg::suggest_all(lib, at(kMay3 + 5 * kDay)), "event");
+  REQUIRE(ev.size() == 1);
+  CHECK(ev[0]->items.size() == 30);  // still in it: only the cover moves
+  CHECK(ev[0]->cover == 20);
+  // Every one blurred: the sharpest is the cover (its tile is blurred).
+  for (auto& p : lib) p.sensitive = true;
+  const auto all = sg::suggest_all(lib, at(kMay3 + 5 * kDay));
+  ev = of_kind(all, "event");
+  REQUIRE(ev.size() == 1);
+  CHECK(ev[0]->cover == 12);
+
+  // Highlights: May's sharpest is blurred and is left out.
+  const std::int64_t now = kMay3 + 38 * kDay;
+  std::vector<sg::photo> may;
+  for (int i = 0; i < 20; ++i) {
+    sg::photo p = shot(kMay3 + i * 5 * 3600);
+    p.sharp = 0.3f + 0.01f * static_cast<float>(i);
+    p.sensitive = i == 19;
+    may.push_back(p);
+  }
+  const auto all_hl = sg::suggest_all(may, at(now));
+  const auto hl = of_kind(all_hl, "highlights");
+  REQUIRE(hl.size() == 1);
+  CHECK(hl[0]->items.size() == 19);
+  for (const auto& path : hl[0]->items) CHECK(path != may[19].path);
+  CHECK(hl[0]->items[hl[0]->cover] == may[18].path);
+}
+
 TEST_CASE("suggest: an event without location or Places still counts, named by its date",
           "[ai][suggest]") {
   std::vector<sg::photo> lib;

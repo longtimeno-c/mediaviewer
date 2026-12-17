@@ -1833,6 +1833,7 @@ extern "C" int32_t mv_chrome_path_sensitive(const char* path_utf8) {
 extern "C" void mv_chrome_path_reveal(const char* path_utf8, bool reveal) {
   if (path_utf8 && *path_utf8) mv::addon::reveal_sensitive(path_utf8, reveal);
 }
+extern "C" uint64_t mv_chrome_sensitive_generation(void) { return mv::addon::sensitive_generation(); }
 // Issue #226: name, clip flag and thumb key of every item in one call.
 extern "C" int32_t mv_chrome_listing(char* buf, int32_t size) {
   return MvCopyOut(g_chrome_app ? [g_chrome_app listingSnapshot] : std::string{}, buf, size);

@@ -211,6 +211,9 @@ bool capture_info(const std::string& path, mv_addon_capture& out) {
 
 // The viewer's own JPEG-512 cache: a hit, or made now on the calling worker.
 // Stills only; a clip's poster needs the player and shows as a ▶ tile.
+// #833: a picture blurred now (addon/sensitive_set) gives its blurred copy, as
+// the folder's tiles do: Local search's result tiles, Collections' covers and
+// items, an add-on screen's grid. The Mac's twin is addons_mac.mm thumbnail().
 mv::result<std::string> thumbnail(const std::string& path) {
   auto& store = addon_thumbs();
   if (!store.is_open()) {
@@ -219,11 +222,15 @@ mv::result<std::string> thumbnail(const std::string& path) {
   }
   MV_TRY(mv::io::file_stat st, mv::io::stat_path(path));
   const mv::image::thumb_key key{path, st.mtime_unix, st.size};
-  MV_TRY(std::string hit, store.lookup(key));
-  if (!hit.empty()) return hit;
-  MV_TRY(auto bytes, mv::io::read_all(path));
-  MV_TRY(auto jpeg, mv::image::make_thumb_jpeg(bytes));
-  return store.store(key, jpeg);
+  MV_TRY(std::string tile, store.lookup(key));
+  if (tile.empty()) {
+    MV_TRY(auto bytes, mv::io::read_all(path));
+    MV_TRY(auto jpeg, mv::image::make_thumb_jpeg(bytes));
+    MV_TRY(std::string made, store.store(key, jpeg));
+    tile = std::move(made);
+  }
+  if (!mv::addon::is_sensitive(path)) return tile;
+  return mv::image::blurred_thumb_file(store, path, st.mtime_unix, st.size, -1, tile);
 }
 
 }  // namespace

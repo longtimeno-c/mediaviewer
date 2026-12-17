@@ -162,6 +162,24 @@ TEST_CASE("album edits: create, add, re-add, remove, reorder, cover", "[album]")
   CHECK_FALSE(mac.ed().set_cover(id, "0000000000000000"));
 }
 
+// #833: with no cover chosen, a picture blurred for sensitive content is passed over for the
+// next item; a chosen one stays, and an album of nothing else keeps its first.
+TEST_CASE("album cover: a sensitive picture only when chosen or alone", "[album][sensitive]") {
+  device mac("mac", 'a');
+  const std::string id = mac.ed().create("Beach");
+  auto added = mac.ed().add(id, {file("/a.jpg"), file("/b.jpg"), file("/c.jpg")});
+  REQUIRE(added.size() == 3);
+  const auto avoid_a = [](const album::item_ref& r) { return r.path == "/a.jpg"; };
+  const album::collection& a = *album::find(mac.s, id);
+  CHECK(album::cover_of(a)->ref.path == "/a.jpg");
+  CHECK(album::cover_of(a, avoid_a)->ref.path == "/b.jpg");
+  CHECK(album::cover_of(a, {})->ref.path == "/a.jpg");
+  CHECK(album::cover_of(a, [](const album::item_ref&) { return true; })->ref.path == "/a.jpg");
+  // The owner's own choice holds.
+  REQUIRE(mac.ed().set_cover(id, added[0]));
+  CHECK(album::cover_of(*album::find(mac.s, id), avoid_a)->ref.path == "/a.jpg");
+}
+
 TEST_CASE("album: an item can be in many albums", "[album]") {
   device mac("mac", 'a');
   const std::string a = mac.ed().create("Trip");

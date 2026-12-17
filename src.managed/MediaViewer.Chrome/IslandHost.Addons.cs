@@ -859,6 +859,10 @@ public static partial class IslandHost
             // #833: the folder's tiles and the viewer's cover re-read (the core
             // makes the blurred copies and pushes FOLDER_CHANGED).
             _folderSession?.SensitiveRefresh();
+            // Tiles by path (Collections' covers and items, add-on screens) are made again:
+            // mv_slots_thumbnail_path gives a blurred one's blurred copy.
+            SlotThumbCache.Clear();
+            if (_collections is { Closed: false } sheet) CollectionsReload(sheet);  // covers chosen again too
             return;
         }
         if ((uint)e.Event >= (uint)MvAddonEvent.AiStatus)

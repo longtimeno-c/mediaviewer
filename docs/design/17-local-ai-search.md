@@ -1044,11 +1044,20 @@ blurred.
   - The viewer opens a blurred item as that copy, with a Show bar (Mac) or a hint card and Enter
     (Windows).
   - Slideshows skip flagged items. People covers skip them.
+  - Covers chosen by the app skip them too while there is anything else: the gallery's date
+    groups and Memories (On this day, trips: `timeline::kSensitivePreference` on the desktop and
+    the phone), suggested albums (`suggest::photo::sensitive`; never a Highlight), and an album's
+    cover unless the owner chose it (`album::cover_of` with an avoid test). A cover that is
+    flagged anyway (all of it is) is blurred and badged as its tile is.
+  - Tiles by path are blurred by the host's `thumbnail` (`addon_abi.cpp`, `addons_mac.mm`):
+    Local search's result tiles, Collections' covers and items, add-on screens' grids. A clip's
+    moment tile in the results is not.
 - Phone:
   - The catalogue carries the set as asset ids only (score 1), and only while the setting is on
     on the Mac. `tiny.pack` holds the blurred tile, and `thumbs.idx` leaves out the item's
     JPEG-512, so the phone never has the real picture before Show, which fetches the original.
-  - `SensitiveImages` (MobileKit) blurs tiles and holds the viewer until Show. Settings offers
+  - `SensitiveImages` (MobileKit) blurs tiles, the timeline's and Memories' covers and
+    Collections' covers, and holds the viewer until Show. Settings offers
     "Require Face ID to show".
 - Explorer and Finder previews are not blurred: see [the spike](../plans/sensitive-shell-previews.md).
 
