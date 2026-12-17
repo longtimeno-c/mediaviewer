@@ -269,6 +269,20 @@ mv_status MV_CALL t_person_faces_json(void* ctx, uint64_t person, char* out, uin
     return write_out(eng(ctx).person_faces_json(static_cast<std::int64_t>(person)), out, cap, needed);
   });
 }
+mv_status MV_CALL t_assets_of_size_json(void* ctx, uint64_t size, char* out, uint32_t cap, uint32_t* needed) {
+  return guard([&]() -> mv_status {
+    auto r = eng(ctx).assets_of_size_json(size);
+    if (!r) return static_cast<mv_status>(r.error());
+    return write_out(*r, out, cap, needed);
+  });
+}
+mv_status MV_CALL t_album_suggestions_json(void* ctx, char* out, uint32_t cap, uint32_t* needed) {
+  return guard([&]() -> mv_status {
+    auto r = eng(ctx).album_suggestions_json();
+    if (!r) return static_cast<mv_status>(r.error());
+    return write_out(*r, out, cap, needed);
+  });
+}
 mv_status MV_CALL t_person_rename(void* ctx, uint64_t person, const char* name) {
   return guard([&] {
     if (!name) return MV_ERR_INVALID_ARG;
@@ -788,6 +802,8 @@ mv_status make(uint32_t host_api, const mv_host_api* host, mv_addon_api* out, bo
     a.photos_access = &t_photos_access;
     a.people_in_json = &t_people_in_json;
     a.people_dedupe = &t_people_dedupe;
+    a.assets_of_size_json = &t_assets_of_size_json;  // albums
+    a.album_suggestions_json = &t_album_suggestions_json;  // suggested albums
 
     a.people_reanalyse = &t_people_reanalyse;
     a.each_location = &t_each_location;

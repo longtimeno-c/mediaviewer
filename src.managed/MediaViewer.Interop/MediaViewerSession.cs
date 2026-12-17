@@ -365,6 +365,35 @@ public sealed partial class MediaViewerSession : IDisposable
     public void FolderRequestSummary(uint index) =>
         ThrowIfFailed(NativeMethods.mv_folder_request_summary(_handle, index));
 
+    /// <summary>ABI 0.50: the open folder's files that are neither media nor folders.
+    /// An older core has none.</summary>
+    public uint FolderFileCount
+    {
+        get
+        {
+            try
+            {
+                ThrowIfFailed(NativeMethods.mv_folder_file_count(_handle, out uint count));
+                return count;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return 0;
+            }
+        }
+    }
+
+    public MvFolderFile FolderFileAt(uint index)
+    {
+        ThrowIfFailed(NativeMethods.mv_folder_file_at(_handle, index, out MvFolderFile file));
+        return file;
+    }
+
+    public string FolderFileName(uint index) =>
+        ReadFolderString(NativeMethods.mv_folder_file_name, index);
+    public string FolderFilePath(uint index) =>
+        ReadFolderString(NativeMethods.mv_folder_file_path, index);
+
     /// <summary>
     /// ABI 0.14: shows <paramref name="paths"/> as the listing, in that order
     /// (search results). A clip with a moment (>= 0) opens paused on it. The

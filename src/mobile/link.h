@@ -46,6 +46,13 @@ class remote_file {
   [[nodiscard]] virtual result<std::vector<driftwire::serve::list_entry>> list(const std::string& root,
                                                                                const std::string& rel) = 0;
   [[nodiscard]] virtual result<driftwire::serve::stat_info> stat(const std::string& root, const std::string& rel) = 0;
+  // The library's albums (docs/plans/albums.md §3.2, serve_client.h albums). status::unsupported_format
+  // from a service without them, and from a port that has none (the default).
+  [[nodiscard]] virtual result<driftwire::serve::client::albums_answer> albums(std::int64_t since, const std::string& put) {
+    (void)since;
+    (void)put;
+    return err(status::unsupported_format);
+  }
   // Reads `length` bytes from `at` (or to the end of the file). status::not_found,
   // ::permission_denied (outside the named folders), ::io (the link went: the
   // caller asks again from where it got to), ::cancelled.
@@ -177,6 +184,10 @@ class link_session final : public remote_file {
   // The caps' "role" for this device (serve_wire.h kCapsRole): "view", "change" or "admin"; "" from
   // a service older than roles. -1 (as grant) with no live link.
   [[nodiscard]] int role(std::string& word) const;
+  // Whether the live session was given the admin op and, if not, why (kCapsAdminRefused):
+  // "offered", "not-computer", "limited", "guest", or "older" from a service that gives no
+  // reason (before 2026-12-14). -1 with no live link.
+  [[nodiscard]] int admin_word(std::string& word) const;
   // A computer at home: its own login to the server's LAN SMB share, from the live link's caps
   // (serve_wire.h kCapsShare). False with no live link or none given. The caller wipes `password`.
   [[nodiscard]] bool share_login(std::string& user, std::string& password) const;
@@ -189,6 +200,7 @@ class link_session final : public remote_file {
   [[nodiscard]] result<std::vector<driftwire::serve::list_entry>> list(const std::string& root,
                                                                        const std::string& rel) override;
   [[nodiscard]] result<driftwire::serve::stat_info> stat(const std::string& root, const std::string& rel) override;
+  [[nodiscard]] result<driftwire::serve::client::albums_answer> albums(std::int64_t since, const std::string& put) override;
   [[nodiscard]] expected read_range(const std::string& root, const std::string& rel, std::uint64_t at,
                                     std::uint64_t length, const byte_sink& sink, const cancel_flag* cancel,
                                     bool bulk) override;

@@ -346,6 +346,8 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/text_reader.h
   ${R}/src/addons/ai/passages.cpp
   ${R}/src/addons/ai/passages.h
+  ${R}/src/addons/ai/suggest.cpp
+  ${R}/src/addons/ai/suggest.h
   ${R}/src/addons/ai/pixel_stats.cpp
   ${R}/src/addons/ai/pixel_stats.h
   ${R}/src/addons/ai/clearout.cpp

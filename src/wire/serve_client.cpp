@@ -490,6 +490,37 @@ result<std::vector<list_entry>> client::list(const std::string& root, const std:
   return *parsed;
 }
 
+bool client::has_albums() const noexcept { return (st_->caps.ops & kAlbumsOp) != 0; }
+
+result<client::albums_answer> client::albums(std::int64_t since, const std::string& put, end_code* code) {
+  if (!has_albums()) return err(status::unsupported_format);
+  open_request r;
+  r.kind = op::albums;
+  r.since = since;
+  r.put = put;
+  r.credit = 4 * 1024 * 1024;
+  auto slot = st_->open_slot(r);
+  {
+    std::lock_guard lock(slot->m);
+    slot->collecting = true;
+    slot->window = r.credit;
+  }
+  if (auto s = st_->ch->send(msg::stream_open, encode_open(r)); !s) {
+    st_->remove(r.id);
+    return err(s.error());
+  }
+  auto done = finish(st_, slot, r.id, code);
+  st_->remove(r.id);
+  if (!done) return err(done.error());
+  if (*done == end_code::refused) return err(status::permission_denied);
+  if (*done != end_code::ok) return err(status::invalid_arg);
+  albums_answer a;
+  const auto doc = json::parse(slot->end_json, 4);
+  a.rev = doc ? doc->integer("count").value_or(0) : 0;
+  a.state.assign(slot->collected.begin(), slot->collected.end());
+  return a;
+}
+
 result<client::write_done> client::write(const std::string& root, const std::string& rel, std::uint64_t size,
                                          const std::string& hash_hex, std::uint64_t at, const read_fn& read,
                                          const std::function<void(std::uint64_t)>& progress,
