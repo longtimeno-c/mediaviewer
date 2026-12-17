@@ -43,6 +43,13 @@ constexpr int kRelayDelayMs = 1500;
 // through the router's NAT, never moving back (owner's report 2026-12-14: 40 ms round trips and a
 // slow share on the same network, against 4 ms to the server itself).
 constexpr int kPublicDelayMs = 400;
+// A LAN address that has answered (its TCP connect went through) is the server at home: the public
+// name then waits for that attempt to end, not for the clock. Its handshake's few round trips can
+// take longer than kPublicDelayMs on a slow or busy device, or over Wi-Fi in power save, and a
+// public name that answers faster would then win the race at home after all. An answered attempt
+// that fails lets the public name start at once; one that answered and then says nothing (another
+// device at that address) holds it back at most this much longer.
+constexpr int kAnsweredLanWaitMs = 2000;
 // A read's window: what the service may send before the phone's credit comes back. A viewer or a
 // seek keeps it small, so a seek's bytes are never far behind; a whole-file pull takes the most
 // the service allows, since a window covers at most one round trip (1 MB is ~30 MB/s at 20 ms).
@@ -143,7 +150,8 @@ struct race_state {
   bool winner_internet = false;
   bool winner_relayed = false;
   int running = 0;
-  int local_left = 0;  // LAN attempts not yet ended (a public route waits on them a while)
+  int local_left = 0;      // LAN attempts not yet ended (a public route waits on them a while)
+  int local_answered = 0;  // of those, the ones whose address answered (a public route waits on them)
   bool over = false;
   std::vector<std::shared_ptr<dw::link>> links;
   std::shared_ptr<dw::link> winner_link;
@@ -163,15 +171,23 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
   st->local_left = static_cast<int>(std::count_if(targets.begin(), targets.end(), is_local));
   // A public route waits for the LAN only when there is a LAN address to wait for.
   const int public_wait_ms = st->local_left > 0 ? std::max(0, public_delay_ms) : 0;
+  const int answered_wait_ms = public_wait_ms > 0 ? kAnsweredLanWaitMs : 0;
   const auto started = clock::now();
   for (const target& t : targets) {
-    std::thread([st, t, work, started, timeout_ms, relay_delay_ms, public_wait_ms, local = is_local(t)]() mutable {
+    std::thread([st, t, work, started, timeout_ms, relay_delay_ms, public_wait_ms, answered_wait_ms,
+                 local = is_local(t)]() mutable {
       if (!local && !t.relay && public_wait_ms > 0) {
         // Second to the LAN address: only when it has not answered by now, or at once when
         // every LAN attempt has already failed.
         std::unique_lock lock(st->m);
-        st->cv.wait_until(lock, started + std::chrono::milliseconds(public_wait_ms),
-                          [&] { return st->over || st->winner || st->local_left <= 0; });
+        const auto first = started + std::chrono::milliseconds(public_wait_ms);
+        st->cv.wait_until(lock, first, [&] { return st->over || st->winner || st->local_left <= 0; });
+        // A LAN address that answered is home, however long its handshake takes on this device:
+        // wait for that attempt to end (kAnsweredLanWaitMs at most).
+        if (!st->over && !st->winner && st->local_left > 0 && st->local_answered > 0) {
+          st->cv.wait_until(lock, first + std::chrono::milliseconds(answered_wait_ms),
+                            [&] { return st->over || st->winner || st->local_answered <= 0; });
+        }
         if (st->over || st->winner) {
           --st->running;
           st->cv.notify_all();
@@ -205,8 +221,10 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
       for (const auto& a : addresses) {
         std::thread([st, t, a, work, started, timeout_ms, relay_delay_ms, local]() mutable {
           // Every way out of this attempt counts it off the LAN's, under st->m.
+          bool answered = false;
           const auto ended_locked = [&] {
             if (local) --st->local_left;
+            if (answered) --st->local_answered;
           };
           const auto finish = [&](std::optional<route_problem> problem) {
             std::lock_guard lock(st->m);
@@ -230,6 +248,11 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
               return;
             }
             st->links.push_back(l);
+            if (local) {
+              answered = true;
+              ++st->local_answered;
+              st->cv.notify_all();
+            }
           }
           if (t.relay) {
             // Joined to this phone's waiter; the handshake past it is end to end.
@@ -281,7 +304,7 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
   // The relay starts late: it gets the whole time after its start, not what is left of it.
   const bool relayed = std::any_of(targets.begin(), targets.end(), [](const target& t) { return t.relay; });
   const auto until =
-      clock::now() + std::chrono::milliseconds(timeout_ms + (relayed ? relay_delay_ms : 0) + public_wait_ms);
+      clock::now() + std::chrono::milliseconds(timeout_ms + (relayed ? relay_delay_ms : 0) + public_wait_ms + answered_wait_ms);
   std::unique_lock lock(st->m);
   while (!st->winner && st->running > 0 && clock::now() < until) {
     if (cancel && cancel->stopped()) break;
