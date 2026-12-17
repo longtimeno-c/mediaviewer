@@ -194,6 +194,8 @@ int main() {
   MV_FIELD(mv_ai_api, timeline_items_json);
   MV_FIELD(mv_ai_api, moments_json);
   MV_FIELD(mv_ai_api, asset_thumb);
+  MV_FIELD(mv_ai_api, assets_of_size_json);
+  MV_FIELD(mv_ai_api, album_suggestions_json);
   MV_END(mv_ai_api);
 
   return g_failures == 0 ? 0 : 1;

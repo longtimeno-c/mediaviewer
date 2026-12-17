@@ -71,6 +71,10 @@ struct server_info {
   // The server's LAN "host:port" as last kept (servers.json), "" without one: where its SMB
   // shares are at home (remote/lan_share.h), also when it has not answered this run.
   std::string local;
+  // Administering it from here (remote-admin.md): "offered", or why not: "not-computer" (it knows
+  // this computer as a phone: paired before it kept its computers), "limited" (an end or only some
+  // folders), "guest", "older" (a service that gives no reason); "" until it has answered this run.
+  std::string admin;
 };
 
 struct folder {
@@ -277,6 +281,10 @@ class library {
   [[nodiscard]] result<std::string> remove(std::string_view key, change_refused* why = nullptr);
   // BLOCKS: one stat. Whether something is at `key` now.
   [[nodiscard]] result<bool> exists(std::string_view key);
+  // The server's albums (docs/plans/albums.md §3.2): merges `put` there and returns what changed
+  // after `since`. Connects when there is no link. [worker-thread]
+  [[nodiscard]] result<driftwire::serve::client::albums_answer> albums(std::string_view server_id, std::int64_t since,
+                                                                       const std::string& put);
 
   [[nodiscard]] disk_cache& cache() noexcept { return cache_; }
 

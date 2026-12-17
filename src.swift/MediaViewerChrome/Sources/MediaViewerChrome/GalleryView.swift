@@ -240,9 +240,17 @@ struct GalleryView: View {
             .padding(inset)
             .frame(maxWidth: .infinity)
 
+            // docs/design/10 "Other files": what is neither media nor a folder,
+            // as Finder's list view, under the grid. File search hides it.
+            if search.items == nil && !store.otherFiles.isEmpty {
+              OtherFilesList(files: store.otherFiles)
+                .padding(.horizontal, inset + headerLead)
+                .padding(.bottom, inset)
+            }
+
             if filteredEmpty {
               FileSearchNotice()
-            } else if store.folders.isEmpty && store.names.isEmpty {
+            } else if store.folders.isEmpty && store.names.isEmpty && store.otherFiles.isEmpty {
               Text("No supported photos or videos in this folder")
                 .font(MVTheme.font(14))
                 .foregroundStyle(MVTheme.body)
@@ -445,6 +453,100 @@ private struct MemoryCard: View {
   }
 }
 
+/// The Files section: a header, then one row per file -- name, date modified,
+/// size. A double-click or Return opens the file in its own app; the
+/// right-click menu shows it in Finder. Rows take keyboard focus (Tab), and a
+/// focused row owns the arrow keys (OtherFilesKeys): they walk the rows rather
+/// than reach the host's grid arrows, and Up from the first row gives the
+/// keyboard back to the grid and its date groups.
+private struct OtherFilesList: View {
+  let files: [OtherFile]
+  @FocusState private var focusedRow: Int?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Text(FolderWords.filesHeader(files.count))
+        .font(MVTheme.font(12))
+        .fontWeight(.semibold)
+        .foregroundStyle(MVTheme.body)
+        .monospacedDigit()
+        .padding(.top, MVTheme.space(8))
+        .padding(.bottom, MVTheme.space(8))
+      LazyVStack(alignment: .leading, spacing: 0) {
+        ForEach(Array(files.enumerated()), id: \.element.id) { row, file in
+          OtherFileRow(file: file, focused: focusedRow == row)
+            .focused($focusedRow, equals: row)
+            .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
+              let dir = press.key == .upArrow ? -1 : press.key == .downArrow ? 1 : 0
+              if dir != 0 {
+                let next = OtherFilesKeys.step(row, dir: dir, count: files.count)
+                focusedRow = next == OtherFilesKeys.backToGrid ? nil : next
+              }
+              return .handled
+            }
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+private struct OtherFileRow: View {
+  let file: OtherFile
+  let focused: Bool
+  @State private var hovered = false
+
+  var body: some View {
+    HStack(spacing: MVTheme.space(12)) {
+      Image(systemName: "doc")
+        .font(MVTheme.font(13))
+        .foregroundStyle(MVTheme.body)
+        .frame(width: 16)
+      Text(file.name)
+        .font(MVTheme.font(12))
+        .foregroundStyle(MVTheme.title)
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      Text(file.modified, format: .dateTime.year().month().day().hour().minute())
+        .font(MVTheme.font(12))
+        .foregroundStyle(MVTheme.body)
+        .lineLimit(1)
+        .frame(width: 140, alignment: .leading)
+      Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
+        .font(MVTheme.font(12))
+        .foregroundStyle(MVTheme.body)
+        .monospacedDigit()
+        .lineLimit(1)
+        .frame(width: 80, alignment: .trailing)
+    }
+    .padding(.horizontal, MVTheme.space(8))
+    .frame(minHeight: 32)
+    .background(
+      RoundedRectangle(cornerRadius: MVTheme.radius(4))
+        .fill(hovered || focused ? MVTheme.surface2 : Color.clear)
+    )
+    .contentShape(Rectangle())
+    .help(file.path)
+    .accessibilityLabel(file.name)
+    .focusable()
+    .onHover { hovered = $0 }
+    .onTapGesture(count: 2) { open() }
+    .onKeyPress(.return) {
+      open()
+      return .handled
+    }
+    .contextMenu {
+      Button("Open") { open() }
+      Button("Show in Finder") {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file.path)])
+      }
+    }
+  }
+
+  private func open() { NSWorkspace.shared.open(URL(fileURLWithPath: file.path)) }
+}
+
 /// Where the grid is scrolled, per folder (FolderNavModel.swift). Not
 /// published: cells write it as they come and go, and only a change of folder
 /// reads it.
@@ -513,7 +615,14 @@ private struct FolderTile: View {
       }
       .frame(width: size)
     }
-    .contextMenu { FolderShareMenu(path: path) }
+    .contextMenu {
+      FolderShareMenu(path: path)
+      if !path.hasPrefix("remote:") {
+        Button("Show in Finder") {
+          NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: true)])
+        }
+      }
+    }
     .onAppear { FolderStore.shared.requestFolderSummaryIfNeeded(at: index) }
   }
 }

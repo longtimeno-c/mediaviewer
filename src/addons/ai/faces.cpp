@@ -1524,6 +1524,21 @@ std::vector<std::pair<std::int64_t, std::string>> faces_db::names() {
   return out;
 }
 
+std::map<std::int64_t, faces_db::asset_faces> faces_db::faces_by_asset() {
+  std::lock_guard lock(m_);
+  std::map<std::int64_t, asset_faces> out;
+  stmt s(db_, "SELECT f.asset_id, COALESCE(p.name, '') FROM faces f LEFT JOIN people p ON p.id = f.person_id");
+  while (s.step_row()) {
+    asset_faces& a = out[s.i64(0)];
+    ++a.faces;
+    std::string name = s.text(1);
+    if (!name.empty() && std::find(a.names.begin(), a.names.end(), name) == a.names.end()) {
+      a.names.push_back(std::move(name));
+    }
+  }
+  return out;
+}
+
 std::int64_t faces_db::nearest_person(std::span<const float> emb) {
   std::lock_guard lock(m_);
   const match m = match_locked(emb, {}, true);
