@@ -251,6 +251,10 @@ add-on asks the host to keep its process (`keep_alive`).
   builds only. A login launch (`keyAELaunchedAsLogInItem`) or `--background` never shows the window;
   a Windows `--background` never forwards to a running viewer. If nothing keeps the process within
   60 s it removes its login item and quits.
+- **A kept window whose renderer ended** (Windows, `close_policy.h`): the render thread's own close
+  never hides the window, which would come back see-through and open nothing. Past the first minute
+  of uptime MediaViewer quits and starts again (`--background` if it was hidden), so the add-on
+  comes back; sooner, it just quits.
 
 ## The wire
 
@@ -759,7 +763,7 @@ names the helper); state.json `"convert":{"on","available","encoder","busy"}`; `
 
 ### A desktop's tiles: `thumb` (2026-12-14, #835)
 
-`src/wire/serve_thumb.*`, `cli/convert_run.*` (`start_thumbs`). Op 12 `thumb` (bit `1u << 12`,
+`src/wire/serve_thumb.*`, `cli/convert_run.*` (`start_thumbs`). Op 13 `thumb` (bit `1u << 13`,
 `kThumbOp`, not in `kAllOps`): listed in `serve_caps` only while the server has a tile maker
 (`server::options::thumbs`, `set_thumbs`); afterwards a request is `unsupported {"why":"off"}`.
 `{"op":"thumb","root","rel","edge":512}` (`edge` 32..1024) streams a JPEG whose longest edge is

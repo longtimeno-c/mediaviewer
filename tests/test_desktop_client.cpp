@@ -1276,22 +1276,22 @@ TEST_CASE("a Photos backup's server folder: refused for a view desktop, made, fi
   put_file(local / "two.jpg", photo(32, 24, 8));
   std::uint64_t sent = 0;
   const auto count = [&](std::uint64_t delta) { sent += delta; };
-  auto name = far->put(utf8(local / "one.jpg"), "2024/2024-05-17", "IMG_1.jpg", nullptr, count);
+  auto name = far->put(utf8(local / "one.jpg"), "2024/2024-05-17", "IMG_1.jpg", {}, nullptr, count);
   REQUIRE(name);
-  CHECK(*name == "IMG_1.jpg");
+  CHECK(name->name == "IMG_1.jpg");
   CHECK(sent == fs::file_size(local / "one.jpg"));
   CHECK(fs::file_size(h.photos / "2024" / "2024-05-17" / "IMG_1.jpg") == fs::file_size(local / "one.jpg"));
   // The same day again (its folders are there already), the same name: both kept.
-  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_1.jpg", nullptr, {});
+  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_1.jpg", {}, nullptr, {});
   REQUIRE(name);
-  CHECK(*name == "IMG_1 (2).jpg");
+  CHECK(name->name == "IMG_1 (2).jpg");
   // A new run of the app meets the folders already there.
   d.relaunch();
   far = bk::make_server_folder(*d.lib, photos);
-  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_2.jpg", nullptr, {});
+  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_2.jpg", {}, nullptr, {});
   REQUIRE(name);
   // The folder itself (the flat layout).
-  name = far->put(utf8(local / "one.jpg"), "", "flat.jpg", nullptr, {});
+  name = far->put(utf8(local / "one.jpg"), "", "flat.jpg", {}, nullptr, {});
   REQUIRE(name);
   CHECK(fs::exists(h.photos / "flat.jpg"));
 
@@ -1304,7 +1304,7 @@ TEST_CASE("a Photos backup's server folder: refused for a view desktop, made, fi
 
   // A stop asked before the send: nothing goes.
   std::atomic<bool> stop{true};
-  CHECK_FALSE(far->put(utf8(local / "one.jpg"), "", "stopped.jpg", &stop, {}));
+  CHECK_FALSE(far->put(utf8(local / "one.jpg"), "", "stopped.jpg", {}, &stop, {}));
   CHECK_FALSE(fs::exists(h.photos / "stopped.jpg"));
 
   // The host stops answering: it cannot say, which is not "gone".

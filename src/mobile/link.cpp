@@ -43,6 +43,13 @@ constexpr int kRelayDelayMs = 1500;
 // through the router's NAT, never moving back (owner's report 2026-12-14: 40 ms round trips and a
 // slow share on the same network, against 4 ms to the server itself).
 constexpr int kPublicDelayMs = 400;
+// A LAN address that has answered (its TCP connect went through) is the server at home: the public
+// name then waits for that attempt to end, not for the clock. Its handshake's few round trips can
+// take longer than kPublicDelayMs on a slow or busy device, or over Wi-Fi in power save, and a
+// public name that answers faster would then win the race at home after all. An answered attempt
+// that fails lets the public name start at once; one that answered and then says nothing (another
+// device at that address) holds it back at most this much longer.
+constexpr int kAnsweredLanWaitMs = 2000;
 // A read's window: what the service may send before the phone's credit comes back. A viewer or a
 // seek keeps it small, so a seek's bytes are never far behind; a whole-file pull takes the most
 // the service allows, since a window covers at most one round trip (1 MB is ~30 MB/s at 20 ms).
@@ -59,7 +66,8 @@ serve::client::options options_for(const service_config& c) {
   // Backup (1.1) as well: a service from before it leaves `write` out of its caps.
   // Changing the shared folders (docs/design/28 "Changing files"): asked for always; a
   // service older than them, or a "view" device, leaves them out or refuses each request.
-  o.ops = serve::kAllOps | serve::kWriteOp | serve::kWritesAtOnceOp | serve::kConvertOp | serve::kChangeOps | serve::kThumbOp;
+  o.ops = serve::kAllOps | serve::kWriteOp | serve::kWritesAtOnceOp | serve::kConvertOp | serve::kChangeOps |
+          serve::kClaimsOp | serve::kThumbOp;
   if (c.upgrade) o.ops |= serve::kUpgradeOp;  // granted only on a relayed link
   if (c.admin) o.ops |= serve::kAdminOp;  // granted to a device paired for good, behind the passphrase
   return o;
@@ -142,7 +150,8 @@ struct race_state {
   bool winner_internet = false;
   bool winner_relayed = false;
   int running = 0;
-  int local_left = 0;  // LAN attempts not yet ended (a public route waits on them a while)
+  int local_left = 0;      // LAN attempts not yet ended (a public route waits on them a while)
+  int local_answered = 0;  // of those, the ones whose address answered (a public route waits on them)
   bool over = false;
   std::vector<std::shared_ptr<dw::link>> links;
   std::shared_ptr<dw::link> winner_link;
@@ -162,15 +171,23 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
   st->local_left = static_cast<int>(std::count_if(targets.begin(), targets.end(), is_local));
   // A public route waits for the LAN only when there is a LAN address to wait for.
   const int public_wait_ms = st->local_left > 0 ? std::max(0, public_delay_ms) : 0;
+  const int answered_wait_ms = public_wait_ms > 0 ? kAnsweredLanWaitMs : 0;
   const auto started = clock::now();
   for (const target& t : targets) {
-    std::thread([st, t, work, started, timeout_ms, relay_delay_ms, public_wait_ms, local = is_local(t)]() mutable {
+    std::thread([st, t, work, started, timeout_ms, relay_delay_ms, public_wait_ms, answered_wait_ms,
+                 local = is_local(t)]() mutable {
       if (!local && !t.relay && public_wait_ms > 0) {
         // Second to the LAN address: only when it has not answered by now, or at once when
         // every LAN attempt has already failed.
         std::unique_lock lock(st->m);
-        st->cv.wait_until(lock, started + std::chrono::milliseconds(public_wait_ms),
-                          [&] { return st->over || st->winner || st->local_left <= 0; });
+        const auto first = started + std::chrono::milliseconds(public_wait_ms);
+        st->cv.wait_until(lock, first, [&] { return st->over || st->winner || st->local_left <= 0; });
+        // A LAN address that answered is home, however long its handshake takes on this device:
+        // wait for that attempt to end (kAnsweredLanWaitMs at most).
+        if (!st->over && !st->winner && st->local_left > 0 && st->local_answered > 0) {
+          st->cv.wait_until(lock, first + std::chrono::milliseconds(answered_wait_ms),
+                            [&] { return st->over || st->winner || st->local_answered <= 0; });
+        }
         if (st->over || st->winner) {
           --st->running;
           st->cv.notify_all();
@@ -204,8 +221,10 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
       for (const auto& a : addresses) {
         std::thread([st, t, a, work, started, timeout_ms, relay_delay_ms, local]() mutable {
           // Every way out of this attempt counts it off the LAN's, under st->m.
+          bool answered = false;
           const auto ended_locked = [&] {
             if (local) --st->local_left;
+            if (answered) --st->local_answered;
           };
           const auto finish = [&](std::optional<route_problem> problem) {
             std::lock_guard lock(st->m);
@@ -229,6 +248,11 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
               return;
             }
             st->links.push_back(l);
+            if (local) {
+              answered = true;
+              ++st->local_answered;
+              st->cv.notify_all();
+            }
           }
           if (t.relay) {
             // Joined to this phone's waiter; the handshake past it is end to end.
@@ -280,7 +304,7 @@ result<T> race(const std::vector<target>& targets, int timeout_ms, const cancel_
   // The relay starts late: it gets the whole time after its start, not what is left of it.
   const bool relayed = std::any_of(targets.begin(), targets.end(), [](const target& t) { return t.relay; });
   const auto until =
-      clock::now() + std::chrono::milliseconds(timeout_ms + (relayed ? relay_delay_ms : 0) + public_wait_ms);
+      clock::now() + std::chrono::milliseconds(timeout_ms + (relayed ? relay_delay_ms : 0) + public_wait_ms + answered_wait_ms);
   std::unique_lock lock(st->m);
   while (!st->winner && st->running > 0 && clock::now() < until) {
     if (cancel && cancel->stopped()) break;
@@ -880,6 +904,16 @@ int link_session::role(std::string& word) const {
   return 1;
 }
 
+int link_session::admin_word(std::string& word) const {
+  std::lock_guard lock(m_);
+  if (!live_ || live_->closed()) return -1;
+  const auto& c = live_->caps();
+  word = (c.ops & serve::kAdminOp) != 0 ? std::string("offered")
+         : c.admin_refused.empty()      ? std::string("older")
+                                        : c.admin_refused;
+  return 1;
+}
+
 bool link_session::share_login(std::string& user, std::string& password) const {
   std::lock_guard lock(m_);
   if (!live_ || live_->closed() || live_->caps().share_user.empty()) return false;
@@ -1173,14 +1207,24 @@ result<serve::client::write_done> link_session::write(const std::string& root, c
                                                       const serve::client::read_fn& read,
                                                       const std::function<void(std::uint64_t)>& progress,
                                                       const cancel_flag* cancel, serve::client::write_refused* why,
-                                                      bool meta, std::int64_t taken) {
+                                                      bool meta, std::int64_t taken, const std::string& asset) {
   stream_slot slot(*this, cancel);
   if (!slot.held()) return err(status::cancelled);
   auto c = client(cancel);
   if (!c) return err(c.error());
   const std::atomic<bool>* stop = cancel ? &cancel->stop : nullptr;
-  auto r = (*c)->write(root, rel, size, hash_hex, at, read, progress, stop, why, meta, taken);
+  auto r = (*c)->write(root, rel, size, hash_hex, at, read, progress, stop, why, meta, taken, asset);
   if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+  return r;
+}
+
+result<serve::claims_reply> link_session::claims(const std::string& root, const std::vector<serve::asset_ref>& asks,
+                                                 const std::vector<serve::asset_ref>& drops) {
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  auto r = (*c)->claims(root, asks, drops);
+  // A slow answer is not a lost link (the service may be hashing): only a broken one is.
+  if (!r && r.error() == status::io) dropped(*c);
   return r;
 }
 
@@ -1194,13 +1238,14 @@ result<serve::client::change_done> link_session::add(const std::string& root, co
                                                     std::uint64_t size, const std::string& hash_hex,
                                                     std::uint64_t at, const serve::client::read_fn& read,
                                                     const std::function<void(std::uint64_t)>& progress,
-                                                    const cancel_flag* cancel, serve::client::change_refused* why) {
+                                                    const cancel_flag* cancel, serve::client::change_refused* why,
+                                                    std::int64_t taken, const std::string& asset) {
   stream_slot slot(*this, cancel);
   if (!slot.held()) return err(status::cancelled);
   auto c = client(cancel);
   if (!c) return err(c.error());
   const std::atomic<bool>* stop = cancel ? &cancel->stop : nullptr;
-  auto r = (*c)->add(root, rel, size, hash_hex, at, read, progress, stop, why);
+  auto r = (*c)->add(root, rel, size, hash_hex, at, read, progress, stop, why, taken, asset);
   if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
   return r;
 }
@@ -1208,7 +1253,8 @@ result<serve::client::change_done> link_session::add(const std::string& root, co
 result<serve::client::change_done> link_session::add_file(const std::string& root, const std::string& rel,
                                                           const std::string& local_path,
                                                           const std::function<void(std::uint64_t, std::uint64_t)>& progress,
-                                                          const cancel_flag* cancel, serve::client::change_refused* why) {
+                                                          const cancel_flag* cancel, serve::client::change_refused* why,
+                                                          std::int64_t taken, const std::string& asset) {
   // The phone's own file not there or unreadable is invalid_arg: never "not on the server", and
   // never a lost link (which would cut browsing and backup on the same link).
   io::file_reader in;
@@ -1259,7 +1305,7 @@ result<serve::client::change_done> link_session::add_file(const std::string& roo
                      [&](std::uint64_t sent) {
                        if (progress) progress(sent, size);
                      },
-                     stop, &refused);
+                     stop, &refused, taken, asset);
     if (done) break;
     if (local_failed) return err(status::invalid_arg);
     if (refused.why == serve::client::change_why::offset) {

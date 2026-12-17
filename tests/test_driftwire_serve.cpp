@@ -1542,6 +1542,174 @@ TEST_CASE("serve backup: a photo's file carries the time it was taken, not the d
   CHECK(back->taken == serve::kNoTime);
 }
 
+// Issue #818: the claims request and its answer, as they go on the wire.
+TEST_CASE("serve backup: who has which photo goes on the wire and back", "[driftwire-serve]") {
+  serve::open_request r;
+  r.id = 11;
+  r.kind = serve::op::claims;
+  r.root = "b0b0b0b0b0b0b0b0";
+  r.asks = {{"CLOUD-1", "IMG_0001.HEIC"}, {"CLOUD-1", "IMG_0001.MOV"}};
+  r.drops = {{"CLOUD-9", "IMG_0009.JPG"}};
+  bool unknown = false;
+  auto back = serve::parse_open(serve::encode_open(r), unknown);
+  REQUIRE(back);
+  CHECK(back->kind == serve::op::claims);
+  CHECK(back->asks == r.asks);
+  CHECK(back->drops == r.drops);
+  CHECK(std::string(serve::op_name(serve::op::claims)) == "claims");
+
+  // A write carries the photo it is.
+  serve::open_request w;
+  w.id = 12;
+  w.kind = serve::op::write;
+  w.root = r.root;
+  w.rel = "2026/01/IMG_0001.HEIC";
+  w.size = 1;
+  w.hash = std::string(64, 'a');
+  w.asset = "CLOUD-1";
+  back = serve::parse_open(serve::encode_open(w), unknown);
+  REQUIRE(back);
+  CHECK(back->asset == "CLOUD-1");
+
+  serve::claims_reply reply;
+  serve::asset_claim done;
+  done.k = serve::asset_claim::kind::done;
+  done.rel = "2026/01/IMG_0001.HEIC";
+  done.size = 42;
+  done.hash = std::string(64, 'b');
+  done.by = "MacBook";
+  done.other = true;
+  serve::asset_claim busy;
+  busy.k = serve::asset_claim::kind::busy;
+  busy.by = "iPhone";
+  reply.answers = {done, busy, serve::asset_claim{}};
+  reply.unstamped = 3;
+  const auto parsed = serve::parse_claims_json(serve::claims_json(reply), 3);
+  REQUIRE(parsed);
+  REQUIRE(parsed->answers.size() == 3);
+  CHECK(parsed->answers[0].k == serve::asset_claim::kind::done);
+  CHECK(parsed->answers[0].rel == done.rel);
+  CHECK(parsed->answers[0].size == 42);
+  CHECK(parsed->answers[0].hash == done.hash);
+  CHECK(parsed->answers[0].by == "MacBook");
+  CHECK(parsed->answers[0].other);
+  CHECK(parsed->answers[1].k == serve::asset_claim::kind::busy);
+  CHECK(parsed->answers[1].by == "iPhone");
+  CHECK(parsed->answers[2].k == serve::asset_claim::kind::mine);
+  CHECK(parsed->unstamped == 3);
+  // One answer short of the asks, or a place outside the folder: not an answer at all.
+  CHECK_FALSE(serve::parse_claims_json(serve::claims_json(reply), 4));
+  reply.answers[0].rel = "../elsewhere.jpg";
+  CHECK_FALSE(serve::parse_claims_json(serve::claims_json(reply), 3));
+}
+
+// Issue #818: the service's register of who has which photo, on its own clock.
+TEST_CASE("serve backup: who has which photo, claimed, delivered, gone and dated", "[driftwire-serve]") {
+  scratch_dir dir("serve_who_has");
+  serve::root_config root{kRootC, "Photos backup", utf8(dir.root())};
+  root.backup = true;
+  const serve::backup::who_has::device_key mac{1}, phone{2};
+  auto t = std::chrono::steady_clock::now();
+  bool times_ok = false;
+  const auto make = [&] {
+    auto w = std::make_unique<serve::backup::who_has>();
+    w->now = [&] { return t; };
+    w->stamp = [&](const std::string& path, std::int64_t taken) {
+      return times_ok && mv::io::set_file_times(path, taken).has_value();
+    };
+    return w;
+  };
+  auto who = make();
+  const serve::asset_ref photo{"CLOUD-1", "IMG_0001.HEIC"}, clip{"CLOUD-1", "IMG_0001.MOV"};
+
+  // The Mac asks first: both its. The phone, asking now, is told the Mac has them.
+  auto a = who->claim(root, mac, "MacBook", {photo, clip}, {}, nullptr);
+  REQUIRE(a.size() == 2);
+  CHECK(a[0].k == serve::asset_claim::kind::mine);
+  auto b = who->claim(root, phone, "iPhone", {photo, clip}, {}, nullptr);
+  REQUIRE(b.size() == 2);
+  CHECK(b[0].k == serve::asset_claim::kind::busy);
+  CHECK(b[0].by == "MacBook");
+  // The Mac could not fetch the clip and lets it go: the phone may have it at once.
+  a = who->claim(root, mac, "MacBook", {}, {clip}, nullptr);
+  CHECK(a.empty());
+  b = who->claim(root, phone, "iPhone", {clip}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);
+
+  // The Mac delivers the photo (and could not date it): the phone records it, the Mac sees its own.
+  const std::string bytes = "photo bytes";
+  fs::create_directories(dir.root() / "2026" / "01");
+  { std::ofstream(dir.root() / "2026" / "01" / "IMG_0001.HEIC", std::ios::binary) << bytes; }
+  who->delivered(root, photo, "2026/01/IMG_0001.HEIC", bytes.size(), hash_of(bytes), mac, "MacBook");
+  const std::int64_t taken = 1'700'000'000;
+  CHECK_FALSE(who->stamp_file(root, "2026/01/IMG_0001.HEIC", taken));
+  b = who->claim(root, phone, "iPhone", {photo}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::done);
+  CHECK(b[0].rel == "2026/01/IMG_0001.HEIC");
+  CHECK(b[0].hash == hash_of(bytes));
+  CHECK(b[0].by == "MacBook");
+  CHECK(b[0].other);
+  a = who->claim(root, mac, "MacBook", {photo}, {}, nullptr);
+  CHECK(a[0].k == serve::asset_claim::kind::done);
+  CHECK_FALSE(a[0].other);
+  CHECK(who->retry_stamps(root) == 1);
+
+  // A restart keeps what was delivered and what is not dated yet; the volume takes times again.
+  who = make();
+  times_ok = true;
+  b = who->claim(root, phone, "iPhone", {photo}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::done);
+  CHECK(who->retry_stamps(root) == 0);
+  CHECK(modified_of(dir.root() / "2026" / "01" / "IMG_0001.HEIC") == taken);
+
+  // Claims are not kept across a restart (only deliveries are): the phone asks for the clip again.
+  b = who->claim(root, phone, "iPhone", {clip}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);
+  // A claim with no sign of life ends: after kClaimSeconds the clip is the Mac's to take. Asking
+  // again meanwhile (a phone whose runs keep being cut short) does not make it last longer.
+  a = who->claim(root, mac, "MacBook", {clip}, {}, nullptr);
+  CHECK(a[0].k == serve::asset_claim::kind::busy);
+  CHECK(a[0].by == "iPhone");
+  t += std::chrono::seconds(serve::backup::kClaimSeconds / 2);
+  b = who->claim(root, phone, "iPhone", {clip}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);
+  t += std::chrono::seconds(serve::backup::kClaimSeconds / 2 + 1);
+  a = who->claim(root, mac, "MacBook", {clip}, {}, nullptr);
+  CHECK(a[0].k == serve::asset_claim::kind::mine);
+
+  // Someone deletes the copy from the folder: it is no longer done, and is copied back.
+  fs::remove(dir.root() / "2026" / "01" / "IMG_0001.HEIC");
+  b = who->claim(root, phone, "iPhone", {photo}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);
+  // A changed copy (other bytes, same size) is not the photo either.
+  { std::ofstream(dir.root() / "2026" / "01" / "IMG_0001.HEIC", std::ios::binary) << bytes; }
+  who->delivered(root, photo, "2026/01/IMG_0001.HEIC", bytes.size(), hash_of(bytes), phone, "iPhone");
+  { std::ofstream(dir.root() / "2026" / "01" / "IMG_0001.HEIC", std::ios::binary) << "PHOTO BYTES"; }
+  // An edit changes the file's time; two writes this close can share one tick (NTFS), so it is set.
+  fs::last_write_time(dir.root() / "2026" / "01" / "IMG_0001.HEIC",
+                      fs::last_write_time(dir.root() / "2026" / "01" / "IMG_0001.HEIC") + std::chrono::seconds(5));
+  t += std::chrono::seconds(serve::backup::kClaimSeconds + 1);
+  a = who->claim(root, mac, "MacBook", {photo}, {}, nullptr);
+  CHECK(a[0].k == serve::asset_claim::kind::mine);
+
+  // A copy deleted, then another photo of the same name and size put at its place and dated: the
+  // first photo's record never takes the newcomer's time, so it is not "done" with other bytes.
+  const serve::asset_ref raw_a{"CLOUD-A", "DSC_0001.NEF"}, raw_b{"CLOUD-B", "DSC_0001.NEF"};
+  const fs::path place = dir.root() / "2026" / "12" / "DSC_0001.NEF";
+  fs::create_directories(place.parent_path());
+  { std::ofstream(place, std::ios::binary) << "raw A bytes"; }
+  who->delivered(root, raw_a, "2026/12/DSC_0001.NEF", 11, hash_of("raw A bytes"), mac, "MacBook");
+  CHECK(who->stamp_file(root, "2026/12/DSC_0001.NEF", taken));
+  fs::remove(place);
+  { std::ofstream(place, std::ios::binary) << "raw B bytes"; }
+  who->delivered(root, raw_b, "2026/12/DSC_0001.NEF", 11, hash_of("raw B bytes"), phone, "iPhone");
+  CHECK(who->stamp_file(root, "2026/12/DSC_0001.NEF", taken));
+  t += std::chrono::seconds(serve::backup::kClaimSeconds + 1);
+  b = who->claim(root, phone, "iPhone", {raw_a, raw_b}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);  // A is copied back
+  CHECK(b[1].k == serve::asset_claim::kind::done);
+}
+
 TEST_CASE("serve backup: bytes that are not what was promised never become the file", "[driftwire-serve]") {
   service_fixture s;
   auto c = s.open_client();

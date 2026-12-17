@@ -114,6 +114,8 @@ public static partial class IslandHost
         LoadCachedTheme();
         // #612: the thumbnail cache's limit, for the core's first sweep (a worker reads it).
         LoadThumbCacheCap();
+        // #814: the gallery's Group (None / Days / Months / Years), likewise.
+        LoadGalleryGroup();
         ResolveThemeShape();
         // Brushes first: every Brush(role) lookup depends on them, so a failed
         // change hook below must still leave a complete palette.
