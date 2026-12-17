@@ -155,6 +155,16 @@ final class FolderStore: ObservableObject {
   /// Milestone H: a search result list is open instead of a folder; its title
   /// (the query, or "Similar to …") replaces the breadcrumb. Nil for a folder.
   @Published private(set) var listTitle: String?
+  /// #814 (GalleryGroups.swift): each item's capture day (yyyymmdd, 0 none), parallel
+  /// to `names`; the Group setting (0 None, 1 Days, 2 Months, 3 Years); whether the
+  /// listing is in date order and whether the control shows; a dated list's memories.
+  /// Re-read when the host's days generation moves (mv_chrome_item_days_generation).
+  @Published private(set) var days: [Int32] = []
+  @Published private(set) var galleryGroup: Int32 = 0
+  @Published private(set) var dated = false
+  @Published private(set) var groupable = false
+  @Published private(set) var memories: [GalleryMemory] = []
+  private(set) var daysGeneration: UInt64 = .max
 
   private var cards: [String: FolderCard] = [:]
   /// By index, made as cells appear; at most one is current.
@@ -245,6 +255,11 @@ final class FolderStore: ObservableObject {
       // File search closes on another folder and re-filters new names.
       FileSearchStore.shared.listingChanged(self)
     }
+    let daysGen = mv_chrome_item_days_generation()
+    if listingChanged || daysGen != daysGeneration {
+      daysGeneration = daysGen
+      reloadDays()
+    }
     let thumbs = mv_chrome_thumb_generation()
     if listingChanged || thumbs != thumbGeneration {
       thumbGeneration = thumbs
@@ -330,6 +345,35 @@ final class FolderStore: ObservableObject {
   }
 
   func closeList() { mv_chrome_close_list() }
+
+  /// #814: the gallery's Group control.
+  func setGalleryGroup(_ group: Int32) {
+    mv_chrome_set_gallery_group(group)
+    let now = mv_chrome_gallery_group()
+    if now != galleryGroup { galleryGroup = now }  // drawn now, not on the next poll
+  }
+
+  private func reloadDays() {
+    let group = mv_chrome_gallery_group()
+    if group != galleryGroup { galleryGroup = group }
+    let isDated = mv_chrome_gallery_dated()
+    if isDated != dated { dated = isDated }
+    let canGroup = mv_chrome_gallery_groupable()
+    if canGroup != groupable { groupable = canGroup }
+    // A folder's days are filled only while it is dated; the host keeps them per
+    // listing, so this is one copy of what it already has.
+    var fresh: [Int32] = []
+    let need = Int(mv_chrome_item_days(nil, 0))
+    if need > 0 {
+      fresh = [Int32](repeating: 0, count: need)
+      let got = fresh.withUnsafeMutableBufferPointer { mv_chrome_item_days($0.baseAddress, Int32($0.count)) }
+      if Int(got) != need { fresh = [] }
+    }
+    if fresh != days { days = fresh }
+    let json = isDated ? Self.bridgeString { mv_chrome_list_memories_json($0, $1) } : ""
+    let cards = GalleryDates.memories(json: json, count: names.count)
+    if cards != memories { memories = cards }
+  }
 
   private struct Listing {
     var names: [String] = []

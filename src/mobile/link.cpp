@@ -59,7 +59,8 @@ serve::client::options options_for(const service_config& c) {
   // Backup (1.1) as well: a service from before it leaves `write` out of its caps.
   // Changing the shared folders (docs/design/28 "Changing files"): asked for always; a
   // service older than them, or a "view" device, leaves them out or refuses each request.
-  o.ops = serve::kAllOps | serve::kWriteOp | serve::kWritesAtOnceOp | serve::kConvertOp | serve::kChangeOps;
+  o.ops = serve::kAllOps | serve::kWriteOp | serve::kWritesAtOnceOp | serve::kConvertOp | serve::kChangeOps |
+          serve::kClaimsOp;
   if (c.upgrade) o.ops |= serve::kUpgradeOp;  // granted only on a relayed link
   if (c.admin) o.ops |= serve::kAdminOp;  // granted to a device paired for good, behind the passphrase
   return o;
@@ -880,6 +881,16 @@ int link_session::role(std::string& word) const {
   return 1;
 }
 
+int link_session::admin_word(std::string& word) const {
+  std::lock_guard lock(m_);
+  if (!live_ || live_->closed()) return -1;
+  const auto& c = live_->caps();
+  word = (c.ops & serve::kAdminOp) != 0 ? std::string("offered")
+         : c.admin_refused.empty()      ? std::string("older")
+                                        : c.admin_refused;
+  return 1;
+}
+
 bool link_session::share_login(std::string& user, std::string& password) const {
   std::lock_guard lock(m_);
   if (!live_ || live_->closed() || live_->caps().share_user.empty()) return false;
@@ -1114,14 +1125,24 @@ result<serve::client::write_done> link_session::write(const std::string& root, c
                                                       const serve::client::read_fn& read,
                                                       const std::function<void(std::uint64_t)>& progress,
                                                       const cancel_flag* cancel, serve::client::write_refused* why,
-                                                      bool meta, std::int64_t taken) {
+                                                      bool meta, std::int64_t taken, const std::string& asset) {
   stream_slot slot(*this, cancel);
   if (!slot.held()) return err(status::cancelled);
   auto c = client(cancel);
   if (!c) return err(c.error());
   const std::atomic<bool>* stop = cancel ? &cancel->stop : nullptr;
-  auto r = (*c)->write(root, rel, size, hash_hex, at, read, progress, stop, why, meta, taken);
+  auto r = (*c)->write(root, rel, size, hash_hex, at, read, progress, stop, why, meta, taken, asset);
   if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+  return r;
+}
+
+result<serve::claims_reply> link_session::claims(const std::string& root, const std::vector<serve::asset_ref>& asks,
+                                                 const std::vector<serve::asset_ref>& drops) {
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  auto r = (*c)->claims(root, asks, drops);
+  // A slow answer is not a lost link (the service may be hashing): only a broken one is.
+  if (!r && r.error() == status::io) dropped(*c);
   return r;
 }
 
@@ -1135,13 +1156,14 @@ result<serve::client::change_done> link_session::add(const std::string& root, co
                                                     std::uint64_t size, const std::string& hash_hex,
                                                     std::uint64_t at, const serve::client::read_fn& read,
                                                     const std::function<void(std::uint64_t)>& progress,
-                                                    const cancel_flag* cancel, serve::client::change_refused* why) {
+                                                    const cancel_flag* cancel, serve::client::change_refused* why,
+                                                    std::int64_t taken, const std::string& asset) {
   stream_slot slot(*this, cancel);
   if (!slot.held()) return err(status::cancelled);
   auto c = client(cancel);
   if (!c) return err(c.error());
   const std::atomic<bool>* stop = cancel ? &cancel->stop : nullptr;
-  auto r = (*c)->add(root, rel, size, hash_hex, at, read, progress, stop, why);
+  auto r = (*c)->add(root, rel, size, hash_hex, at, read, progress, stop, why, taken, asset);
   if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
   return r;
 }
@@ -1149,7 +1171,8 @@ result<serve::client::change_done> link_session::add(const std::string& root, co
 result<serve::client::change_done> link_session::add_file(const std::string& root, const std::string& rel,
                                                           const std::string& local_path,
                                                           const std::function<void(std::uint64_t, std::uint64_t)>& progress,
-                                                          const cancel_flag* cancel, serve::client::change_refused* why) {
+                                                          const cancel_flag* cancel, serve::client::change_refused* why,
+                                                          std::int64_t taken, const std::string& asset) {
   // The phone's own file not there or unreadable is invalid_arg: never "not on the server", and
   // never a lost link (which would cut browsing and backup on the same link).
   io::file_reader in;
@@ -1200,7 +1223,7 @@ result<serve::client::change_done> link_session::add_file(const std::string& roo
                      [&](std::uint64_t sent) {
                        if (progress) progress(sent, size);
                      },
-                     stop, &refused);
+                     stop, &refused, taken, asset);
     if (done) break;
     if (local_failed) return err(status::invalid_arg);
     if (refused.why == serve::client::change_why::offset) {

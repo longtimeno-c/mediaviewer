@@ -202,6 +202,7 @@ struct library::server_rt {
   std::atomic<reach> state{reach::unknown};
   std::atomic<std::int64_t> failed_at_ms{0};
   std::atomic<int> role{0};  // role_code: 0 not known this run
+  std::atomic<int> admin{0};  // admin_code: 0 not known this run
   // The service has mkdir / move / delete (serve::client::changes_files), and whether the
   // writable roots were read since the last connect that changed the role.
   std::atomic<bool> changes{false};
@@ -518,6 +519,25 @@ int role_code(std::string_view w) noexcept {
   if (w == "admin") return 3;
   return 0;
 }
+// What the server says of administering it from here (server_info::admin).
+int admin_code(std::string_view w) noexcept {
+  if (w == "offered") return 1;
+  if (w == "not-computer") return 2;
+  if (w == "limited") return 3;
+  if (w == "guest") return 4;
+  if (w == "older") return 5;
+  return 0;
+}
+const char* admin_word(int c) noexcept {
+  switch (c) {
+    case 1: return "offered";
+    case 2: return "not-computer";
+    case 3: return "limited";
+    case 4: return "guest";
+    case 5: return "older";
+    default: return "";
+  }
+}
 const char* role_word(int c) noexcept {
   switch (c) {
     case 1: return "view";
@@ -534,7 +554,8 @@ std::vector<server_info> library::servers() const {
   std::lock_guard lock(m_);
   out.reserve(servers_.size());
   for (const auto& [id, s] : servers_) {
-    out.push_back({id, s->name, s->state.load(), s->paired_unix, role_word(s->role.load()), s->local});
+    out.push_back({id, s->name, s->state.load(), s->paired_unix, role_word(s->role.load()), s->local,
+                   admin_word(s->admin.load())});
   }
   std::sort(out.begin(), out.end(), [](const server_info& a, const server_info& b) { return less_name(a.name, b.name); });
   return out;
@@ -544,7 +565,8 @@ std::optional<server_info> library::server(std::string_view id) const {
   auto s = find(id);
   if (!s) return std::nullopt;
   std::lock_guard lock(m_);  // `local` changes under m_ (keep_addresses)
-  return server_info{s->id, s->name, s->state.load(), s->paired_unix, role_word(s->role.load()), s->local};
+  return server_info{s->id, s->name, s->state.load(), s->paired_unix, role_word(s->role.load()), s->local,
+                     admin_word(s->admin.load())};
 }
 
 std::optional<route_seen> library::last_route(std::string_view id) const {
@@ -562,7 +584,18 @@ bool library::share_login(std::string_view id, std::string& user, std::string& p
 result<bool> library::admin_offered(std::string_view id) {
   auto s = find(id);
   if (!s || !s->link) return err(status::not_found);
-  return s->link->admin_offered();
+  auto r = s->link->admin_offered();
+  if (r && !r.value()) {
+    // Caps come once, at hello: the owner may have changed this computer since (marked it a
+    // computer, lifted a limit). The sheet asks rarely, so ask the service afresh.
+    mobile::route_report report;
+    if (s->link->reconnect(report, nullptr, cfg_.connect_timeout_ms)) r = s->link->admin_offered();
+  }
+  // The live session's caps say why not, too: kept for the sheet and Settings → Servers.
+  if (std::string a; r && s->link->admin_word(a) >= 0 && s->admin.exchange(admin_code(a)) != admin_code(a)) {
+    gen_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  return r;
 }
 
 result<std::string> library::admin_unlock(std::string_view id, const std::string& passphrase, std::string* refusal) {
@@ -650,6 +683,9 @@ expected library::connect(server_rt& s, bool person, const mobile::cancel_flag* 
   auto done = s.link->connect(report, cancel, cfg_.connect_timeout_ms);
   if (done) {
     std::string word;
+    if (std::string a; s.link->admin_word(a) >= 0 && s.admin.exchange(admin_code(a)) != admin_code(a)) {
+      gen_.fetch_add(1, std::memory_order_acq_rel);  // Settings → Servers says whether Administer works
+    }
     if (s.link->role(word) >= 0 && s.role.exchange(role_code(word)) != role_code(word)) {
       // The role is the caps' (sent once, at hello): a new one means what it may change is
       // read again now, so can_write never answers from the old role meanwhile.
@@ -680,6 +716,7 @@ expected library::connect(server_rt& s, bool person, const mobile::cancel_flag* 
         if (f.problem == mobile::route_problem::wrong_service) r = reach::wrong_service;
       }
       s.role.store(0);  // what it may do there is no longer known (set_state bumps)
+      s.admin.store(0);
       s.rights_known.store(false);
       s.changes.store(false);
       set_state(s, r);
@@ -1107,6 +1144,7 @@ void library::recheck_rights(server_rt& s) {
   if (s.link->reconnect(report, nullptr, cfg_.connect_timeout_ms)) {
     std::string word;
     if (s.link->role(word) >= 0) s.role.store(role_code(word));
+    if (std::string a; s.link->admin_word(a) >= 0) s.admin.store(admin_code(a));
     if (auto roots = s.link->roots()) {
       note_rights(s, roots.value());
     } else {
@@ -1225,7 +1263,8 @@ std::string key_in(const key_parts& folder, const std::string& rel, bool is_fold
 
 result<std::string> library::add_file(std::string_view folder_key, const std::string& local_path,
                                       const std::string& name, const mobile::cancel_flag* cancel,
-                                      const std::function<void(std::uint64_t)>& progress, change_refused* why) {
+                                      const std::function<void(std::uint64_t)>& progress, change_refused* why,
+                                      std::int64_t taken, const std::string& asset, bool* stamped) {
   auto k = parse_key(folder_key);
   if (!k || !k->folder || k->root.empty() || name.empty() || is_hidden(name) || name.find('/') != std::string::npos) {
     return err(status::invalid_arg);
@@ -1252,9 +1291,10 @@ result<std::string> library::add_file(std::string_view folder_key, const std::st
     auto s = live_server(*k, cancel);
     if (!s) return err(s.error());
     change_refused w;
-    auto r = s.value()->link->add(k->root, rel, size, hash, at, read, progress, cancel, &w);
+    auto r = s.value()->link->add(k->root, rel, size, hash, at, read, progress, cancel, &w, taken, asset);
     if (r) {
       forget_changed(k->server, folder_key, {});
+      if (stamped) *stamped = r->stamped;
       return key_in(*k, r->rel, false);
     }
     if (cancel && cancel->stopped()) return err(change_status(status::cancelled, w, why));
@@ -1268,6 +1308,15 @@ result<std::string> library::add_file(std::string_view folder_key, const std::st
     if (w.why == serve::client::change_why::not_allowed) recheck_rights(*s.value());
     return err(change_status(r.error(), w, why));
   }
+}
+
+result<serve::claims_reply> library::claims(std::string_view folder_key, const std::vector<serve::asset_ref>& asks,
+                                           const std::vector<serve::asset_ref>& drops) {
+  auto k = parse_key(folder_key);
+  if (!k || !k->folder || k->root.empty()) return err(status::invalid_arg);
+  auto s = live_server(*k, nullptr);
+  if (!s) return err(s.error());
+  return s.value()->link->claims(k->root, asks, drops);
 }
 
 result<std::string> library::make_folder(std::string_view parent_key, const std::string& name, change_refused* why) {

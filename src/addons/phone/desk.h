@@ -239,6 +239,9 @@ class desk {
   [[nodiscard]] expected set_phone_backup(const key32& key, bool on);
   // A device's nickname on the server's lists (serve_admin rename; no unlock).
   [[nodiscard]] expected rename(const key32& key, const std::string& name);
+  // A device paired before the service kept its computers (0.1.48) is listed as a phone: the
+  // owner says it is a computer (serve_admin set_computer; remote-admin.md). Needs the unlock.
+  [[nodiscard]] expected set_computer(const key32& key);
   // The people devices belong to (§13): `verb` one of people, person_set, person_remove,
   // device_person, with its fields; the service's answer (the list) as JSON.
   [[nodiscard]] result<std::string> people(std::string_view verb, const std::string& request_json);
