@@ -46,4 +46,21 @@ public class FolderWordsTests
             Assert.Contains(phrase, swift);
         }
     }
+
+    [Fact]
+    public void FilesRowsOwnTheirArrows()
+    {
+        // Under the grid (and its date groups): Up from the first row goes back
+        // to the photos, Down from the last stays, the rows between step by one.
+        Assert.Equal(OtherFilesKeys.BackToGrid, OtherFilesKeys.Step(0, -1, 3));
+        Assert.Equal(0, OtherFilesKeys.Step(1, -1, 3));
+        Assert.Equal(1, OtherFilesKeys.Step(0, 1, 3));
+        Assert.Equal(2, OtherFilesKeys.Step(2, 1, 3));
+        Assert.Equal(1, OtherFilesKeys.Step(1, 0, 3));
+        // A relist that shrank the rows under the focused one clamps first.
+        Assert.Equal(1, OtherFilesKeys.Step(5, -1, 2));
+        Assert.Equal(OtherFilesKeys.BackToGrid, OtherFilesKeys.Step(0, 1, 0));
+        string swift = Repo.Read("src.swift", "MediaViewerChrome", "Sources", "MediaViewerChrome", "FolderWords.swift");
+        Assert.Contains("enum OtherFilesKeys", swift);
+    }
 }

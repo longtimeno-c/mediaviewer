@@ -62,6 +62,7 @@ enum class op : std::uint8_t {
   roots = 0, list = 1, stat = 2, read_range = 3, admin = 4, upgrade = 5, write = 6, convert = 7,
   mkdir = 8, move = 9, remove = 10,  // remove's wire name is "delete"
   writes_at_once = 11,
+  claims = 12,
 };
 // What a phone can use to read. `admin` is apart: granted only to the owner's session.
 inline constexpr std::uint32_t kAllOps = (1u << 4) - 1;
@@ -97,6 +98,42 @@ inline constexpr std::uint32_t kChangeOps = kMkdirOp | kMoveOp | kDeleteOp;
 // opened included. One from before (2026-11-28) refused such a copy's file on every later run,
 // so a phone sends one file at a time unless the service lists it.
 inline constexpr std::uint32_t kWritesAtOnceOp = 1u << 11;
+// `claims` (issue #818: a Mac and an iPhone backing up one library into one backup folder at once):
+// a device that may write asks, before it fetches a photo from iCloud, whether another device has
+// delivered it or is on it now, by Photos identity (asset_ref). The service keeps what was
+// delivered (serve_who_has.h). A service that does not list it: each device backs up alone, as
+// before. Asked on a stream of its own:
+//   {"op":"claims","root","ask":[{"a":"<asset>","n":"<name>"},...],"drop":[...]} -> stream_end ok
+//   {"claims":[{"s":"mine"} | {"s":"done","rel","size","hash","by","other":true} |
+//              {"s":"busy","by"}, ...], "unstamped":N}
+// one answer per ask, in order (at most kMaxClaimsAtOnce). "unstamped": copies in the folder whose
+// time could not be set to when their photo was taken (tried again at every claims and write).
+// A write then carries the same identity ("asset"), so its delivery is recorded under it.
+inline constexpr std::uint32_t kClaimsOp = 1u << 12;
+inline constexpr std::size_t kMaxClaimsAtOnce = 32;
+inline constexpr std::size_t kMaxAssetBytes = 128;
+// One file of a photo, as Photos knows it on every device signed in to the library: iCloud's id
+// for the photo (PHCloudIdentifier) and the file's original name ("IMG_0412.HEIC").
+struct asset_ref {
+  std::string asset;
+  std::string name;
+  bool operator==(const asset_ref&) const = default;
+};
+struct asset_claim {
+  enum class kind : std::uint8_t { mine = 0, done = 1, busy = 2 };
+  kind k = kind::mine;
+  std::string rel;          // done: where it is in the folder
+  std::uint64_t size = 0;   // done: its size, and its hash as it was sent
+  std::string hash;
+  std::string by;           // done, busy: the device that sent it, or has it now ("" when not known)
+  bool other = false;       // done: another device sent it (not this one, in an earlier run)
+};
+struct claims_reply {
+  std::vector<asset_claim> answers;
+  std::uint64_t unstamped = 0;
+};
+[[nodiscard]] std::string claims_json(const claims_reply& r);
+[[nodiscard]] std::optional<claims_reply> parse_claims_json(std::string_view text, std::size_t asked);
 inline constexpr std::size_t kMaxCandidates = 8;
 inline constexpr int kPunchMs = 10000;
 struct candidate {
@@ -277,6 +314,12 @@ struct open_request {
   // When the photo was taken, in seconds since 1970 (kNoTime: not said). The file is stamped
   // with it once it is whole. A service from before this reads past it.
   std::int64_t taken = kNoTime;
+  // The photo's identity (kClaimsOp's asset_ref::asset; the name is rel's last part): its delivery
+  // is recorded under it. "" for none. A service from before this reads past it.
+  std::string asset;
+  // claims: what is asked about, and this device's own claims it gives up
+  std::vector<asset_ref> asks;
+  std::vector<asset_ref> drops;
   // convert: -1 for the plan, else the segment (0 .. plan.segments - 1)
   std::int64_t segment = -1;
   // move: where to

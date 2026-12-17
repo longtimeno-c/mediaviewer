@@ -113,14 +113,14 @@ public struct MvFolderSummary
     public const uint FlagHasCover = 2;
     public const uint FlagPhotosInside = 4;
     public const uint FlagSearchIncomplete = 8;
-    public const uint FlagOtherFiles = 16;  // ABI 0.48: holds files that are not media
+    public const uint FlagOtherFiles = 16;  // ABI 0.50: holds files that are not media
     public uint MediaCount;
     public uint SubdirCount;
     public uint Flags;
     public uint CoverCount;  // ABI 0.42, was Reserved: covers ready, the big one first
 }
 
-/// <summary>Mirrors <c>mv_folder_file</c> (ABI 0.48): one of the folder's other files.</summary>
+/// <summary>Mirrors <c>mv_folder_file</c> (ABI 0.50): one of the folder's other files.</summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct MvFolderFile
 {

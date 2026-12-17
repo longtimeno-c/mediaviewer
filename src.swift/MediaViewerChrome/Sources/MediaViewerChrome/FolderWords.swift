@@ -26,3 +26,22 @@ enum FolderWords {
 
   static func filesHeader(_ count: Int) -> String { "Files  \(count)" }
 }
+
+/// docs/design/10 "Other files": the arrow keys on a Files row. The rows sit
+/// under the photos (and, with Group on, under the last date group), outside
+/// the grid the host steps with io::step_row, so a row owns its arrows: Up and
+/// Down walk the rows, Up on the first row hands the keyboard back to the grid
+/// (`backToGrid`), Down on the last stays, and Left / Right do nothing (they
+/// would move the photo cursor out from under the row). Windows' OtherFilesKeys
+/// (src.managed/Shared/FolderWords.cs) is the same rule.
+enum OtherFilesKeys {
+  static let backToGrid = -1
+
+  static func step(_ row: Int, dir: Int, count: Int) -> Int {
+    if count <= 0 { return backToGrid }
+    let row = min(max(row, 0), count - 1)
+    if dir < 0 { return row == 0 ? backToGrid : row - 1 }
+    if dir > 0 { return min(row + 1, count - 1) }
+    return row
+  }
+}

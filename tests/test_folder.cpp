@@ -394,7 +394,7 @@ TEST_CASE("mv_folder_open lists child folders and summarises a tile", "[abi][fol
   mv::io::set_thumb_cache_dir_override({});
 }
 
-TEST_CASE("mv_folder_open lists the folder's other files (ABI 0.48)", "[abi][folder]") {
+TEST_CASE("mv_folder_open lists the folder's other files (ABI 0.50)", "[abi][folder]") {
   // A setup folder's shape: folders and installers, no photos.
   const auto dir = temp_dir();
   REQUIRE(::CreateDirectoryW((dir + L"\\OBS").c_str(), nullptr));

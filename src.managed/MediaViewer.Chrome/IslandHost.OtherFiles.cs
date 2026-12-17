@@ -14,7 +14,7 @@ namespace MediaViewer.Chrome;
 
 /// <summary>
 /// docs/design/10 "Other files": the gallery's last section, the folder's files
-/// that are neither media nor folders (ABI 0.48 mv_folder_file_*), one row each
+/// that are neither media nor folders (ABI 0.50 mv_folder_file_*), one row each
 /// as Explorer's details view: name, date modified, size. The viewer never opens
 /// them; a double-click or Enter hands one to its own app, and the right-click
 /// menu shows it in Explorer. Rows are tab stops, so the keyboard reaches them.
@@ -95,6 +95,23 @@ public static partial class IslandHost
             _fileRepeater.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         }
         return show;
+    }
+
+    /// <summary>The keyboard onto Files row <paramref name="index"/>, or back to
+    /// the canvas (native's gallery arrows, io::step_row over the date groups)
+    /// for <see cref="OtherFilesKeys.BackToGrid"/>.</summary>
+    private static void FocusFileRow(int index)
+    {
+        if (index == OtherFilesKeys.BackToGrid || _fileRepeater is null)
+        {
+            RestoreCanvasFocus();
+            return;
+        }
+        if (_fileRepeater.GetOrCreateElement(index) is Control next)
+        {
+            next.StartBringIntoView();
+            next.Focus(FocusState.Keyboard);
+        }
     }
 
     // Off the UI thread: ShellExecute can wait on a slow share or a handler.
@@ -182,9 +199,26 @@ public static partial class IslandHost
             row.DoubleTapped += (_, e) => { OpenOtherFile(vm.Path); e.Handled = true; };
             row.KeyDown += (_, e) =>
             {
-                if (e.Key != Windows.System.VirtualKey.Enter) return;
-                OpenOtherFile(vm.Path);
-                e.Handled = true;
+                switch (e.Key)
+                {
+                    case Windows.System.VirtualKey.Enter:
+                        OpenOtherFile(vm.Path);
+                        e.Handled = true;
+                        break;
+                    // A row owns its arrows (OtherFilesKeys): they must not reach
+                    // the gallery's Left / Right (the photo cursor) or scroll it.
+                    case Windows.System.VirtualKey.Up:
+                    case Windows.System.VirtualKey.Down:
+                        FocusFileRow(OtherFilesKeys.Step(OtherFiles.IndexOf(vm),
+                                                         e.Key == Windows.System.VirtualKey.Up ? -1 : 1,
+                                                         OtherFiles.Count));
+                        e.Handled = true;
+                        break;
+                    case Windows.System.VirtualKey.Left:
+                    case Windows.System.VirtualKey.Right:
+                        e.Handled = true;
+                        break;
+                }
             };
             row.ContextRequested += (_, e) =>
             {

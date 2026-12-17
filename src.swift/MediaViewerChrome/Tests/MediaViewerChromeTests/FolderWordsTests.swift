@@ -28,4 +28,14 @@ final class FolderWordsTests: XCTestCase {
   func testFilesHeader() {
     XCTAssertEqual(FolderWords.filesHeader(3), "Files  3")
   }
+
+  func testFilesRowsOwnTheirArrows() {
+    XCTAssertEqual(OtherFilesKeys.step(0, dir: -1, count: 3), OtherFilesKeys.backToGrid)
+    XCTAssertEqual(OtherFilesKeys.step(1, dir: -1, count: 3), 0)
+    XCTAssertEqual(OtherFilesKeys.step(0, dir: 1, count: 3), 1)
+    XCTAssertEqual(OtherFilesKeys.step(2, dir: 1, count: 3), 2)
+    XCTAssertEqual(OtherFilesKeys.step(1, dir: 0, count: 3), 1)
+    XCTAssertEqual(OtherFilesKeys.step(5, dir: -1, count: 2), 1)
+    XCTAssertEqual(OtherFilesKeys.step(0, dir: 1, count: 0), OtherFilesKeys.backToGrid)
+  }
 }

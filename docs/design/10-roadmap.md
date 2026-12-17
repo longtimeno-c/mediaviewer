@@ -535,7 +535,7 @@ one to its own app, and the right-click menu shows it in Explorer / Finder. They
 same directory pass as the media (`io::list_still_files`'s `other` out-parameter), so a folder is
 read once; hidden, system and junk files and photo sidecars (`.xmp`, `.thm`, `.aae`) are left out.
 A tile whose folder holds such files but no photos says "No photos", not "Empty". File search hides
-the section. Windows reads them through `mv_folder_file_*` (ABI 0.48), the Mac through
+the section. Windows reads them through `mv_folder_file_*` (ABI 0.50), the Mac through
 `folder_model::listing::files` and `mv_chrome_file_*`.
 
 **Verify:** open a root whose only contents are subfolders → the gallery opens on folder tiles

@@ -309,6 +309,31 @@ public sealed partial class MediaViewerSession : IDisposable
         }
     }
 
+    /// <summary>
+    /// ABI 0.48 (#814): each stop's capture day, yyyymmdd (0 while unread or none),
+    /// in listing order, from the tag pass's memory: never a read. All 0 in a result
+    /// list. Empty on an older core. Any thread.
+    /// </summary>
+    public unsafe int[] FolderItemDays()
+    {
+        try
+        {
+            ThrowIfFailed(NativeMethods.mv_folder_item_days(_handle, null, 0, out uint count));
+            // The listing may grow between the two calls: whatever fits is filled.
+            var days = new int[count];
+            if (count == 0) return days;
+            fixed (int* d = days)
+            {
+                ThrowIfFailed(NativeMethods.mv_folder_item_days(_handle, d, count, out uint now));
+                return now == count ? days : days.AsSpan(0, (int)Math.Min(now, count)).ToArray();
+            }
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return [];
+        }
+    }
+
     public uint FolderSubfolderCount
     {
         get
@@ -340,7 +365,7 @@ public sealed partial class MediaViewerSession : IDisposable
     public void FolderRequestSummary(uint index) =>
         ThrowIfFailed(NativeMethods.mv_folder_request_summary(_handle, index));
 
-    /// <summary>ABI 0.48: the open folder's files that are neither media nor folders.
+    /// <summary>ABI 0.50: the open folder's files that are neither media nor folders.
     /// An older core has none.</summary>
     public uint FolderFileCount
     {

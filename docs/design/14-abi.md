@@ -316,7 +316,7 @@ set; keymap packs native applies).
   answer one JSON line (`remote::admin_line`), MV_OK even when cut since a request may have changed
   something; they block, so the chrome calls them on a worker. The passphrase arrives already NFC
   (the C# chrome normalises it) and the core wipes its copy.
-- **`mv_folder_file_*`** (0.48): the open folder's other files, neither media nor folders, listed
+- **`mv_folder_file_*`** (0.50): the open folder's other files, neither media nor folders, listed
   on the media's own pass and relist (natural order; none for a result list or a remote folder),
   and `mv_folder_summary` flag bit 4 when a tile's folder holds some
   ([10 "Other files"](10-roadmap.md#other-files)). `[any-thread][no-block]`.

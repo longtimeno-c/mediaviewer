@@ -125,6 +125,8 @@ struct GalleryView: View {
       // With no filter the store's own index arrays are used as they are: they
       // match the listing, and copying N of them per pass is what issue #179 cut.
       let shownItems = search.items.map { $0.filter { $0 < store.names.count } } ?? store.itemIndices
+      // #814: the date groups, cached per listing, filter, days and setting.
+      let sections = GalleryGroupCache.shared.sections(store: store, filter: search.items)
       let shownFolders = search.folders.map { $0.filter { $0 < store.folders.count } } ?? store.folderIndices
       let filteredEmpty = search.items != nil && shownItems.isEmpty && shownFolders.isEmpty
       let here = store.currentDir ?? ""
@@ -153,8 +155,19 @@ struct GalleryView: View {
             .padding(.horizontal, inset)
             .padding(.top, MVTheme.space(8))
         }
+        if store.groupable && !store.names.isEmpty {
+          GalleryGroupStrip(group: store.galleryGroup) { store.setGalleryGroup($0) }
+            .padding(.horizontal, inset)
+            .padding(.top, MVTheme.space(6))
+        }
         ScrollViewReader { proxy in
           ScrollView {
+            // #814: All photos' Memories (On this day, trips), above the groups.
+            // Hidden while file search filters: the cards stand for the whole list.
+            if !store.memories.isEmpty && search.items == nil {
+              MemoriesRow(memories: store.memories, lead: inset + headerLead)
+                .id("memories")
+            }
             // docs/design/16 "Folder navigation": folders first, then the photos,
             // in one grid (Finder). Each is its own section, so the photos start
             // on a row of their own -- the host's arrow arithmetic (galleryMoveRows)
@@ -197,60 +210,29 @@ struct GalleryView: View {
                   }
                 }
               }
-              if !store.names.isEmpty {
+              if !store.names.isEmpty && !sections.isEmpty {
+                // #814: one section per date group, each starting a row of its own
+                // (io::section_starts; the host's arrow keys move by the same rows).
+                ForEach(sections) { group in
+                  Section {
+                    ForEach(group.items, id: \.self) { index in
+                      photoCell(index, size: cell, shown: shownItems)
+                    }
+                  } header: {
+                    groupHeader(group.title, lead: headerLead)
+                  }
+                }
+              } else if !store.names.isEmpty {
                 Section {
                   ForEach(shownItems, id: \.self) { index in
-                    if store.names.indices.contains(index) {
-                      GalleryCell(
-                        index: index, name: store.names[index], size: cell,
-                        onFolders: store.folderCursor >= 0,
-                        highlight: store.highlight(at: index),
-                        isMarked: store.markedNames.contains(store.names[index]),
-                        isClip: store.isClip(at: index),
-                        thumbKey: store.thumbKey(at: index), slot: store.slot(at: index),
-                        slotBadges: tileFlags.badges,
-                        why: search.why[index]
-                      )
-                      .id(index)
-                      .onTapGesture {
-                        // Issue #413: Shift-click selects every image from the
-                        // selected cell to this one and the grid stays; a plain
-                        // click opens this one.
-                        if NSEvent.modifierFlags.contains(.shift) {
-                          store.extendRange(to: index, shown: shownItems)
-                        } else {
-                          store.selectAndCloseGallery(index)
-                        }
-                      }
-                      // Drag out the original (the range or the marks, when this
-                      // cell is in them). Started by GalleryDrag's event monitor:
-                      // the grid's scroll view keeps a SwiftUI drag from reaching
-                      // the cell (#413). Right-click: the add-ons' entries, then
-                      // Share (TileMenu, #444), picked up the same way.
-                      .onHover { inside in
-                        GalleryDrag.shared.hover(index, inside: inside)
-                        TileMenu.shared.hover(index, inside: inside, gallery: true)
-                      }
-                      .onAppear { GalleryScroll.shared.visible.appear(index) }
-                      .onDisappear { GalleryScroll.shared.visible.disappear(index) }
-                    }
+                    photoCell(index, size: cell, shown: shownItems)
                   }
                 } header: {
                   // The photos' row, right over them (Windows' photosRow): the
                   // section's name in a mixed folder. Share is the command bar's
                   // one button (BarShareButton), not a second one over the grid.
                   if mixed && !shownItems.isEmpty {
-                    HStack(spacing: MVTheme.space(8)) {
-                      Text("Photos and videos  \(shownItems.count)")
-                        .font(MVTheme.font(12))
-                        .fontWeight(.semibold)
-                        .foregroundStyle(MVTheme.body)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                      Spacer(minLength: 0)
-                    }
-                    .padding(.top, MVTheme.space(8))
-                    .padding(.leading, headerLead)
+                    groupHeader("Photos and videos  \(shownItems.count)", lead: headerLead)
                   }
                 }
               }
@@ -303,6 +285,8 @@ struct GalleryView: View {
               proxy.scrollTo("folder-\(store.folderCursor)")
             } else if store.currentIndex > 0 {
               proxy.scrollTo(store.currentIndex)
+            } else if !store.memories.isEmpty {
+              proxy.scrollTo("memories", anchor: .top)  // #814: All photos opens on its Memories
             } else {
               proxy.scrollTo(store.folders.isEmpty ? AnyHashable(0) : AnyHashable("folder-0"), anchor: .top)
             }
@@ -324,11 +308,160 @@ struct GalleryView: View {
   }
 }
 
+extension GalleryView {
+  /// One photo's cell: the same in a date group as in the one photos section.
+  @ViewBuilder fileprivate func photoCell(_ index: Int, size cell: CGFloat, shown shownItems: [Int]) -> some View {
+    // A stale row of a list that just shrank: skip it, never index past the end.
+    if store.names.indices.contains(index) {
+      GalleryCell(
+        index: index, name: store.names[index], size: cell,
+        onFolders: store.folderCursor >= 0,
+        highlight: store.highlight(at: index),
+        isMarked: store.markedNames.contains(store.names[index]),
+        isClip: store.isClip(at: index),
+        thumbKey: store.thumbKey(at: index), slot: store.slot(at: index),
+        slotBadges: tileFlags.badges,
+        why: search.why[index]
+      )
+      .id(index)
+      .onTapGesture {
+        // Issue #413: Shift-click selects every image from the
+        // selected cell to this one and the grid stays; a plain
+        // click opens this one.
+        if NSEvent.modifierFlags.contains(.shift) {
+          store.extendRange(to: index, shown: shownItems)
+        } else {
+          store.selectAndCloseGallery(index)
+        }
+      }
+      // Drag out the original (the range or the marks, when this
+      // cell is in them). Started by GalleryDrag's event monitor:
+      // the grid's scroll view keeps a SwiftUI drag from reaching
+      // the cell (#413). Right-click: the add-ons' entries, then
+      // Share (TileMenu, #444), picked up the same way.
+      .onHover { inside in
+        GalleryDrag.shared.hover(index, inside: inside)
+        TileMenu.shared.hover(index, inside: inside, gallery: true)
+      }
+      .onAppear { GalleryScroll.shared.visible.appear(index) }
+      .onDisappear { GalleryScroll.shared.visible.disappear(index) }
+    }
+  }
+
+  /// A section's name over its photos, lined up with the first column.
+  fileprivate func groupHeader(_ title: String, lead: CGFloat) -> some View {
+    HStack(spacing: MVTheme.space(8)) {
+      Text(title)
+        .font(MVTheme.font(12))
+        .fontWeight(.semibold)
+        .foregroundStyle(MVTheme.body)
+        .monospacedDigit()
+        .lineLimit(1)
+      Spacer(minLength: 0)
+    }
+    .padding(.top, MVTheme.space(8))
+    .padding(.leading, lead)
+  }
+}
+
+/// #814: the gallery's Group control (None / Days / Months / Years), right-aligned
+/// in a thin strip over the grid.
+private struct GalleryGroupStrip: View {
+  let group: Int32
+  let set: (Int32) -> Void
+
+  var body: some View {
+    HStack(spacing: MVTheme.space(6)) {
+      Spacer(minLength: 0)
+      Picker("Group", selection: Binding(get: { group }, set: { set($0) })) {
+        Text("None").tag(Int32(0))
+        Text("Days").tag(Int32(1))
+        Text("Months").tag(Int32(2))
+        Text("Years").tag(Int32(3))
+      }
+      .pickerStyle(.menu)
+      .controlSize(.small)
+      .fixedSize()
+      .font(MVTheme.font(12))
+      .foregroundStyle(MVTheme.body)
+      .accessibilityLabel("Group photos by date")
+    }
+  }
+}
+
+/// #814: All photos' Memories: a header, then a row of cards (cover, title, dates).
+/// A card opens the viewer on its first photo, as a tile click does.
+private struct MemoriesRow: View {
+  let memories: [GalleryMemory]
+  let lead: CGFloat
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: MVTheme.space(6)) {
+      Text("Memories")
+        .font(MVTheme.font(12))
+        .fontWeight(.semibold)
+        .foregroundStyle(MVTheme.body)
+        .padding(.leading, lead)
+      ScrollView(.horizontal, showsIndicators: false) {
+        LazyHStack(alignment: .top, spacing: 10) {
+          ForEach(memories) { memory in
+            MemoryCard(memory: memory, slot: FolderStore.shared.slot(at: memory.cover))
+          }
+        }
+        .padding(.horizontal, lead)
+      }
+    }
+    .padding(.top, MVTheme.space(10))
+  }
+}
+
+private struct MemoryCard: View {
+  let memory: GalleryMemory
+  @ObservedObject var slot: ThumbSlot
+  private let width: CGFloat = 150
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Color.clear
+        .frame(width: width, height: width * 0.75)
+        .overlay {
+          if let image = slot.image {
+            Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fill)
+          } else {
+            Rectangle().fill(.quaternary)
+          }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: MVTheme.radius(6)))
+      Text(memory.title)
+        .font(MVTheme.font(12))
+        .fontWeight(.semibold)
+        .foregroundStyle(MVTheme.title)
+        .lineLimit(1)
+      Text(memory.detail)
+        .font(MVTheme.font(11))
+        .foregroundStyle(MVTheme.body)
+        .monospacedDigit()
+        .lineLimit(1)
+    }
+    .frame(width: width, alignment: .leading)
+    .contentShape(Rectangle())
+    .onTapGesture { FolderStore.shared.selectAndCloseGallery(memory.first) }
+    // Keyed by the cover: a relist that moves it (a kind filter) asks for the new one.
+    .task(id: memory.cover) { FolderStore.shared.requestThumbnailIfNeeded(at: memory.cover) }
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(.isButton)
+  }
+}
+
 /// The Files section: a header, then one row per file -- name, date modified,
 /// size. A double-click or Return opens the file in its own app; the
-/// right-click menu shows it in Finder. Rows take keyboard focus (Tab).
+/// right-click menu shows it in Finder. Rows take keyboard focus (Tab), and a
+/// focused row owns the arrow keys (OtherFilesKeys): they walk the rows rather
+/// than reach the host's grid arrows, and Up from the first row gives the
+/// keyboard back to the grid and its date groups.
 private struct OtherFilesList: View {
   let files: [OtherFile]
+  @FocusState private var focusedRow: Int?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -340,7 +473,18 @@ private struct OtherFilesList: View {
         .padding(.top, MVTheme.space(8))
         .padding(.bottom, MVTheme.space(8))
       LazyVStack(alignment: .leading, spacing: 0) {
-        ForEach(files) { file in OtherFileRow(file: file) }
+        ForEach(Array(files.enumerated()), id: \.element.id) { row, file in
+          OtherFileRow(file: file, focused: focusedRow == row)
+            .focused($focusedRow, equals: row)
+            .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
+              let dir = press.key == .upArrow ? -1 : press.key == .downArrow ? 1 : 0
+              if dir != 0 {
+                let next = OtherFilesKeys.step(row, dir: dir, count: files.count)
+                focusedRow = next == OtherFilesKeys.backToGrid ? nil : next
+              }
+              return .handled
+            }
+        }
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -349,8 +493,8 @@ private struct OtherFilesList: View {
 
 private struct OtherFileRow: View {
   let file: OtherFile
+  let focused: Bool
   @State private var hovered = false
-  @FocusState private var focused: Bool
 
   var body: some View {
     HStack(spacing: MVTheme.space(12)) {
@@ -386,7 +530,6 @@ private struct OtherFileRow: View {
     .help(file.path)
     .accessibilityLabel(file.name)
     .focusable()
-    .focused($focused)
     .onHover { hovered = $0 }
     .onTapGesture(count: 2) { open() }
     .onKeyPress(.return) {
