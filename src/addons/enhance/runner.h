@@ -22,6 +22,7 @@
 
 #include "addons/enhance/diffusion.h"
 #include "addons/enhance/face_restore.h"
+#include "addons/enhance/merge.h"
 #include "addons/enhance/remove.h"
 #include "addons/enhance/engine.h"
 #include "addons/enhance/picture_job.h"
@@ -116,6 +117,21 @@ struct run_port {
   // top, right, bottom, each a fraction of the edited picture's width or
   // height (remove.h extend_from_fractions); all 0 when the host set none.
   std::function<std::array<float, 4>(const std::string& path)> still_extend;
+  // ---- Merge (docs/design/29 "Merge") ----
+  // [job thread] A photo as shot, never with the edit the person is making:
+  // a RAW's scene-linear develop when `linear` (16 bits, no auto-brightening;
+  // unsupported_format for a file that is not a RAW), else 8-bit sRGB.
+  std::function<result<merge::frame>(const std::string& path, bool linear)> open_frame;
+  // [estimate / job thread] Its tags (merge::wanted_keys).
+  std::function<result<std::vector<merge::tag_pair>>(const std::string& path)> tags;
+  // [estimate thread] A small picture for overlap checks (the host's quick
+  // decode: a RAW's embedded preview), long edge at most `edge`.
+  std::function<result<still>(const std::string& path, std::uint32_t edge)> small;
+  // [job thread] The merged photo beside sources[0], carrying its metadata
+  // and naming every source; its path (or library key).
+  std::function<result<std::string>(const merge::merged& m, std::span<const std::string> sources,
+                                    const std::string& suffix, const std::string& kind)>
+      write_merged;
 };
 
 // The largest photo Enhance writes: 100 megapixels (a 4x of a 25 MP photo is
@@ -140,6 +156,8 @@ class job_runner final : public runner {
   void start(job_request r, job_events events) override;
   void cancel() override;
   [[nodiscard]] std::optional<photo_size> measure(const std::string& path) override;
+  [[nodiscard]] std::optional<merge_found> find_merge(const std::string& path,
+                                                      const std::vector<std::string>& marked) override;
 
  private:
   void run(job_request r, job_events events);
@@ -150,6 +168,7 @@ class job_runner final : public runner {
   void run_remove(job_request r, job_events events);
   void run_extend(job_request r, job_events events);
   void run_faces(job_request r, job_events events);
+  void run_merge(job_request r, job_events events);  // runner_merge.cpp
 
   run_port port_;
   std::mutex m_;

@@ -28,3 +28,9 @@ set(VCPKG_PLATFORM_TOOLSET_VERSION 14.44)
 if(PORT STREQUAL "boringssl")
   set(VCPKG_LIBRARY_LINKAGE static)
 endif()
+
+# Enhance's merge tools link OpenCV into the add-on's own DLL (docs/design/12
+# 2026-12-14): static, so no opencv_*.dll is installed beside the app.
+if(PORT STREQUAL "opencv4")
+  set(VCPKG_LIBRARY_LINKAGE static)
+endif()

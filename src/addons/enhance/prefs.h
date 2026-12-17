@@ -31,10 +31,12 @@ enum class clip_target : std::uint8_t { picture = 0, sound = 1, both = 2 };
 // extend (owner 2026-11-04): new edges around the photo, Remove's model.
 // faces (docs/plans/edit-refresh.md S10): each face restored, the face model.
 // Appended: stored by name, but other slices append too.
-enum class photo_target : std::uint8_t { detail = 0, restyle = 1, remove = 2, extend = 3, faces = 4 };
+// merge (docs/design/29 "Merge"): several photos into one; a card of its own,
+// never the sheet's choice, so it is not in kPhotoTargets.
+enum class photo_target : std::uint8_t { detail = 0, restyle = 1, remove = 2, extend = 3, faces = 4, merge = 5 };
 inline constexpr photo_target kPhotoTargets[] = {photo_target::detail, photo_target::restyle, photo_target::remove,
                                                  photo_target::extend, photo_target::faces};
-// "detail" | "restyle" | "remove" | "extend" | "faces"
+// "detail" | "restyle" | "remove" | "extend" | "faces" | "merge"
 [[nodiscard]] const char* photo_target_name(photo_target t) noexcept;
 
 struct prefs {
@@ -52,6 +54,11 @@ struct prefs {
   // by key "<kind>.<id>". An enhance.json from before models had ids names a
   // kind alone: that kind's model.json ("<kind>.model").
   std::set<std::string> wanted;
+  // The Merge card's choices (docs/design/29 "Merge"): HDR's look
+  // ("natural" | "vivid") and deghosting, a panorama's full canvas.
+  std::string merge_look = "natural";
+  bool merge_deghost = true;
+  bool merge_canvas = false;
 
   [[nodiscard]] std::map<std::string, json::value>& of(model_kind k) { return values[static_cast<int>(k)]; }
   [[nodiscard]] const std::map<std::string, json::value>& of(model_kind k) const {

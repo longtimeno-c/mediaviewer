@@ -181,6 +181,15 @@ using page_sink = bool (*)(void* user, raster&& page);
 [[nodiscard]] result<raster16> decode_raw_linear(std::span<const std::uint8_t> bytes,
                                                  const job_context* ctx = nullptr);
 
+// Enhance's HDR merge (docs/design/29 "Merge"): the same develop at 16 bits,
+// linear, but with NO auto-brightening (a fixed white point from the camera's
+// white level) and AHD demosaic, so each frame of a bracket stays
+// proportional to the light it caught: a -2 EV frame is a quarter of the
+// 0 EV one, and its highlights are not pushed to clipping. Same size and
+// orientation as decode_raw.
+[[nodiscard]] result<raster16> decode_raw_scene_linear(std::span<const std::uint8_t> bytes,
+                                                       const job_context* ctx = nullptr);
+
 // Embedded JPEG/preview inside a RAW, if any. `unsupported_format` when the
 // file is not RAW or has no usable preview. First pixel for CR2/NEF/ARW
 // (docs/design/04). Does not write the original bytes.

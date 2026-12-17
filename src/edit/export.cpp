@@ -286,6 +286,21 @@ result<export_result> export_pixels(std::span<const std::uint8_t> source, const 
   return r;
 }
 
+result<export_result> export_pixels_with(metadata_blobs meta, const codec::raster& pixels,
+                                         const export_options& opt) {
+  if (pixels.width == 0 || pixels.height == 0 ||
+      pixels.rgba.size() < static_cast<std::size_t>(pixels.width) * pixels.height * 4) {
+    return err(status::invalid_arg);
+  }
+  patch_for_output(meta, pixels.width, pixels.height, true);
+  MV_TRY(std::vector<std::uint8_t> bytes, encode(pixels, opt.encode, meta));
+  export_result r;
+  r.bytes = std::move(bytes);
+  r.width = pixels.width;
+  r.height = pixels.height;
+  return r;
+}
+
 std::uint32_t shrink_to_box(size2 picture, size2 box, bool cover) noexcept {
   if (picture.w == 0 || picture.h == 0 || box.w == 0 || box.h == 0) return 0;
   const double sx = static_cast<double>(box.w) / picture.w;

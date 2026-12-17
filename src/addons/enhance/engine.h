@@ -28,6 +28,7 @@
 
 #include "addons/enhance/downloads.h"
 #include "addons/enhance/eta.h"
+#include "addons/enhance/merge_groups.h"
 #include "addons/enhance/prefs.h"
 #include "addons/enhance/preview.h"
 #include "addons/enhance/screens.h"
@@ -92,6 +93,25 @@ struct job_request {
   // The performance level's bounds (tier.h).
   tier_policy policy = policy_of(tier::standard);
   bool has_sound = false;  // a clip: it holds sound (a cut one's is written again)
+  // The Merge card's run (docs/design/29 "Merge"): no model parts.
+  struct merge_part {
+    merge::kind k = merge::kind::hdr;
+    std::vector<std::string> paths;  // in capture order
+    std::string look = "natural";
+    bool deghost = true;
+    bool keep_canvas = false;
+    std::uint32_t width = 0, height = 0;  // a frame's size when known (the memory check)
+  };
+  std::optional<merge_part> merge;
+};
+
+// What the Merge card offers for the photo on screen (runner::find_merge).
+struct merge_found {
+  merge::kind k = merge::kind::hdr;
+  std::vector<std::string> paths;  // in capture order, one per shot (a RAW over its JPEG)
+  bool marked = false;             // the person's marks, not a group found
+  std::string what;                // "5 photos taken together, −2 to +2 EV"
+  std::uint32_t width = 0, height = 0;  // a frame's size, for the estimate; 0 unknown
 };
 
 struct job_events {
@@ -123,6 +143,16 @@ class runner {
     (void)path;
     return std::nullopt;
   }
+  // The Merge card: the photos `marked` when two or more are (the person's
+  // set; its kind guessed from their tags), else a bracket, panorama or focus
+  // stack found around `path` in its folder. On the engine's estimate thread;
+  // nullopt when there is nothing to merge or this build cannot.
+  [[nodiscard]] virtual std::optional<merge_found> find_merge(const std::string& path,
+                                                              const std::vector<std::string>& marked) {
+    (void)path;
+    (void)marked;
+    return std::nullopt;
+  }
 };
 
 class engine {
@@ -149,7 +179,9 @@ class engine {
   // S5: the docked panel (place "edit") opened on `path`, `width_pt` wide.
   void tool_opened(std::uint64_t generation, const std::string& path, float width_pt = 340, float scale = 2);
   // S5: the Edit workspace's command to it, enhance/tool:
-  // {"photo": "remove|restyle|detail|extend|faces", "run": true?, "path": ?}.
+  // {"photo": "remove|restyle|detail|extend|faces|merge", "run": true?, "path": ?,
+  //  "marked": [paths]?}. "marked": the photos the person marked (the Merge
+  // card merges them when there are two or more).
   // Chooses the tool (Remove reads the brushed dabs again) and, with "run",
   // starts it (one-click: downloading its model first when it is not here).
   // "path" (one-click): the photo now on screen; the cards follow it (a run
@@ -202,6 +234,13 @@ class engine {
   [[nodiscard]] std::string card_eta_locked(photo_target t, const sheet_view& v) const;
   // A card's one button: the model first when it is not here, then the run.
   void go(photo_target t);
+  // The Merge card's button (docs/design/29 "Merge").
+  void merge_go();
+  // The run's bookkeeping (m_ held), then its events and start (m_ not held).
+  void begin_run_locked(photo_target tool);
+  void launch(runner* run, job_request r);
+  [[nodiscard]] std::string merge_key_locked() const;
+  [[nodiscard]] std::optional<card_view> merge_card_locked() const;
   void measure_loop();
   void want_measure_locked();
   // A screen opened on `path`: what it is, read before the lock.
@@ -291,6 +330,15 @@ class engine {
   std::map<std::string, std::optional<photo_size>> measured_;
   std::string measure_want_;
   bool measure_quit_ = false;
+  // The Merge card: the photos marked in the host, what was found for the
+  // photo on screen with them (merge_for_: its key, path + marks), what the
+  // estimate thread is looking for, and the kind the person chose instead.
+  std::vector<std::string> marked_;
+  std::optional<merge_found> merge_;
+  std::string merge_for_;
+  std::string merge_want_;
+  std::vector<std::string> merge_want_marked_;
+  std::optional<merge::kind> merge_kind_;
   std::condition_variable measure_cv_;
   std::thread measure_t_;
 };

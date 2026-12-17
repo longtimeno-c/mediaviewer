@@ -37,6 +37,7 @@ const char* photo_target_name(photo_target t) noexcept {
     case photo_target::remove: return "remove";
     case photo_target::extend: return "extend";
     case photo_target::faces: return "faces";
+    case photo_target::merge: return "merge";
     case photo_target::detail: break;
   }
   return "detail";
@@ -67,6 +68,9 @@ std::string prefs_json(const prefs& p) {
   w.key("wanted").begin_array();
   for (const std::string& key : p.wanted) w.string(key);
   w.end_array();
+  w.key("merge_look").string(p.merge_look);
+  w.key("merge_deghost").boolean(p.merge_deghost);
+  w.key("merge_canvas").boolean(p.merge_canvas);
   w.end_object();
   return w.take();
 }
@@ -97,6 +101,9 @@ prefs prefs_from(std::string_view json_text) {
       if (*t == photo_target_name(c)) p.photo = c;
     }
   }
+  if (const std::string* t = doc->str("merge_look"); t && (*t == "natural" || *t == "vivid")) p.merge_look = *t;
+  if (const json::value* b = doc->find("merge_deghost"); b && b->k == json::kind::boolean) p.merge_deghost = b->b;
+  if (const json::value* b = doc->find("merge_canvas"); b && b->k == json::kind::boolean) p.merge_canvas = b->b;
   if (const std::string* t = doc->str("detail")) {
     if (const auto k = kind_from(*t); k && still_family(*k)) p.detail = *k;
   }
