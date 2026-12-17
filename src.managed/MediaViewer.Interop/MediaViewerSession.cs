@@ -154,7 +154,7 @@ public sealed partial class MediaViewerSession : IDisposable
     public string FolderItemName(uint index) => ReadFolderString(NativeMethods.mv_folder_item_name, index);
     public string FolderItemPath(uint index) => ReadFolderString(NativeMethods.mv_folder_item_path, index);
 
-    // #833 sensitive content (ABI 0.50): Show / Hide again for the run, and
+    // #833 sensitive content (ABI 0.51): Show / Hide again for the run, and
     // the pack's set changed (MvAddonEvent.AiSensitive).
     public void FolderItemReveal(uint index, bool reveal) =>
         _ = NativeMethods.mv_folder_item_reveal(_handle, index, reveal ? 1 : 0);

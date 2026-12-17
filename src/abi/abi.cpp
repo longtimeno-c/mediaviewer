@@ -805,7 +805,7 @@ bool lru_publish(mv_session* session, const std::string& path) {
   return true;
 }
 
-// #833 sensitive content: ABI 0.50 flag bits of a folder item.
+// #833 sensitive content: ABI 0.51 flag bits of a folder item.
 constexpr uint32_t kItemSensitive = 8u;   // blurred now: its tile is blur_path
 constexpr uint32_t kItemRevealed = 16u;   // in the set, shown this run ("Show")
 

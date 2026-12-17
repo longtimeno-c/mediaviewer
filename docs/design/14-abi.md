@@ -316,7 +316,7 @@ set; keymap packs native applies).
   answer one JSON line (`remote::admin_line`), MV_OK even when cut since a request may have changed
   something; they block, so the chrome calls them on a worker. The passphrase arrives already NFC
   (the C# chrome normalises it) and the core wipes its copy.
-- **Sensitive content** (0.50, after albums' 0.49; #833, [design](17-local-ai-search.md#sensitive-content)):
+- **Sensitive content** (0.51, after albums' 0.49 and #838's 0.50; #833, [design](17-local-ai-search.md#sensitive-content)):
   - `mv_folder_item.flags` bit 3 (8) means blurred now; bit 4 (16) means in the set but shown
     this run.
   - While an item is blurred, its thumbnail path is the blurred copy, `""` until that copy is

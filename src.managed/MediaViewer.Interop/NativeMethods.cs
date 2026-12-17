@@ -129,7 +129,7 @@ internal static partial class NativeMethods
                                                               IntPtr utf8, uint cap,
                                                               out uint outBytes);
 
-    // 0.50 (#833) sensitive content.
+    // 0.51 (#833) sensitive content.
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial MvStatus mv_folder_item_reveal(MvSessionHandle session, uint index, int reveal);

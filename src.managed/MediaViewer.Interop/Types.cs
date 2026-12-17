@@ -126,7 +126,7 @@ public struct MvFolderItem
     public const uint FlagSelected = 1;
     public const uint FlagPrimaryRaw = 2;
     public const uint FlagClip = 4;  // ABI 0.15: the primary is a video (by extension)
-    public const uint FlagSensitive = 8;  // ABI 0.50 (#833): blurred now; its thumb is the blurred copy
+    public const uint FlagSensitive = 8;  // ABI 0.51 (#833): blurred now; its thumb is the blurred copy
     public const uint FlagRevealed = 16;  // in the sensitive set, shown this run
 
     public uint Index;
