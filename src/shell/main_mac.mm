@@ -243,6 +243,14 @@ std::uint64_t g_work_glow_on_ms = 0;
 // with `--background`: the viewer window is never shown and only the menu-bar
 // item appears, once an add-on keeps the process (docs/design/28 "In the background").
 bool g_start_background = false;
+#if MV_APP_BUNDLE
+// The login item is for MediaViewer.app alone. The same executable run bare from
+// build/bin would register itself too, and macOS then opens that build in Terminal
+// at every login, asking for Photos in Terminal's name.
+bool runs_from_app_bundle() {
+  return [NSBundle.mainBundle.bundlePath.pathExtension caseInsensitiveCompare:@"app"] == NSOrderedSame;
+}
+#endif
 NSPoint g_new_window_from = NSZeroPoint;
 // Issue #486: `--boot-report <path>` writes the boot timeline (core/boot_timeline.h)
 // as JSON once the launch is ready, then quits: a measuring run, repeated by
@@ -12895,6 +12903,10 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
     return;
   }
 #if MV_APP_BUNDLE
+  if (!runs_from_app_bundle()) {
+    [self quitFromBackground];
+    return;
+  }
   // An XPC call off the main thread; quit once it has answered.
   __weak MvLabApp* weakSelf = self;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -12915,7 +12927,8 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
 // add-on never kept the process (another window, an add-on still loading)
 // leaves the login item alone, and the list emptying while the app quits is
 // not the person turning it off. The bundled app only: the lab binary is not
-// an app LaunchServices can start at login.
+// an app LaunchServices can start at login, and neither is MediaViewer's own
+// executable run straight from the build tree (runs_from_app_bundle).
 - (void)syncLoginItem:(bool)kept {
   const int now = kept ? 1 : 0;
   const int was = _loginItemKept;
@@ -12923,6 +12936,7 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
   if (was == now || (was == -1 && !kept)) return;
   if (_terminating || _quitForReal) return;
 #if MV_APP_BUNDLE
+  if (!runs_from_app_bundle()) return;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     NSError* error = nil;
     SMAppService* app = SMAppService.mainAppService;
