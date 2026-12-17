@@ -689,6 +689,24 @@ class index_db {
     std::optional<double> lat, lon;
   };
   [[nodiscard]] result<std::vector<dated>> dated_assets();
+  // Albums (docs/plans/albums.md §1): the files of exactly `size` bytes, with their capture time
+  // (0 when unknown), so an album can find a file again after a rename or a move. At most `limit`.
+  struct sized {
+    std::string path;
+    std::int64_t taken_at = 0;
+  };
+  [[nodiscard]] result<std::vector<sized>> assets_of_size(std::uint64_t size, std::size_t limit);
+  // Suggested albums (docs/plans/albums.md §8): every photo and clip with what grouping reads.
+  struct album_row {
+    std::int64_t id = 0;
+    std::string path;
+    asset_kind kind = asset_kind::photo;
+    std::int64_t when = 0;  // taken_at, else mtime
+    std::optional<double> lat, lon;
+    std::string place;
+    int rating = 0;
+  };
+  [[nodiscard]] result<std::vector<album_row>> album_rows();
   // An FTS5 MATCH over asset_text (empty when the index has no FTS5). For a
   // reader that does not keep the text in memory. `words` is what was typed:
   // each word is matched as a quoted string (fts_phrases), never parsed as

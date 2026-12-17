@@ -332,6 +332,13 @@ class faces_db {
   [[nodiscard]] std::vector<std::int64_t> people_named(const std::string& name);
   // Every named person, (id, name): the query language's names (query.h).
   [[nodiscard]] std::vector<std::pair<std::int64_t, std::string>> names();
+  // Suggested albums: per asset, its faces (rows, a clip's frames included) and the names of the
+  // named people on it.
+  struct asset_faces {
+    std::uint32_t faces = 0;
+    std::vector<std::string> names;
+  };
+  [[nodiscard]] std::map<std::int64_t, asset_faces> faces_by_asset();
   // #832: every asset with a face filed under a person who has a name.
   [[nodiscard]] std::vector<std::int64_t> named_assets();
   // The person nearest a face vector, if within `same_person`: the online

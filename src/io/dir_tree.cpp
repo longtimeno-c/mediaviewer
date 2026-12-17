@@ -104,12 +104,14 @@ result<std::vector<subdir_entry>> list_subfolders(std::string_view utf8_dir) {
 
 result<folder_summary> summarize_dir(std::string_view utf8_dir, int max_depth, int max_visits) {
   if (utf8_dir.empty()) return err(status::invalid_arg);
-  auto files = list_still_files(utf8_dir);
+  std::vector<dir_entry> others;
+  auto files = list_still_files(utf8_dir, &others);
   if (!files) return err(files.error());
   auto subs = list_subfolders(utf8_dir);
   if (!subs) return err(subs.error());
 
   folder_summary out;
+  out.has_other_files = !others.empty();
   std::vector<dir_entry>& own = files.value();
   out.media_count = static_cast<std::uint32_t>(own.size());
   out.subdir_count = static_cast<std::uint32_t>(subs.value().size());

@@ -2122,6 +2122,42 @@ result<std::vector<index_db::dated>> index_db::dated_assets() {
   return out;
 }
 
+result<std::vector<index_db::sized>> index_db::assets_of_size(std::uint64_t size, std::size_t limit) {
+  std::vector<sized> out;
+  std::lock_guard lock(m_);
+  // A scan of `assets` (no index on size): ~2 ms at 20k rows, run only for an album item that is
+  // not where it was added.
+  stmt s(db_, "SELECT path, COALESCE(taken_at, 0) FROM assets WHERE size = ?1 LIMIT ?2");
+  if (!s.ok()) return err(status::io);
+  s.bind(1, static_cast<std::int64_t>(size)).bind(2, static_cast<std::int64_t>(limit));
+  while (s.step_row()) out.push_back({s.text(0), s.i64(1)});
+  return out;
+}
+
+result<std::vector<index_db::album_row>> index_db::album_rows() {
+  std::vector<album_row> out;
+  std::lock_guard lock(m_);
+  stmt s(db_,
+         "SELECT id, path, kind, COALESCE(taken_at, mtime), lat, lon, COALESCE(place, ''), COALESCE(rating, 0)"
+         " FROM assets WHERE kind IN (1, 2)");
+  if (!s.ok()) return err(status::io);
+  while (s.step_row()) {
+    album_row r;
+    r.id = s.i64(0);
+    r.path = s.text(1);
+    r.kind = static_cast<asset_kind>(s.i64(2));
+    r.when = s.i64(3);
+    if (!s.is_null(4) && !s.is_null(5)) {
+      r.lat = s.real(4);
+      r.lon = s.real(5);
+    }
+    r.place = s.text(6);
+    r.rating = static_cast<int>(s.i64(7));
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
 std::vector<std::int64_t> index_db::match_text(const std::string& words, std::size_t limit) {
   std::lock_guard lock(m_);
   std::vector<std::int64_t> out;
