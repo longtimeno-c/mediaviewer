@@ -4566,12 +4566,17 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
   bool eof = false;
   std::int64_t done_ms = item.resume_ms;
   // #832 S6: the clip's loudness, from the samples read anyway; kept only for
-  // a read from the start to the end (a resumed read saw part of it).
+  // a read from the start to its real end (a resumed read saw part of it, and
+  // a read error is no end: a quiet start would pass for a silent clip).
   double sum_sq = 0;
   float peak = 0;
   std::uint64_t samples = 0;
+  bool read_failed = false;
+  std::int64_t last_ms = -1;  // the last chunk's start on the timeline
   const auto record_loudness = [&] {
-    if (item.resume_ms != 0 || samples == 0) return;
+    if (item.resume_ms != 0 || samples == 0 || read_failed) return;
+    // Up to the end the clip says it has, give or take the last chunk (2 s at most).
+    if (duration > 0 && last_ms + 3000 < duration) return;
     const auto db = [](double v) { return v > 1e-6 ? static_cast<float>(20.0 * std::log10(v)) : -120.0f; };
     (void)db_->commit_clip_sound(item.asset.id, item.asset.mtime, static_cast<std::int64_t>(item.asset.size),
                                  db(peak), db(std::sqrt(sum_sq / static_cast<double>(samples))));
@@ -4587,6 +4592,7 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
         int64_t t0 = 0;
         if (api->audio_read(api->host, handle, chunk.data(), static_cast<uint32_t>(chunk.size()), &got, &t0) != MV_OK) {
           eof = true;
+          read_failed = true;  // what was read is indexed; its loudness is not kept
           break;
         }
         if (got == 0) {
@@ -4594,6 +4600,7 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
           break;
         }
         if (buf_start < 0) buf_start = t0;
+        last_ms = t0;
         for (uint32_t i = 0; i < got; ++i) {
           sum_sq += static_cast<double>(chunk[i]) * chunk[i];
           peak = std::max(peak, std::fabs(chunk[i]));

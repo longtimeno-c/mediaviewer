@@ -527,7 +527,10 @@ verdict judge(const facts& f, const policy& p) {
     // Every moment the picture pass kept still looks like the first, over at
     // least 4 s (sampled once a second or so): nothing changed in it.
     const bool still_clip = f.moments_alike && *f.moments_alike >= 0.93f && f.moments <= 3 && f.duration_ms >= 4000;
-    const bool silent = f.audio == 0 || (f.peak_db && *f.peak_db < -60.0f);
+    // No sound track is silence only without a camera: a drone or an action
+    // camera with its sound off records none by design, and its still shots are
+    // no accident. A camera's clip is silent when its track was measured so.
+    const bool silent = (f.audio == 0 && !camera) || (f.peak_db && *f.peak_db < -60.0f);
     if (still_clip) r |= kStill;
     if (silent) r |= kSilent;
     if (f.duration_ms > 0 && f.duration_ms < p.short_clip_ms && !f.live) {

@@ -396,10 +396,11 @@ class fake_sampler final : public mv::addon::video_sampler {
 // while a dog barks (10-20 s), silence after (to 30 s).
 class fake_audio final : public mv::addon::audio_stream {
  public:
-  fake_audio(std::uint32_t rate, std::int64_t start_ms, bool hush = false)
-      : rate_(rate), t_ms_(start_ms), hush_(hush) {}
+  fake_audio(std::uint32_t rate, std::int64_t start_ms, bool hush = false, std::int64_t fail_at_ms = -1)
+      : rate_(rate), t_ms_(start_ms), hush_(hush), fail_at_ms_(fail_at_ms) {}
   std::int64_t duration_ms() const noexcept override { return 30000; }
   mv::result<std::vector<float>> read(std::size_t max_samples, std::int64_t& start_ms) override {
+    if (fail_at_ms_ >= 0 && t_ms_ >= fail_at_ms_) return mv::err(mv::status::io);  // a bad packet
     start_ms = t_ms_;
     std::vector<float> out;
     const std::int64_t end_ms = 30000;
@@ -417,10 +418,11 @@ class fake_audio final : public mv::addon::audio_stream {
   std::int64_t t_ms_;
   std::uint64_t pos_ = 0;
   bool hush_ = false;
+  std::int64_t fail_at_ms_ = -1;
 };
 
 // A clip named "*talk_bark*" has the soundtrack above, "*hush*" one of digital
-// silence (#832 S6); any other has none.
+// silence (#832 S6), "*cutoff*" also fails to read past 6 s; any other has none.
 mv::result<std::unique_ptr<mv::addon::audio_stream>> open_fake_audio(const std::string& path, std::uint32_t rate,
                                                                     std::int64_t start_ms) {
   const std::string name = utf8(fs::path(path).filename());
@@ -428,7 +430,8 @@ mv::result<std::unique_ptr<mv::addon::audio_stream>> open_fake_audio(const std::
   if (name.find("talk_bark") == std::string::npos && !hush) {
     return mv::err(mv::status::unsupported_format);
   }
-  std::unique_ptr<mv::addon::audio_stream> s = std::make_unique<fake_audio>(rate, start_ms, hush);
+  const std::int64_t fail_at = name.find("cutoff") != std::string::npos ? 6000 : -1;
+  std::unique_ptr<mv::addon::audio_stream> s = std::make_unique<fake_audio>(rate, start_ms, hush, fail_at);
   return s;
 }
 
@@ -10607,9 +10610,6 @@ TEST_CASE("clear-out moves the staged bins to the Trash and puts them back", "[a
   CHECK(ask(R"("do":"last_run")").find("items")->a.size() == 1);
 }
 
-// #832 Clear-out (S1): the piles through the engine's one request, on a
-// made-up folder and library: what lands where, what is protected, and the
-// person's keep / bin / skip / undo / keep-all-like-this.
 TEST_CASE("clear-out: still, silent clips from the frames and the sound read", "[ai][engine][clearout]") {
   // #832 S6, on made-up clips: nothing moves in "still*" (one grey frame a
   // second for 9 s); "hush" has a track of digital silence, "talk_bark" a
@@ -10620,6 +10620,7 @@ TEST_CASE("clear-out: still, silent clips from the frames and the sound read", "
   r.file("still_hush.mp4");       // still and silent: the pile
   r.file("still_talk_bark.mp4");  // still, filmed for its sound: kept
   r.file("moving_rgb_mute.mp4");  // silent but it moves: kept
+  r.file("still_hush_cutoff.mp4");  // quiet for 6 s, then a read error: no loudness, so kept
   r.start();
   REQUIRE(r.eng->index_folder(utf8(r.photos()), false));
   REQUIRE(r.idle());
@@ -10645,7 +10646,7 @@ TEST_CASE("clear-out: still, silent clips from the frames and the sound read", "
   REQUIRE(d);
   int seen = 0;
   for (const auto& c : (*d)->clearout_sources()) {
-    if (c.path.find("still_hush") != std::string::npos) {
+    if (c.path.find("still_hush.mp4") != std::string::npos) {
       ++seen;
       REQUIRE(c.peak_db);
       CHECK(*c.peak_db <= -100.0f);
@@ -10655,10 +10656,17 @@ TEST_CASE("clear-out: still, silent clips from the frames and the sound read", "
       REQUIRE(c.peak_db);
       CHECK(*c.peak_db > -20.0f);
     }
+    if (c.path.find("still_hush_cutoff") != std::string::npos) {
+      ++seen;
+      CHECK_FALSE(c.peak_db);  // a read error is no end: never measured as silent
+    }
   }
-  CHECK(seen == 2);
+  CHECK(seen == 3);
 }
 
+// #832 Clear-out (S1): the piles through the engine's one request, on a
+// made-up folder and library: what lands where, what is protected, and the
+// person's keep / bin / skip / undo / keep-all-like-this.
 TEST_CASE("clear-out piles, protections and decisions through clearout_json", "[ai][engine][clearout]") {
   using namespace mv::ai;
   rig r;

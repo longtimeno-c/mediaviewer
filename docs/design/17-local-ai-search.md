@@ -405,8 +405,11 @@ or render thread:
 
 - **Loudness.** The sound pass reads a clip's whole track at 48 kHz to embed it; it now also keeps
   the peak and RMS (dBFS, -120 for digital silence) in `clip_sound`, valid for the clip's stamp.
-  Only a read from the start to the end is kept (a resumed read saw part of it). A clip is
-  *silent* with no sound track, or with nothing louder than -60 dBFS.
+  Only a read from the start to the clip's end is kept: a resumed read saw part of it, and a read
+  that stopped on an error is no end (a quiet start would pass for a silent clip). A clip is
+  *silent* with nothing louder than -60 dBFS, or with no sound track and no camera tags: a drone or
+  an action camera with its sound off records no track by design, so its clips are not silent
+  until a track is measured so.
 - **Stillness.** The picture pass keeps a moment only when it differs from the last one kept
   (cosine 0.97), so a clip where nothing happens keeps one or two. A clip is *still* when its
   frames were read to the end, it is at least 4 s long, it kept at most 3 moments, and every one

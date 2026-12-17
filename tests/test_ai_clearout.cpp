@@ -364,23 +364,43 @@ TEST_CASE("clear-out: clips that are still, silent or started by mistake", "[ai]
   }
   SECTION("a silent clip that moves is kept") {
     facts f = clip();
-    f.audio = 0;
+    f.peak_db = -90.0f;
     const verdict v = judge(f, p);
     CHECK((v.reasons & kSilent) != 0);
     CHECK(v.piles == 0);
   }
   SECTION("still and silent: its pile, and Likely junk") {
     facts f = clip();
-    f.audio = 0;
+    f.peak_db = -90.0f;  // a track of digital silence
     f.moments = 2;
     f.moments_alike = 0.95f;
     const verdict v = judge(f, p);
     CHECK(v.in(pile::still_silent_clips));
     CHECK(v.in(pile::likely_junk));
+    // No track and no camera: silent too.
+    f.peak_db.reset();
+    f.audio = 0;
+    f.camera = false;
+    CHECK(judge(f, p).in(pile::still_silent_clips));
+  }
+  SECTION("a camera that records no sound (a drone hovering, an action camera) is not silent") {
+    facts f = clip();
+    f.audio = 0;  // no track at all, by the camera's design
+    f.peak_db.reset();
+    f.moments = 1;
+    f.moments_alike = 1.0f;
+    const verdict v = judge(f, p);
+    CHECK((v.reasons & kSilent) == 0);
+    CHECK_FALSE(v.in(pile::still_silent_clips));
+    CHECK_FALSE(v.in(pile::likely_junk));
+    CHECK(v.piles == 0);
+    // Nor is its short clip an accident on that alone.
+    f.duration_ms = 2'000;
+    CHECK((judge(f, p).reasons & kAccidental) == 0);
   }
   SECTION("stillness is never guessed: frames not read to the end, or too short to tell") {
     facts f = clip();
-    f.audio = 0;
+    f.peak_db = -90.0f;
     f.moments = 1;
     f.moments_alike.reset();  // not read to the end
     CHECK_FALSE(judge(f, p).in(pile::still_silent_clips));
