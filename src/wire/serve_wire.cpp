@@ -201,6 +201,10 @@ std::optional<caps_msg> parse_caps(std::string_view text) {
     }
   }
   if (const std::string* r = doc->str(kCapsRole); r && (*r == "view" || *r == "change" || *r == "admin")) c.role = *r;
+  if (const std::string* a = doc->str(kCapsAdminRefused);
+      a && (*a == "not-computer" || *a == "limited" || *a == "guest")) {
+    c.admin_refused = *a;
+  }
   c.lock = doc->boolean(kCapsLock) == true;
   if (const json::value* a = doc->find(kCapsAddresses); a && a->k == json::kind::object) {
     // Each on its own: one that is not an address is dropped, never the others.

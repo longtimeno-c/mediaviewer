@@ -515,7 +515,12 @@ MV_API mv_status MV_CALL mv_host_tray_stop(void);
  * mv_remote_servers_json: [{"name","key","state","role"}], state one of unknown,
  * online, unreachable, access_ended, wrong_service, too_old; role what the
  * server lets this desktop do ("view", "change", "admin"; "" until it has
- * answered this run, or from a service older than roles); never blocks.
+ * answered this run, or from a service older than roles); "admin" whether it
+ * may be administered from here: "offered", or why not -- "not-computer" (the
+ * server knows this computer as a phone: paired before 0.1.48 kept its
+ * computers), "limited" (an end or only some folders), "guest", "older" (a
+ * service that gives no reason) -- "" until it has answered this run (an
+ * added field: no version bump); never blocks.
  * mv_remote_generation bumps when that changes.
  * mv_remote_preview_json: what a pasted code says before it is used:
  * {"name","fingerprint"} (compare it with the other computer's card), or

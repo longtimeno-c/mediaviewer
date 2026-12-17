@@ -117,6 +117,7 @@ public static partial class IslandHost
         ulong gen = RemoteNative.Generation();
         if (gen == _remoteGen) return;
         _remoteGen = gen;
+        RefreshServerSettings();  // Settings → Servers says the same states
         // A pairing that worked or a server forgotten: native pins it with the
         // folders (the welcome card, the jump list's Open > Recent), or drops its pin.
         Send(Command.RemoteChanged);

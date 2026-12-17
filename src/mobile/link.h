@@ -184,6 +184,10 @@ class link_session final : public remote_file {
   // The caps' "role" for this device (serve_wire.h kCapsRole): "view", "change" or "admin"; "" from
   // a service older than roles. -1 (as grant) with no live link.
   [[nodiscard]] int role(std::string& word) const;
+  // Whether the live session was given the admin op and, if not, why (kCapsAdminRefused):
+  // "offered", "not-computer", "limited", "guest", or "older" from a service that gives no
+  // reason (before 2026-12-14). -1 with no live link.
+  [[nodiscard]] int admin_word(std::string& word) const;
   // A computer at home: its own login to the server's LAN SMB share, from the live link's caps
   // (serve_wire.h kCapsShare). False with no live link or none given. The caller wipes `password`.
   [[nodiscard]] bool share_login(std::string& user, std::string& password) const;

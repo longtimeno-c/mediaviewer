@@ -71,6 +71,10 @@ struct server_info {
   // The server's LAN "host:port" as last kept (servers.json), "" without one: where its SMB
   // shares are at home (remote/lan_share.h), also when it has not answered this run.
   std::string local;
+  // Administering it from here (remote-admin.md): "offered", or why not: "not-computer" (it knows
+  // this computer as a phone: paired before it kept its computers), "limited" (an end or only some
+  // folders), "guest", "older" (a service that gives no reason); "" until it has answered this run.
+  std::string admin;
 };
 
 struct folder {
