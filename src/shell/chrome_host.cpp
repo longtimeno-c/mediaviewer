@@ -298,6 +298,7 @@ expected chrome_host::load_now() noexcept {
   show_page_sidebar_ = get_entry(L"ShowPageSidebar");
   set_page_sidebar_ = get_entry(L"SetPageSidebar");
   set_meta_data_ = get_entry(L"SetMetaData");
+  set_meta_privacy_ = get_entry(L"SetMetaPrivacy");  // #604, optional
   set_tree_root_ = get_entry(L"SetTreeRoot");
   take_tree_path_ = get_entry(L"TakeTreePath");
   // PR 11, optional the same way.
@@ -977,6 +978,15 @@ void chrome_host::set_meta_data(bool loading, const std::string& summary,
     args.made_with_len = static_cast<std::int32_t>(facts->made_with.size());
   }
   (void)set_meta_data_(&args, static_cast<std::int32_t>(sizeof(args)));
+}
+
+void chrome_host::set_meta_privacy(const std::string& table, bool copy_busy) noexcept {
+  if (!panels_attached_ || !set_meta_privacy_) return;
+  chrome_table_args args{};
+  args.utf8 = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(table.data()));
+  args.length = static_cast<std::int32_t>(table.size());
+  args.reserved = copy_busy ? 1 : 0;
+  (void)set_meta_privacy_(&args, static_cast<std::int32_t>(sizeof(args)));
 }
 
 void chrome_host::show_ai_badge(bool visible, const chrome_rect& at, const std::string& title,
