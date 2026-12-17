@@ -112,4 +112,20 @@ void publish_ai_person_faces(person_faces_source source);
 [[nodiscard]] result<std::string> ai_person_faces_json(std::uint64_t person);
 [[nodiscard]] person_faces_source ai_person_faces(const mv_ai_api* api);
 
+// Albums (docs/plans/albums.md §1): the pack's assets_of_size_json row, the indexed files of one
+// size, so an album can find a file again after a rename or a move. Published and retracted with
+// the eyes. {"files":[{"path":"...","taken":wall_seconds or 0}]}
+using same_size_source = std::function<result<std::string>(std::uint64_t size)>;
+void publish_ai_same_size(same_size_source source);
+// status::not_found when no pack is loaded or it predates the row.
+[[nodiscard]] result<std::string> ai_same_size_json(std::uint64_t size);
+[[nodiscard]] same_size_source ai_same_size(const mv_ai_api* api);
+
+// Suggested albums (docs/plans/albums.md §8): the pack's album_suggestions_json row.
+using suggestions_source = std::function<result<std::string>()>;
+void publish_ai_suggestions(suggestions_source source);
+// status::not_found when no pack is loaded or it predates the row.
+[[nodiscard]] result<std::string> ai_suggestions_json();
+[[nodiscard]] suggestions_source ai_suggestions(const mv_ai_api* api);
+
 }  // namespace mv::addon

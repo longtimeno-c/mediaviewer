@@ -239,6 +239,9 @@ constexpr slug_row kSlugs[] = {
     {new_folder, "new_folder"},
     {paste_files, "paste_files"},
     {timeline_open, "timeline_open"},
+    {open_collections, "open_collections"},
+    {add_to_album, "add_to_album"},
+    {album_from_folder, "album_from_folder"},
     {compare_pin, "compare_pin"},  // #578
 };
 
