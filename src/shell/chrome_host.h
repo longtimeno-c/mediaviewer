@@ -485,6 +485,8 @@ static_assert(static_cast<int>(command_id::search_open) == 157);
 static_assert(static_cast<int>(command_id::kind_filter_set) == 174);
 // Issue #614: the Open flyout's Print… (IslandHost.Command.Print).
 static_assert(static_cast<int>(command_id::print) == 184);
+// #832 S2: Clear out… (IslandHost.Command.ClearoutOpen).
+static_assert(static_cast<int>(command_id::clearout_open) == 236);
 // docs/plans/edit-refresh.md S1 / S2 (IslandHost.cs Command.PaneWider .. AutoEnhance); 212 is
 // search_this_person (#642), appended first.
 static_assert(static_cast<int>(command_id::pane_wider) == 213 &&

@@ -958,7 +958,8 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
 // argument and result is an object. [main-thread]
 
 // {"title": String, "paths": [String], "moments": [Number] (ms, -1 none),
-//  "select": Number, "gallery": Bool}. Enter / Cmd+Enter in the search panel.
+//  "select": Number, "gallery": Bool, "review": Bool}. Enter / Cmd+Enter in the
+// search panel; "review" from Clear out (#832 S2).
 // #814, all optional, for a date-ordered list (All photos, ⌘⇧T): "dated": Bool,
 // "days": [Number] (yyyymmdd, 0 No date; aligned with "paths"), "group": Number
 // (1-3: the Group setting when it is None), "memories": String (a JSON array of
@@ -996,6 +997,11 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
   mv::shell::set_read_only_paths(read_only);
   const bool ok = mv_chrome_open_list(title.UTF8String ?: "", ptrs.data(), ms.data(),
                                       static_cast<int32_t>(ptrs.size()), select, gallery);
+  // #832 S2: {"review": true} is the Clear-out review (mode::review, its keys
+  // live); any other list ends one. Set after the open: opening clears nothing.
+  const bool review = [request[@"review"] respondsToSelector:@selector(boolValue)] &&
+                      [request[@"review"] boolValue];
+  mv_chrome_set_clearout_review(ok && review);
   // docs/design/25 PR 59: the same query to the other Local search providers
   // (Places' "portugal"), on their workers; their rows show under the result
   // list's title when they arrive (CommandBarView ListTitleBar). A query with
@@ -1013,13 +1019,26 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
     (void)mv_chrome_set_list_days(ptrs.data(), day.empty() ? nullptr : day.data(), static_cast<int32_t>(ptrs.size()),
                                   true, group, memories.UTF8String ?: "");
   }
-  // A dated list is the library, not a query: nobody else is asked.
-  if (ok && !dated) (void)mv::addon::default_slots().search(MV_SLOT_SCOPE_LOCAL, title.UTF8String ?: "", "");
+  // A dated list is the library, not a query, and a Clear-out review's title
+  // is no query either (#832 S2): nobody else is asked.
+  if (ok && !dated && !review) (void)mv::addon::default_slots().search(MV_SLOT_SCOPE_LOCAL, title.UTF8String ?: "", "");
   return ok ? @YES : @NO;
 }
 
 - (void)closeList {
+  mv_chrome_set_clearout_review(false);
   mv_chrome_close_list();
+}
+
+// #832 S2: the review's next item on the canvas (an index into the open list).
+- (void)selectListIndex:(NSNumber*)index {
+  if (![index respondsToSelector:@selector(intValue)] || !mv_chrome_list_open()) return;
+  mv_chrome_select_index(index.intValue);
+}
+
+// #832 S2: the review's list stays, its keys stop (the summary is back).
+- (void)endClearoutReview {
+  mv_chrome_set_clearout_review(false);
 }
 
 // #441: what Local search can do with `query`'s place terms, as

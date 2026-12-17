@@ -242,6 +242,13 @@ constexpr slug_row kSlugs[] = {
     {open_collections, "open_collections"},
     {add_to_album, "add_to_album"},
     {album_from_folder, "album_from_folder"},
+    {clearout_open, "clearout_open"},
+    {clearout_bin, "clearout_bin"},
+    {clearout_keep, "clearout_keep"},
+    {clearout_skip, "clearout_skip"},
+    {clearout_undo, "clearout_undo"},
+    {clearout_keep_like, "clearout_keep_like"},
+    {clearout_review, "clearout_review"},
 };
 
 struct claim {

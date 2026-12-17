@@ -909,6 +909,31 @@ public static class SearchCommand
     public const int IndexAnyway = 4; // the pill's menu, on battery (#200); an older chrome returns false
     public const int ThisPerson = 5;  // Ctrl+Shift+P: the person whose face is on screen; an older chrome returns false
     public const int Timeline = 6;    // Ctrl+Shift+T (#814): All photos in the gallery, by date, with Memories; an older chrome returns false
+    public const int ClearOut = 7;    // Clear out… (#832): the review of likely junk; an older chrome returns false
+    // #832 S2: the review's keys in mode::review, and Esc leaving it (the host already left the mode).
+    public const int ClearOutBin = 8;
+    public const int ClearOutKeep = 9;
+    public const int ClearOutSkip = 10;
+    public const int ClearOutUndo = 11;
+    public const int ClearOutKeepLike = 12;
+    public const int ClearOutLeave = 13;
+}
+
+/// <summary>
+/// #832 S2: what Clear out asks of the viewer. A separate interface, never new
+/// members on <see cref="IAddonHost2"/>. Thread-safe (posted to the UI thread).
+/// </summary>
+public interface IClearOutHost
+{
+    /// <summary>The list just opened is a Clear-out review: the review's keys
+    /// (mode::review) are live until <see cref="EndClearoutReview"/> or another list.</summary>
+    void StartClearoutReview();
+
+    /// <summary>The review is over; <paramref name="leaveList"/> goes back to the folder.</summary>
+    void EndClearoutReview(bool leaveList);
+
+    /// <summary>The open list's item at <paramref name="index"/> on the canvas.</summary>
+    void SelectListItem(int index);
 }
 
 /// <summary>
