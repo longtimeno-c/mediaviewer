@@ -457,6 +457,10 @@ enum class command_id : std::uint16_t {
   // #814, #815 (docs/design/17 "Timeline"): Ctrl/Cmd+Shift+T, the Timeline (year, month, day,
   // On this day, trips) over Local search's index. Appended; only while the AI pack is loaded.
   timeline_open,
+  // docs/plans/albums.md (#819): the Collections view and adding to an album. Appended.
+  open_collections,   // Ctrl/Cmd+L: albums, kept collections and suggestions
+  add_to_album,       // Ctrl/Cmd+Shift+L: the selection (or the item on screen) into an album
+  album_from_folder,  // no default key: the folder on screen as an album (snapshot or kept in step)
   count
 };
 inline constexpr int kAddonCommandSlots = 8;

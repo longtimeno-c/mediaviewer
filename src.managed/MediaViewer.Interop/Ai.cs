@@ -427,6 +427,11 @@ public unsafe struct MvAiApi
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, byte*, uint, uint, byte*, uint, uint*, MvStatus> TimelineItemsJson;
     public delegate* unmanaged[Cdecl]<IntPtr, int, byte*, uint, uint, byte*, uint, uint*, MvStatus> MomentsJson;
     public delegate* unmanaged[Cdecl]<IntPtr, long, byte*, uint, MvStatus> AssetThumb;
+
+    // Albums (docs/plans/albums.md §1, §8): appended after the timeline's. The core calls them
+    // (album_abi.cpp); the chrome reads none, but the struct's size must match the pack's.
+    public delegate* unmanaged[Cdecl]<IntPtr, ulong, byte*, uint, uint*, MvStatus> AssetsOfSizeJson;
+    public delegate* unmanaged[Cdecl]<IntPtr, byte*, uint, uint*, MvStatus> AlbumSuggestionsJson;
 }
 
 /// <summary>Mirrors <c>MV_AI_DRY_RUN</c>: person_refine_json / people_dedupe_json look first.</summary>

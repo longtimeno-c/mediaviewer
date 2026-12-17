@@ -1373,6 +1373,15 @@ result<std::string> library::remove(std::string_view key, change_refused* why) {
   return r->rel;
 }
 
+result<driftwire::serve::client::albums_answer> library::albums(std::string_view server_id, std::int64_t since,
+                                                                const std::string& put) {
+  key_parts k;
+  k.server = std::string(server_id);
+  auto s = live_server(k, nullptr);
+  if (!s) return err(s.error());
+  return s.value()->link->albums(since, put);
+}
+
 result<bool> library::exists(std::string_view key) {
   auto k = parse_key(key);
   if (!k || k->root.empty()) return err(status::invalid_arg);

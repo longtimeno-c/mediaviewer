@@ -757,6 +757,22 @@ TEST_CASE("the C ABI reads an original, and says when no service folder matches 
     CHECK(mv_asset_folder_check(l, 1) == MV_LINK_OK);
     CHECK(mv_file_read(l, 1, 0, UINT64_MAX, 0, nullptr, collect, &got) == MV_LINK_OK);
     CHECK(got == std::string(70000, 'p'));
+    // An album's item names it by the service folder and path, and finds it again.
+    char root[64], rel[256];
+    REQUIRE(mv_asset_place(l, 1, root, sizeof root, rel, sizeof rel) == MV_LINK_OK);
+    int64_t asset = 0;
+    REQUIRE(mv_asset_find(l, root, rel, &asset) == MV_LINK_OK);
+    CHECK(asset == 1);
+    // The server's id in remote: names is the desktop's: 8 bytes of BLAKE2b over the service key.
+    char server[17];
+    REQUIRE(mv_link_server_id(l, server, sizeof server) == MV_LINK_OK);
+    unsigned char h[8];
+    const auto key = r.config().identity;
+    crypto_generichash(h, sizeof h, key.data(), key.size(), nullptr, 0);
+    char want[17];
+    for (int i = 0; i < 8; ++i) std::snprintf(want + 2 * i, 3, "%02x", h[i]);
+    CHECK(std::string(server) == want);
+    CHECK(mv_link_server_id(l, server, 16) == MV_LINK_INVALID);
     mv_link_close(l);
   }
   SECTION("two copies at once: one copies, the other finds it done") {
@@ -813,6 +829,13 @@ TEST_CASE("the C ABI reads an original, and says when no service folder matches 
     CHECK(mv_asset_place(l, 999, root, sizeof root, rel, sizeof rel) == MV_LINK_NOT_FOUND);
     CHECK(mv_asset_place(l, 1, root, 4, rel, sizeof rel) == MV_LINK_INVALID);
     CHECK(mv_asset_place(l, 1, root, sizeof root, rel, 4) == MV_LINK_INVALID);
+    // The reverse, for an album's item (mv_mobile_albums.h): the same place names the same asset.
+    int64_t asset = 0;
+    REQUIRE(mv_asset_find(l, "a1a1a1a1a1a1a1a1", "2024/pic.bin", &asset) == MV_LINK_OK);
+    CHECK(asset == 1);
+    CHECK(mv_asset_find(l, "a1a1a1a1a1a1a1a1", "2024/gone.bin", &asset) == MV_LINK_NOT_FOUND);
+    CHECK(mv_asset_find(l, "b2b2b2b2b2b2b2b2", "2024/pic.bin", &asset) == MV_LINK_NOT_FOUND);
+    CHECK(mv_asset_find(l, "a1a1a1a1a1a1a1a1", "", &asset) == MV_LINK_INVALID);
     mv_link_close(l);
   }
   SECTION("a folder labelled something else that holds the file is found by its path") {

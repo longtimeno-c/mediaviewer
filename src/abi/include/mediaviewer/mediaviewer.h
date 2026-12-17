@@ -874,6 +874,67 @@ MV_API mv_status MV_CALL mv_video_state(mv_session_t session, uint32_t* out_stat
 MV_API mv_status MV_CALL mv_video_get_info(mv_session_t session, mv_video_info* out_info);
 MV_API mv_status MV_CALL mv_video_get_stats(mv_session_t session, mv_video_stats* out_stats);
 
+/* 0.49: albums and collections (docs/plans/albums.md). One type for the owner's albums and the
+ * app's suggested collections (trips, On this day, people, places, events, highlights): owner
+ * decision 2026-12-14. A collection is a named, ordered list of references to items (files,
+ * `photos:<id>` Photos items, `remote:<server>/<root>/<rel>` items on a paired computer); never a
+ * copy or a move: no call here writes, moves or renames a media file. JSON in and out, as
+ * {"do":"<verb>",...}:
+ *   list                         {"albums":[{"id","name","count","cover":"<openable path or ''>",
+ *                                 "kind","origin":"owner|app","first","last","place","pinned"}],
+ *                                 "deleted":[{"id","name","count"}],"read_only":false}
+ *   create  name [items]         {"id"}               items: openable paths, added in order
+ *   rename  id name              {}
+ *   delete  id / restore id      {}                   a deleted album is kept 30 days
+ *   add     id items             {"entries":[...]}    an item already there is not added twice
+ *   remove  id entries           {}
+ *   move    id entry [before]    {}                   before "" or absent: to the end
+ *   cover   id entry             {}                   "" : the first item
+ *   items   id                   {"id","name","items":[{"entry","path","name",
+ *                                 "state":"here|moved|missing|remote"}],"missing":N}
+ *                                 resolves each file (a moved one is found by its fingerprint
+ *                                 among the index's files of its size) and repoints moved ones.
+ *   containing path              {"albums":[id,...]}  the live albums the item is in
+ *   from_folder path [name] [subfolders] [follow]
+ *                                {"id"}               a folder on this computer as an album:
+ *                                 follow false (default), its media files now, in name order,
+ *                                 as an ordinary album; follow true, kept in step with the folder
+ *                                 (items read from it whenever listed or opened; no add, remove
+ *                                 or reorder). name defaults to the folder's.
+ *   follow  id [path] follow [subfolders]
+ *                                {}                   start following `path`, or stop: the
+ *                                 folder's files at that moment become the album's items.
+ *                                 list gives "folder" and "subfolders"; items gives "folder" and,
+ *                                 when the folder cannot be read, "folder_missing":true with
+ *                                 the items kept from before.
+ *   pin     id pinned            {}                   pinned to the top of the Collections view
+ *   order   id [before]          {}                   its place among the collections
+ * Suggestions (a producer's offers; nothing is stored until the owner answers): a suggestion is
+ * {"kind":"trip|on-this-day|person|place|event|highlights","first":yyyymmdd,"last":yyyymmdd,
+ *  "place":"..","people":[keys],"name":"..","items":[openable paths],"cover":index}; its stable
+ * id comes from kind, first, last, place and people only (album.h suggestion_id).
+ *   suggestions                  {"state":"ready|computing|unavailable","suggestions":[{"id",
+ *                                 "kind","first","last","place","people","name","reason",
+ *                                 "items":[paths],"count","cover":index,"cover_path"}]}
+ *                                 what Local search suggests now (people, places, events, recent
+ *                                 highlights), the answered ones left out. Computed in the
+ *                                 background: "computing" until the first pass is done, then call
+ *                                 again; "unavailable" without Local search. Pass an object back
+ *                                 as keep's or dismiss's `suggestion`, edited if wanted (name,
+ *                                 items, cover): its id does not change.
+ *   pending suggestions:[...]    {"ids":[id per suggestion],"pending":[indexes not answered]}
+ *   keep    suggestion           {"id"}               a kept collection; never offered again
+ *   dismiss suggestion           {}                   never offered again (items not needed)
+ * Errors: MV_ERR_INVALID_ARG for a bad request, an unknown album or entry, or a name that is
+ * empty or over 256 bytes; MV_ERR_PERMISSION_DENIED while the album file is unreadable (it is
+ * then never overwritten). Buffer rules as mv_folder_item_name, `needed` counting the NUL.
+ * Reads and writes the album file, and `items`/`add` read files: [worker-thread]. */
+MV_API mv_status MV_CALL mv_albums_call(const char* request_json_utf8, char* out_utf8, uint32_t cap,
+                                        uint32_t* needed);
+/* Bumped on every change to the albums, so a chrome refreshes only when it must. 0 before the
+ * first call. [any-thread][no-block] */
+MV_API uint64_t MV_CALL mv_albums_generation(void);
+
 /* [any-thread][no-block] True when the path is a clip we can open, by MAGIC
  * BYTES not extension (CLAUDE.md: "Probe by magic bytes, never extension").
  * Lets the shell decide image-vs-video without opening anything. */
