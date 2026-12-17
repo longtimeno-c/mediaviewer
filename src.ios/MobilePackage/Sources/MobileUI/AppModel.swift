@@ -132,7 +132,7 @@ public final class AppModel {
   public enum Stage: Equatable {
     case welcome, connect(code: String, start: ConnectStart = .checkMatch), firstCopy, backupOffer([BackupFolder]), main
   }
-  public enum Tab: Hashable { case library, search, people, connection }
+  public enum Tab: Hashable { case library, collections, search, people, connection }
 
   public let services: Services
   public let scanner: ScanSurfaceProviding

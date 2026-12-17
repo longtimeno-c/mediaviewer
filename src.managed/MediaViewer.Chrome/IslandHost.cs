@@ -79,7 +79,11 @@ public static partial class IslandHost
         public const int FolderForward = 229;  // command_id::folder_forward
         public const int NewFolder = 230;      // command_id::new_folder
         public const int PasteFiles = 231;     // command_id::paste_files
-        public const int ViewModeCycle = 234;  // command_id::view_mode_cycle (#581)
+        // docs/plans/albums.md (#819): the Collections sheet (IslandHost.Collections.cs).
+        public const int OpenCollections = 233;  // command_id::open_collections
+        public const int AddToAlbum = 234;       // command_id::add_to_album
+        public const int AlbumFromFolder = 235;  // command_id::album_from_folder
+        public const int ViewModeCycle = 237;  // command_id::view_mode_cycle (#581)
         // Milestone G: arg 1/0 = the Import add-on is loaded / absent (its
         // commands exist only while it is). OpenPath: native pulls the path
         // with TakeTreePath and opens it in the viewer.
@@ -1383,6 +1387,14 @@ public static partial class IslandHost
             RestoreCanvasFocus();
         }));
         flyout.Items.Add(RecentFoldersSubMenu());
+        // docs/plans/albums.md (#819): albums and collections (IslandHost.Collections.cs).
+        flyout.Items.Add(Item("Collections", KeyOf(Command.OpenCollections), () => Send(Command.OpenCollections)));
+        MenuFlyoutItem addTo = Item("Add to album…", KeyOf(Command.AddToAlbum), () => Send(Command.AddToAlbum));
+        addTo.IsEnabled = _selectedIndex >= 0 && _selectedIndex < Items.Count;
+        flyout.Items.Add(addTo);
+        MenuFlyoutItem fromFolder = Item("Album from folder…", KeyOf(Command.AlbumFromFolder), () => Send(Command.AlbumFromFolder));
+        fromFolder.IsEnabled = !_listOpen && Items.Count > 0;
+        flyout.Items.Add(fromFolder);
         flyout.Items.Add(Sep());
         string? name = _selectedIndex >= 0 && _selectedIndex < Items.Count
             ? Items[_selectedIndex].Name
