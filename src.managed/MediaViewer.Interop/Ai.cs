@@ -432,6 +432,9 @@ public unsafe struct MvAiApi
     // (album_abi.cpp); the chrome reads none, but the struct's size must match the pack's.
     public delegate* unmanaged[Cdecl]<IntPtr, ulong, byte*, uint, uint*, MvStatus> AssetsOfSizeJson;
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, uint, uint*, MvStatus> AlbumSuggestionsJson;
+
+    // Clear-out (#832): appended after AlbumSuggestionsJson. Read only when StructSize covers it and it is non-null (AiApi.HasClearout).
+    public delegate* unmanaged[Cdecl]<IntPtr, byte*, byte*, uint, uint*, MvStatus> ClearoutJson;
 }
 
 /// <summary>Mirrors <c>MV_AI_DRY_RUN</c>: person_refine_json / people_dedupe_json look first.</summary>
@@ -520,6 +523,7 @@ public sealed unsafe class AiApi
     private static readonly uint EndTimelineItemsJson = EndOf(t => (byte*)&t->TimelineItemsJson);
     private static readonly uint EndMomentsJson = EndOf(t => (byte*)&t->MomentsJson);
     private static readonly uint EndAssetThumb = EndOf(t => (byte*)&t->AssetThumb);
+    private static readonly uint EndClearoutJson = EndOf(t => (byte*)&t->ClearoutJson);
 
     private static MediaViewerException Missing(string what) => new(MvStatus.UnsupportedFormat, $"ai.{what}", 0);
 
@@ -1068,5 +1072,18 @@ public sealed unsafe class AiApi
     {
         if (!HasAssetThumb) throw Missing(nameof(AssetThumb));
         return ReadPath((b, c) => _api->AssetThumb(Ctx, assetId, (byte*)b, c));
+    }
+
+    // ---- Clear-out (#832; worker) ----
+
+    /// <summary>A pack with Clear-out's piles and decisions (#832).</summary>
+    public bool HasClearout => _api->StructSize >= EndClearoutJson && _api->ClearoutJson != null;
+
+    /// <summary>One Clear-out request <c>{"do": …}</c> and its answer (mediaviewer_ai.h clearout_json). [worker-thread]</summary>
+    public string ClearoutJson(string requestJson)
+    {
+        if (!HasClearout) throw Missing(nameof(ClearoutJson));
+        var r = Z(requestJson);
+        return ReadJson((b, c, n) => { fixed (byte* p = r) return _api->ClearoutJson(Ctx, p, b, c, n); });
     }
 }

@@ -10491,3 +10491,157 @@ TEST_CASE("the tag and pixel backfills leave out roots that cannot be read now",
   REQUIRE(stats.size() == 1);
   CHECK(stats.front().path == "/here/a.jpg");
 }
+
+// #832 Clear-out (S1): the piles through the engine's one request, on a
+// made-up folder and library: what lands where, what is protected, and the
+// person's keep / bin / skip / undo / keep-all-like-this.
+TEST_CASE("clear-out piles, protections and decisions through clearout_json", "[ai][engine][clearout]") {
+  using namespace mv::ai;
+  rig r;
+  r.file("Screenshot red one.png");     // a screenshot by its name
+  r.file("Screenshot iso400 red.png");  // the same, but rated 5 and labelled: protected
+  r.file("red_r5_trip.jpg");            // a camera photo: in no pile
+  r.file("red_reject.jpg");             // marked reject
+  r.file("trip_reel.mp4");              // a downloaded vertical clip written by FFmpeg
+  photos_lib::item shot{"red-shot", 1, asset_kind::photo, true, ""};
+  shot.flags = kPhotosScreenshot;
+  shot.name = "IMG_4410.PNG";
+  shot.width = 1179;
+  shot.height = 2556;
+  photos_lib::item fav{"green-favshot", 1, asset_kind::photo, true, ""};
+  fav.flags = kPhotosScreenshot | kPhotosFavorite;  // a favourite: protected
+  fav.name = "IMG_4411.PNG";
+  fav.width = 1179;
+  fav.height = 2556;
+  r.library->items = {shot, fav};
+  r.start();
+  REQUIRE(r.eng->index_folder(utf8(r.photos()), false));
+  REQUIRE(r.eng->index_photos_library());
+  REQUIRE(r.idle());
+
+  // Everything here is days old: ask as if 400 days had passed.
+  const std::string when = std::to_string(static_cast<std::int64_t>(std::time(nullptr)) + 400 * 86400);
+  const auto ask = [&](const std::string& body) {
+    const std::string req = "{" + body + ",\"now\":" + when + "}";
+    auto v = mv::json::parse(r.eng->clearout_json(req));
+    REQUIRE(v);
+    return *v;
+  };
+  const auto pile_count = [](const mv::json::value& summary, const std::string& id) -> std::int64_t {
+    for (const mv::json::value& p : summary.find("piles")->a) {
+      if (*p.str("id") == id) return *p.integer("count");
+    }
+    return 0;
+  };
+  const auto keys_of = [](const mv::json::value& pile) {
+    std::set<std::string> out;
+    for (const mv::json::value& it : pile.find("items")->a) out.insert(*it.str("key"));
+    return out;
+  };
+  const std::string named_shot = utf8(r.photos() / "Screenshot red one.png");
+  // The same key inside a request: a Windows path's backslashes escaped.
+  const std::string named_shot_json = mv::test::json_path(r.photos() / "Screenshot red one.png");
+
+  mv::json::value sum = ask(R"("do":"summary","session":"s1")");
+  CHECK(pile_count(sum, "old_screenshots") == 2);  // the named file and the library's flagged one
+  // The rig's pictures are flat colours, which the rules call blank: the
+  // rejected one is blank and rejected, which is "Likely junk" too.
+  CHECK(keys_of(ask(R"("do":"pile","pile":"likely_junk","session":"s1")")) ==
+        std::set<std::string>{named_shot, "photos:red-shot", utf8(r.photos() / "red_reject.jpg")});
+  CHECK(pile_count(sum, "downloaded_clips") == 1);
+  CHECK(pile_count(sum, "rejected") == 1);
+  CHECK(*sum.integer("protected") == 2);  // the rated screenshot and the favourite
+  CHECK(*sum.find("protected_by")->integer("favourite") == 1);
+  CHECK(*sum.find("protected_by")->integer("rated") == 1);
+  CHECK(*sum.integer("staged") == 0);
+
+  mv::json::value shots = ask(R"("do":"pile","pile":"old_screenshots","session":"s1")");
+  CHECK(*shots.integer("total") == 2);
+  CHECK(keys_of(shots) == std::set<std::string>{named_shot, "photos:red-shot"});
+  for (const mv::json::value& it : shots.find("items")->a) {
+    if (*it.str("key") == "photos:red-shot") {
+      CHECK(*it.str("screen") == "iPhone 15");
+      bool flag = false;
+      for (const mv::json::value& why : it.find("reasons")->a) flag = flag || why.s == "screenshot";
+      CHECK(flag);
+    }
+  }
+  // Nothing protected leaks into any pile.
+  for (const char* p : {"likely_junk", "old_screenshots", "recent_screenshots", "downloaded_clips", "rejected"}) {
+    const auto keys = keys_of(ask(std::string(R"("do":"pile","session":"s1","pile":")") + p + "\""));
+    CHECK(keys.count(utf8(r.photos() / "Screenshot iso400 red.png")) == 0);
+    CHECK(keys.count("photos:green-favshot") == 0);
+    CHECK(keys.count(utf8(r.photos() / "red_r5_trip.jpg")) == 0);
+  }
+
+  // Bin, skip, keep; then undo walks them back.
+  CHECK(ask(R"("do":"decide","session":"s1","pile":"old_screenshots","decision":"bin","key":"photos:red-shot")")
+            .boolean("ok") == true);
+  CHECK(ask(std::string(R"("do":"decide","session":"s1","pile":"old_screenshots","decision":"skip","key":")") +
+            named_shot_json + "\"")
+            .boolean("ok") == true);
+  sum = ask(R"("do":"summary","session":"s1")");
+  CHECK(pile_count(sum, "old_screenshots") == 0);  // one staged, one skipped this session
+  CHECK(*sum.integer("staged") == 1);
+  // A later review asks the skipped one again.
+  CHECK(pile_count(ask(R"("do":"summary","session":"s2")"), "old_screenshots") == 1);
+  mv::json::value staged = ask(R"("do":"staged")");
+  REQUIRE(staged.find("items")->a.size() == 1);
+  CHECK(*staged.find("items")->a[0].str("key") == "photos:red-shot");
+  CHECK(*staged.find("items")->a[0].boolean("changed") == false);
+  CHECK(*ask(R"("do":"undo","session":"s1")").str("key") == named_shot);
+  CHECK(*ask(R"("do":"undo","session":"s1")").str("key") == "photos:red-shot");
+  CHECK(ask(R"("do":"undo","session":"s1")").find("key")->k == mv::json::kind::null);
+  CHECK(pile_count(ask(R"("do":"summary","session":"s1")"), "old_screenshots") == 2);
+
+  // Keep: never asked again, and counted as protected.
+  CHECK(ask(std::string(R"("do":"decide","session":"s1","decision":"keep","key":")") + named_shot_json + "\"")
+            .boolean("ok") == true);
+  sum = ask(R"("do":"summary","session":"s3")");
+  CHECK(pile_count(sum, "old_screenshots") == 1);
+  CHECK(*sum.find("protected_by")->integer("kept") == 1);
+  // Keep all like this (this pile, in the library): the library's screenshot goes too.
+  const mv::json::value kp = ask(R"("do":"keep_pile","key":"photos:red-shot","pile":"old_screenshots")");
+  CHECK(*kp.str("place") == "photos:");
+  sum = ask(R"("do":"summary","session":"s3")");
+  CHECK(pile_count(sum, "old_screenshots") == 0);
+  CHECK(pile_count(sum, "downloaded_clips") == 1);  // other piles are untouched
+  const mv::json::value rules = ask(R"("do":"rules")");
+  REQUIRE(rules.find("piles")->a.size() == 1);
+  CHECK(*rules.find("piles")->a[0].str("pile") == "old_screenshots");
+  ask(R"("do":"keep_pile","place":"photos:","pile":"old_screenshots","keep":false)");
+  CHECK(pile_count(ask(R"("do":"summary","session":"s4")"), "old_screenshots") == 1);
+
+  // Scoped to the folder: the library's items are out of it.
+  const std::string dir = mv::test::json_path(r.photos());
+  sum = ask(std::string(R"("do":"summary","session":"s4","scope":0,"dir":")") + dir + "\"");
+  CHECK(pile_count(sum, "old_screenshots") == 0);  // the file is kept, the library's is not here
+  CHECK(pile_count(sum, "downloaded_clips") == 1);
+
+  // Without the 400 days, everything is too young to suggest.
+  sum = *mv::json::parse(r.eng->clearout_json(R"({"do":"summary","session":"s5"})"));
+  CHECK(pile_count(sum, "downloaded_clips") == 0);
+  CHECK(pile_count(sum, "rejected") == 0);
+
+  // A bin the person favourites afterwards is flagged on the final summary's list.
+  CHECK(ask(R"("do":"decide","session":"s6","pile":"old_screenshots","decision":"bin","key":"photos:red-shot")")
+            .boolean("ok") == true);
+  {
+    std::lock_guard lock(r.library->m);
+    r.library->items[0].flags = kPhotosScreenshot | kPhotosFavorite;
+  }
+  const int walks = r.library->enumerations.load();
+  r.library->notify();
+  REQUIRE(eventually([&] { return r.library->enumerations.load() > walks; }));
+  REQUIRE(r.idle());
+  staged = ask(R"("do":"staged")");
+  REQUIRE(staged.find("items")->a.size() == 1);
+  const mv::json::value& why = *staged.find("items")->a[0].find("protected");
+  REQUIRE(why.a.size() == 1);
+  CHECK(why.a[0].s == "favourite");
+
+  // A pile kept in a place that is no root is refused, not stored to match nothing.
+  CHECK(ask(R"("do":"keep_pile","place":"/nowhere/","pile":"old_screenshots")").str("error") != nullptr);
+  CHECK(ask(R"("do":"nonsense")").str("error") != nullptr);
+  CHECK(ask(R"("do":"decide","decision":"bin","key":"/no/such/file.png")").str("error") != nullptr);
+}

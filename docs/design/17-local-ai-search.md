@@ -287,6 +287,63 @@ readable by a phone on an older build (the new columns ride along unread).
 - Nothing here suggests or moves anything: the piles and the review are later slices
   (issue #832).
 
+### Clear-out piles (#832, S1)
+
+`clearout_json` (`mv_ai_api`, appended) answers one JSON request: the pile summary, a pile's
+items, and the person's decisions. It reads the index in one statement
+(`index_db::clearout_sources`) and judges every photo and clip with `clearout::judge`
+(`src/addons/ai/clearout.h`): pure rules a person can read, no trained score, no decode and no
+file read. Scoring 25,000 items, looks included, takes about 0.5 s on an M-series Mac (the gate
+is 2 s).
+
+- **Piles:** Likely junk, Screenshots older than a year, Recent screenshots, Screen recordings,
+  Downloaded clips (TikTok, Reels, Shorts: vertical, no camera, written by FFmpeg, or named so),
+  Clips under 3 s, Black / blank / pocket shots, Saved from messages and apps, Memes and app
+  screens, Things you rejected, and Old receipts and documents (opt-in, never pre-selected).
+  Each item carries its reasons (`"screenshot"`, `"png"`, `"screen_size"` with the device,
+  `"no_camera"`, …) for the review's chips.
+- **Score:** a fixed weighted sum orders each pile. "Likely junk" needs a score of 0.8 *and* a
+  strong sign (Photos' screenshot or screen-recording flag, a screenshot or recording name,
+  black or blank, a clip under 1 s, a downloaded clip, a reject). The "saved from apps" signs
+  are weighted so they never reach it alone. A document is never in it. Blur is a reason, never
+  a pile.
+- **Looks:** the answering picture tower embeds 38 fixed descriptions once (`looks_prompts`).
+  A softmax at CLIP's scale over the stored vector, summed per kind, says whether it looks like
+  a camera photo, an app, a chat, a meme, a receipt, an identity document, a ticket, a document
+  or a pocket. It is computed only where it can change the answer: anything already in a pile
+  (a document protects it), anything with no camera, anything dark.
+- **Never suggested**, before any pile: a Photos favourite, edited, or in an album the person
+  made; rated or colour-labelled in MediaViewer; a person People knows by name in it; an
+  identity document (always: the tower or words such as "passport", or a passport's
+  machine-readable zone); a receipt, invoice, ticket or document younger than 7 years; anything
+  younger than 30 days; anything kept. The summary counts them as `protected` by reason, but
+  only those that would otherwise have been in a pile. The leakage gate (`test_ai_clearout.cpp`)
+  plants every protection in every pile's rule; none may show.
+- **Fail closed:** what protects an item must have been read before it is suggested
+  (`not_read`): a file's rating and label (tags level 2), a Photos item's favourite, album and
+  edit flags, a still's check for an identity document (the tower's look, or words read off
+  it), and, once anything is kept "like this", the candidate's own vector. Until then it waits.
+  The looks and the examples kept are compared in one pass over the vector store
+  (`first_vectors`), never a scan per item.
+- **Camera unknown is not "no camera":** the Photos library's listing gives no camera, so Photos
+  items are never called camera-less. A Photos clip is "downloaded" only by its name, or by
+  being vertical with an app's handle read off it, until S6 reads the clip.
+- **Decisions** live in `clearout.db` beside `index.db`, never in it, so a shared or exported
+  index carries none:
+  - keep is never asked again;
+  - a bin is staged, with the stamp it was decided on, so the final summary can refuse a file
+    changed since (`"changed"`);
+  - a skip is asked again in the next review (`session`).
+  Every decision is journalled with what it replaced, so Undo walks back any number of steps.
+  A step another review has since decided over is dropped, not undone. The `staged` list judges
+  each bin again and names any protection it has gained since (a favourite added meanwhile):
+  S3 refuses those.
+  "Keep all like this" keeps a pile in the item's place (its root: a folder, or `photos:`), or
+  keeps an example: anything within cosine 0.92 of it is kept too.
+- A caller whose buffer was short asks again with the same request and gets the answer made
+  for it, so a decision is never made twice (`write_out_once`). The read-only door answers reads
+  only.
+
 ## Cloud files in indexed folders
 
 `walk_files2` lists online-only files flagged (`FILE_ATTRIBUTE_RECALL_ON_*` / `SF_DATALESS`), never

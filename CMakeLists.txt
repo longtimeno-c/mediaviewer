@@ -1595,6 +1595,7 @@ if(MV_BUILD_TESTS)
   # MV_AI_EVAL_DIR) point at staged files; tools/ai-bench runs the timings.
   add_executable(mv_ai_tests
     tests/test_ai_engine.cpp
+    tests/test_ai_clearout.cpp
     tests/test_phone_chain.cpp
     tests/test_catalogue_packed.cpp
     tests/test_ai_face_refine.cpp

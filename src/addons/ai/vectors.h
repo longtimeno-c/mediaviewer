@@ -21,6 +21,8 @@
 #include <functional>
 #include <shared_mutex>
 #include <span>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mv::ai {
@@ -129,6 +131,10 @@ class vector_store {
   [[nodiscard]] std::vector<hit> rows_of(std::int64_t asset, std::span<const float> query) const;
   // The stored vector of a row nearest `pts_ms` in `asset`, dequantised.
   [[nodiscard]] bool vector_of(std::int64_t asset, std::int64_t pts_ms, std::vector<float>& out) const;
+  // #832: each asset's first live row (a still's only one, a clip's earliest
+  // moment) for the assets in `want`, in one pass over the store, unit-length.
+  [[nodiscard]] std::unordered_map<std::int64_t, std::vector<float>> first_vectors(
+      const std::unordered_set<std::int64_t>& want) const;
 
  private:
   void compact_locked();
