@@ -1,6 +1,6 @@
 # Administering the server from another computer
 
-**Status: slices 0–3 built (2026-12-01; the Mac's sheet unverified until macOS CI), the Windows sheet built 2026-12-07; slices 4–5 planned.** The owner's ask, 2026-11-30: "a remote
+**Status: slices 0–3 built (2026-12-01; the Mac's sheet unverified until macOS CI), the Windows sheet built 2026-12-07, the shares' Trash 2026-12-14 (§3b); slices 4–5 planned.** The owner's ask, 2026-11-30: "a remote
 client should be able to manage settings of the host from its MediaViewer app … I should just have to
 put in the admin passphrase. It should let me update the device's software, manage users and other
 settings as I would", and "control AI indexing / pause / start it as part of this". The owner's
@@ -95,6 +95,18 @@ administer it at all.
   inside the sheet. Every native call runs on a worker; Done, Lock, Esc or any close locks.
   Answers, lists, words and verbs: `src.managed/Shared/ServerAdminWords.cs`, tested in
   `ServerAdminWordsTests`.
+
+## 3b. A shared folder's trash (built 2026-12-14, #834)
+
+Both sheets end with a **Trash** section (`ServerAdminTrash.swift` with `ServerTrashWords.swift`;
+`IslandHost.ServerTrash.cs` with `ServerAdminWords`' trash block). It lists each shared folder from
+`roots` with its trash's size; Show lists its files by deletion day, newest first, with Restore per
+file and Show More for the next page; "Empty Trash…" asks with the count and size; "Empty
+automatically" sets Never, 30, 90 or 365 days (`set_trash_days`). Owner calls 2026-12-14: owner and
+unlocked admin only (never a `change` device or a phone), emptied by hand or by the owner's
+age setting (off by default), desktops only (the phone later). The verbs go through the same
+`mv_remote_admin_request` / `mv_chrome_remote_admin_request` as the rest; no new ABI. The server's
+side: design/28 "A shared folder's trash".
 
 ## 4. Updates from the Mac (planned)
 

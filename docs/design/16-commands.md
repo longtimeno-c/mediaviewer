@@ -139,7 +139,7 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | `F` / `F11` | all | Fullscreen |
 | `Ctrl+O` | All but crop | Open media… |
 | `Ctrl+Shift+O` | All but crop | Open folder… |
-| `Ctrl+E` | all | Reveal in Explorer / Finder; a Mac Photos library item opens in Photos ([26](26-photos-library.md)) |
+| `Ctrl+E` | all | Reveal in Explorer / Finder; in the gallery the outlined folder tile, and with no file selected the open folder itself; a Mac Photos library item opens in Photos ([26](26-photos-library.md)) |
 | `Ctrl+W` | all | Close window |
 | `Ctrl+N` | all | New window (also File ▸ New Window and the Dock menu on the Mac) |
 | `Ctrl+,` | All but crop | Settings |
@@ -242,6 +242,9 @@ Finder's and Explorer's model on both hosts (`shell/browse_history.h`, beside `b
   (re-read on mount / eject, off the main thread), paired servers, the Photos library, then the
   trail's tree. Each row, tile and crumb is a drop target.
 - Type-to-select is `/` (letters are commands here).
+- A folder's other files (installers, documents) are rows under its photos, opened in their own
+  app with a double click or Return ([10 "Other files"](10-roadmap.md#other-files)); a folder
+  tile's right-click menu has Show in Explorer / Finder beside Share.
 
 #### Drag and drop into folders
 

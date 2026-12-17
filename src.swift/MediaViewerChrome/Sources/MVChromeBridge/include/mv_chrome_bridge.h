@@ -363,6 +363,14 @@ bool mv_chrome_subfolder_path(int32_t index, char* out_buf, int32_t out_buf_size
 bool mv_chrome_subfolder_name(int32_t index, char* out_buf, int32_t out_buf_size);
 // Navigates into the child folder (a fresh listing; the trail keeps its root).
 void mv_chrome_open_subfolder(int32_t index);
+// The open folder's other files (docs/design/10 "Other files"): neither media
+// nor folders, natural order, none for a result list. [main-thread]. They move
+// with the listing generation, as the folder tiles do.
+int32_t mv_chrome_file_count(void);
+bool mv_chrome_file_path(int32_t index, char* out_buf, int32_t out_buf_size);
+bool mv_chrome_file_name(int32_t index, char* out_buf, int32_t out_buf_size);
+// Size in bytes and last write (seconds since 1970); false if out of range.
+bool mv_chrome_file_info(int32_t index, int64_t* out_size, int64_t* out_mtime_unix);
 // Asks for the tile's item count, folder count and cover thumbnail. Result via
 // the callback below, always on the main thread. Never blocks.
 void mv_chrome_request_folder_summary(int32_t index);
@@ -370,7 +378,8 @@ void mv_chrome_request_folder_summary(int32_t index);
 // `cover_thumb_path_utf8` is NULL when the folder has no media to cover it.
 // `flags` bit 0: the cover is a descendant (photos were found further down, this
 // folder's own listing has none). Bit 1: the bounded look stopped early and
-// found no photo, so the tile must not say the branch is only folders.
+// found no photo, so the tile must not say the branch is only folders. Bit 2:
+// the folder holds files that are not media, so it is not "Empty".
 typedef void (*mv_chrome_folder_summary_fn)(const char* folder_path_utf8, bool ok,
                                             int32_t media_count, int32_t subfolder_count,
                                             int32_t flags, const char* cover_thumb_path_utf8);

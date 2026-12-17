@@ -499,6 +499,10 @@ struct config {
   // Phones must lock the app (Face ID or the phone's passcode) to open this library, as the
   // owner set it (serve_admin set_phone_lock): sent in every paired device's caps (kCapsLock).
   bool phone_lock = false;
+  // A shared folder's trash empties itself (#834, serve_admin set_trash_days): every day folder
+  // this many days old or more is deleted for good, at the service's start and once a day.
+  // 0: never (the default); the owner chooses 30, 90 or 365.
+  std::int64_t trash_days = 0;
 };
 
 // What a paired device's waiter at the relay is called: BLAKE2b-128 keyed by

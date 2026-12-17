@@ -207,7 +207,8 @@ public static partial class IslandHost
     }
 
     /// <summary>
-    /// A folder tile's right-click menu: Share ▸ with that folder. The chrome
+    /// A folder tile's right-click menu: Share ▸ with that folder, and Show in
+    /// Explorer (the folder selected in its parent). The chrome
     /// already holds the path, so nothing goes through native; Driftwire walks
     /// the folder once picked, and Windows Share, which takes files, is off.
     /// </summary>
@@ -225,11 +226,12 @@ public static partial class IslandHost
             sub.Items.Add(item);
         }
         menu.Items.Add(sub);
+        menu.Items.Add(Item("Show in Explorer", null, () => RevealInExplorer(vm.Path)));
         menu.Closed += (_, _) => RestoreCanvasFocus();
         return menu;
     }
 
-    /// <summary>A folder tile's or chip's right-click: Share ▸ (above).</summary>
+    /// <summary>A folder tile's or chip's right-click: Share ▸ and Show in Explorer.</summary>
     private static void AttachFolderContextMenu(FrameworkElement tile, FolderCardVm vm)
     {
         tile.ContextRequested += (_, e) =>
