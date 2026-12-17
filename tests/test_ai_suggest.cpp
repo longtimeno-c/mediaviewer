@@ -97,7 +97,8 @@ TEST_CASE("suggest: a sensitive picture is no cover and no Highlight", "[ai][sug
     p.sensitive = i == 12;  // the sharpest is blurred: the next sharpest is the cover
     lib.push_back(p);
   }
-  auto ev = of_kind(sg::suggest_all(lib, at(kMay3 + 5 * kDay)), "event");
+  const auto first_all = sg::suggest_all(lib, at(kMay3 + 5 * kDay));
+  auto ev = of_kind(first_all, "event");
   REQUIRE(ev.size() == 1);
   CHECK(ev[0]->items.size() == 30);  // still in it: only the cover moves
   CHECK(ev[0]->cover == 20);
