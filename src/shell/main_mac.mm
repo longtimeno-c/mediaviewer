@@ -47,6 +47,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <mediaviewer/mediaviewer.h>  // mv_albums_call (docs/plans/albums.md)
+
 #include "addon/slots.h"
 #include "canvas/document_scroll.h"
 #include "core/boot_timeline.h"
@@ -553,6 +555,9 @@ struct MvListMemory {
 // PR 10: the export sheet, built fresh each time it opens so it starts from
 // the last choice.
 @property(nonatomic, strong) NSView* exportHost;
+// docs/plans/albums.md (#819): the Collections view, built fresh each time it opens
+// (CollectionsView.swift), over the whole window like the export sheet.
+@property(nonatomic, strong) NSView* collectionsHost;
 @property(nonatomic, strong) NSView* transportHost;
 @property(nonatomic, strong) NSLayoutConstraint* transportBottom;
 // docs/plans/edit-refresh.md S3: the canvas tools' context bar, in the
@@ -840,6 +845,12 @@ struct MvListMemory {
 - (int32_t)exportChoice;
 - (void)setExportVisible:(BOOL)visible;
 - (void)confirmExport:(int32_t)packed;
+// docs/plans/albums.md (#819): the Collections view (CollectionsView.swift).
+- (BOOL)showCollections:(int)mode;
+- (void)setCollectionsVisible:(BOOL)visible;
+- (std::string)collectionsRequest;
+- (BOOL)openCollectionTitled:(const std::string&)title paths:(std::vector<std::string>)paths
+                      select:(std::size_t)select how:(int32_t)how;
 - (int32_t)viewFlags;
 - (void)setViewFlags:(int32_t)flags;
 - (void)beginKeyCaptureForRow:(int)row;
@@ -1656,6 +1667,58 @@ extern "C" bool mv_chrome_open_list(const char* title_utf8, const char* const* p
                               gallery:gallery ? YES : NO] == YES;
 }
 extern "C" bool mv_chrome_list_open(void) { return g_chrome_app && [g_chrome_app listOpen] == YES; }
+// ---- docs/plans/albums.md (#819): the Collections view ---------------------------------
+// One verb of mv_albums_call. A read whose answer outgrows the buffer is asked again
+// here with room (reads change nothing); an edit's answer is never cut short by the
+// core, so no edit is ever made twice. A refusal comes back as {"error":"<status>"}.
+namespace {
+int32_t MvCopyOut(const std::string& out, char* buf, int32_t size);  // below: as much as fits, the length needed
+}  // namespace
+extern "C" int32_t mv_chrome_albums_call(const char* request_json, char* buf, int32_t size) {
+  if (!request_json) return MvCopyOut("{\"error\":\"MV_ERR_INVALID_ARG\"}", buf, size);
+  std::string out(64 * 1024, '\0');
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    std::uint32_t needed = 0;
+    const mv_status st = mv_albums_call(request_json, out.data(), static_cast<std::uint32_t>(out.size()), &needed);
+    if (st == MV_OK) {
+      // An edit's answer is never cut (album_abi.cpp keeps it short), but never read past the buffer.
+      out.resize(std::min<std::size_t>(needed, out.size()) > 0 ? std::min<std::size_t>(needed, out.size()) - 1 : 0);
+      return MvCopyOut(out, buf, size);
+    }
+    if (st != MV_ERR_INVALID_ARG || needed <= out.size()) {
+      return MvCopyOut(std::string("{\"error\":\"MV_ERR_") + mv::status_name(static_cast<mv::status>(st)) + "\"}",
+                       buf, size);
+    }
+    out.assign(static_cast<std::size_t>(needed) + 1024, '\0');
+  }
+  return MvCopyOut("{\"error\":\"MV_ERR_OUT_OF_MEMORY\"}", buf, size);
+}
+extern "C" uint64_t mv_chrome_albums_generation(void) { return mv_albums_generation(); }
+extern "C" int32_t mv_chrome_collections_request(char* buf, int32_t size) {
+  return MvCopyOut(g_chrome_app ? [g_chrome_app collectionsRequest] : std::string{}, buf, size);
+}
+extern "C" void mv_chrome_collections_close(void) {
+  if (g_chrome_app) [g_chrome_app setCollectionsVisible:NO];
+}
+extern "C" void mv_chrome_collections_notice(const char* text_utf8) {
+  if (g_chrome_app && text_utf8 && *text_utf8) [g_chrome_app noticeShow:std::string(text_utf8)];
+}
+extern "C" bool mv_chrome_open_collection(const char* title_utf8, const char* const* paths_utf8, int32_t count,
+                                          int32_t select_index, int32_t how) {
+  if (!g_chrome_app || !paths_utf8 || count <= 0) return false;
+  (void)mv::shell::crash::note_native_call();
+  std::vector<std::string> paths;
+  std::size_t select = 0;
+  for (int32_t i = 0; i < count; ++i) {
+    if (!paths_utf8[i] || !*paths_utf8[i]) continue;
+    if (i == select_index) select = paths.size();
+    paths.emplace_back(paths_utf8[i]);
+  }
+  return [g_chrome_app openCollectionTitled:std::string(title_utf8 ? title_utf8 : "")
+                                      paths:std::move(paths)
+                                     select:select
+                                        how:how] == YES;
+}
 bool MvViewerSeekShownClip(int64_t position_ms) {
   if (!g_chrome_app || [g_chrome_app liveClipIsShown] != YES) return false;
   mv_chrome_video_seek(position_ms, true);
@@ -4378,6 +4441,12 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // The running backup or check holds Import's mv.import.1 table.
   BOOL _photosBackupUsesIndex;
   BOOL _exportVisible;
+  // docs/plans/albums.md: the Collections view is up (it owns the keyboard), what it
+  // was opened for ({"mode","paths","folder"}), and a collection opened as a
+  // slideshow that starts once its list has loaded.
+  BOOL _collectionsVisible;
+  std::string _collectionsRequest;
+  BOOL _slideshowWhenListed;
   int32_t _exportChoice;  // pack_export; 0 until the first export picks defaults
   // PR 11 (docs/design/07, docs/design/16). The adjust pane's state and the preview-sized
   // FP16 working image the histogram reduces (the render thread holds its own
@@ -6347,6 +6416,11 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // Another computer's folder of folders alone: the keyboard starts on its first tile.
   if (_listOpen && !revealed && _items.empty() && !_subdirs.empty() && _folderCursor < 0) _folderCursor = 0;
   [self refreshSiblings];
+  // docs/plans/albums.md: a collection opened as a slideshow starts once its list is here.
+  if (_slideshowWhenListed && _listOpen && !_items.empty()) {
+    _slideshowWhenListed = NO;
+    [self startSlideshow];
+  }
 }
 
 - (void)selectIndex:(std::size_t)new_index {
@@ -8683,6 +8757,9 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuEnclosing: return folder_up;
     case kMenuNewFolder: return new_folder;
     case kMenuPasteFiles: return paste_files;
+    case kMenuCollections: return open_collections;
+    case kMenuAddToAlbum: return add_to_album;
+    case kMenuAlbumFromFolder: return album_from_folder;
     default: return none;
   }
 }
@@ -8700,6 +8777,8 @@ static mv::shell::command_id MvMenuChordCommand(NSMenuItem* item) {
     case kMenuOpen: return open;
     case kMenuFolderTree: return folder_tree;
     case kMenuPrint: return print;
+    case kMenuCollections: return open_collections;
+    case kMenuAddToAlbum: return add_to_album;
     default: return none;
   }
 }
@@ -8870,6 +8949,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuEnclosing: if (![self navigateUp]) NSBeep(); break;
     case kMenuNewFolder: if (![self newFolderHere]) NSBeep(); break;
     case kMenuPasteFiles: if (![self pasteFilesHere]) NSBeep(); break;
+    case kMenuCollections:
+      if (_collectionsVisible) [self setCollectionsVisible:NO];
+      else (void)[self showCollections:0];
+      break;
+    case kMenuAddToAlbum: if (![self showCollections:1]) NSBeep(); break;
+    case kMenuAlbumFromFolder: if (![self showCollections:2]) NSBeep(); break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
     case kMenuMetadata: [self runCommand:mv::shell::command_id::metadata_pane back:mv::shell::back_target::none]; break;
@@ -9010,6 +9095,11 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
       }
       return e != nullptr && !_listOpen && !_slideshowActive && !_edits.crop_active();
     }
+    case kMenuCollections:
+      item.state = _collectionsVisible ? NSControlStateValueOn : NSControlStateValueOff;
+      return YES;
+    case kMenuAddToAlbum: return !_collectionsVisible && !_slideshowActive && ![self markedOrCurrentEntries].empty();
+    case kMenuAlbumFromFolder: return !_collectionsVisible && ![self albumFolder].empty();
     case kMenuNewFolder:
     case kMenuPasteFiles: {
       const std::string here = [self changeFolder];
@@ -9163,6 +9253,11 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   _openRecentMenu = [[NSMenu alloc] initWithTitle:@"Open Recent"];
   _openRecentMenu.delegate = self;
   openRecent.submenu = _openRecentMenu;
+  [file addItem:[NSMenuItem separatorItem]];
+  // docs/plans/albums.md: albums and collections. ⌘L and ⇧⌘L come from the live table.
+  [self addMenuItem:@"Collections" cmd:kMenuCollections key:@"" mods:0 toMenu:file];
+  [self addMenuItem:@"Add to Album…" cmd:kMenuAddToAlbum key:@"" mods:0 toMenu:file];
+  [self addMenuItem:@"New Album from Folder…" cmd:kMenuAlbumFromFolder key:@"" mods:0 toMenu:file];
   [file addItem:[NSMenuItem separatorItem]];
   [self addMenuItem:@"Mark / Unmark" cmd:kMenuMark key:@"" mods:0 toMenu:file];
   // "Drag and drop into folders": the keyboard's twins of a drop.
@@ -9799,6 +9894,15 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     }
     return NO;
   }
+  // docs/plans/albums.md: the Collections view owns the keyboard while it is up (it
+  // is first responder; this only catches a key that still reached the canvas).
+  if (_collectionsVisible) {
+    if (!up && k == key::escape && mods == mod_none) {
+      [self setCollectionsVisible:NO];
+      return YES;
+    }
+    return NO;
+  }
   // PR 10: the export sheet owns the keyboard while it is up (it is first
   // responder; this only catches a key that still reached the canvas).
   if (_exportVisible) {
@@ -10249,6 +10353,13 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
       return YES;
     case help: [self toggleHelp]; return YES;
     case open_settings: [self setSettingsVisible:!_settingsVisible]; return YES;
+    // docs/plans/albums.md (#819): the Collections view, and its two ways in with a target.
+    case open_collections:
+      if (_collectionsVisible) [self setCollectionsVisible:NO];
+      else (void)[self showCollections:0];
+      return YES;
+    case add_to_album: return [self showCollections:1];
+    case album_from_folder: return [self showCollections:2];
     // Milestone G (docs/design/18 "Commands"): ⌘⇧I and ⌘⇧F7, while Import is loaded.
     case open_import: {
       if (!mv::shell::addon_commands_available()) return NO;
@@ -11560,6 +11671,89 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   _exportChoice = packed;
   [self setExportVisible:NO];
   [self exportCurrentItem:mv::shell::unpack_export(packed)];
+}
+
+// ---- docs/plans/albums.md (#819): the Collections view -------------------------------
+// Albums and kept collections, the suggestions on offer, and Recently deleted; built
+// by CollectionsView.swift, which reads and edits them through mv_albums_call on a
+// worker (mv_chrome_albums_call). The host only says what it was opened for and
+// opens a collection as a list, as a search result is (openListTitled:).
+
+// The folder on screen when it is one on this computer: a folder album follows only
+// those (albums.md §1.1). "" for a result list, a Photos library or a server's folder.
+- (std::string)albumFolder {
+  if (_listOpen || _currentDir.empty()) return {};
+  if (mv::remote::is_key(_currentDir) || mv::shell::photos::is_key(_currentDir)) return {};
+  return _currentDir;
+}
+
+// mode 0: the view; 1: add the selection (marks, a gallery range, else the item on
+// screen) to an album; 2: the folder on screen as an album. False (nothing opens)
+// when 1 has nothing selected or 2 has no folder here.
+- (BOOL)showCollections:(int)mode {
+  const std::string folder = [self albumFolder];
+  mv::json::writer w;
+  w.begin_object();
+  w.key("mode").string(mode == 1 ? "add" : mode == 2 ? "folder" : "browse");
+  w.key("paths").begin_array();
+  std::size_t picked = 0;
+  if (mode == 1) {
+    for (const auto& entry : [self markedOrCurrentEntries]) {
+      w.string(entry.path_utf8);
+      ++picked;
+    }
+  }
+  w.end_array();
+  w.key("folder").string(folder);
+  w.end_object();
+  if (mode == 1 && picked == 0) return NO;
+  if (mode == 2 && folder.empty()) return NO;
+  if (_slideshowActive) [self leaveSlideshow];
+  _collectionsRequest = w.str();
+  [self setCollectionsVisible:NO];  // built fresh for what it is asked
+  [self setCollectionsVisible:YES];
+  return YES;
+}
+
+- (std::string)collectionsRequest {
+  return _collectionsRequest;
+}
+
+- (void)setCollectionsVisible:(BOOL)visible {
+  if (visible == _collectionsVisible) return;
+  _collectionsVisible = visible;
+  if (visible) {
+    [self cancelKeyHolds];
+    [self setSettingsVisible:NO];
+    NSView* container = self.window.contentView;
+    self.collectionsHost = [MVChromeHost makeCollectionsView];
+    self.collectionsHost.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:self.collectionsHost];
+    [NSLayoutConstraint activateConstraints:@[
+      [self.collectionsHost.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+      [self.collectionsHost.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+      [self.collectionsHost.topAnchor constraintEqualToAnchor:container.topAnchor],
+      [self.collectionsHost.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+    [self.window makeFirstResponder:self.collectionsHost];
+  } else {
+    [self.collectionsHost removeFromSuperview];
+    self.collectionsHost = nil;
+    [self.window makeFirstResponder:self.view];
+  }
+}
+
+// A collection in the viewer: its items as a list (Back to folder returns), on the
+// canvas (how 0), as the gallery (1) or as a slideshow (2) once loaded. Items whose
+// file is gone are left out by the list; the view has already said how many.
+- (BOOL)openCollectionTitled:(const std::string&)title paths:(std::vector<std::string>)paths
+                      select:(std::size_t)select how:(int32_t)how {
+  if (paths.empty()) return NO;
+  [self setCollectionsVisible:NO];
+  if (_slideshowActive) [self leaveSlideshow];
+  if (![self openListTitled:title paths:std::move(paths) moments:{} select:select gallery:how == 1]) return NO;
+  _slideshowWhenListed = how == 2;
+  return YES;
 }
 
 // ---- PR 13 / 14: trim mode, the clip tools and the Jobs pane (docs/design/08) --------

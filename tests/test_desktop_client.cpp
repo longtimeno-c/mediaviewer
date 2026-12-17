@@ -48,6 +48,8 @@
 #include "wire/owner_pass.h"
 #include "wire/secrets.h"
 #include "wire/serve.h"
+#include "addons/driftwire/serve_albums.h"
+#include "album/album.h"
 
 namespace fs = std::filesystem;
 namespace rm = mv::remote;
@@ -136,6 +138,7 @@ struct host {
     o.cfg.public_name = said_public;
     o.cfg.roots.push_back({"a1a1a1a1a1a1a1a1", "Photos", photos.string()});
     o.cfg.roots.push_back({"c2c2c2c2c2c2c2c2", serve::kCatalogueLabel, catalogue.string()});
+    o.albums = serve::album_hooks_for(std::make_shared<serve::album_book>(data.string()));
     o.make_listener = [want_port] {
       auto l = dw::net::listen_internet(want_port, true, 64);
       REQUIRE(l);
@@ -1483,4 +1486,45 @@ TEST_CASE("a desktop says when a server answers, and by which route", "[desktop-
   h.start(port);
   REQUIRE(lib->list(rm::server_key(*id)));
   CHECK(online.load() == 3);
+}
+
+
+TEST_CASE("a desktop puts its server's albums there and reads them back after a restart", "[desktop-client][album]") {
+  host h;
+  desktop d;
+  auto id = d.lib->pair(h.code(), std::time(nullptr));
+  REQUIRE(id);
+  mv::album::state mine;
+  mv::album::clock c("desk");
+  int n = 0;
+  mv::album::editor ed{mine, c, 5000, [&](std::size_t digits) {
+                         std::string out = std::to_string(++n);
+                         out.resize(digits, '0');
+                         return out;
+                       }};
+  const std::string trip = ed.create("Trip");
+  mv::album::item_ref r;
+  r.src = mv::album::source::server;
+  r.library = *id;
+  r.path = mv::album::server_path("a1a1a1a1a1a1a1a1", "2024/a.jpg");
+  REQUIRE_FALSE(ed.add(trip, {r}).empty());
+  // A desktop paired with a plain code views (owner call 1): it reads the albums, edits none.
+  auto viewed = d.lib->albums(*id, 0, mv::album::encode(mine));
+  REQUIRE_FALSE(viewed);
+  CHECK(viewed.error() == mv::status::permission_denied);
+  CHECK(d.lib->albums(*id, 0, "")->rev == 0);
+  allow_changes(h, true);
+  d.relaunch();
+  auto put = d.lib->albums(*id, 0, mv::album::encode(mine));
+  REQUIRE(put);
+  CHECK(put->rev == 1);
+  h.stop();
+  h.start(h.port);
+  auto got = d.lib->albums(*id, 0, "");
+  REQUIRE(got);
+  CHECK(got->rev == 1);
+  auto st = mv::album::decode(got->state);
+  REQUIRE(st);
+  REQUIRE(mv::album::find(*st, trip));
+  CHECK(mv::album::find(*st, trip)->name.v == "Trip");
 }
