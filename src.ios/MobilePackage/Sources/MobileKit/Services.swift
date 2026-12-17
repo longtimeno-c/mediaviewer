@@ -260,6 +260,9 @@ public struct Services: Sendable {
   /// The VPN through your server (docs/plans/phone-vpn.md). `NoVPN` until the tunnel extension ships.
   public private(set) var vpn: VPNService = NoVPN()
 
+  /// Albums and kept collections (docs/plans/albums.md §7): none by default.
+  public var collections: CollectionsService = NoCollections()
+
   /// The same services with this VPN.
   public func with(vpn: VPNService) -> Services {
     var copy = self

@@ -51,14 +51,14 @@ TEST_CASE("no two bindings share a key, modifiers and mode", "[shell][commands]"
     REQUIRE(b.command != command_id::none);
     // PR 7: Open RAW / Open JPEG ship listed but unbound (docs/design/04, docs/design/16);
     // so do issue #206's Show next kind and the right column's wider / narrower
-    // (docs/plans/edit-refresh.md S1).
+    // (docs/plans/edit-refresh.md S1), and docs/plans/albums.md's Album from folder.
     if (b.k == key::none) {
       REQUIRE((b.command == command_id::open_raw || b.command == command_id::open_jpeg ||
                b.command == command_id::kind_filter_next || b.command == command_id::pane_wider ||
                b.command == command_id::pane_narrower ||
                b.command == command_id::auto_enhance || b.command == command_id::tool_red_eye ||
                b.command == command_id::tool_extend || b.command == command_id::tool_faces ||
-               b.command == command_id::clearout_open));
+               b.command == command_id::album_from_folder || b.command == command_id::clearout_open));
       continue;
     }
     for (int m = 0; m < kModeCount; ++m) {

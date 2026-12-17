@@ -979,6 +979,16 @@ expected desk::rename(const key32& key, const std::string& name) {
   return {};
 }
 
+expected desk::set_computer(const key32& key) {
+  std::lock_guard lock(st_->m);
+  st_->load();
+  json::writer w;
+  w.begin_object().key("do").string("set_computer").key("key").string(key_hex(key)).end_object();
+  MV_TRY(const std::string done, st_->ask(w.str()));
+  (void)done;
+  return {};
+}
+
 result<std::string> desk::people(std::string_view verb, const std::string& request_json) {
   if (verb != "people" && verb != "person_set" && verb != "person_remove" && verb != "device_person") {
     return err(status::invalid_arg);
@@ -1298,6 +1308,12 @@ result<std::string> route_request(desk& d, std::string_view caller, std::string_
   }
   if (method == "people" || method == "person_set" || method == "person_remove" || method == "device_person") {
     return d.people(method, std::string(request_json));
+  }
+  if (method == "set_computer") {
+    const auto key = parse_key_hex(text("key"));
+    if (!key) return err(status::invalid_arg);
+    MV_TRY_VOID(d.set_computer(*key));
+    return std::string("{}");
   }
   if (method == "rename") {
     const auto key = parse_key_hex(text("key"));

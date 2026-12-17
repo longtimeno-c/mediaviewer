@@ -61,6 +61,7 @@
     <Compile Include="..\Shared\FakeInput.cs" Link="Shared\FakeInput.cs" />
     <Compile Include="..\Shared\KeyUpLetters.cs" Link="Shared\KeyUpLetters.cs" />
     <Compile Include="..\Shared\ByteSize.cs" Link="Shared\ByteSize.cs" />
+    <Compile Include="..\Shared\FolderWords.cs" Link="Shared\FolderWords.cs" />
     <Compile Include="..\Shared\RestartWords.cs" Link="Shared\RestartWords.cs" />
     <Compile Include="..\Shared\AddonListWords.cs" Link="Shared\AddonListWords.cs" />
     <Compile Include="..\Shared\InstallWords.cs" Link="Shared\InstallWords.cs" />
@@ -77,6 +78,7 @@
     <Compile Include="..\Shared\ScreenTreePatch.cs" Link="Shared\ScreenTreePatch.cs" />
     <!-- docs/plans/remote-admin.md: the server admin sheet's answers, lists, words and verbs. -->
     <Compile Include="..\Shared\ServerAdminWords.cs" Link="Shared\ServerAdminWords.cs" />
+    <Compile Include="..\Shared\CollectionWords.cs" Link="Shared\CollectionWords.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -128,10 +128,9 @@ result<std::string> engine::timeline_items_json(const std::string& ranges, const
   return w.take();
 }
 
-result<std::string> engine::moments_json(std::int32_t today, const std::string& scope_dir, std::uint32_t scope,
-                                         std::uint32_t kinds) {
-  if (!timeline::valid(today)) return err(status::invalid_arg);
-  MV_TRY(std::vector<dated_item> items, dated_in_scope(scope_dir, scope, kinds, false));
+result<engine::moments> engine::find_moments(std::int32_t today, const std::string& scope_dir, std::uint32_t scope,
+                                             std::uint32_t kinds, bool paths) {
+  MV_TRY(std::vector<dated_item> items, dated_in_scope(scope_dir, scope, kinds, paths));
   std::vector<timeline::item> in;
   std::vector<timeline::located> where;
   in.reserve(items.size());
@@ -178,7 +177,19 @@ result<std::string> engine::moments_json(std::int32_t today, const std::string& 
     names.push_back(timeline::trip_name(mine));
   }
   // The suggested collections albums takes (timeline::suggest): one id on every device.
-  const std::vector<timeline::suggested> all = timeline::suggest(b.days, today, tr.trips, names);
+  moments m;
+  m.all = timeline::suggest(b.days, today, tr.trips, names);
+  m.places = places;
+  m.items = std::move(items);
+  return m;
+}
+
+result<std::string> engine::moments_json(std::int32_t today, const std::string& scope_dir, std::uint32_t scope,
+                                         std::uint32_t kinds) {
+  if (!timeline::valid(today)) return err(status::invalid_arg);
+  MV_TRY(moments found, find_moments(today, scope_dir, scope, kinds, false));
+  const std::vector<timeline::suggested>& all = found.all;
+  const bool places = found.places;
 
   json::writer w;
   w.begin_object();
@@ -224,6 +235,43 @@ result<std::string> engine::asset_thumb(std::int64_t asset) const {
   }
   // A clip's tile is its poster: the viewer's own thumbnail (pts -1).
   return tile_of(path, -1);
+}
+
+}  // namespace mv::ai
+
+namespace mv::ai {
+
+// Trips and On this day as suggested albums (docs/plans/albums.md §8, the timeline's ids): over
+// the whole index, today by this machine's calendar, each with its items in capture order.
+std::vector<suggest::suggestion> engine::moment_suggestions() {
+  std::vector<suggest::suggestion> out;
+  const std::time_t t = std::time(nullptr);
+  std::tm local{};
+#if defined(_WIN32)
+  if (localtime_s(&local, &t) != 0) return out;
+#else
+  if (!localtime_r(&t, &local)) return out;
+#endif
+  const std::int32_t today = (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
+  if (!timeline::valid(today)) return out;
+  auto found = find_moments(today, std::string(), MV_AI_SCOPE_ALL, 0, true);
+  if (!found) return out;
+  std::vector<suggest::moment> moments;
+  for (const timeline::suggested& m : found->all) {
+    suggest::moment x;
+    x.kind = std::string(timeline::kind_name(m.kind));
+    x.first = m.first;
+    x.last = m.last;
+    if (m.place) x.place = timeline::place_cell(*m.place);
+    x.name = m.name;
+    x.cover = m.cover;
+    moments.push_back(std::move(x));
+  }
+  std::vector<suggest::moment_item> items;
+  items.reserve(found->items.size());
+  for (const dated_item& d : found->items) items.push_back({d.id, d.day.value_or(0), d.wall, d.path});
+  out = suggest::from_moments(moments, items, today);
+  return out;
 }
 
 }  // namespace mv::ai

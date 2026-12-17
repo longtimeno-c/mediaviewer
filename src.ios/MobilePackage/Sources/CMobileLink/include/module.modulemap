@@ -1,4 +1,5 @@
 module CMobileLink {
   header "mv_mobile_link.h"
+  header "mv_mobile_albums.h"
   export *
 }

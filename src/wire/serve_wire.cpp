@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <set>
 
 
@@ -20,7 +21,7 @@ namespace mv::driftwire::serve {
 
 namespace {
 
-constexpr std::array<std::pair<op, const char*>, 14> kOps = {{{op::roots, "roots"},
+constexpr std::array<std::pair<op, const char*>, 15> kOps = {{{op::roots, "roots"},
                                                              {op::list, "list"},
                                                              {op::stat, "stat"},
                                                              {op::read_range, "read_range"},
@@ -33,6 +34,7 @@ constexpr std::array<std::pair<op, const char*>, 14> kOps = {{{op::roots, "roots
                                                              {op::remove, "delete"},
                                                              {op::writes_at_once, "writes_at_once"},
                                                              {op::claims, "claims"},
+                                                             {op::albums, "albums"},
                                                              {op::restore, "restore"}}};
 
 void write_refs(json::writer& w, const char* key, const std::vector<asset_ref>& refs) {
@@ -200,6 +202,10 @@ std::optional<caps_msg> parse_caps(std::string_view text) {
     }
   }
   if (const std::string* r = doc->str(kCapsRole); r && (*r == "view" || *r == "change" || *r == "admin")) c.role = *r;
+  if (const std::string* a = doc->str(kCapsAdminRefused);
+      a && (*a == "not-computer" || *a == "limited" || *a == "guest")) {
+    c.admin_refused = *a;
+  }
   c.lock = doc->boolean(kCapsLock) == true;
   if (const json::value* a = doc->find(kCapsAddresses); a && a->k == json::kind::object) {
     // Each on its own: one that is not an address is dropped, never the others.
@@ -250,6 +256,10 @@ std::vector<std::uint8_t> encode_open(const open_request& r) {
   }
   if (r.kind == op::convert) w.key("seg").integer(r.segment);
   if (r.kind == op::move) w.key("to_root").string(r.to_root).key("to_rel").string(r.to_rel);
+  if (r.kind == op::albums) {
+    w.key("since").integer(r.since);
+    if (!r.put.empty()) w.key("put").string(r.put);
+  }
   if (r.kind == op::restore) w.key("to_rel").string(r.to_rel);
   if (r.meta) w.key("meta").boolean(true);
   if (r.credit != 0) w.key("credit").integer(static_cast<std::int64_t>(r.credit));
@@ -333,6 +343,15 @@ std::optional<open_request> parse_open(std::span<const std::uint8_t> body, bool&
     if (!to_root || !to_rel) return std::nullopt;
     r.to_root = *to_root;
     r.to_rel = *to_rel;
+  }
+  if (r.kind == op::albums) {
+    const auto since = doc->integer("since");
+    if (!in_range(since, 0, std::numeric_limits<std::int64_t>::max())) return std::nullopt;
+    r.since = *since;
+    if (const json::value* p = doc->find("put")) {
+      if (p->k != json::kind::string) return std::nullopt;
+      r.put = p->s;
+    }
   }
   if (r.kind == op::restore) {
     const std::string* to_rel = doc->str("to_rel");
