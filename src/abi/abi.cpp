@@ -324,9 +324,9 @@ struct mv_session {
   std::string folder_select_path;
   std::uint32_t folder_selected = 0;
   std::atomic<std::uint32_t> folder_generation{1};
-  std::atomic<std::uint64_t> sensitive_seen{0};
+  std::atomic<std::uint64_t> sensitive_seen{0};  // #833: the set's generation the listing was flagged by
   // #833: the selected item is on screen as its blurred copy (folder_mutex).
-  bool selected_blurred = false;  // #833: the set's generation the listing was flagged by
+  bool selected_blurred = false;
   mv::io::directory_watcher watcher;
   mv::image::thumb_store thumbs;
 
