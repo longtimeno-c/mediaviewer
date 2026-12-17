@@ -425,6 +425,9 @@ result<std::unique_ptr<index_db>> index_db::open(const std::string& path) {
   if (v != std::to_string(kSchemaVersion)) {
     return err(status::unsupported_format);  // a newer add-on's index
   }
+  // Not a schema step either (#814): the Timeline's index on the capture time. A reader
+  // without it still answers (dated_assets sorts instead), so nothing needs to know.
+  if (!d->exec("CREATE INDEX IF NOT EXISTS assets_taken ON assets(taken_at, kind);")) return err(status::corrupt);
   // Once per index, not a schema step (a phone reads schema 12 as it is): the
   // tag read took a HEIC / AVIF longer than its 512 KB prefix for corrupt and
   // stored it with nothing, so an iPhone photo had no date, camera or place
@@ -1858,6 +1861,29 @@ result<std::vector<index_db::located>> index_db::located_assets(std::int64_t aft
     l.lon = s.real(3);
     if (!s.is_null(4)) l.track = decode_track(s.blob(4));
     out.push_back(std::move(l));
+  }
+  return out;
+}
+
+result<std::vector<index_db::dated>> index_db::dated_assets() {
+  std::vector<dated> out;
+  std::lock_guard lock(m_);
+  // ORDER BY taken_at lets SQLite walk assets_taken (open() makes it) rather than sort; an
+  // older reader's copy without it still answers, by a sort.
+  stmt s(db_, "SELECT id, taken_at, kind, rating, lat, lon FROM assets WHERE kind IN (1, 2)"
+              " ORDER BY taken_at DESC, id DESC");
+  if (!s.ok()) return err(status::io);
+  while (s.step_row()) {
+    dated d;
+    d.id = s.i64(0);
+    if (!s.is_null(1)) d.taken_at = s.i64(1);
+    d.kind = static_cast<std::uint8_t>(s.i64(2));
+    d.rating = s.is_null(3) ? 0 : static_cast<std::int32_t>(s.i64(3));
+    if (!s.is_null(4) && !s.is_null(5)) {
+      d.lat = s.real(4);
+      d.lon = s.real(5);
+    }
+    out.push_back(d);
   }
   return out;
 }

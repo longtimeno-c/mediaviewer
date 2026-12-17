@@ -1348,7 +1348,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}driftwire/
+      url: ${{ steps.deploy.outputs.page_url || steps.redeploy.outputs.page_url }}driftwire/
     defaults:
       run:
         shell: bash
@@ -1432,13 +1432,34 @@ jobs:
       - name: Check the site
         run: python3 tools/package/driftwire_repo.py smoke --site site
 
+      # Named by attempt: a re-run of this job uploads again, and the deploy
+      # refuses a run that holds two artifacts of one name (0.1.52: the first
+      # attempt's upload was still there on the second).
       - uses: actions/upload-pages-artifact@v3
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: site
 
+      # The artifact can take a moment to be listed after the upload returns
+      # (0.1.52: "No artifacts named github-pages were found", one second
+      # after it), so a first refusal waits and asks once more.
       - name: Deploy
         id: deploy
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+
+      - name: Wait before deploying again
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 45
+
+      - name: Deploy again
+        id: redeploy
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
 
       - name: Forget the signing key
         if: always()

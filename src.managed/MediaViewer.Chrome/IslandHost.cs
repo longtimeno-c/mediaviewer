@@ -79,7 +79,7 @@ public static partial class IslandHost
         public const int FolderForward = 229;  // command_id::folder_forward
         public const int NewFolder = 230;      // command_id::new_folder
         public const int PasteFiles = 231;     // command_id::paste_files
-        public const int ViewModeCycle = 233;  // command_id::view_mode_cycle (#581)
+        public const int ViewModeCycle = 234;  // command_id::view_mode_cycle (#581)
         // Milestone G: arg 1/0 = the Import add-on is loaded / absent (its
         // commands exist only while it is). OpenPath: native pulls the path
         // with TakeTreePath and opens it in the viewer.
@@ -755,7 +755,9 @@ public static partial class IslandHost
                 try { SearchChrome?.OnShowDocumentsChanged(!documentsWere); }
                 catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
             }
+            int sortBefore = _sortPacked;
             _sortPacked = args.Sort & 0xFF;
+            OnSortForGroups(sortBefore);  // #814: date taken or not, the groups follow
             _kindFilter = (args.Sort >> 8) & 15;
             UpdateChannelApplied();
             RefreshSettingsScreen();

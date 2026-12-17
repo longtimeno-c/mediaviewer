@@ -29,6 +29,7 @@
 #include <string_view>
 
 #include "wire/serve_wire.h"
+#include "wire/serve_who_has.h"
 #include "core/result.h"
 
 namespace mv::driftwire::serve::backup {
@@ -82,6 +83,11 @@ class book {
 
   // Tests: the volume's free bytes, instead of asking the OS.
   std::function<std::uint64_t(const std::string& path)> free_bytes;
+
+  // Who has which photo, and copies not dated yet (serve_who_has.h; issue #818, #817).
+  who_has who;
+  // A paired device's name, as the owner gave it ("MacBook"): what the other device is told.
+  std::function<std::string(const std::array<std::uint8_t, 32>&)> name_of;
 
  private:
   struct counted {

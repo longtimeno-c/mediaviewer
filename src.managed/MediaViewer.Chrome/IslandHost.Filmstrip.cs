@@ -317,6 +317,8 @@ public static partial class IslandHost
                 NotifySearchFolder(dir);
             }
         }
+        // #814: All photos' days and Memories, or the folder's days, then the groups.
+        OnGroupsListing(list);
         // File search: a new folder closes it, a new listing re-filters.
         OnGalleryListing(list, newFolder);
     }

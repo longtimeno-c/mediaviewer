@@ -182,7 +182,7 @@ enum ViewCommand {
   static let zoom200: Int32 = 39
   static let zoom400: Int32 = 40
   static let clipping: Int32 = 46
-  static let viewModeCycle: Int32 = 233  // #581
+  static let viewModeCycle: Int32 = 234  // #581
 }
 
 public struct CommandBarView: View {
