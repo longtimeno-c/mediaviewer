@@ -185,6 +185,9 @@ final class FolderStore: ObservableObject {
   // keys of the listing on screen stay in here, so a late result for a folder
   // just left finds nothing to fill.
   private var requested: Set<String> = []
+  // Another computer's tiles that failed and were asked for once more (a dropped link, or the
+  // remote library's 10 s pause after a failed connect, fails every queued tile at once).
+  private var retriedThumbs = Set<String>()
   // Decode order, oldest first, for eviction.
   private var decoded: [String] = []
   private let maxDecoded = 300
@@ -335,6 +338,7 @@ final class FolderStore: ObservableObject {
     let keep = Set(fresh)
     slots = slots.filter { keep.contains($0.key) }
     requested.formIntersection(keep)
+    retriedThumbs.formIntersection(keep)
     decoded.removeAll { !keep.contains($0) }
   }
 
@@ -729,6 +733,7 @@ final class FolderStore: ObservableObject {
     guard let path else {
       // Failed: allow a later re-request rather than pinning a placeholder.
       requested.remove(key)
+      retryRemoteThumbnail(key)
       return
     }
     // Read + decode off the main thread (CLAUDE.md rule 1 applies to chrome
@@ -741,6 +746,23 @@ final class FolderStore: ObservableObject {
       }
     }
   }
+
+  /// A cell on screen asks only on appearing, so a failed tile of another computer's folder
+  /// would stay grey until scrolled away and back: ask once more after the remote library's
+  /// retry pause (remote/library.h retry_after_ms, 10 s), while that key is still listed.
+  private func retryRemoteThumbnail(_ key: String) {
+    guard Self.isRemoteThumbKey(key), retriedThumbs.insert(key).inserted else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.remoteThumbRetrySeconds) {
+      MainActor.assumeIsolated {
+        let store = FolderStore.shared
+        guard let i = store.thumbKeys.firstIndex(of: key) else { return }
+        store.requestThumbnailIfNeeded(at: i)
+      }
+    }
+  }
+
+  nonisolated static let remoteThumbRetrySeconds: Double = 11
+  nonisolated static func isRemoteThumbKey(_ key: String) -> Bool { key.hasPrefix("remote:") }
 
   private func thumbnailDecoded(key: String, image: CGImage?) {
     // Left the listing while decoding: drop it rather than pin a slot.

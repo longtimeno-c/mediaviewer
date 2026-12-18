@@ -13,6 +13,7 @@
 #include "io/file_port.h"
 #include "io/paths.h"
 #include "player/poster.h"
+#include "remote/key.h"
 #include "shell/media_kind.h"
 
 namespace mv::shell {
@@ -377,8 +378,18 @@ void folder_model::request_thumb(std::string path_utf8, std::int64_t mtime_unix,
   // Captures `state_` (shared_ptr), never `this` — see the shared_state note
   // in folder_model_mac.h. The job outlives this folder_model if close()/the
   // destructor runs before it starts or finishes.
-  jobs_->submit_at(background_generation,
-                   [state = state_, path = std::move(path_utf8), mtime_unix, size,
+  // Another computer's file (a `remote:` key): its tile is a fetch over the network, the most
+  // recent ask (the cells on screen now, the filmstrip around the photo) first, as Windows does
+  // for visible tiles. A local file's or a Photos asset's keeps the lane's order.
+  const bool newest_first = remote::is_key(path_utf8);
+  const auto submit = [&](auto&& fn) {
+    if (newest_first) {
+      jobs_->submit_front(background_generation, std::forward<decltype(fn)>(fn));
+    } else {
+      jobs_->submit_at(background_generation, std::forward<decltype(fn)>(fn));
+    }
+  };
+  submit([state = state_, path = std::move(path_utf8), mtime_unix, size,
                     on_ready = std::move(on_ready), requested_generation,
                     moment_ms](const job_context& ctx) -> status {
                      const auto stale = [&] {
