@@ -25,6 +25,7 @@ struct FilmstripView: View {
                 index: index, name: store.names[index], highlight: store.highlight(at: index),
                 isMarked: store.markedNames.contains(store.names[index]),
                 isClip: store.isClip(at: index),
+                isBlurred: store.isBlurred(at: index),
                 thumbKey: store.thumbKey(at: index), slot: store.slot(at: index)
               )
               .id(index)
@@ -57,6 +58,7 @@ private struct FilmstripCell: View {
   @ObservedObject var highlight: CellHighlight
   let isMarked: Bool
   let isClip: Bool
+  var isBlurred = false
   let thumbKey: String
   // Observed per cell: a thumbnail arriving re-renders this cell only.
   @ObservedObject var slot: ThumbSlot
@@ -77,7 +79,9 @@ private struct FilmstripCell: View {
       RoundedRectangle(cornerRadius: MVTheme.radius(4))
         .strokeBorder(highlight.isCurrent ? MVTheme.accent : .clear, lineWidth: 2)
     )
-    .overlay { if isClip { PlayBadge(diameter: 28) } }
+    .overlay {
+          if isBlurred { SensitiveBadge(diameter: 28) } else if isClip { PlayBadge(diameter: 28) }
+        }
     .overlay(alignment: .topTrailing) { if isMarked { MarkBadge() } }
     .onAppear { FolderStore.shared.requestThumbnailIfNeeded(at: index) }
     // Cells are identified by index: a new listing (a result list replacing

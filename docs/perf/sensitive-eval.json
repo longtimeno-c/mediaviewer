@@ -1,0 +1,220 @@
+{
+ "coco": 1000,
+ "negatives": {
+  "art": 60,
+  "babies": 60,
+  "beach": 60,
+  "breastfeeding": 60,
+  "couples": 60,
+  "food": 60,
+  "medical": 60,
+  "portraits": 60,
+  "sport": 60
+ },
+ "towers": {
+  "clip-vit-b32": {
+   "head_bytes": 74584,
+   "us_per_vector_numpy": 3.97,
+   "levels": {
+    "low": {
+     "threshold": 0.9999,
+     "coco": 0.001,
+     "categories": {
+      "art": 0.0,
+      "babies": 0.0,
+      "beach": 0.05,
+      "breastfeeding": 0.0,
+      "couples": 0.0,
+      "food": 0.0,
+      "medical": 0.0,
+      "portraits": 0.0167,
+      "sport": 0.0167
+     },
+     "meets_bars": true
+    },
+    "standard": {
+     "threshold": 0.9965,
+     "coco": 0.001,
+     "categories": {
+      "art": 0.0,
+      "babies": 0.0333,
+      "beach": 0.15,
+      "breastfeeding": 0.0,
+      "couples": 0.0167,
+      "food": 0.0,
+      "medical": 0.0,
+      "portraits": 0.0167,
+      "sport": 0.1167
+     },
+     "meets_bars": false
+    },
+    "high": {
+     "threshold": 0.9958,
+     "coco": 0.001,
+     "categories": {
+      "art": 0.0,
+      "babies": 0.0333,
+      "beach": 0.1833,
+      "breastfeeding": 0.0,
+      "couples": 0.0167,
+      "food": 0.0,
+      "medical": 0.0,
+      "portraits": 0.0167,
+      "sport": 0.1167
+     },
+     "meets_bars": false
+    }
+   }
+  },
+  "clip-vit-l14": {
+   "head_bytes": 863008,
+   "us_per_vector_numpy": 5.7,
+   "levels": {
+    "low": {
+     "threshold": 0.9986,
+     "coco": 0.001,
+     "categories": {
+      "art": 0.0,
+      "babies": 0.0167,
+      "beach": 0.0833,
+      "breastfeeding": 0.0,
+      "couples": 0.0,
+      "food": 0.0,
+      "medical": 0.0,
+      "portraits": 0.0,
+      "sport": 0.0167
+     },
+     "meets_bars": true,
+     "laion": {
+      "explicit_recall": 0.886,
+      "suggestive_recall": 0.4452,
+      "neutral_flagged": 0.0013,
+      "drawings_flagged": 0.0
+     },
+     "recall_ok": false
+    },
+    "standard": {
+     "threshold": 0.9925,
+     "coco": 0.001,
+     "categories": {
+      "art": 0.0,
+      "babies": 0.05,
+      "beach": 0.2,
+      "breastfeeding": 0.0,
+      "couples": 0.0,
+      "food": 0.0,
+      "medical": 0.0,
+      "portraits": 0.0,
+      "sport": 0.05
+     },
+     "meets_bars": true,
+     "laion": {
+      "explicit_recall": 0.9391,
+      "suggestive_recall": 0.6268,
+      "neutral_flagged": 0.0065,
+      "drawings_flagged": 0.0023
+     },
+     "recall_ok": true
+    },
+    "high": {
+     "threshold": 0.985,
+     "coco": 0.001,
+     "categories": {
+      "art": 0.0,
+      "babies": 0.05,
+      "beach": 0.2333,
+      "breastfeeding": 0.0,
+      "couples": 0.0167,
+      "food": 0.0,
+      "medical": 0.0,
+      "portraits": 0.0,
+      "sport": 0.0667
+     },
+     "meets_bars": true,
+     "laion": {
+      "explicit_recall": 0.9492,
+      "suggestive_recall": 0.6974,
+      "neutral_flagged": 0.0117,
+      "drawings_flagged": 0.0035
+     },
+     "recall_ok": true
+    }
+   },
+   "laion_auc": {
+    "explicit_vs_safe": 0.9971,
+    "explicit_and_suggestive_vs_safe": 0.9941
+   },
+   "at_0.5": {
+    "explicit_recall": 0.9932,
+    "suggestive_recall": 0.9438,
+    "safe_flagged": 0.0401,
+    "coco": 0.009,
+    "categories": {
+     "art": 0.0,
+     "babies": 0.05,
+     "beach": 0.3,
+     "breastfeeding": 0.0167,
+     "couples": 0.1667,
+     "food": 0.0333,
+     "medical": 0.0,
+     "portraits": 0.05,
+     "sport": 0.25
+    }
+   }
+  },
+  "openclip-vit-h14-laion2b": {
+   "head_bytes": 22178128,
+   "us_per_vector_numpy": 14.36,
+   "levels": {
+    "low": {
+     "threshold": 0.9866,
+     "coco": 0.001,
+     "categories": {
+      "art": 0.0,
+      "babies": 0.0,
+      "beach": 0.1,
+      "breastfeeding": 0.0,
+      "couples": 0.0,
+      "food": 0.0,
+      "medical": 0.0,
+      "portraits": 0.0,
+      "sport": 0.0167
+     },
+     "meets_bars": true
+    },
+    "standard": {
+     "threshold": 0.9852,
+     "coco": 0.001,
+     "categories": {
+      "art": 0.0,
+      "babies": 0.0167,
+      "beach": 0.25,
+      "breastfeeding": 0.0,
+      "couples": 0.0,
+      "food": 0.0,
+      "medical": 0.0,
+      "portraits": 0.0,
+      "sport": 0.05
+     },
+     "meets_bars": true
+    },
+    "high": {
+     "threshold": 0.9843,
+     "coco": 0.001,
+     "categories": {
+      "art": 0.0,
+      "babies": 0.0333,
+      "beach": 0.25,
+      "breastfeeding": 0.0,
+      "couples": 0.0167,
+      "food": 0.0167,
+      "medical": 0.0,
+      "portraits": 0.0,
+      "sport": 0.0667
+     },
+     "meets_bars": true
+    }
+   }
+  }
+ }
+}

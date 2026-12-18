@@ -6,8 +6,10 @@
 #include <utility>
 
 #include "abi/addon_media.h"
+#include "addon/sensitive_set.h"
 #include "core/trace.h"
 #include "image/page_thumbs.h"
+#include "image/sensitive_blur.h"
 #include "image/thumb.h"
 #include "io/file.h"
 #include "io/file_port.h"
@@ -373,6 +375,24 @@ void folder_model::request_thumb(std::string path_utf8, std::int64_t mtime_unix,
   // its path with whatever directory's cache happens to be open by the time
   // the job actually runs.
   const std::uint64_t requested_generation = state_->generation.load(std::memory_order_acquire);
+
+  // #833: a picture in the sensitive set gets its blurred copy instead,
+  // made here on the pool thread from the tile (or "" when it cannot be:
+  // the chrome's placeholder, never the picture).
+  // Decided now, when the caller built its key (`#sensitive` or not), never
+  // when the tile lands: Show pressed meanwhile must not store the picture
+  // under the blurred key.
+  if (on_ready) {
+    const bool blur = addon::is_sensitive(path_utf8);
+    on_ready = [state = state_, on = std::move(on_ready), mtime_unix, size, moment_ms, blur](std::string p,
+                                                                                            std::string thumb) {
+      if (!thumb.empty() && blur) {
+        auto blurred = image::blurred_thumb_file(state->thumbs, p, mtime_unix, size, moment_ms, thumb);
+        thumb = blurred ? std::move(blurred).value() : std::string();
+      }
+      on(std::move(p), std::move(thumb));
+    };
+  }
 
   // Captures `state_` (shared_ptr), never `this` — see the shared_state note
   // in folder_model_mac.h. The job outlives this folder_model if close()/the
