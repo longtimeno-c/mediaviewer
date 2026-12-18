@@ -226,3 +226,76 @@ TEST_CASE("a remote list carries its folders as tiles, with or without files", "
   jobs.shutdown();
   mv::io::set_thumb_cache_dir_override("");
 }
+
+// #836: another computer's tiles are each a whole original over the network. The cells on screen
+// now, and the filmstrip around the photo, are the last asked for: they run first. A Photos
+// asset's keep the lane's order.
+TEST_CASE("another computer's tiles run newest first; Photos assets in order", "[shell][folder][remote]") {
+  scratch_dir d("folder_virtual_order");
+  fs::create_directories(d / "thumbs");
+  mv::io::set_thumb_cache_dir_override(utf8(d / "thumbs"));
+  mv::job_system jobs;
+  REQUIRE(jobs.start(2) == mv::status::ok);  // the background lane: one worker
+  const std::vector<std::uint8_t> jpeg = red_jpeg();
+  std::mutex m;
+  std::vector<std::string> order;
+  std::atomic<bool> gate{false};
+  mv::shell::folder_model folder;
+  const auto provider = [&](const std::string& key) -> mv::result<std::vector<std::uint8_t>> {
+    {
+      std::lock_guard lock(m);
+      order.push_back(key);
+    }
+    // The first holds the lane's only worker until everything else is queued.
+    while (!gate.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return jpeg;
+  };
+  folder.set_virtual_items("remote:", provider);
+  folder.set_virtual_items("photos:", provider);
+
+  for (const std::string prefix : {"remote:0123456789abcdef/0123456789abcdef/", "photos:"}) {
+    std::vector<mv::shell::folder_model::list_entry> entries;
+    for (int i = 0; i < 5; ++i) {
+      mv::shell::folder_model::list_entry e;
+      e.path_utf8 = prefix + "IMG_" + std::to_string(i) + ".JPG";
+      e.is_virtual = true;
+      e.name_utf8 = "IMG_" + std::to_string(i) + ".JPG";
+      e.mtime_unix = 1'700'000'000;
+      e.size = 3'000'000;
+      entries.push_back(e);
+    }
+    REQUIRE(folder.open_list("List", entries, jobs));
+    {
+      std::lock_guard lock(m);
+      order.clear();
+    }
+    gate.store(false);
+    std::atomic<int> done{0};
+    for (const auto& e : entries) {
+      folder.request_thumb(e.path_utf8, e.mtime_unix, e.size, [&](std::string, std::string) { ++done; });
+      if (&e == &entries.front()) {
+        // The first is running (holding the worker) before the rest are asked for.
+        for (int i = 0; i < 1000; ++i) {
+          std::lock_guard lock(m);
+          if (!order.empty()) break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+      }
+    }
+    gate.store(true);
+    for (int i = 0; i < 2000 && done.load() < 5; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    REQUIRE(done.load() == 5);
+    std::vector<std::string> want;
+    want.push_back(entries[0].path_utf8);
+    if (prefix == "photos:") {
+      for (int i = 1; i < 5; ++i) want.push_back(entries[static_cast<std::size_t>(i)].path_utf8);
+    } else {
+      for (int i = 4; i >= 1; --i) want.push_back(entries[static_cast<std::size_t>(i)].path_utf8);
+    }
+    std::lock_guard lock(m);
+    CHECK(order == want);
+  }
+  folder.close();
+  jobs.shutdown();
+  mv::io::set_thumb_cache_dir_override("");
+}

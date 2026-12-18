@@ -40,6 +40,13 @@ struct meta_overlay {
   // applied by the host): x, y, w, h, in_focus (1 / 0).
   std::uint8_t af_count = 0;
   float af[kMaxAf][5] = {};
+  // Issue #582: the cull HUD's values (shell/cull_hud.h). `rating` -1 is
+  // rejected, 0 none, 1..5 stars; `label` is shell::colour_label (0 none).
+  // `cull_known` false until the host has the item's record or a key wrote
+  // one: an unknown rating draws nothing rather than a wrong "No rating".
+  std::int8_t rating = 0;
+  std::uint8_t label = 0;
+  bool cull_known = false;
 };
 
 // Text in images (Live Text, docs/design/16): the selected text's highlight,
@@ -267,7 +274,10 @@ struct input_snapshot {
   // activity_seq for its one redraw.
   welcome_recents recents;
   bool sticky_zoom = false;     // S
-  bool clipping = false;        // C
+  // C (issue #581: gfx::clipping_mode, 0 off, 1 blink, 2 steady; only blink
+  // animates) and Shift+P (gfx::view_mode: normal, peaking, R, G, B, luma).
+  std::uint8_t clipping = 0;
+  std::uint8_t view_mode = 0;
   bool loupe = false;           // held Z
   // Arrow nudges since Z went down, in steps of a twentieth of the canvas.
   std::int32_t loupe_steps_x = 0;
@@ -276,6 +286,12 @@ struct input_snapshot {
   // `|` (issue #208, shell/compare.h): the previous still beside the current
   // one under one camera. A level; the render thread splits only over a still.
   bool compare = false;
+  // Issue #578: P pins the still on screen as the left half. `compare_pinned`
+  // is the level; each bump of `compare_pin_seq` with it set takes the still
+  // on screen as the pin (a share of its texture, never a decode), and with it
+  // clear drops the pin.
+  bool compare_pinned = false;
+  std::uint32_t compare_pin_seq = 0;
   // docs/design/20 "Compare" (shell/compare_source.h): the before/after split
   // of the still on screen. `before_after` 0 off; 1 the before is this item
   // with no edit (its own texture, an identity placement, no colour); 2 the
@@ -294,6 +310,10 @@ struct input_snapshot {
   std::uint64_t before_token = 0;
   float before_rect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   bool info_overlay = false;    // O
+  // Issue #582: after a rate, label, reject or clear key in fullscreen or a
+  // slideshow (chrome hidden), the cull HUD shows until this steady_ms, the
+  // last shell::kCullFadeMs fading. 0 none. With `O` it is up regardless.
+  std::uint64_t cull_flash_until_ms = 0;
   bool af_points = false;       // Shift+O: quads from `meta`, no file read
   bool eyedropper = false;      // Shift+I: one-pixel readout at the cursor
   meta_overlay meta;

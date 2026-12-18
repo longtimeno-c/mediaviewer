@@ -59,6 +59,9 @@ enum MvMenuCmd : int32_t {
   kMenuBack, kMenuForward, kMenuEnclosing, kMenuNewFolder, kMenuPasteFiles,
   // docs/plans/albums.md (#819): File > Collections, Add to Album…, New Album from Folder….
   kMenuCollections, kMenuAddToAlbum, kMenuAlbumFromFolder,
+  // The culling set, one appended block. Issue #578: View > Compare with
+  // Previous (|) and Pin Compare Reference (P).
+  kMenuCompare, kMenuComparePin, kMenuViewMode,
 };
 typedef enum MvMenuCmd MvMenuCmd;
 

@@ -118,6 +118,8 @@
 #include "shell/folder_model_mac.h"
 #include "meta/meta.h"
 #include "meta/tables.h"
+#include "shell/cull_hud.h"
+#include "gfx/view_aids.h"  // issue #581
 #include "shell/key_router.h"
 #include "shell/keymap.h"
 #include "shell/print_layout.h"
@@ -1053,6 +1055,8 @@ struct MvListMemory {
 // PR 12
 - (int32_t)metaRating;
 - (std::string)metaComment;
+- (std::string)metaLabel;
+- (void)cullHudPublish:(BOOL)flash;
 - (BOOL)metaCanEdit;
 - (BOOL)metaCanRevert;
 - (void)metaSetRating:(int32_t)stars;
@@ -8638,7 +8642,7 @@ static void MvRemoteListParts(const mv::remote::listing& l, const std::string& w
   const std::string tile = [self herePlace].folder;  // the folder tile the keyboard is on
   const std::uint64_t open_seq = _remoteOpenSeq;
   MvLabApp* __weak weakSelf = self;
-  _jobs.submit_at(mv::background_generation, [weakSelf, lib, key, selected, tile, open_seq](const mv::job_context&) -> mv::status {
+  _jobs.submit_front(mv::background_generation, [weakSelf, lib, key, selected, tile, open_seq](const mv::job_context&) -> mv::status {
     auto listed = lib->list(key, /*person=*/true);
     auto out = std::make_shared<std::optional<mv::remote::listing>>();
     if (listed) *out = std::move(listed).value();
@@ -8857,6 +8861,9 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuCollections: return open_collections;
     case kMenuAddToAlbum: return add_to_album;
     case kMenuAlbumFromFolder: return album_from_folder;
+    case kMenuCompare: return compare_two_up;
+    case kMenuComparePin: return compare_pin;
+    case kMenuViewMode: return view_mode_cycle;
     default: return none;
   }
 }
@@ -9052,6 +9059,9 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
       break;
     case kMenuAddToAlbum: if (![self showCollections:1]) NSBeep(); break;
     case kMenuAlbumFromFolder: if (![self showCollections:2]) NSBeep(); break;
+    case kMenuCompare: (void)[self runCommand:mv::shell::command_id::compare_two_up back:mv::shell::back_target::none]; break;
+    case kMenuComparePin: (void)[self runCommand:mv::shell::command_id::compare_pin back:mv::shell::back_target::none]; break;
+    case kMenuViewMode: (void)[self runCommand:mv::shell::command_id::view_mode_cycle back:mv::shell::back_target::none]; break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
     case kMenuMetadata: [self runCommand:mv::shell::command_id::metadata_pane back:mv::shell::back_target::none]; break;
@@ -9174,6 +9184,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   }
   if (tag == kMenuFolderTree) item.state = _treeVisible ? NSControlStateValueOn : NSControlStateValueOff;
   if (tag == kMenuPageSidebar) item.state = _pageSidebarWanted ? NSControlStateValueOn : NSControlStateValueOff;
+  // Issue #578: compare and its pin show their state, as levels.
+  if (tag == kMenuCompare) item.state = _snap.compare ? NSControlStateValueOn : NSControlStateValueOff;
+  if (tag == kMenuComparePin) {
+    item.state = _snap.compare_pinned ? NSControlStateValueOn : NSControlStateValueOff;
+    if (!_snap.compare_pinned && [self currentViewState].item != mv::shell::item_kind::still) return NO;
+  }
   if ([self menuCmdBlocked:tag]) return NO;
   switch (static_cast<MvMenuCmd>(item.tag)) {
     case kMenuOpen: case kMenuOpenFolder: case kMenuFit: case kMenuOneToOne: case kMenuFullscreen: case kMenuHelp: case kMenuSettings: case kMenuOverlay:
@@ -9415,6 +9431,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [self addMenuItem:@"Folder Tree" cmd:kMenuFolderTree key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Wider Side Pane" cmd:kMenuPaneWider key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Narrower Side Pane" cmd:kMenuPaneNarrower key:@"" mods:0 toMenu:view];
+  // The culling set: compare, its pin (issue #578).
+  [view addItem:[NSMenuItem separatorItem]];
+  [self addMenuItem:@"Compare with Previous" cmd:kMenuCompare key:@"" mods:0 toMenu:view];
+  [self addMenuItem:@"Pin Compare Reference" cmd:kMenuComparePin key:@"" mods:0 toMenu:view];
+  [self addMenuItem:@"Cycle View Aids" cmd:kMenuViewMode key:@"" mods:0 toMenu:view];  // #581
+  [view addItem:[NSMenuItem separatorItem]];
   NSMenuItem* sortHolder = [view addItemWithTitle:@"Sort By" action:nil keyEquivalent:@""];
   NSMenu* sortMenu = [[NSMenu alloc] initWithTitle:@"Sort By"];
   sortHolder.submenu = sortMenu;
@@ -9971,6 +9993,8 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
   s.tool = [self toolArmed] == YES;
   s.tool_pending = [self toolPending] == YES;
+  s.compare = _snap.compare;  // issue #578: Esc unpins, then leaves compare
+  s.compare_pinned = _snap.compare_pinned;
   return s;
 }
 
@@ -10108,6 +10132,15 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
           break;
         case mv::shell::back_target::trim: [self setTrimArmed:NO]; break;
         case mv::shell::back_target::tool: [self toolDown]; break;
+        case mv::shell::back_target::compare_unpin:  // issue #578: the pin goes first
+          _snap.compare_pinned = false;
+          ++_snap.compare_pin_seq;
+          [self pokeSnapshot];
+          break;
+        case mv::shell::back_target::compare:
+          _snap.compare = false;
+          [self pokeSnapshot];
+          break;
         case mv::shell::back_target::pane:
           if (_ws.open) {
             [self editClose];
@@ -10187,7 +10220,18 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
       return YES;
     }
     // View state the render thread draws from (levels, not edges).
-    case clipping: _snap.clipping = !_snap.clipping; [self pokeSnapshot]; return YES;
+    case clipping:
+      // Issue #581: off -> blink -> steady -> off (gfx/view_aids.h).
+      _snap.clipping = static_cast<std::uint8_t>(
+          mv::gfx::next_clipping(static_cast<mv::gfx::clipping_mode>(_snap.clipping)));
+      [self pokeSnapshot];
+      return YES;
+    case view_mode_cycle:
+      // Issue #581: peaking, R, G, B, luma, normal; one cbuffer value, no decode.
+      _snap.view_mode = static_cast<std::uint8_t>(
+          mv::gfx::next_view_mode(static_cast<mv::gfx::view_mode>(_snap.view_mode)));
+      [self pokeSnapshot];
+      return YES;
     case loupe: case loupe_release:
       // The loupe magnifies a still. On a clip or an empty canvas Z is not
       // ours: do not swallow it and then draw nothing.
@@ -10211,6 +10255,16 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case compare_two_up:
       // A level: the render thread splits only while a still is up.
       _snap.compare = !_snap.compare;
+      [self pokeSnapshot];
+      return YES;
+    case compare_pin:
+      // Issue #578: pin the still on screen as compare's left half (turning
+      // compare on), or drop the pin. The render thread shares the resident
+      // texture on the edge; nothing is decoded. A clip has nothing to pin.
+      if (!_snap.compare_pinned && [self currentViewState].item != mv::shell::item_kind::still) return YES;
+      _snap.compare_pinned = !_snap.compare_pinned;
+      if (_snap.compare_pinned) _snap.compare = true;
+      ++_snap.compare_pin_seq;
       [self pokeSnapshot];
       return YES;
     // PR 9. The overlays are levels the render thread draws from `_snap.meta`;
@@ -15732,6 +15786,7 @@ static double mv_wall_seconds() {
   if (_metaRecord) _metaRecord.reset();
   ++_metaGeneration;
   _snap.meta = mv::shell::meta_overlay{};
+  _snap.cull_flash_until_ms = 0;  // issue #582: a flash belongs to the item left
   if (_items.empty() || ![self metadataWanted]) return;
   _metaDebounce = [NSTimer scheduledTimerWithTimeInterval:0.09
                                                    target:self
@@ -15796,6 +15851,12 @@ static double mv_wall_seconds() {
     o.af[i][3] = af[i].h;
     o.af[i][4] = af[i].in_focus ? 1.0f : 0.0f;
     o.af_count = static_cast<std::uint8_t>(i + 1);
+  }
+  // Issue #582: the cull HUD's values; a write still queued counts.
+  if ([self currentEntry]) {
+    o.rating = static_cast<std::int8_t>([self metaRating]);
+    o.label = mv::shell::cull_label_of([self metaLabel]);
+    o.cull_known = true;
   }
   _snap.meta = o;
   [self pokeSnapshot];
@@ -15952,6 +16013,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   // The keystroke shows at once; the file catches up a moment later.
   [self noticeShow:stars == 0 ? std::string("Rating cleared") : mv::meta::format_rating(stars)];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15964,6 +16026,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   _metaWriter.submit(entry->path_utf8, mv::shell::rating_fields(next));
   [self noticeShow:next == 0 ? std::string("Rating cleared") : mv::meta::format_rating(next)];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15979,11 +16042,13 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   const std::string next = mv::shell::label_toggled(pressed, now);
   if (next.empty() && now.empty()) {
     [self noticeShow:"No label"];
+    [self cullHudPublish:YES];
     return YES;
   }
   _metaWriter.submit(entry->path_utf8, mv::shell::label_fields(next));
   [self noticeShow:next.empty() ? std::string("Label cleared") : "Label: " + next];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -16003,6 +16068,30 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   if (!entry) return 0;
   if (const auto pending = _metaWriter.pending_rating(entry->path_utf8)) return *pending;
   return _metaRecord ? _metaRecord->s.rating : 0;
+}
+
+// Issue #582: the label the file has now (a queued one counts).
+- (std::string)metaLabel {
+  const mv::io::dir_entry* entry = [self currentEntry];
+  if (!entry) return {};
+  if (auto pending = _metaWriter.pending_label(entry->path_utf8)) return std::move(*pending);
+  return _metaRecord ? _metaRecord->s.label : std::string{};
+}
+
+// Issue #582: the cull HUD's values for the item on screen. In fullscreen or a
+// slideshow the chrome that shows the notice is hidden, so the canvas flashes
+// the line for shell::kCullFlashMs.
+- (void)cullHudPublish:(BOOL)flash {
+  if (![self currentEntry]) return;
+  _snap.meta.rating = static_cast<std::int8_t>([self metaRating]);
+  _snap.meta.label = mv::shell::cull_label_of([self metaLabel]);
+  _snap.meta.cull_known = true;
+  const bool fullscreen = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+  if (flash && (fullscreen || _slideshowActive)) {
+    _snap.cull_flash_until_ms = mv::shell::steady_ms() + mv::shell::kCullFlashMs;
+  }
+  ++_snap.meta_seq;
+  [self pokeSnapshot];
 }
 
 - (std::string)metaComment {
@@ -16584,7 +16673,10 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   const std::uint64_t my_generation = _openGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
   std::atomic<std::uint64_t>* open_generation = &_openGeneration;
   std::mutex* open_mutex = &_folderOpenMutex;
-  _jobs.submit_at(mv::background_generation,
+  // At the front of the background lane: the person is waiting on it, and that lane may hold a
+  // backlog of tiles from the folder being left (another computer's: each a whole original over
+  // the network, #836). Opening the list makes those stale, so they then end at once.
+  _jobs.submit_front(mv::background_generation,
                   [folder, jobs, title, entries = std::move(entries), subfolders = std::move(subfolders),
                    my_generation, open_generation, open_mutex](const mv::job_context&) mutable -> mv::status {
                     std::lock_guard<std::mutex> lock(*open_mutex);
@@ -17145,7 +17237,9 @@ class remote_clip_source final : public mv::player::byte_source {
   const std::uint64_t open_seq = ++_remoteOpenSeq;
   const std::uint64_t listing_seq = _listingGeneration;
   MvLabApp* __weak weakSelf = self;
-  _jobs.submit_at(mv::background_generation, [weakSelf, lib, key, server = k->server, opening, open_seq,
+  // At the front of the background lane: the person is waiting on it, and that lane may hold a
+  // backlog of tiles (each a whole original over the network) from the folder being left.
+  _jobs.submit_front(mv::background_generation, [weakSelf, lib, key, server = k->server, opening, open_seq,
                                               listing_seq, reveal](const mv::job_context&) -> mv::status {
     auto listed = lib->list(key, /*person=*/true);
     const auto srv = lib->server(server);
@@ -17240,6 +17334,20 @@ class remote_clip_source final : public mv::player::byte_source {
         tile = lib->cached_tile(key);
         local = lib->cached(key);
       }
+      if (tile) {
+        // The same picture for the photo's own filmstrip and gallery cell, which would otherwise
+        // wait for its turn behind every tile queued before it.
+        const std::string made = *tile;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          MvLabApp* s = weakSelf;
+          if (!s || !g_thumb_ready_callback) return;
+          for (std::size_t i = 0; i < s->_items.size(); ++i) {
+            if (s->_items[i].path_utf8 != key) continue;
+            g_thumb_ready_callback([s thumbKeyAtIndex:static_cast<NSInteger>(i)].c_str(), made.c_str());
+            break;
+          }
+        });
+      }
       if (!local && tile) {
         const std::string preview = *tile;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -17307,7 +17415,8 @@ class remote_clip_source final : public mv::player::byte_source {
   }
   if (near.empty()) return;
   MvLabApp* __weak weakSelf = self;
-  _jobs.submit_at(mv::background_generation, [weakSelf, lib, near, seq](const mv::job_context&) -> mv::status {
+  // Ahead of the tiles queued on the background lane, so an arrow lands on a fetched neighbour.
+  _jobs.submit_front(mv::background_generation, [weakSelf, lib, near, seq](const mv::job_context&) -> mv::status {
     auto got = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
     for (const auto& [k, sz] : near) {
       (void)sz;
