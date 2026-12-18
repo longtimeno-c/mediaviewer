@@ -299,8 +299,8 @@ is 2 s).
 - **Piles:** Likely junk, Screenshots older than a year, Recent screenshots, Screen recordings,
   Downloaded clips (TikTok, Reels, Shorts: vertical, no camera, written by FFmpeg, or named so),
   Clips under 3 s, Black / blank / pocket shots, Saved from messages and apps, Memes and app
-  screens, Things you rejected, and Old receipts and documents (opt-in, never pre-selected).
-  Each item carries its reasons (`"screenshot"`, `"png"`, `"screen_size"` with the device,
+  screens, Things you rejected, Silent, still clips (S6), and Old receipts and documents (opt-in,
+  never pre-selected). Each item carries its reasons (`"screenshot"`, `"png"`, `"screen_size"` with the device,
   `"no_camera"`, …) for the review's chips.
 - **Score:** a fixed weighted sum orders each pile. "Likely junk" needs a score of 0.8 *and* a
   strong sign (Photos' screenshot or screen-recording flag, a screenshot or recording name,
@@ -397,6 +397,34 @@ permanent delete:
 decision in the same transaction; the Photos ids in it are the clear-out journal the backups
 read (S4). **Put back last clear-out** (`last_run`, `put_back`) returns the last run's files; a
 run of Photos items alone holds nothing open.
+
+### Clear-out: clips (#832, S6)
+
+Three clip signals, from passes that already run; nothing new is decoded, and nothing on the UI
+or render thread:
+
+- **Loudness.** The sound pass reads a clip's whole track at 48 kHz to embed it; it now also keeps
+  the peak and RMS (dBFS, -120 for digital silence) in `clip_sound`, valid for the clip's stamp.
+  Only a read from the start to the clip's end is kept: a resumed read saw part of it, and a read
+  that stopped on an error is no end (a quiet start would pass for a silent clip). A clip is
+  *silent* with nothing louder than -60 dBFS, or with no sound track and no camera tags: a drone or
+  an action camera with its sound off records no track by design, so its clips are not silent
+  until a track is measured so.
+- **Stillness.** The picture pass keeps a moment only when it differs from the last one kept
+  (cosine 0.97), so a clip where nothing happens keeps one or two. A clip is *still* when its
+  frames were read to the end, it is at least 4 s long, it kept at most 3 moments, and every one
+  is within cosine 0.93 of the first. One pass over the vector store (`moment_summaries`) gives
+  every clip's count, least-alike moment and mean.
+- **Looks over the clip's length.** A clip's looks come from the mean of its moments, not its
+  first frame. Moments that look like an app or a screen (≥ 0.6), at a screen's exact size, with
+  no camera and not re-encoded by FFmpeg, make a screen recording without the flag or the name.
+
+**Silent, still clips** is a pile of its own: still *and* silent, never a Live Photo's motion, never
+a screen recording (that pile is its own). It scores 0.8, as sure as a black frame, so it is in
+Likely junk. A still scene filmed for its sound keeps it; a silent clip that moves keeps it. A
+short clip that is also silent is marked *started by accident* and scores higher in Clips under 3 s.
+Downloaded clips (TikTok, Reels, Shorts) stay S1's pile, with its app handle read from the words
+read off the clip.
 
 ## Cloud files in indexed folders
 

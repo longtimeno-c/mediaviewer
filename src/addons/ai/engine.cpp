@@ -4574,6 +4574,22 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
   }
   bool eof = false;
   std::int64_t done_ms = item.resume_ms;
+  // #832 S6: the clip's loudness, from the samples read anyway; kept only for
+  // a read from the start to its real end (a resumed read saw part of it, and
+  // a read error is no end: a quiet start would pass for a silent clip).
+  double sum_sq = 0;
+  float peak = 0;
+  std::uint64_t samples = 0;
+  bool read_failed = false;
+  std::int64_t last_ms = -1;  // the last chunk's start on the timeline
+  const auto record_loudness = [&] {
+    if (item.resume_ms != 0 || samples == 0 || read_failed) return;
+    // Up to the end the clip says it has, give or take the last chunk (2 s at most).
+    if (duration > 0 && last_ms + 3000 < duration) return;
+    const auto db = [](double v) { return v > 1e-6 ? static_cast<float>(20.0 * std::log10(v)) : -120.0f; };
+    (void)db_->commit_clip_sound(item.asset.id, item.asset.mtime, static_cast<std::int64_t>(item.asset.size),
+                                 db(peak), db(std::sqrt(sum_sq / static_cast<double>(samples))));
+  };
   std::string active_sound = sound.spec_key;
   while (true) {
     // Fill four windows' worth (one batch), then embed.
@@ -4585,6 +4601,7 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
         int64_t t0 = 0;
         if (api->audio_read(api->host, handle, chunk.data(), static_cast<uint32_t>(chunk.size()), &got, &t0) != MV_OK) {
           eof = true;
+          read_failed = true;  // what was read is indexed; its loudness is not kept
           break;
         }
         if (got == 0) {
@@ -4592,6 +4609,12 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
           break;
         }
         if (buf_start < 0) buf_start = t0;
+        last_ms = t0;
+        for (uint32_t i = 0; i < got; ++i) {
+          sum_sq += static_cast<double>(chunk[i]) * chunk[i];
+          peak = std::max(peak, std::fabs(chunk[i]));
+        }
+        samples += got;
         buf.insert(buf.end(), chunk.begin(), chunk.begin() + got);
       }
       if (buf.empty() || (eof && buf.size() < window / 10 && !windows.empty())) break;
@@ -4641,8 +4664,12 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
       std::lock_guard lock(status_m_);
       units_done_ += static_cast<double>(windows.size()) * sound.hop_ms / 1000.0;
     }
-    if (finished) return;
+    if (finished) {
+      record_loudness();
+      return;
+    }
   }
+  record_loudness();
   (void)db_->commit_frames(item.asset.id, sound.spec_key, {}, work_state::done, done_ms, sound.dim);
 }
 
@@ -10286,6 +10313,7 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     f.width = c.width;
     f.height = c.height;
     f.audio = c.audio;
+    f.peak_db = c.peak_db;  // S6: when the sound pass read it whole
     f.software = c.software;
     const bool photos = is_photos_key(c.path);
     // A file's tags say whether a camera made it, once read; the Photos
@@ -10348,16 +10376,34 @@ std::string engine::clearout_answer_locked(const json::value& req) {
   }
   // One pass over the store for every vector wanted (#832 review: not one scan per item).
   const auto vecs = store_.first_vectors(want);
+  // S6: every clip's moments at a glance (a clip's stillness puts it in a
+  // pile on its own, so not only those already in one), in one more pass.
+  std::unordered_set<std::int64_t> clip_ids;
+  for (const item& it : all) {
+    if (it.f.kind == asset_kind::video && !it.f.live) clip_ids.insert(it.src->id);
+  }
+  const auto moments = store_.moment_summaries(clip_ids);
+  const std::unordered_set<std::int64_t> read_whole = tower_spec.empty() ? std::unordered_set<std::int64_t>{} : db_->clips_read(tower_spec);
   std::vector<float> scores(clearout::looks_prompts().size());
+  const auto look_of = [&](const std::vector<float>& v) {
+    for (std::size_t i = 0; i < looks_text_.size(); ++i) scores[i] = dot_n(v.data(), looks_text_[i].data(), v.size());
+    return clearout::looks_of(scores);
+  };
   for (item& it : all) {
+    const auto m = moments.find(it.src->id);
+    if (m != moments.end()) {
+      if (read_whole.count(it.src->id)) {
+        it.f.moments = m->second.count;
+        it.f.moments_alike = m->second.least_alike;
+      }
+      // What a clip looks like over its length, not its first moment.
+      if (can_look && m->second.mean.size() == looks_text_.front().size()) it.f.look = look_of(m->second.mean);
+    }
     if (!want.count(it.src->id)) continue;
     const auto v = vecs.find(it.src->id);
     const bool has_vec = v != vecs.end() && !v->second.empty();
-    if (can_look && has_vec && v->second.size() == looks_text_.front().size()) {
-      for (std::size_t i = 0; i < looks_text_.size(); ++i) {
-        scores[i] = dot_n(v->second.data(), looks_text_[i].data(), v->second.size());
-      }
-      it.f.look = clearout::looks_of(scores);
+    if (can_look && has_vec && v->second.size() == looks_text_.front().size() && m == moments.end()) {
+      it.f.look = look_of(v->second);
     }
     if (!like_keys.empty()) {
       if (!has_vec) {

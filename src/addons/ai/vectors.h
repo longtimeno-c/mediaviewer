@@ -135,6 +135,16 @@ class vector_store {
   // moment) for the assets in `want`, in one pass over the store, unit-length.
   [[nodiscard]] std::unordered_map<std::int64_t, std::vector<float>> first_vectors(
       const std::unordered_set<std::int64_t>& want) const;
+  // #832 S6: a clip's moments at a glance, in one pass: how many, how alike
+  // the least alike is to the first (cosine; 1 for one moment), and their
+  // mean, unit-length (what the clip looks like over its length).
+  struct moments_summary {
+    std::size_t count = 0;
+    float least_alike = 1;
+    std::vector<float> mean;
+  };
+  [[nodiscard]] std::unordered_map<std::int64_t, moments_summary> moment_summaries(
+      const std::unordered_set<std::int64_t>& want) const;
 
  private:
   void compact_locked();
