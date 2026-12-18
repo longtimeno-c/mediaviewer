@@ -83,6 +83,7 @@ public static partial class IslandHost
         public const int OpenCollections = 233;  // command_id::open_collections
         public const int AddToAlbum = 234;       // command_id::add_to_album
         public const int AlbumFromFolder = 235;  // command_id::album_from_folder
+        public const int ViewModeCycle = 237;  // command_id::view_mode_cycle (#581)
         // Milestone G: arg 1/0 = the Import add-on is loaded / absent (its
         // commands exist only while it is). OpenPath: native pulls the path
         // with TakeTreePath and opens it in the viewer.
@@ -1398,9 +1399,16 @@ public static partial class IslandHost
         string? name = _selectedIndex >= 0 && _selectedIndex < Items.Count
             ? Items[_selectedIndex].Name
             : null;
-        if (string.IsNullOrEmpty(name))
+        // RevealInExplorer reveals the file; it does not open it (issue #187).
+        // In the gallery an outlined folder tile is what it shows, and with no
+        // file at all the open folder itself opens (native's
+        // reveal_current_in_explorer).
+        string revealPath = _galleryVisible && _folderCursor >= 0 && _folderCursor < Folders.Count
+            ? Folders[_folderCursor].Path
+            : !string.IsNullOrEmpty(name) ? Items[_selectedIndex].Path
+            : Crumbs.Count > 0 ? Crumbs[^1].Path : "";
+        if (revealPath.Length == 0)
         {
-            // RevealInExplorer reveals the file; it does not open it (issue #187).
             MenuFlyoutItem empty = Item("Show in Explorer", KeyOf(Command.RevealInExplorer), () => { });
             empty.IsEnabled = false;
             flyout.Items.Add(empty);
@@ -1412,8 +1420,7 @@ public static partial class IslandHost
                 Send(Command.RevealInExplorer);
                 RestoreCanvasFocus();
             });
-            string path = Items[_selectedIndex].Path;
-            if (!string.IsNullOrEmpty(path)) ToolTipService.SetToolTip(reveal, path);
+            ToolTipService.SetToolTip(reveal, revealPath);
             flyout.Items.Add(reveal);
         }
         AddFileCommandItems(flyout);  // issue #220 (IslandHost.FileMenu.cs)
@@ -1559,6 +1566,7 @@ public static partial class IslandHost
         AddGoItems(flyout);  // issue #220 (IslandHost.FileMenu.cs)
         flyout.Items.Add(Sep());
         flyout.Items.Add(Item("Clipping warnings", KeyOf(Command.Clipping), () => Send(Command.Clipping)));
+        flyout.Items.Add(Item("View aids", KeyOf(Command.ViewModeCycle), () => Send(Command.ViewModeCycle)));
         flyout.Items.Add(Item("Frame-time overlay", KeyOf(Command.Overlay), () => Send(Command.Overlay)));
         flyout.Items.Add(Item("Keyboard shortcuts", KeyOf(Command.Help), () => Send(Command.Help)));
     }

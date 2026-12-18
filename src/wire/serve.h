@@ -86,6 +86,9 @@ inline constexpr const char* kFeatureUsers = "users";
 inline constexpr const char* kFeatureAddresses = "addresses";
 // The owner can require phones to lock the app (serve_admin set_phone_lock; kCapsLock).
 inline constexpr const char* kFeaturePhoneLock = "phone_lock";
+// A shared folder's trash for its owner (#834, serve_trash.h): serve_admin trash_list,
+// trash_restore, trash_empty and set_trash_days; `roots` says each folder's trash size.
+inline constexpr const char* kFeatureTrash = "trash";
 // The relay server's key, in the service's secret store (never serve.json).
 inline constexpr const char* kRelayKeyName = "relay_key";
 // The VPN (docs/design/28 "The NAS as a VPN host"): offered by `driftwire serve`
@@ -180,6 +183,9 @@ class server {
     // Answers to a passphrase challenge, per counter, at least this far apart:
     // a guesser waits, and the service only ever verifies a signature.
     int min_answer_gap_ms = 1000;
+    // How often the automatic emptying of the folders' trash looks whether a new day has come
+    // (config::trash_days; it runs at most once a UTC day, by now_unix). 0: trash::kAutoCheckMs.
+    int trash_check_ms = 0;
     // A connection to the relay server ("host", port). Empty: net::resolve
     // and net::connect. The tests: their loopback relay.
     std::function<result<std::unique_ptr<link>>(const std::string& host, std::uint16_t port, int timeout_ms)> relay_connect;

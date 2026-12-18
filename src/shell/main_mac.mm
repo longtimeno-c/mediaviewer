@@ -117,6 +117,8 @@
 #include "shell/folder_model_mac.h"
 #include "meta/meta.h"
 #include "meta/tables.h"
+#include "shell/cull_hud.h"
+#include "gfx/view_aids.h"  // issue #581
 #include "shell/key_router.h"
 #include "shell/keymap.h"
 #include "shell/print_layout.h"
@@ -893,6 +895,9 @@ struct MvListMemory {
 - (BOOL)subfolderNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (void)openSubfolderAtIndex:(NSInteger)index;
 - (void)requestFolderSummaryAtIndex:(NSInteger)index;
+- (NSInteger)otherFileCount;
+- (const mv::io::dir_entry*)otherFileAtIndex:(NSInteger)index;
+- (BOOL)otherFileText:(NSInteger)index name:(BOOL)name into:(char*)buf size:(int32_t)size;
 - (NSInteger)crumbCount;
 - (BOOL)crumbPathAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (void)openCrumbAtIndex:(NSInteger)index;
@@ -1049,6 +1054,8 @@ struct MvListMemory {
 // PR 12
 - (int32_t)metaRating;
 - (std::string)metaComment;
+- (std::string)metaLabel;
+- (void)cullHudPublish:(BOOL)flash;
 - (BOOL)metaCanEdit;
 - (BOOL)metaCanRevert;
 - (void)metaSetRating:(int32_t)stars;
@@ -1544,6 +1551,25 @@ extern "C" bool mv_chrome_subfolder_path(int32_t index, char* out_buf, int32_t o
 extern "C" bool mv_chrome_subfolder_name(int32_t index, char* out_buf, int32_t out_buf_size) {
   if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
   return [g_chrome_app subfolderNameAtIndex:index into:out_buf size:out_buf_size] == YES;
+}
+extern "C" int32_t mv_chrome_file_count(void) {
+  return g_chrome_app ? static_cast<int32_t>([g_chrome_app otherFileCount]) : 0;
+}
+extern "C" bool mv_chrome_file_path(int32_t index, char* out_buf, int32_t out_buf_size) {
+  if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
+  return [g_chrome_app otherFileText:index name:NO into:out_buf size:out_buf_size] == YES;
+}
+extern "C" bool mv_chrome_file_name(int32_t index, char* out_buf, int32_t out_buf_size) {
+  if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
+  return [g_chrome_app otherFileText:index name:YES into:out_buf size:out_buf_size] == YES;
+}
+extern "C" bool mv_chrome_file_info(int32_t index, int64_t* out_size, int64_t* out_mtime_unix) {
+  if (!g_chrome_app) return false;
+  const mv::io::dir_entry* e = [g_chrome_app otherFileAtIndex:index];
+  if (!e) return false;
+  if (out_size) *out_size = static_cast<int64_t>(e->size);
+  if (out_mtime_unix) *out_mtime_unix = e->mtime_unix;
+  return true;
 }
 extern "C" void mv_chrome_open_subfolder(int32_t index) {
   if (g_chrome_app) [g_chrome_app openSubfolderAtIndex:index];
@@ -4121,6 +4147,9 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // breadcrumb trail through the tree, and the gallery's keyboard position
   // while it is on a folder tile (-1 = on the images).
   std::vector<mv::io::subdir_entry> _subdirs;
+  // The open folder's other files (folder_model::listing::files), the
+  // gallery's Files section.
+  std::vector<mv::io::dir_entry> _otherFiles;
   mv::shell::browse_path _browsePath;
   NSInteger _folderCursor;
   // Child folder we just left. Applied once, when that parent's listing arrives,
@@ -6343,6 +6372,7 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
     }
   }
   _subdirs = std::move(listing.subdirs);
+  _otherFiles = std::move(listing.files);
   if (_folderCursor >= static_cast<NSInteger>(_subdirs.size())) {
     _folderCursor = static_cast<NSInteger>(_subdirs.size()) - 1;
   }
@@ -7993,6 +8023,21 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
   return MvCopyUtf8(_subdirs[static_cast<std::size_t>(index)].path_utf8, buf, size);
 }
 
+- (NSInteger)otherFileCount {
+  return static_cast<NSInteger>(_otherFiles.size());
+}
+
+- (const mv::io::dir_entry*)otherFileAtIndex:(NSInteger)index {
+  if (index < 0 || static_cast<std::size_t>(index) >= _otherFiles.size()) return nullptr;
+  return &_otherFiles[static_cast<std::size_t>(index)];
+}
+
+- (BOOL)otherFileText:(NSInteger)index name:(BOOL)name into:(char*)buf size:(int32_t)size {
+  const mv::io::dir_entry* e = [self otherFileAtIndex:index];
+  if (!e) return NO;
+  return MvCopyUtf8(name ? e->name_utf8 : e->path_utf8, buf, size);
+}
+
 // A tile's name: a remote folder's key names nothing a person knows.
 - (BOOL)subfolderNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size {
   if (index < 0 || static_cast<std::size_t>(index) >= _subdirs.size()) return NO;
@@ -8030,6 +8075,7 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
         int32_t flags = 0;
         if (summary.photos_inside) flags |= 1;
         if (summary.search_incomplete) flags |= 2;
+        if (summary.has_other_files) flags |= 4;
         if (!summary.has_cover) {
           deliver(dir_path, true, summary.media_count, summary.subdir_count, flags, {});
           return;
@@ -8801,6 +8847,9 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuCollections: return open_collections;
     case kMenuAddToAlbum: return add_to_album;
     case kMenuAlbumFromFolder: return album_from_folder;
+    case kMenuCompare: return compare_two_up;
+    case kMenuComparePin: return compare_pin;
+    case kMenuViewMode: return view_mode_cycle;
     default: return none;
   }
 }
@@ -8996,6 +9045,9 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
       break;
     case kMenuAddToAlbum: if (![self showCollections:1]) NSBeep(); break;
     case kMenuAlbumFromFolder: if (![self showCollections:2]) NSBeep(); break;
+    case kMenuCompare: (void)[self runCommand:mv::shell::command_id::compare_two_up back:mv::shell::back_target::none]; break;
+    case kMenuComparePin: (void)[self runCommand:mv::shell::command_id::compare_pin back:mv::shell::back_target::none]; break;
+    case kMenuViewMode: (void)[self runCommand:mv::shell::command_id::view_mode_cycle back:mv::shell::back_target::none]; break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
     case kMenuMetadata: [self runCommand:mv::shell::command_id::metadata_pane back:mv::shell::back_target::none]; break;
@@ -9118,6 +9170,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   }
   if (tag == kMenuFolderTree) item.state = _treeVisible ? NSControlStateValueOn : NSControlStateValueOff;
   if (tag == kMenuPageSidebar) item.state = _pageSidebarWanted ? NSControlStateValueOn : NSControlStateValueOff;
+  // Issue #578: compare and its pin show their state, as levels.
+  if (tag == kMenuCompare) item.state = _snap.compare ? NSControlStateValueOn : NSControlStateValueOff;
+  if (tag == kMenuComparePin) {
+    item.state = _snap.compare_pinned ? NSControlStateValueOn : NSControlStateValueOff;
+    if (!_snap.compare_pinned && [self currentViewState].item != mv::shell::item_kind::still) return NO;
+  }
   if ([self menuCmdBlocked:tag]) return NO;
   switch (static_cast<MvMenuCmd>(item.tag)) {
     case kMenuOpen: case kMenuOpenFolder: case kMenuFit: case kMenuOneToOne: case kMenuFullscreen: case kMenuHelp: case kMenuSettings: case kMenuOverlay:
@@ -9359,6 +9417,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [self addMenuItem:@"Folder Tree" cmd:kMenuFolderTree key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Wider Side Pane" cmd:kMenuPaneWider key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Narrower Side Pane" cmd:kMenuPaneNarrower key:@"" mods:0 toMenu:view];
+  // The culling set: compare, its pin (issue #578).
+  [view addItem:[NSMenuItem separatorItem]];
+  [self addMenuItem:@"Compare with Previous" cmd:kMenuCompare key:@"" mods:0 toMenu:view];
+  [self addMenuItem:@"Pin Compare Reference" cmd:kMenuComparePin key:@"" mods:0 toMenu:view];
+  [self addMenuItem:@"Cycle View Aids" cmd:kMenuViewMode key:@"" mods:0 toMenu:view];  // #581
+  [view addItem:[NSMenuItem separatorItem]];
   NSMenuItem* sortHolder = [view addItemWithTitle:@"Sort By" action:nil keyEquivalent:@""];
   NSMenu* sortMenu = [[NSMenu alloc] initWithTitle:@"Sort By"];
   sortHolder.submenu = sortMenu;
@@ -9915,6 +9979,8 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
   s.tool = [self toolArmed] == YES;
   s.tool_pending = [self toolPending] == YES;
+  s.compare = _snap.compare;  // issue #578: Esc unpins, then leaves compare
+  s.compare_pinned = _snap.compare_pinned;
   return s;
 }
 
@@ -10052,6 +10118,15 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
           break;
         case mv::shell::back_target::trim: [self setTrimArmed:NO]; break;
         case mv::shell::back_target::tool: [self toolDown]; break;
+        case mv::shell::back_target::compare_unpin:  // issue #578: the pin goes first
+          _snap.compare_pinned = false;
+          ++_snap.compare_pin_seq;
+          [self pokeSnapshot];
+          break;
+        case mv::shell::back_target::compare:
+          _snap.compare = false;
+          [self pokeSnapshot];
+          break;
         case mv::shell::back_target::pane:
           if (_ws.open) {
             [self editClose];
@@ -10131,7 +10206,18 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
       return YES;
     }
     // View state the render thread draws from (levels, not edges).
-    case clipping: _snap.clipping = !_snap.clipping; [self pokeSnapshot]; return YES;
+    case clipping:
+      // Issue #581: off -> blink -> steady -> off (gfx/view_aids.h).
+      _snap.clipping = static_cast<std::uint8_t>(
+          mv::gfx::next_clipping(static_cast<mv::gfx::clipping_mode>(_snap.clipping)));
+      [self pokeSnapshot];
+      return YES;
+    case view_mode_cycle:
+      // Issue #581: peaking, R, G, B, luma, normal; one cbuffer value, no decode.
+      _snap.view_mode = static_cast<std::uint8_t>(
+          mv::gfx::next_view_mode(static_cast<mv::gfx::view_mode>(_snap.view_mode)));
+      [self pokeSnapshot];
+      return YES;
     case loupe: case loupe_release:
       // The loupe magnifies a still. On a clip or an empty canvas Z is not
       // ours: do not swallow it and then draw nothing.
@@ -10155,6 +10241,16 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case compare_two_up:
       // A level: the render thread splits only while a still is up.
       _snap.compare = !_snap.compare;
+      [self pokeSnapshot];
+      return YES;
+    case compare_pin:
+      // Issue #578: pin the still on screen as compare's left half (turning
+      // compare on), or drop the pin. The render thread shares the resident
+      // texture on the edge; nothing is decoded. A clip has nothing to pin.
+      if (!_snap.compare_pinned && [self currentViewState].item != mv::shell::item_kind::still) return YES;
+      _snap.compare_pinned = !_snap.compare_pinned;
+      if (_snap.compare_pinned) _snap.compare = true;
+      ++_snap.compare_pin_seq;
       [self pokeSnapshot];
       return YES;
     // PR 9. The overlays are levels the render thread draws from `_snap.meta`;
@@ -10234,8 +10330,23 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
           mv::shell::photos::is_key(_items[_index.current()].path_utf8)) {
         return mv::shell::photos::show_in_photos(_items[_index.current()].path_utf8) ? YES : NO;
       }
+      // In the gallery the outlined folder tile is what is shown; with no file
+      // selected at all, the open folder itself opens in Finder.
+      if (_galleryVisible && _folderCursor >= 0 && static_cast<std::size_t>(_folderCursor) < _subdirs.size()) {
+        const std::string& dir = _subdirs[static_cast<std::size_t>(_folderCursor)].path_utf8;
+        if (!mv::remote::is_key(dir)) {
+          NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dir.c_str()] isDirectory:YES];
+          [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ url ]];
+          return YES;
+        }
+      }
       NSString* path = [self currentItemPathForDrag];
-      if (!path) return NO;
+      if (!path) {
+        if (_currentDir.empty() || mv::remote::is_key(_currentDir)) return NO;
+        NSString* dir = [NSString stringWithUTF8String:_currentDir.c_str()];
+        if (!dir) return NO;
+        return [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:dir isDirectory:YES]] ? YES : NO;
+      }
       [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:path] ]];
       return YES;
     }
@@ -15661,6 +15772,7 @@ static double mv_wall_seconds() {
   if (_metaRecord) _metaRecord.reset();
   ++_metaGeneration;
   _snap.meta = mv::shell::meta_overlay{};
+  _snap.cull_flash_until_ms = 0;  // issue #582: a flash belongs to the item left
   if (_items.empty() || ![self metadataWanted]) return;
   _metaDebounce = [NSTimer scheduledTimerWithTimeInterval:0.09
                                                    target:self
@@ -15725,6 +15837,12 @@ static double mv_wall_seconds() {
     o.af[i][3] = af[i].h;
     o.af[i][4] = af[i].in_focus ? 1.0f : 0.0f;
     o.af_count = static_cast<std::uint8_t>(i + 1);
+  }
+  // Issue #582: the cull HUD's values; a write still queued counts.
+  if ([self currentEntry]) {
+    o.rating = static_cast<std::int8_t>([self metaRating]);
+    o.label = mv::shell::cull_label_of([self metaLabel]);
+    o.cull_known = true;
   }
   _snap.meta = o;
   [self pokeSnapshot];
@@ -15881,6 +15999,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   // The keystroke shows at once; the file catches up a moment later.
   [self noticeShow:stars == 0 ? std::string("Rating cleared") : mv::meta::format_rating(stars)];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15893,6 +16012,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   _metaWriter.submit(entry->path_utf8, mv::shell::rating_fields(next));
   [self noticeShow:next == 0 ? std::string("Rating cleared") : mv::meta::format_rating(next)];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15908,11 +16028,13 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   const std::string next = mv::shell::label_toggled(pressed, now);
   if (next.empty() && now.empty()) {
     [self noticeShow:"No label"];
+    [self cullHudPublish:YES];
     return YES;
   }
   _metaWriter.submit(entry->path_utf8, mv::shell::label_fields(next));
   [self noticeShow:next.empty() ? std::string("Label cleared") : "Label: " + next];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15932,6 +16054,30 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   if (!entry) return 0;
   if (const auto pending = _metaWriter.pending_rating(entry->path_utf8)) return *pending;
   return _metaRecord ? _metaRecord->s.rating : 0;
+}
+
+// Issue #582: the label the file has now (a queued one counts).
+- (std::string)metaLabel {
+  const mv::io::dir_entry* entry = [self currentEntry];
+  if (!entry) return {};
+  if (auto pending = _metaWriter.pending_label(entry->path_utf8)) return std::move(*pending);
+  return _metaRecord ? _metaRecord->s.label : std::string{};
+}
+
+// Issue #582: the cull HUD's values for the item on screen. In fullscreen or a
+// slideshow the chrome that shows the notice is hidden, so the canvas flashes
+// the line for shell::kCullFlashMs.
+- (void)cullHudPublish:(BOOL)flash {
+  if (![self currentEntry]) return;
+  _snap.meta.rating = static_cast<std::int8_t>([self metaRating]);
+  _snap.meta.label = mv::shell::cull_label_of([self metaLabel]);
+  _snap.meta.cull_known = true;
+  const bool fullscreen = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+  if (flash && (fullscreen || _slideshowActive)) {
+    _snap.cull_flash_until_ms = mv::shell::steady_ms() + mv::shell::kCullFlashMs;
+  }
+  ++_snap.meta_seq;
+  [self pokeSnapshot];
 }
 
 - (std::string)metaComment {

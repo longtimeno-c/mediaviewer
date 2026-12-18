@@ -112,6 +112,7 @@ expected folder_model::open_list(std::string title_utf8, std::vector<list_entry>
     state_->items = std::move(items);
     state_->moments = std::move(moments);
     state_->subdirs = std::move(subfolders);
+    state_->files.clear();
   }
   state_->changed.store(true, std::memory_order_release);
   if (state_->notify) state_->notify(state_->notify_user);
@@ -149,6 +150,7 @@ folder_model::listing folder_model::snapshot() const {
   listing out;
   out.items = state_->items;
   out.subdirs = state_->subdirs;
+  out.files = state_->files;
   out.is_list = state_->is_list;
   if (state_->is_list) {
     out.moments = state_->moments;
@@ -187,7 +189,8 @@ bool folder_model::is_virtual_path(std::string_view path_utf8) const noexcept {
 }
 
 status folder_model::relist_now(shared_state& state, const std::string& dir) {
-  auto listed = io::list_still_files(dir);
+  std::vector<io::dir_entry> files;
+  auto listed = io::list_still_files(dir, &files);
   if (!listed) return listed.error();
   // A folder whose subfolders cannot be read still shows its files: the
   // tiles are additive.
@@ -199,6 +202,7 @@ status folder_model::relist_now(shared_state& state, const std::string& dir) {
     if (state.dir != dir) return status::cancelled;
     state.items = std::move(listed).value();
     state.subdirs = std::move(subdirs);
+    state.files = std::move(files);
   }
   state.changed.store(true, std::memory_order_release);
   if (state.notify) state.notify(state.notify_user);
@@ -228,6 +232,7 @@ void folder_model::close() noexcept {
     state_->dir.clear();
     state_->items.clear();
     state_->subdirs.clear();
+    state_->files.clear();
     state_->moments.clear();
     state_->list_title.clear();
     state_->is_list = false;

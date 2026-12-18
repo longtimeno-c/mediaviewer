@@ -111,6 +111,7 @@ add_library(mv_wire STATIC
   ${_W}/serve.cpp ${_W}/serve.h
   ${_W}/serve_backup.cpp ${_W}/serve_backup.h
   ${_W}/serve_who_has.cpp ${_W}/serve_who_has.h
+  ${_W}/serve_trash.cpp ${_W}/serve_trash.h
   ${_W}/serve_client.cpp ${_W}/serve_client.h
   ${_W}/pair_check.cpp ${_W}/pair_check.h
   ${_W}/splice.cpp ${_W}/splice.h

@@ -317,6 +317,7 @@ result<gpu_image> upload(ID3D11Device* device, const display_image& src, std::ui
   out.format = src.format;
   out.icc_tagged = src.icc_tagged;
   out.mean_luma = mean_luma(src);
+  out.histogram = sample_histogram(src);  // issue #582, on this worker
   return out;
 }
 

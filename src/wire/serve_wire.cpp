@@ -693,6 +693,11 @@ result<config> parse_config(std::string_view text, bool any_port, bool no_roots)
     if (l->k != json::kind::boolean) return err(status::invalid_arg);
     c.phone_lock = doc->boolean("phone_lock").value_or(false);
   }
+  if (doc->find("trash_days")) {
+    const auto d = doc->integer("trash_days");
+    if (!d || *d < 0 || *d > 3650) return err(status::invalid_arg);
+    c.trash_days = *d;
+  }
   return c;
 }
 
@@ -717,6 +722,7 @@ std::string config_json(const config& c) {
   if (!c.public_name.empty()) w.key("public").string(c.public_name);
   if (c.vpn_port != 0) w.key("vpn_port").integer(c.vpn_port);
   if (c.phone_lock) w.key("phone_lock").boolean(true);
+  if (c.trash_days != 0) w.key("trash_days").integer(c.trash_days);
   w.end_object();
   return w.take();
 }

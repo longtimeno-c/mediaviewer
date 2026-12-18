@@ -388,8 +388,70 @@ TEST_CASE("mv_folder_open lists child folders and summarises a tile", "[abi][fol
   REQUIRE(summary.subdir_count == 0);
   REQUIRE((summary.flags & 4u) == 0);  // photos_inside is for a descendant cover
   REQUIRE((summary.flags & 8u) == 0);
+  REQUIRE((summary.flags & 16u) == 0);  // nothing but the photo in there
 
   REQUIRE(mv_folder_close(session.handle) == MV_OK);
+  mv::io::set_thumb_cache_dir_override({});
+}
+
+TEST_CASE("mv_folder_open lists the folder's other files (ABI 0.50)", "[abi][folder]") {
+  // A setup folder's shape: folders and installers, no photos.
+  const auto dir = temp_dir();
+  REQUIRE(::CreateDirectoryW((dir + L"\\OBS").c_str(), nullptr));
+  {
+    std::ofstream f(dir + L"\\OBS\\obs.ini", std::ios::binary);
+    f << "x";
+  }
+  for (const wchar_t* name : {L"NDI 6 Runtime.exe", L"listener5.3.exe"}) {
+    std::ofstream f(dir + L"\\" + name, std::ios::binary);
+    f << "1234";
+  }
+  mv::io::set_thumb_cache_dir_override(utf8(dir + L"\\thumbs"));
+
+  session_guard session;
+  uint64_t job = 0;
+  REQUIRE(mv_folder_open(session.handle, utf8(dir).c_str(), nullptr, &job) == MV_OK);
+  mv_completion c{};
+  REQUIRE(wait_kind(session.handle, MV_COMPLETION_FOLDER_READY, &c));
+  REQUIRE(c.status == MV_OK);
+
+  uint32_t items = 0, files = 0;
+  REQUIRE(mv_folder_count(session.handle, &items) == MV_OK);
+  CHECK(items == 0);
+  REQUIRE(mv_folder_file_count(session.handle, &files) == MV_OK);
+  REQUIRE(files == 2);
+  char name[256]{};
+  uint32_t bytes = 0;
+  REQUIRE(mv_folder_file_name(session.handle, 0, name, sizeof(name), &bytes) == MV_OK);
+  CHECK(std::string(name) == "listener5.3.exe");
+  REQUIRE(mv_folder_file_path(session.handle, 1, name, sizeof(name), &bytes) == MV_OK);
+  CHECK(std::string(name) == utf8(dir + L"\\NDI 6 Runtime.exe"));
+  mv_folder_file info{};
+  REQUIRE(mv_folder_file_at(session.handle, 1, &info) == MV_OK);
+  CHECK(info.size == 4);
+  CHECK(info.mtime_unix > 0);
+  CHECK(mv_folder_file_at(session.handle, 2, &info) == MV_ERR_INVALID_ARG);
+
+  // The OBS tile holds a file that is not media: not "Empty".
+  uint32_t subs = 0;
+  REQUIRE(mv_folder_subfolder_count(session.handle, &subs) == MV_OK);
+  REQUIRE(subs == 1);
+  REQUIRE(mv_folder_request_summary(session.handle, 0) == MV_OK);
+  REQUIRE(wait_kind(session.handle, MV_COMPLETION_FOLDER_SUMMARY, &c));
+  if (c.status != MV_OK) {
+    REQUIRE(mv_folder_request_summary(session.handle, 0) == MV_OK);
+    REQUIRE(wait_kind(session.handle, MV_COMPLETION_FOLDER_SUMMARY, &c));
+  }
+  REQUIRE(c.status == MV_OK);
+  mv_folder_summary summary{};
+  REQUIRE(mv_folder_summary_at(session.handle, 0, &summary) == MV_OK);
+  CHECK((summary.flags & 16u) != 0);
+  CHECK(summary.media_count == 0);
+
+  // Closing drops them with the rest of the listing.
+  REQUIRE(mv_folder_close(session.handle) == MV_OK);
+  REQUIRE(mv_folder_file_count(session.handle, &files) == MV_OK);
+  CHECK(files == 0);
   mv::io::set_thumb_cache_dir_override({});
 }
 

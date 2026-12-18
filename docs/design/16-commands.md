@@ -91,7 +91,7 @@ The command bar and transport are not modes: focused, `A` / `D` still walk and `
 
 `resolve_back` picks one target per press, never quits: text field → popup (`?`, go-to, find) →
 Settings → Live Photo motion → selected text → crop (cancel) → canvas tool (put down) → trim
-(disarm) → pane → gallery → slideshow → fullscreen → runner → canvas focus → result list ("Back
+(disarm) → pane → gallery → compare's pin → compare (a still, canvas focus) → slideshow → fullscreen → runner → canvas focus → result list ("Back
 to folder"; from the empty window, back to it). Nothing to leave: not handled. A confirmation in
 a pane field takes the first `Esc` (Windows: `SetMetaEdit` returns `S_FALSE`).
 `Ctrl+W` / `Alt+F4` close the window.
@@ -139,7 +139,7 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | `F` / `F11` | all | Fullscreen |
 | `Ctrl+O` | All but crop | Open media… |
 | `Ctrl+Shift+O` | All but crop | Open folder… |
-| `Ctrl+E` | all | Reveal in Explorer / Finder; a Mac Photos library item opens in Photos ([26](26-photos-library.md)) |
+| `Ctrl+E` | all | Reveal in Explorer / Finder; in the gallery the outlined folder tile, and with no file selected the open folder itself; a Mac Photos library item opens in Photos ([26](26-photos-library.md)) |
 | `Ctrl+W` | all | Close window |
 | `Ctrl+N` | all | New window (also File ▸ New Window and the Dock menu on the Mac) |
 | `Ctrl+,` | All but crop | Settings |
@@ -179,8 +179,9 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | *(unbound)* | browse | **Auto enhance** (`auto_enhance`): the Edit header's ✦ Auto ([07](07-photo-editing.md) "Auto") |
 | *(unbound)* | Viewing | **Wider / Narrower side pane** (`pane_wider` / `pane_narrower`): right column ±40, 280–720 ([20](20-edit-workspace.md) "The right column") |
 | `S` | browse, video, island | Sticky zoom on advance |
-| `C` | Viewing | Clipping blinkies |
-| `O` | Viewing | On-canvas info overlay (filename, index, exposure triangle) |
+| `C` | Viewing | Clipping: off → blinking → **steady** → off (issue #581). Steady shows the same red and blue without flashing and idles |
+| `Shift+P` | Viewing | **View aids** (issue #581): focus peaking → red → green → blue → luma → normal. A pill at the top of the canvas names what is on; View ▸ Cycle View Aids on the Mac |
+| `O` | Viewing | On-canvas info overlay (filename, index, exposure triangle), an RGB + luma histogram with the clipped / crushed share (top-right), and the cull HUD (below) |
 | `Shift+O` | Viewing | AF-point quads from maker notes already read |
 | `Shift+Z` | browse | Zoom to the AF point: 100 % on the in-focus point (`shell/af_focus.h`); "No AF point recorded" when none |
 | `I` | Viewing | Metadata pane, focused: `←` `→` tabs, `↓` tag search; `Esc` to canvas, again closes |
@@ -189,12 +190,38 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | hold `Z` | browse, video | Loupe: 100 % around the cursor or a keyboard point; arrows nudge. Same texture |
 | hold `\` | browse, video | Previous item for burst pick, from the GPU LRU (a 512 MB byte budget, 3–12 entries) (Mac: the last still, kept on the GPU) |
 | `\|` | browse, video | **Two-up compare** toggle (below); `--compare` starts with it on |
+| `P` | browse | **Pin compare reference** (issue #578): the still on screen becomes the left half, and compare comes up; `P` again unpins. View ▸ Pin Compare Reference on the Mac |
 | `;` | browse, video | Play a Live Photo's motion once with audio; `;`, `Esc` or navigation return early. Mac: not built |
 | `Ctrl+Shift+A` | all | Always on top (`HWND_TOPMOST`) |
+
+**View aids** (issue #581, `gfx/view_aids.h`, the tokens in `gfx/view_aids_tokens.h` shared by
+`blit.hlsl`, the MSL in `blit_metal.mm` and the C++ tests). One cbuffer value each, `view_mode`
+(the old `unused0`) and `clipping` (0 off, 1 blink, 2 steady); no decode, no extra pass. **Focus
+peaking** is a 3×3 Sobel on √luma, its nine samples one screen pixel apart at the mip that matches
+the screen, so what lights green is what is sharp at the size shown; a soft edge and noise stay
+dark. **Isolation** shows R, G, B or Rec.709 luma as grey, after the edit's colour. Both work on
+the tiled path too (D3D11 `ps_tile` samples its own tile).
 
 **Two-up compare** (`shell/compare.h`): current still right, the previous still's resident
 texture left, one present, no decode; pan/zoom/`0`–`4` move both at the same fit-relative scale;
 walking keeps the split. Stills only (one-up on a clip, in crop, under blackout).
+**Cull HUD** (issue #582, `shell/cull_hud.h`, drawn by `cull_hud_draw.h` in both labs): a
+pill at the bottom centre of the canvas with the rating as five stars, the colour label's
+swatch and word, or a red cross and "Rejected". It is up with `O` once the item's record (or a
+key's write) is known, and in fullscreen or a slideshow, where the chrome's notice is hidden, it
+flashes for 2 s after any rate, label, reject or clear key, the last 0.4 s fading. The host
+publishes the values in `meta_overlay` (`rating`, `label`, `cull_known`; a queued write counts)
+and the deadline as `cull_flash_until_ms`; the render thread presents during the flash and once
+more to clear, as the canvas tools' size label does, and idles with `O` up. Toggling either
+reads no file.
+
+**Pinned reference** (issue #578): `P` pins the still on screen, so walking a burst (`D`, `→`)
+compares every frame with one fixed pick under the same linked camera; the label reads
+"| pinned". The pin is one more reference to the resident texture (`share_gpu_image` on
+Windows, `gpu_image_mac::share` on the Mac): no decode, one texture held outside the LRU at
+most, and a tiled still keeps only its overview. It survives a folder change, not a device
+rebuild. `Esc` unpins first, then leaves compare (after the gallery and popups, before
+slideshow and fullscreen; with focus in a strip it returns to the canvas first).
 
 **Page sidebar.** Filmstrip hidden + multi-page PDF/DOCX/PPTX: page thumbnails down the left,
 current outlined, click turns the page. Never with the filmstrip; reserves its width; hidden
@@ -252,6 +279,9 @@ Finder's and Explorer's model on both hosts (`shell/browse_history.h`, beside `b
   (re-read on mount / eject, off the main thread), paired servers, the Photos library, then the
   trail's tree. Each row, tile and crumb is a drop target.
 - Type-to-select is `/` (letters are commands here).
+- A folder's other files (installers, documents) are rows under its photos, opened in their own
+  app with a double click or Return ([10 "Other files"](10-roadmap.md#other-files)); a folder
+  tile's right-click menu has Show in Explorer / Finder beside Share.
 
 #### Drag and drop into folders
 
