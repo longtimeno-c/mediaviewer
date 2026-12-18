@@ -21,6 +21,9 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
   /// Runs before the first call for a library with no store yet (the sample's demo albums); false
   /// when it could not yet (no catalogue), so it is tried again on the next call.
   private let seed: (@Sendable (LinkCollections, URL) async -> Bool)?
+  /// #833: blurred for sensitive content now (in the desktop's set and not shown): not a cover
+  /// while the collection has another item.
+  private let blurred: @Sendable (MediaItem) -> Bool
   private let lock = NSLock()
   private var seeding: [String: Task<Bool, Never>] = [:]
   /// The sync with the server in flight (one at a time), and when this phone last pulled; under lock.
@@ -32,11 +35,13 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
 
   public init(connection: LinkConnection, files: LinkFiles, catalogueItem: @escaping @Sendable (Int64) async -> MediaItem?,
               sources: @escaping @Sendable (LinkCollections) -> [SuggestionSource] = { _ in [] },
+              blurred: @escaping @Sendable (MediaItem) -> Bool = { _ in false },
               seed: (@Sendable (LinkCollections, URL) async -> Bool)? = nil) {
     self.connection = connection
     self.files = files
     self.catalogueItem = catalogueItem
     self.sources = sources
+    self.blurred = blurred
     self.seed = seed
   }
 
@@ -266,12 +271,16 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
     var live: [CollectionSummary] = []
     for row in json["albums"] as? [[String: Any]] ?? [] {
       let cover = (row["cover"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+      let id = row["id"] as? String ?? ""
+      let shown = await CollectionCover.item(
+        await coverItem(cover, server: server), chosen: row["cover_chosen"] as? Bool ?? false, blurred: blurred,
+        names: { await self.itemNames(of: id) }, find: { await self.item(named: $0, server: server) })
       live.append(CollectionSummary(
-        id: row["id"] as? String ?? "", name: row["name"] as? String ?? "",
+        id: id, name: row["name"] as? String ?? "",
         kind: CollectionSummary.Kind(rawValue: row["kind"] as? String ?? "") ?? .album,
         fromApp: (row["origin"] as? String) == "app", count: row["count"] as? Int ?? 0,
         pinned: row["pinned"] as? Bool ?? false,
-        cover: await coverItem(cover, server: server)))
+        cover: shown))
     }
     let deleted = (json["deleted"] as? [[String: Any]] ?? []).map {
       DeletedCollection(id: $0["id"] as? String ?? "", name: $0["name"] as? String ?? "", count: $0["count"] as? Int ?? 0)
@@ -282,6 +291,12 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
   private func coverItem(_ name: String?, server: String?) async -> MediaItem? {
     guard let name else { return nil }
     return await item(named: name, server: server)
+  }
+
+  /// The stored names of a collection's items, in its order; empty when it cannot be read.
+  private func itemNames(of id: String) async -> [String] {
+    let json = try? await call(["do": "items", "id": id])
+    return (json?["items"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
   }
 
   public func contents(of id: String) async throws -> CollectionContents {
@@ -367,6 +382,7 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
       guard offered.indices.contains(index), ids.indices.contains(index) else { return nil }
       var s = offered[index]
       s.id = ids[index]
+      s.cover = CollectionCover.index(s.cover, in: s.items, blurred: blurred)
       return s
     }
   }

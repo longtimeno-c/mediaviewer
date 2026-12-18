@@ -66,6 +66,8 @@ struct CollectionsScreen: View {
   @State private var renaming: CollectionSummary?
   @State private var renameText = ""
   @State private var path: [CollectionRoute] = []
+  /// The latest reload: an earlier one still reading when it started does not replace its answer.
+  @State private var reloads = 0
 
   private var collections: CollectionsService { model.services.collections }
 
@@ -115,6 +117,8 @@ struct CollectionsScreen: View {
     .onChange(of: model.connection.catalogue) { Task { await reload() } }
     .onChange(of: model.tab) { _, tab in if tab == .collections { Task { await reload() } } }
     .onReceive(NotificationCenter.default.publisher(for: CollectionCopy.changed)) { _ in Task { await reload() } }
+    // #833: a picture shown can be a cover again, and one blurred again cannot.
+    .onReceive(NotificationCenter.default.publisher(for: SensitiveImages.changed)) { _ in Task { await reload() } }
   }
 
   @ViewBuilder
@@ -234,8 +238,11 @@ struct CollectionsScreen: View {
   }
 
   private func reload() async {
+    reloads += 1
+    let mine = reloads
     let got = (try? await collections.list()) ?? .empty
     let offered = await collections.pending()
+    guard mine == reloads else { return }
     list = got
     pending = offered
     loaded = true

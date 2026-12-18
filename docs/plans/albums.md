@@ -272,6 +272,15 @@ The sample's store is seeded on first open (two albums from the sample's items, 
 is not on the server) and the sample offers one suggestion (its busiest day); nothing in the signed
 sample changes.
 
+**Covers with the sensitive-content blur on (#833).** The phone picks covers itself, from the album
+state it already holds, so the wire and the store's file are unchanged and peers of any age work. The
+phone's `list` answer says whether the cover is stored or the first item standing in
+(`cover_chosen`, `mv_mobile_albums.h`). When a first item standing in is blurred, `LinkCollections`
+takes the first item that is not (`CollectionCover`), the desktop's `album::cover_of` rule: a stored
+cover stays, and an album of blurred pictures only keeps its blurred cover. A suggestion's cover is
+moved before it is offered, so Keep stores the one shown. Covers are picked again after Show and when
+the app leaves the screen. With the blur off no album is read for this.
+
 ## 8. Suggested albums (Local search)
 
 Built (slice 3). `src/addons/ai/suggest.{h,cpp}` groups; `engine::album_suggestions_json` runs one

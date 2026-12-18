@@ -68,11 +68,13 @@ public final class SensitiveImages: ImageLadder, SensitiveGate, @unchecked Senda
   }
 
   public func blurAgain() {
-    lock.withLock {
+    let any: Bool = lock.withLock {
+      guard !shown.isEmpty else { return false }
       shown.removeAll()
       revisionValue += 1
+      return true
     }
-    Self.post()
+    if any { Self.post() }  // nothing was shown: nothing to draw again
   }
 
   // MARK: - The ladder, blurred where it must be
