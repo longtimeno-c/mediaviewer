@@ -58,6 +58,12 @@ struct clip_spec {
   std::string score = "cosine";
   std::string image_output, text_output;
   std::array<std::string, 4> coreml_dims{"batch_size", "num_channels", "height", "width"};
+  // #833 sensitive content: model.json "sensitive": {"head": "sensitive.bin",
+  // "levels": {"low", "standard", "high"}}. The head file (absolute; "" when
+  // the tower has none) scores this tower's vectors; a score at or over a
+  // level's threshold blurs (tools/ai-eval/sensitive-eval.py sets them).
+  std::string sensitive_file;
+  std::array<float, 3> sensitive_levels{0.9986f, 0.9925f, 0.985f};  // L/14's, docs/perf/sensitive-eval.md
   // The index key: a change of model, precision or preprocessing re-queues.
   [[nodiscard]] std::string spec_key() const { return id + "/" + precision + "/pre1"; }
 };

@@ -32,12 +32,36 @@ final class SlotThumbs: ObservableObject {
   private var failed: Set<String> = []
   private let limit = 600  // a few screens of a 2,000-tile grid
 
+  /// #833: the sensitive set's generation the tiles were made under.
+  private var sensitiveGeneration = mv_chrome_sensitive_generation()
+
   private init() {
     mv_chrome_slots_set_thumb_callback { path, jpeg in
       guard let path else { return }
       let p = String(cString: path)
       let j = jpeg.map { String(cString: $0) }
       MainActor.assumeIsolated { SlotThumbs.shared.arrived(p, j) }
+    }
+    ChromePulse.shared.add { [weak self] in
+      self?.sensitiveChanged()
+      return false
+    }
+  }
+
+  /// #833: the set or a Show changed. A tile blurred now goes at once (never shown sharp
+  /// meanwhile); every tile held is asked for again, and the host's answer is the blurred
+  /// copy or the picture as it now should be.
+  private func sensitiveChanged() {
+    let g = mv_chrome_sensitive_generation()
+    guard g != sensitiveGeneration else { return }
+    sensitiveGeneration = g
+    failed.removeAll()
+    for path in Array(images.keys) {
+      if path.withCString({ mv_chrome_path_sensitive($0) }) == 1 {
+        images[path] = nil
+        order.removeAll { $0 == path }
+      }
+      path.withCString { mv_chrome_slots_request_thumbnail($0) }
     }
   }
 

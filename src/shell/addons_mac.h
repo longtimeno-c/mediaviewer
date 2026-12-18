@@ -96,6 +96,10 @@ void MvSlotAddonsQuit();
 // now on the calling thread), for a screen's thumbnail and thumbnail_grid nodes.
 // "" when it has none (a clip, an unreadable file).
 std::string MvAddonsThumbnailPath(const std::string& path);
+// #833: a person's mark on `path` for the AI pack (mv.ai.1 set_setting
+// "sensitive_mark"): 1 blur, 0 not sensitive, -1 forget. False when the pack
+// is not attached or refused. [main-thread]
+bool MvAddonsSensitiveMark(const std::string& path, int state);
 // docs/design/25 PR 57: script add-ons. The viewer's folder model, for scripts
 // with folder.read (read through its own lock, on their workers); set once,
 // before MvAddonsStart. The item on screen comes from MvAddonsItemChanged.

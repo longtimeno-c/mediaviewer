@@ -608,6 +608,11 @@ final class FolderStore: ObservableObject {
     thumbKeys.indices.contains(index) ? thumbKeys[index] : ""
   }
 
+  /// #833: the item is blurred now (its key says so: mv_chrome_item_thumb_key).
+  func isBlurred(at index: Int) -> Bool {
+    thumbKey(at: index).contains("\n#sensitive\n") || thumbKey(at: index).hasSuffix("\n#sensitive")
+  }
+
   func slot(at index: Int) -> ThumbSlot { slot(for: thumbKey(at: index)) }
 
   /// The highlight the cell at `index` observes (the gallery and filmstrip share it).

@@ -319,6 +319,7 @@ extension GalleryView {
         highlight: store.highlight(at: index),
         isMarked: store.markedNames.contains(store.names[index]),
         isClip: store.isClip(at: index),
+        isBlurred: store.isBlurred(at: index),
         thumbKey: store.thumbKey(at: index), slot: store.slot(at: index),
         slotBadges: tileFlags.badges,
         why: search.why[index]
@@ -405,7 +406,8 @@ private struct MemoriesRow: View {
       ScrollView(.horizontal, showsIndicators: false) {
         LazyHStack(alignment: .top, spacing: 10) {
           ForEach(memories) { memory in
-            MemoryCard(memory: memory, slot: FolderStore.shared.slot(at: memory.cover))
+            MemoryCard(memory: memory, slot: FolderStore.shared.slot(at: memory.cover),
+                       isBlurred: FolderStore.shared.isBlurred(at: memory.cover))
           }
         }
         .padding(.horizontal, lead)
@@ -418,6 +420,9 @@ private struct MemoriesRow: View {
 private struct MemoryCard: View {
   let memory: GalleryMemory
   @ObservedObject var slot: ThumbSlot
+  /// #833: the cover is blurred (the core picks one that is not when the memory has one): the
+  /// gallery's "hidden" glyph over it, as on its tile.
+  var isBlurred = false
   private let width: CGFloat = 150
 
   var body: some View {
@@ -431,6 +436,7 @@ private struct MemoryCard: View {
             Rectangle().fill(.quaternary)
           }
         }
+        .overlay { if isBlurred { SensitiveBadge(diameter: 40) } }
         .clipShape(RoundedRectangle(cornerRadius: MVTheme.radius(6)))
       Text(memory.title)
         .font(MVTheme.font(12))
@@ -700,6 +706,7 @@ private struct GalleryCell: View {
   @ObservedObject var highlight: CellHighlight
   let isMarked: Bool
   let isClip: Bool
+  var isBlurred = false
   let thumbKey: String
   @ObservedObject var slot: ThumbSlot
   var slotBadges = false
@@ -740,7 +747,9 @@ private struct GalleryCell: View {
             .strokeBorder(highlight.isCurrent && !onFolders ? MVTheme.accent : .clear, lineWidth: 2)
             .animation(fade, value: highlight.isCurrent && !onFolders)
         )
-        .overlay { if isClip { PlayBadge(diameter: 40) } }
+        .overlay {
+          if isBlurred { SensitiveBadge(diameter: 40) } else if isClip { PlayBadge(diameter: 40) }
+        }
         .overlay(alignment: .topTrailing) { if isMarked { MarkBadge() } }
         // docs/design/25 PR 59: the add-ons' badges, from a table (no add-on call per
         // tile); with no add-on contributing badges the cell is exactly the plain one.
