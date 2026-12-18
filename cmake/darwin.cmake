@@ -282,6 +282,8 @@ add_library(mv_image STATIC
   src/image/half.h
   src/image/pipeline.cpp
   src/image/pipeline_mac.cpp
+  src/image/histogram64.cpp
+  src/image/histogram64.h
   src/image/upload_mac.mm
   src/image/thumb.cpp
   src/image/thumb_pixels.cpp
@@ -1049,6 +1051,7 @@ if(MV_BUILD_TESTS)
     tests/test_print_layout.cpp
     tests/test_edit_workspace.cpp
     tests/test_compare_source.cpp
+    tests/test_culling.cpp
     tests/test_pane_width.cpp
     tests/test_video_timeline.cpp
     tests/test_export_carried.cpp

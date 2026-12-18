@@ -182,6 +182,7 @@ enum ViewCommand {
   static let zoom200: Int32 = 39
   static let zoom400: Int32 = 40
   static let clipping: Int32 = 46
+  static let viewModeCycle: Int32 = 237  // #581
 }
 
 public struct CommandBarView: View {
@@ -275,6 +276,7 @@ public struct CommandBarView: View {
             }
             FlyoutRule()
             FlyoutItem(title: "Clipping warnings", shortcut: key("Clipping")) { close(); mv_chrome_run_command(ViewCommand.clipping) }
+            FlyoutItem(title: "View aids", shortcut: key("View aids")) { close(); mv_chrome_run_command(ViewCommand.viewModeCycle) }
             FlyoutItem(title: "Frame-time overlay", shortcut: key("Frame-time overlay")) { close(); mv_chrome_menu(kMenuOverlay) }
             FlyoutItem(title: "Keyboard shortcuts", shortcut: key("Keyboard shortcuts")) { close(); mv_chrome_menu(kMenuHelp) }
           }
