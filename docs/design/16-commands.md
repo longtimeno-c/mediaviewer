@@ -261,8 +261,18 @@ Finder's and Explorer's model on both hosts (`shell/browse_history.h`, beside `b
   shows its title and count instead. The grid starts right of the folder pane, never under it.
 - Its folders are tiles ahead of its photos, as a local folder's are (the server's top: its named
   folders), opened with a double click or Return; a folder of folders alone lands on its first
-  tile. Only a folder with neither says it is empty. A remote tile is a plain folder: no count or
-  cover (each would be a listing over the network).
+  tile. Only a folder with neither says it is empty. A remote folder's tile has a count and covers
+  (#835, `remote::library::cover`) as a local one does: from the listing kept on disk and the tiles
+  already made here, with no network; a server that offers `thumb` also lists a folder never
+  listed here once (kept like any listing) and its covers come from the server as small JPEGs.
+  Without either, the tile is a plain folder.
+- Another computer's tiles (#835): the server's `thumb` (a 512 px JPEG made there, tens of KB)
+  when it offers one, else the file as before (a still whole, a RAW over 16 MB by its head, a
+  clip's poster by range reads). At most two tiles use the network at once
+  (`remote::config::tile_fetches`); a tile whose cell has left the screen is called off while it
+  waits or fetches (Mac: `mv_chrome_thumb_gone` → `folder_model::thumb_gone`, the provider's ctx;
+  Windows: outside the range `mv_folder_thumbs_visible` names, by more than 8 cells). Windows
+  makes a remote folder's tiles only as `mv_folder_thumbs_visible` asks, never a backfill.
 - The grid's scroll comes back with Back / Forward (Mac `GalleryScroll`, per folder); any other
   arrival starts at the top on what the host selected. Listings load on the pool as before.
 - The folder pane (`Ctrl+Shift+E`, Mac) leads with places: the home folders, every mounted volume
