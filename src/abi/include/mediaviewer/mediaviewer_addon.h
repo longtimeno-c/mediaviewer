@@ -1209,6 +1209,15 @@ typedef struct mv_host_api {
    * file of that name is there now (both kept). MV_ERR_NOT_FOUND when the bin
    * no longer has it (emptied, or put back already). Appended with trash_item. */
   mv_status(MV_CALL* put_back_item)(void* host, const char* key_utf8, const char* at_utf8, uint32_t* out_taken);
+  /* [worker-thread] #832 S4, the clear-out journal: Photos keys ("photos:<id>")
+   * about to be deleted on purpose, noted before PhotoKit is asked. The
+   * host's backup moves their copies to its trash however many there are
+   * (its library-reset guard counts only the others). A key never deleted
+   * expires from the journal by itself. `withdraw` = 1 takes keys out again
+   * (the person declined the system's prompt for them). MV_ERR_IO when the
+   * journal could not be saved; MV_ERR_UNSUPPORTED_FORMAT on a host with no
+   * Photos library. Appended after put_back_item. */
+  mv_status(MV_CALL* note_deleted_photos)(void* host, const char* const* keys_utf8, uint32_t count, uint32_t withdraw);
 } mv_host_api;
 
 #define MV_ADDON_TREE_SUBTREE 1u

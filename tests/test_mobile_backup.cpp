@@ -569,10 +569,12 @@ namespace {
 // One run with Photos' deletions: the last report and the keys it finished with.
 std::pair<bk::status_report, std::vector<std::string>> run_deleting(bk::target& t, camera_roll& roll, std::vector<bk::item> items,
                                                                      std::vector<std::string> deleted, bk::ledger& l,
-                                                                     const fs::path& scratch, const std::string& root) {
+                                                                     const fs::path& scratch, const std::string& root,
+                                                                     std::vector<std::string> deliberate = {}) {
   bk::engine e(options_for(scratch, root), t, roll, l);
   e.set_items(std::move(items));
   e.set_deleted(std::move(deleted));
+  e.set_deliberate(std::move(deliberate));
   mob::cancel_flag cancel;
   bk::status_report last;
   (void)e.run(&cancel, [&](const bk::status_report& s) { last = s; });
@@ -900,6 +902,24 @@ TEST_CASE("backup: a file another photo relies on stays, a refused one does not 
     auto [some, some_done] = run_deleting(*target, roll, kept, all, **ledger, scratch, root);
     CHECK(some.trashed > 0);
     CHECK(trashed_under(nas) == some.trashed);
+  }
+
+  SECTION("#832 S4: a clear-out's deletions (its journal) go however many there are") {
+    const int count = (static_cast<int>(bk::kMaxDeletedAtOnce) + 1) * 3;  // a third unjournalled: over the limit
+    camera_roll roll(phone.root / "roll", scratch, count, 5);
+    auto ledger = bk::ledger::open((phone.root / "ledger.db").string());
+    REQUIRE(ledger);
+    REQUIRE(run_deleting(*target, roll, roll.items, {}, **ledger, scratch, root).first.now == bk::state::done);
+    std::vector<std::string> all, journal;
+    for (const auto& it : roll.items) all.push_back(it.key);
+    // Two thirds binned by Clear out; the other third gone too, unjournalled (more than the limit).
+    for (int i = 0; i < count * 2 / 3; ++i) journal.push_back(all[static_cast<std::size_t>(i)]);
+    auto [report, done] = run_deleting(*target, roll, {}, all, **ledger, scratch, root, journal);
+    std::size_t journalled_files = 0;
+    for (int i = 0; i < count * 2 / 3; ++i) journalled_files += roll.items[static_cast<std::size_t>(i)].resources.size();
+    CHECK(report.trashed == journalled_files);
+    CHECK(trashed_under(nas) == journalled_files);
+    CHECK(done.size() == all.size());
   }
 }
 

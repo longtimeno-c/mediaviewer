@@ -10013,7 +10013,7 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     return w.take();
   };
   const bool writes = op == "decide" || op == "undo" || op == "keep_pile" || op == "keep_like" || op == "forget" ||
-                      op == "commit" || op == "photos_binned" || op == "put_back";
+                      op == "commit" || op == "photos_binned" || op == "put_back" || op == "photos_journal";
   if (writes && options_.read_only) return error("read_only");
   clearout_db* cdb = clearout_db_locked();
   if (writes && !cdb) return error("unavailable");
@@ -10124,6 +10124,28 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     }
     return ks;
   };
+  if (op == "photos_journal") {
+    // #832 S4: before the chrome asks PhotoKit, the staged Photos bins it is
+    // about to delete go into the host's clear-out journal, so the backup
+    // moves their copies however many there are. Only bins still staged.
+    // "withdraw": the ones the person then declined in the system's prompt.
+    const bool withdraw = req.boolean("withdraw").value_or(false);
+    const auto staged_rows = cdb->decisions();
+    std::vector<std::string> ks;
+    for (const std::string& k : keys_of("keys")) {
+      const auto d = staged_rows.find(k);
+      if (is_photos_key(k) && (withdraw || (d != staged_rows.end() && d->second.decision == clearout_decision::bin))) {
+        ks.push_back(k);
+      }
+    }
+    if (ks.empty()) return R"({"noted":0})";
+    if (auto noted = host_.note_deleted_photos(ks, withdraw); !noted) {
+      return error(noted.error() == status::unsupported_format ? "unsupported" : "io");
+    }
+    json::writer w;
+    w.begin_object().key("noted").integer(static_cast<std::int64_t>(ks.size())).end_object();
+    return w.take();
+  }
   if (op == "photos_binned") {
     // The chrome's PhotoKit delete went through (the system asked): recorded,
     // for the backups (S4), and the decisions forgotten.

@@ -715,6 +715,19 @@ mv_status MV_CALL t_put_back_item(void* host, const char* key, const char* at, u
   });
 }
 
+mv_status MV_CALL t_note_deleted_photos(void* host, const char* const* keys, uint32_t count, uint32_t withdraw) {
+  return guarded([&] {
+    if (!keys && count > 0) return MV_ERR_INVALID_ARG;
+    const auto& fn = self(host).services().note_deleted_photos;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    std::vector<std::string> ks;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (keys[i] && std::string_view(keys[i]).starts_with("photos:")) ks.emplace_back(keys[i]);
+    }
+    return fn(ks, withdraw != 0) ? MV_OK : MV_ERR_IO;
+  });
+}
+
 // ---- v3: screens and slots (docs/design/25 PRs 58-59) ------------------------------
 
 std::string str_of(const char* s) { return s ? std::string(s) : std::string(); }
@@ -1719,6 +1732,7 @@ host_table::host_table(host_services services) : svc_(std::move(services)) {
   if (svc_.face_hints) api_.face_hints = &t_face_hints;  // People: faces the camera marked
   if (svc_.trash_item) api_.trash_item = &t_trash_item;              // #832 S3: Clear-out
   if (svc_.put_back_item) api_.put_back_item = &t_put_back_item;
+  if (svc_.note_deleted_photos) api_.note_deleted_photos = &t_note_deleted_photos;  // #832 S4
 }
 
 void host_table::set_negotiated(std::uint32_t version) noexcept { api_.host_api = version; }
