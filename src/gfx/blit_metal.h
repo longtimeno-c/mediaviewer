@@ -29,7 +29,8 @@ struct blit_params_mac {
   float origin_y = 0.0f;
   // The theme's canvas token, linear RGB — same as blit_params (issue #408).
   float theme_background[3] = {0.016f, 0.018f, 0.024f};
-  bool clipping = false;
+  std::uint8_t clipping = 0;   // gfx::clipping_mode (issue #581: 2 steady)
+  std::uint8_t view_mode = 0;  // gfx::view_mode (issue #581)
   float time_seconds = 0.0f;
   bool pixel_grid = true;
   // PR 10 edit geometry: output uv -> source uv (edit::placement::map). With

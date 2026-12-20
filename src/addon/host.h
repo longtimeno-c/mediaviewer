@@ -162,6 +162,9 @@ struct host_services {
   // The faces a camera marked in a still's XMP (meta::read_face_regions),
   // oriented as shown. Empty leaves face_hints NULL.
   std::function<std::vector<mv_addon_face_hint>(const std::string& path)> face_hints;
+  // #833: a JPEG tile blurred past recognition (image::blur_thumb_jpeg).
+  // Empty leaves jpeg_sensitive_blur NULL.
+  std::function<result<std::vector<std::uint8_t>>(std::span<const std::uint8_t> jpeg)> jpeg_sensitive_blur;
   // A JPEG-512 made now and not stored (media::make_thumbnail_jpeg).
   std::function<result<std::vector<std::uint8_t>>(const std::string& path, std::int64_t pts_ms)> thumbnail_make;
   // Settings → Local search: attach the AI pack without opening the towers

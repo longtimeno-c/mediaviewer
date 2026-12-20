@@ -206,6 +206,29 @@ result<bool> host::put_back_item(const std::string& key, const std::string& at) 
   return taken == 0;
 }
 
+bool host::has_jpeg_sensitive_blur() const noexcept {
+  return api_ &&
+         api_->struct_size >= offsetof(mv_host_api, jpeg_sensitive_blur) + sizeof(api_->jpeg_sensitive_blur) &&
+         api_->jpeg_sensitive_blur;
+}
+
+result<std::vector<std::uint8_t>> host::jpeg_sensitive_blur(std::span<const std::uint8_t> jpeg) const {
+  if (!has_jpeg_sensitive_blur()) return err(status::unsupported_format);
+  std::vector<std::uint8_t> out(64u * 1024u);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    uint64_t n = 0;
+    const mv_status s = api_->jpeg_sensitive_blur(api_->host, jpeg.data(), static_cast<uint64_t>(jpeg.size()), out.data(),
+                                                  static_cast<uint64_t>(out.size()), &n);
+    if (s == MV_OK) {
+      out.resize(static_cast<std::size_t>(n));
+      return out;
+    }
+    if (s != MV_ERR_INVALID_ARG || n <= out.size() || n > (8u << 20)) return err(to_status(s));
+    out.resize(static_cast<std::size_t>(n));
+  }
+  return err(status::internal);
+}
+
 bool host::has_jpeg_face_crop() const noexcept {
   return api_ && api_->struct_size >= offsetof(mv_host_api, jpeg_face_crop) + sizeof(api_->jpeg_face_crop) &&
          api_->jpeg_face_crop;

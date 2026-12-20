@@ -17,12 +17,14 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -90,6 +92,15 @@ struct file {
   std::int64_t mtime = 0;
 };
 
+// A remote folder's tile (docs/design/16 "Folder covers"): its counts and up to
+// io::kFolderCovers files to show, those whose tiles are already made first.
+struct folder_cover {
+  bool listed = false;  // a listing was found (kept here, or listed now)
+  std::uint32_t media = 0;
+  std::uint32_t folders = 0;
+  std::vector<struct file> covers;
+};
+
 struct listing {
   std::string title;  // the folder's own name (a named folder's label, the server's name)
   // The server did not answer: this is the folder as it was last listed here,
@@ -134,6 +145,10 @@ struct config {
   // the worker that connected, never under the library's locks; the host hands it on (the
   // Mac mounts the server's LAN share, remote/lan_share.h). Null: nothing.
   std::function<void(const std::string& server_id)> on_online;
+  // Tiles that use the network at once, at most (issue #835): each is a round trip or a whole
+  // original sharing the link with the viewer's own fetch. A tile waiting for its turn whose
+  // cell has gone (its ctx cancelled, or `cancel` set) ends without a byte.
+  int tile_fetches = 2;
 };
 
 // How the last connect reached a server (mobile::route_report, without the failures).
@@ -226,6 +241,12 @@ class library {
   // `cancel` (the viewer moved on) stops it as `ctx`'s cancel does, network waits included.
   [[nodiscard]] result<std::vector<std::uint8_t>> tile(std::string_view file_key, const job_context* ctx = nullptr,
                                                        const mobile::cancel_flag* cancel = nullptr);
+  // A subfolder's cover (folder_cover above). From the listing kept on disk and the tiles
+  // already made, no network; with `live`, a server that offers `thumb` lists a folder never
+  // listed here once (kept like any listing) and its covers may be tiles still to make (from
+  // `thumb`, a small JPEG each). Without `thumb`, covers are only tiles already made. BLOCKS.
+  [[nodiscard]] result<folder_cover> cover(std::string_view folder_key, bool live = true,
+                                           const mobile::cancel_flag* cancel = nullptr);
   // The tile's file when one was made (no network). For the viewer's first picture.
   [[nodiscard]] std::optional<std::string> cached_tile(std::string_view file_key);
   // The original, fetched whole into the cache if it is not there: its local
@@ -301,6 +322,9 @@ class library {
     std::atomic<std::uint64_t> whole_fetches{0};  // originals fetched whole and kept
     std::atomic<std::uint64_t> head_reads{0};
     std::atomic<std::uint64_t> listings{0};
+    std::atomic<std::uint64_t> thumb_fetches{0};  // tiles the server made (`thumb`)
+    std::atomic<int> tiles_running{0};            // tiles using the network now
+    std::atomic<int> tiles_peak{0};               // the most at once
   };
   [[nodiscard]] const counters& stats() const noexcept { return stats_; }
 
@@ -353,6 +377,13 @@ class library {
   std::map<std::string, std::shared_ptr<fetch_state>, std::less<>> fetching_;  // by file key
   std::atomic<std::uint64_t> gen_{1};
   counters stats_;
+  // The tile fetches' turns (config::tile_fetches).
+  std::mutex tile_m_;
+  std::condition_variable tile_cv_;
+  int tile_slots_used_ = 0;  // under tile_m_
+  // Folders listed for their covers this run (cover(), live): once each.
+  std::mutex covered_m_;
+  std::set<std::string, std::less<>> covered_;
 };
 
 }  // namespace mv::remote

@@ -165,6 +165,10 @@ class host {
   [[nodiscard]] result<trashed> trash_item(const std::string& key) const;
   [[nodiscard]] result<bool> put_back_item(const std::string& key, const std::string& at) const;
   [[nodiscard]] result<std::vector<mv_addon_face_hint>> face_hints(const std::string& path) const;
+  // #833: a tile blurred past recognition, for the shared packs; an older host
+  // has none (has_jpeg_sensitive_blur() false: the asset's tiles are left out).
+  [[nodiscard]] bool has_jpeg_sensitive_blur() const noexcept;
+  [[nodiscard]] result<std::vector<std::uint8_t>> jpeg_sensitive_blur(std::span<const std::uint8_t> jpeg) const;
   [[nodiscard]] bool has_jpeg_face_crop() const noexcept;
   [[nodiscard]] result<std::vector<std::uint8_t>> jpeg_face_crop(std::span<const std::uint8_t> jpeg,
                                                                  const std::array<float, 4>& box, std::uint32_t max_edge,

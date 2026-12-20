@@ -37,6 +37,7 @@
 #include "mobile/files.h"
 #include "mobile/link.h"
 #include "mobile/link_generation.h"
+#include "emulated_path.h"
 #include "mobile/link_payload.h"
 #include "mobile/link_thumbs.h"
 #include "mobile/mv_mobile_link.h"
@@ -574,6 +575,66 @@ TEST_CASE("link race: a dead local address loses to the named public route", "[m
   mob::route_report nothing;
   CHECK_FALSE(none.connect(nothing));
   CHECK_FALSE(nothing.failures.empty());
+}
+
+TEST_CASE("link race: at home the LAN address wins over a public name that answers as fast or faster",
+          "[mobile-link]") {
+  // The owner's report (2026-12-14): a router that loops its own public address back answers as
+  // fast as the server's LAN address, and a public winner sent every byte through the router.
+  rig r;
+  r.pair_now();
+
+  SECTION("a LAN address that answered wins, even when its handshake outlasts the public delay") {
+    // The LAN path is the slower of the two here (100 ms round trips against none): its
+    // handshake's few round trips take longer than public_delay_ms (400 ms), as on a busy device
+    // or a CI runner. It answered (TCP), so it is home: the public name waits for it. Before it
+    // did, the public name won every time here (and with 25 ms round trips on a busy runner).
+    // The rig's service listens on the IPv6 loopback (its public name is "localhost").
+    mv::test::path_proxy lan({.address = "::1", .port = r.port}, 100, 0);
+    REQUIRE(lan.ok());
+    for (int i = 0; i < 3; ++i) {
+      mob::service_config c = r.config();
+      c.local = "127.0.0.1:" + std::to_string(lan.port());
+      c.public_name = "localhost:" + std::to_string(r.port);
+      mob::link_session s(c);
+      mob::route_report report;
+      REQUIRE(s.connect(report));
+      CHECK_FALSE(report.over_internet);
+      CHECK(report.address == c.local);
+    }
+  }
+
+  SECTION("a LAN address that refuses does not hold the public name back") {
+    mob::service_config c = r.config();
+    c.local = "127.0.0.1:1";  // refused at once
+    c.public_name = "localhost:" + std::to_string(r.port);
+    c.public_delay_ms = 4000;
+    mob::link_session s(c);
+    mob::route_report report;
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(s.connect(report, nullptr, 8000));
+    CHECK(report.over_internet);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(3000));
+  }
+
+  SECTION("a LAN address that answers and then says nothing holds the public name back only a while") {
+    // Another device at the LAN address: its port takes the connection (the OS's backlog; nobody
+    // accepts) and never speaks. The public name starts 400 ms + 2 s in, not at the LAN's
+    // handshake deadline (8 s).
+    auto silent = dw::net::listen(true);
+    REQUIRE(silent);
+    mob::service_config c = r.config();
+    c.local = "127.0.0.1:" + std::to_string((*silent)->port());
+    c.public_name = "localhost:" + std::to_string(r.port);
+    mob::link_session s(c);
+    mob::route_report report;
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(s.connect(report, nullptr, 8000));
+    const auto took = std::chrono::steady_clock::now() - t0;
+    CHECK(report.over_internet);
+    CHECK(took >= std::chrono::milliseconds(2000));
+    CHECK(took < std::chrono::milliseconds(6000));
+  }
 }
 
 TEST_CASE("sync: copy, hash check, install, resume, signatures and generations", "[mobile-link]") {

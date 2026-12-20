@@ -202,10 +202,17 @@ std::vector<const collection*> by_name(const state& s, bool want_deleted) {
 std::vector<const collection*> live(const state& s) { return by_name(s, false); }
 std::vector<const collection*> deleted(const state& s) { return by_name(s, true); }
 
-const entry* cover_of(const collection& a) {
+const entry* cover_of(const collection& a) { return cover_of(a, {}); }
+
+const entry* cover_of(const collection& a, const std::function<bool(const item_ref&)>& avoid) {
   const auto it = a.entries.find(a.cover.v);
   if (it != a.entries.end() && it->second.present.v) return &it->second;
   const auto list = ordered(a);
+  if (avoid) {
+    for (const entry* e : list) {
+      if (!avoid(e->ref)) return e;
+    }
+  }
   return list.empty() ? nullptr : list.front();
 }
 
