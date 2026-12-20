@@ -519,7 +519,8 @@ TEST_CASE("strip: EXIF blocks", "[meta][privacy][strip]") {
 
   // Damaged blocks are walked safely.
   for (std::size_t n : {0u, 4u, 8u, 12u, 30u}) {
-    bytes cut(exif_block().begin(), exif_block().begin() + static_cast<std::ptrdiff_t>(std::min(n, exif_block().size())));
+    bytes cut = exif_block();
+    cut.resize(std::min(n, cut.size()));
     mv::meta::strip::report rr;
     mv::meta::strip::strip_tiff(cut, p, false, rr);
   }
