@@ -36,6 +36,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -44,6 +46,7 @@
 #include "wire/net.h"
 #include "wire/secrets.h"
 #include "wire/serve_convert.h"
+#include "wire/serve_thumb.h"
 #include "wire/serve_wire.h"
 #include "wire/splice.h"
 #include "core/result.h"
@@ -83,6 +86,9 @@ inline constexpr const char* kFeatureUsers = "users";
 inline constexpr const char* kFeatureAddresses = "addresses";
 // The owner can require phones to lock the app (serve_admin set_phone_lock; kCapsLock).
 inline constexpr const char* kFeaturePhoneLock = "phone_lock";
+// A shared folder's trash for its owner (#834, serve_trash.h): serve_admin trash_list,
+// trash_restore, trash_empty and set_trash_days; `roots` says each folder's trash size.
+inline constexpr const char* kFeatureTrash = "trash";
 // The relay server's key, in the service's secret store (never serve.json).
 inline constexpr const char* kRelayKeyName = "relay_key";
 // The VPN (docs/design/28 "The NAS as a VPN host"): offered by `driftwire serve`
@@ -160,6 +166,9 @@ class server {
     std::function<bool(const std::array<std::uint8_t, 32>&)> may_write;
     // Tests: a volume's free bytes, instead of asking the OS.
     std::function<std::uint64_t(const std::string&)> free_bytes;
+    // Tests: sets a delivered file's time to when its photo was taken (io::set_file_times),
+    // so a volume that refuses it can be shown. Empty: io::set_file_times.
+    std::function<bool(const std::string& path, std::int64_t taken)> stamp_file;
     // Tests: a move between two named folders always copies, checks and removes, as one
     // across volumes does (serve_wire.h "changing"), so that path runs on one disk.
     bool copy_moves = false;
@@ -174,6 +183,9 @@ class server {
     // Answers to a passphrase challenge, per counter, at least this far apart:
     // a guesser waits, and the service only ever verifies a signature.
     int min_answer_gap_ms = 1000;
+    // How often the automatic emptying of the folders' trash looks whether a new day has come
+    // (config::trash_days; it runs at most once a UTC day, by now_unix). 0: trash::kAutoCheckMs.
+    int trash_check_ms = 0;
     // A connection to the relay server ("host", port). Empty: net::resolve
     // and net::connect. The tests: their loopback relay.
     std::function<result<std::unique_ptr<link>>(const std::string& host, std::uint16_t port, int timeout_ms)> relay_connect;
@@ -192,12 +204,26 @@ class server {
     // Clips the phone can't play (docs/plans/phone-clip-convert.md): the host's converter, or
     // none. With one, every session's caps list `convert`. set_converter changes it later.
     std::shared_ptr<convert::service> converter;
+    // Small JPEGs of the pictures (issue #835, serve_wire.h "thumb"): the host's tile maker, or
+    // none. With one, every session's caps list `thumb`. set_thumbs changes it later.
+    std::shared_ptr<thumbs::service> thumbs;
     // The NAS as a VPN host (docs/design/28): the owner may turn on a relay of
     // this service's own that forwards (the Tunnel/VPN exit, as `driftwire host
     // vpn on` does). Only `driftwire serve` offers it; a host runs its own relay.
     bool vpn = false;
     // The tests: that relay's options before it starts (loopback, a private site).
     std::function<void(relay::server::options&)> vpn_tweak;
+    // The library's albums (docs/plans/albums.md §3, addons/driftwire/serve_albums.h). Empty: no `albums` op is
+    // offered. `sync(since, put, may_edit, only)` answers {revision, album state JSON}; `only`
+    // is the albums a limited device may see (nullopt: all). `allows(only, root, rel)`: a file
+    // a guest may read because an album it sees holds it. Any thread.
+    struct album_hooks {
+      std::function<result<std::pair<std::int64_t, std::string>>(
+          std::int64_t since, std::string_view put, bool may_edit, const std::optional<std::set<std::string>>& only)>
+          sync;
+      std::function<bool(const std::set<std::string>& only, std::string_view root, std::string_view rel)> allows;
+    };
+    album_hooks albums;
   };
 
   // Listens and returns. status::not_found when the store has no usable
@@ -238,6 +264,8 @@ class server {
   // The converter turned on or off: sessions that start from now see the change in their
   // caps; one already listing `convert` is answered unsupported {"why":"off"} without one.
   void set_converter(std::shared_ptr<convert::service> c);
+  // The tile maker found or gone (the host's clip helper moved): as set_converter.
+  void set_thumbs(std::shared_ptr<thumbs::service> t);
   void stop() noexcept;
 
  private:

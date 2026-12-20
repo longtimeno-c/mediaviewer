@@ -46,6 +46,13 @@ void set_addon_settings_dir_override(std::string_view utf8_dir);  // tests; empt
 [[nodiscard]] result<std::string> phone_dir();
 void set_phone_dir_override(std::string_view utf8_dir);  // tests; empty restores
 
+// Albums (docs/plans/albums.md §2): this computer's albums and each paired server's cache:
+// "MediaViewer\albums" under %LocalAppData% on Windows, "MediaViewer/Albums" under
+// ~/Library/Application Support on Mac. Not a cache: the owner's albums live here. NOT created
+// here: the first save makes it.
+[[nodiscard]] result<std::string> albums_dir();
+void set_albums_dir_override(std::string_view utf8_dir);  // tests; empty restores
+
 // PR 15: where Ctrl+Alt+C / ⌘⌥C writes the flattened copy it puts on the
 // clipboard (%LocalAppData%\MediaViewer\clipboard, ~/Library/Caches/
 // MediaViewer/Clipboard). Never the browsed folder. Created if missing.

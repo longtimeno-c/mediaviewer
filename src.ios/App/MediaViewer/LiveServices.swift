@@ -32,6 +32,12 @@ enum LiveServices {
     // Changing files: a folder listed live from the server (file mode), and a catalogue's folders,
     // each found on the server first; what left a catalogue folder is hidden there (`gone`).
     services.changes = FileModeChanges(files: link.files, gone: gone)
+    // Albums and kept collections (docs/plans/albums.md §7): one store per library on this phone. The
+    // sample's is seeded with demo albums and offers one suggestion; producers (the timeline's trips
+    // and On this day) plug in as further sources.
+    services.collections = LinkCollections(
+      connection: link.connection, files: link.files, catalogueItem: { await catalogue.item(asset: $0) },
+      sources: { [SampleCollections.Suggestions(collections: $0)] }, seed: SampleCollections.seed)
     // The sample library (a static copy, no server): its folders changeable on this phone, as a demo.
     return SampleChanges.wrap(services, isSample: { connection.current.isSample },
                               stamp: { connection.current.catalogue.map { "\($0.epoch)" } ?? "" })
@@ -152,6 +158,23 @@ struct ModeLibrary: LibraryStore {
     }
     return without(gone, list)
   }
+
+  /// #814, #815: the catalogue's (file mode lists folders, never a library-wide timeline).
+  func timeline(days: String?) async throws -> any MediaList {
+    guard !inFileMode(mode()) else { return ArrayMediaList([]) }
+    let list = try await catalogue.timeline(days: days)
+    guard !gone.isEmpty else { return list }
+    let dropped = (0..<list.count).contains { gone.contains(list.item(at: $0).id.raw) }
+    // The core's days kept (No date too), not worked out again from file times.
+    return dropped ? ArrayMediaList.timeline(list, without: { gone.contains($0.id.raw) }) : list
+  }
+
+  func moments(today: Int) async throws -> [Memory] {
+    guard !inFileMode(mode()) else { return [] }
+    return try await catalogue.moments(today: today)
+  }
+
+  var suggestions: SuggestedCollections? { catalogue.suggestions }
 
   func folders(under parent: Folder?) async throws -> [Folder] {
     let found = try await store(for: parent).folders(under: parent)

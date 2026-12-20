@@ -109,6 +109,13 @@ catalogue) opens in **file mode**:
   go in the same cache, so a folder opened again is in order at once. The folder is passed on
   re-sorted (`LibraryStore.redated`) at most every 1.5 s while it is read, and once at the end.
   A file that says no date (many exports leave `mvhd` zero) keeps its mtime.
+  A RAW built on TIFF (DNG, ARW, NEF, CR2) is dated from the directories at its start
+  (`FileTags.tiffTakenAt`): ImageIO opens no RAW it has only the head of, though the date is in
+  the first few KB. Measured on 3,000 originals from the owner's Photos library (2026-12-14): where
+  a photo carries an EXIF capture date the phone's reading agrees with Photos'; 24% of the photos
+  and 17% of the clips carry no date at all (saved from messages, screenshots sent on, exports), and
+  nothing else in the file or its name dates them, so those are right only when the copy's mtime
+  is (a MediaViewer backup sets it to the date Photos holds).
 - A line above the results: "Smart search (words, faces, places and sounds) needs Local search.
   Install it on your Mac or PC and index this library."
 - **Other files** (owner, 2026-11-18): a NAS folder also holds PDFs, game saves, archives and the

@@ -373,6 +373,18 @@ constexpr binding kBindings[] = {
     row(C(']'), mod_ctrl, kViewing, edge, folder_forward),
     row(C('N'), mod_ctrl | mod_shift, kViewing, edge, new_folder),
     row(C('V'), mod_ctrl, kViewing, edge, paste_files),
+    // #814: the Timeline, beside Ctrl+F's search (Ctrl+T trims a clip; Shift+T is the page bar).
+    row(C('T'), mod_ctrl | mod_shift, kViewing, edge, timeline_open),
+    // docs/plans/albums.md: the Collections view (also from the empty window), and
+    // adding the selection to an album. A folder as an album ships unbound (the
+    // File menu, the Collections view's button, Settings).
+    row(C('L'), mod_ctrl, kNotCrop, edge, open_collections),
+    row(C('L'), mod_ctrl | mod_shift, kViewing, edge, add_to_album),
+    row(key::none, mod_none, kViewing, edge, album_from_folder),
+    // The culling set, one appended block. Issue #578: plain P was trim
+    // preview only (kTrim); in browse it pins compare's reference.
+    row(C('P'), mod_none, kBrowse, edge, compare_pin),
+    row(C('P'), mod_shift, kViewing, edge, view_mode_cycle),  // #581
 };
 
 // The router's index stores row + 1 in a byte.
@@ -612,6 +624,12 @@ constexpr command_info kCommands[] = {
     {folder_forward, "Go forward"},
     {new_folder, "New folder"},
     {paste_files, "Paste files here"},
+    {timeline_open, "Timeline"},
+    {open_collections, "Collections"},
+    {add_to_album, "Add to album…"},
+    {album_from_folder, "Album from folder…"},
+    {compare_pin, "Pin compare reference"},
+    {view_mode_cycle, "View aids"},
 };
 
 const char* named_key(key k) noexcept {
@@ -1010,6 +1028,7 @@ addon_family addon_family_of(command_id id) noexcept {
     case search_next_match:
     case search_prev_match:
     case search_this_person:
+    case timeline_open:
       return addon_family::ai;
     default:
       return addon_family::none;

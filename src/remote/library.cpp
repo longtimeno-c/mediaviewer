@@ -13,6 +13,7 @@
 #include <system_error>
 
 #include "core/json.h"
+#include "io/dir.h"
 #include "io/file.h"
 #include "io/media_extensions.h"
 #include "io/replace.h"
@@ -202,6 +203,7 @@ struct library::server_rt {
   std::atomic<reach> state{reach::unknown};
   std::atomic<std::int64_t> failed_at_ms{0};
   std::atomic<int> role{0};  // role_code: 0 not known this run
+  std::atomic<int> admin{0};  // admin_code: 0 not known this run
   // The service has mkdir / move / delete (serve::client::changes_files), and whether the
   // writable roots were read since the last connect that changed the role.
   std::atomic<bool> changes{false};
@@ -518,6 +520,25 @@ int role_code(std::string_view w) noexcept {
   if (w == "admin") return 3;
   return 0;
 }
+// What the server says of administering it from here (server_info::admin).
+int admin_code(std::string_view w) noexcept {
+  if (w == "offered") return 1;
+  if (w == "not-computer") return 2;
+  if (w == "limited") return 3;
+  if (w == "guest") return 4;
+  if (w == "older") return 5;
+  return 0;
+}
+const char* admin_word(int c) noexcept {
+  switch (c) {
+    case 1: return "offered";
+    case 2: return "not-computer";
+    case 3: return "limited";
+    case 4: return "guest";
+    case 5: return "older";
+    default: return "";
+  }
+}
 const char* role_word(int c) noexcept {
   switch (c) {
     case 1: return "view";
@@ -534,7 +555,8 @@ std::vector<server_info> library::servers() const {
   std::lock_guard lock(m_);
   out.reserve(servers_.size());
   for (const auto& [id, s] : servers_) {
-    out.push_back({id, s->name, s->state.load(), s->paired_unix, role_word(s->role.load()), s->local});
+    out.push_back({id, s->name, s->state.load(), s->paired_unix, role_word(s->role.load()), s->local,
+                   admin_word(s->admin.load())});
   }
   std::sort(out.begin(), out.end(), [](const server_info& a, const server_info& b) { return less_name(a.name, b.name); });
   return out;
@@ -544,7 +566,8 @@ std::optional<server_info> library::server(std::string_view id) const {
   auto s = find(id);
   if (!s) return std::nullopt;
   std::lock_guard lock(m_);  // `local` changes under m_ (keep_addresses)
-  return server_info{s->id, s->name, s->state.load(), s->paired_unix, role_word(s->role.load()), s->local};
+  return server_info{s->id, s->name, s->state.load(), s->paired_unix, role_word(s->role.load()), s->local,
+                     admin_word(s->admin.load())};
 }
 
 std::optional<route_seen> library::last_route(std::string_view id) const {
@@ -562,7 +585,18 @@ bool library::share_login(std::string_view id, std::string& user, std::string& p
 result<bool> library::admin_offered(std::string_view id) {
   auto s = find(id);
   if (!s || !s->link) return err(status::not_found);
-  return s->link->admin_offered();
+  auto r = s->link->admin_offered();
+  if (r && !r.value()) {
+    // Caps come once, at hello: the owner may have changed this computer since (marked it a
+    // computer, lifted a limit). The sheet asks rarely, so ask the service afresh.
+    mobile::route_report report;
+    if (s->link->reconnect(report, nullptr, cfg_.connect_timeout_ms)) r = s->link->admin_offered();
+  }
+  // The live session's caps say why not, too: kept for the sheet and Settings → Servers.
+  if (std::string a; r && s->link->admin_word(a) >= 0 && s->admin.exchange(admin_code(a)) != admin_code(a)) {
+    gen_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  return r;
 }
 
 result<std::string> library::admin_unlock(std::string_view id, const std::string& passphrase, std::string* refusal) {
@@ -650,6 +684,9 @@ expected library::connect(server_rt& s, bool person, const mobile::cancel_flag* 
   auto done = s.link->connect(report, cancel, cfg_.connect_timeout_ms);
   if (done) {
     std::string word;
+    if (std::string a; s.link->admin_word(a) >= 0 && s.admin.exchange(admin_code(a)) != admin_code(a)) {
+      gen_.fetch_add(1, std::memory_order_acq_rel);  // Settings → Servers says whether Administer works
+    }
     if (s.link->role(word) >= 0 && s.role.exchange(role_code(word)) != role_code(word)) {
       // The role is the caps' (sent once, at hello): a new one means what it may change is
       // read again now, so can_write never answers from the old role meanwhile.
@@ -680,6 +717,7 @@ expected library::connect(server_rt& s, bool person, const mobile::cancel_flag* 
         if (f.problem == mobile::route_problem::wrong_service) r = reach::wrong_service;
       }
       s.role.store(0);  // what it may do there is no longer known (set_state bumps)
+      s.admin.store(0);
       s.rights_known.store(false);
       s.changes.store(false);
       set_state(s, r);
@@ -1032,8 +1070,61 @@ result<std::vector<std::uint8_t>> library::tile(std::string_view file_key, const
     return err(status::unsupported_format);
   }
   const auto stopped = [ctx, cancel] { return (ctx && ctx->cancelled()) || (cancel && cancel->stopped()); };
+  if (stopped()) return err(status::cancelled);
+  std::optional<std::string> local = kind == io::media_kind::video ? std::nullopt : cache_.find(*id);
+
+  // Every tile that uses the network takes a turn first (config::tile_fetches): a gallery's
+  // backlog never has more than that on the link beside the viewer's own fetch, and a tile
+  // whose cell went while it waited ends here without a byte.
+  struct turn {
+    library* lib = nullptr;
+    ~turn() {
+      if (!lib) return;
+      {
+        std::lock_guard lock(lib->tile_m_);
+        --lib->tile_slots_used_;
+      }
+      lib->stats_.tiles_running.fetch_sub(1, std::memory_order_relaxed);
+      lib->tile_cv_.notify_one();
+    }
+  } my_turn;
+  if (!local) {
+    const int cap = std::max(1, cfg_.tile_fetches);
+    std::unique_lock lock(tile_m_);
+    while (tile_slots_used_ >= cap) {
+      if (stopped()) return err(status::cancelled);
+      tile_cv_.wait_for(lock, std::chrono::milliseconds(20));
+    }
+    if (stopped()) return err(status::cancelled);
+    ++tile_slots_used_;
+    my_turn.lib = this;
+    const int now = stats_.tiles_running.fetch_add(1, std::memory_order_relaxed) + 1;
+    int peak = stats_.tiles_peak.load(std::memory_order_relaxed);
+    while (now > peak && !stats_.tiles_peak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+    }
+  }
+
   result<std::vector<std::uint8_t>> jpeg = err(status::unsupported_format);
-  if (kind == io::media_kind::video) {
+  // A picture not here: the server's own small JPEG when it offers one (issue #835), one round
+  // trip of tens of KB. A server without `thumb`, or a file it makes none of: as before.
+  bool server_made = false;
+  if (!local && kind != io::media_kind::video) {
+    MV_TRY_VOID(connect(*s, false, nullptr));
+    if (auto offered = s->link->can_thumb(); offered && offered.value()) {
+      auto made = s->link->thumb(k->root, k->rel, driftwire::serve::kDefaultThumbEdge, stopped);
+      if (made) {
+        stats_.bytes_read.fetch_add(made->size(), std::memory_order_relaxed);
+        stats_.thumb_fetches.fetch_add(1, std::memory_order_relaxed);
+        jpeg = std::move(made);
+        server_made = true;
+      } else if (made.error() != status::unsupported_format) {
+        return err(stopped() ? status::cancelled : made.error());
+      }
+    }
+  }
+  if (server_made) {
+    // kept below
+  } else if (kind == io::media_kind::video) {
     if (!cfg_.clip_tile) return err(status::unsupported_format);
     MV_TRY_VOID(connect(*s, false, nullptr));
     link_reader reader(*s->link, k->root, k->rel, id->size, ctx, stats_.bytes_read);
@@ -1043,7 +1134,6 @@ result<std::vector<std::uint8_t>> library::tile(std::string_view file_key, const
     // A file already here, or small enough to fetch whole (it is then here
     // for the viewer too): its bytes. A large one: its head first, where a
     // camera's embedded preview usually is.
-    std::optional<std::string> local = cache_.find(*id);
     // Only a RAW's head: its embedded preview is a whole JPEG near the start. A
     // JPEG, HEIC or TIFF cut short would decode (or half-decode) to a wrong
     // picture, so those are read whole.
@@ -1088,6 +1178,56 @@ result<std::vector<std::uint8_t>> library::tile(std::string_view file_key, const
   return jpeg;
 }
 
+result<folder_cover> library::cover(std::string_view folder_key, bool live, const mobile::cancel_flag* cancel) {
+  auto k = parse_key(folder_key);
+  if (!k || !k->folder) return err(status::invalid_arg);
+  if (k->root.empty()) return folder_cover{};  // a server's top: its named folders, no pictures
+  auto s = find(k->server);
+  if (!s) return err(status::not_found);
+  std::optional<listing> l = kept_listing(s->id, folder_key);
+  // Whether the server makes small JPEGs: asked of a live link only (no connect for it).
+  bool thumbs = false;
+  if (live && s->state.load() == reach::online && s->link) {
+    if (auto offered = s->link->can_thumb(); offered) thumbs = offered.value();
+  }
+  if (!l && thumbs) {
+    bool first = false;
+    {
+      std::lock_guard lock(covered_m_);
+      first = covered_.insert(std::string(folder_key)).second;
+    }
+    if (first) {
+      auto listed = list(folder_key, /*person=*/false, cancel);  // kept on disk by list()
+      if (listed) l = std::move(listed).value();
+    }
+  }
+  folder_cover out;
+  if (!l) return out;
+  out.listed = true;
+  out.media = static_cast<std::uint32_t>(l->files.size());
+  out.folders = static_cast<std::uint32_t>(l->folders.size());
+  std::vector<file> later;
+  for (const file& f : l->files) {
+    if (out.covers.size() >= io::kFolderCovers) break;
+    bool known = false;
+    const io::media_kind kind = kind_of(f.name, known);
+    if (!known || kind == io::media_kind::audio || kind == io::media_kind::document) continue;
+    const auto parts = parse_key(f.key);
+    if (!parts) continue;
+    const std::string made = cache_.tile_path(identity{parts->server, parts->root, parts->rel, f.size, f.mtime});
+    if (io::file_exists(made)) {
+      out.covers.push_back(f);
+    } else if (thumbs && kind != io::media_kind::video && later.size() < io::kFolderCovers) {
+      later.push_back(f);  // one small JPEG each from the server, when made
+    }
+  }
+  for (auto& f : later) {
+    if (out.covers.size() >= io::kFolderCovers) break;
+    out.covers.push_back(std::move(f));
+  }
+  return out;
+}
+
 void library::forget_rights(server_rt& s) {
   s.changes.store(false);
   s.rights_known.store(false);
@@ -1107,6 +1247,7 @@ void library::recheck_rights(server_rt& s) {
   if (s.link->reconnect(report, nullptr, cfg_.connect_timeout_ms)) {
     std::string word;
     if (s.link->role(word) >= 0) s.role.store(role_code(word));
+    if (std::string a; s.link->admin_word(a) >= 0) s.admin.store(admin_code(a));
     if (auto roots = s.link->roots()) {
       note_rights(s, roots.value());
     } else {
@@ -1225,7 +1366,8 @@ std::string key_in(const key_parts& folder, const std::string& rel, bool is_fold
 
 result<std::string> library::add_file(std::string_view folder_key, const std::string& local_path,
                                       const std::string& name, const mobile::cancel_flag* cancel,
-                                      const std::function<void(std::uint64_t)>& progress, change_refused* why) {
+                                      const std::function<void(std::uint64_t)>& progress, change_refused* why,
+                                      std::int64_t taken, const std::string& asset, bool* stamped) {
   auto k = parse_key(folder_key);
   if (!k || !k->folder || k->root.empty() || name.empty() || is_hidden(name) || name.find('/') != std::string::npos) {
     return err(status::invalid_arg);
@@ -1252,9 +1394,10 @@ result<std::string> library::add_file(std::string_view folder_key, const std::st
     auto s = live_server(*k, cancel);
     if (!s) return err(s.error());
     change_refused w;
-    auto r = s.value()->link->add(k->root, rel, size, hash, at, read, progress, cancel, &w);
+    auto r = s.value()->link->add(k->root, rel, size, hash, at, read, progress, cancel, &w, taken, asset);
     if (r) {
       forget_changed(k->server, folder_key, {});
+      if (stamped) *stamped = r->stamped;
       return key_in(*k, r->rel, false);
     }
     if (cancel && cancel->stopped()) return err(change_status(status::cancelled, w, why));
@@ -1268,6 +1411,15 @@ result<std::string> library::add_file(std::string_view folder_key, const std::st
     if (w.why == serve::client::change_why::not_allowed) recheck_rights(*s.value());
     return err(change_status(r.error(), w, why));
   }
+}
+
+result<serve::claims_reply> library::claims(std::string_view folder_key, const std::vector<serve::asset_ref>& asks,
+                                           const std::vector<serve::asset_ref>& drops) {
+  auto k = parse_key(folder_key);
+  if (!k || !k->folder || k->root.empty()) return err(status::invalid_arg);
+  auto s = live_server(*k, nullptr);
+  if (!s) return err(s.error());
+  return s.value()->link->claims(k->root, asks, drops);
 }
 
 result<std::string> library::make_folder(std::string_view parent_key, const std::string& name, change_refused* why) {
@@ -1322,6 +1474,15 @@ result<std::string> library::remove(std::string_view key, change_refused* why) {
   }
   forget_changed(k->server, parent_key(key), key);
   return r->rel;
+}
+
+result<driftwire::serve::client::albums_answer> library::albums(std::string_view server_id, std::int64_t since,
+                                                                const std::string& put) {
+  key_parts k;
+  k.server = std::string(server_id);
+  auto s = live_server(k, nullptr);
+  if (!s) return err(s.error());
+  return s.value()->link->albums(since, put);
 }
 
 result<bool> library::exists(std::string_view key) {

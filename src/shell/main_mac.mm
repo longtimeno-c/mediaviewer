@@ -47,6 +47,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <mediaviewer/mediaviewer.h>  // mv_albums_call (docs/plans/albums.md)
+
 #include "addon/slots.h"
 #include "canvas/document_scroll.h"
 #include "core/boot_timeline.h"
@@ -65,6 +67,7 @@
 #include "io/file.h"
 #include "io/replace.h"
 #include "io/dir.h"
+#include "io/gallery_groups.h"
 #include "io/file_port.h"
 #include "io/in_flight.h"
 #include "io/verified_copy.h"
@@ -114,6 +117,8 @@
 #include "shell/folder_model_mac.h"
 #include "meta/meta.h"
 #include "meta/tables.h"
+#include "shell/cull_hud.h"
+#include "gfx/view_aids.h"  // issue #581
 #include "shell/key_router.h"
 #include "shell/keymap.h"
 #include "shell/print_layout.h"
@@ -208,6 +213,7 @@ static bool MvCommandSupported(mv::shell::command_id c) {
     case search_next_match:
     case search_prev_match:
     case search_this_person:
+    case timeline_open:
       return mv::shell::addon_commands_available(mv::shell::addon_family::ai);
     default:
       return true;
@@ -242,6 +248,14 @@ std::uint64_t g_work_glow_on_ms = 0;
 // with `--background`: the viewer window is never shown and only the menu-bar
 // item appears, once an add-on keeps the process (docs/design/28 "In the background").
 bool g_start_background = false;
+#if MV_APP_BUNDLE
+// The login item is for MediaViewer.app alone. The same executable run bare from
+// build/bin would register itself too, and macOS then opens that build in Terminal
+// at every login, asking for Photos in Terminal's name.
+bool runs_from_app_bundle() {
+  return [NSBundle.mainBundle.bundlePath.pathExtension caseInsensitiveCompare:@"app"] == NSOrderedSame;
+}
+#endif
 NSPoint g_new_window_from = NSZeroPoint;
 // Issue #486: `--boot-report <path>` writes the boot timeline (core/boot_timeline.h)
 // as JSON once the launch is ready, then quits: a measuring run, repeated by
@@ -504,6 +518,20 @@ constexpr CGFloat kTreeWidthPoints = 280.0;
 // right, so a page is never framed under it.
 constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 
+// #814: one card of a dated list's Memories row (On this day, a trip), as the AI
+// chrome's openList: gives it; its positions held as paths so the kinds a
+// listing leaves out cannot shift them (MvLabApp -listMemoriesJSON).
+struct MvListMemory {
+  std::string title;
+  std::string detail;
+  std::string first;  // path of its first item
+  std::string cover;  // path of its cover ("" the first)
+  std::int64_t count = 0;
+  // Its days (yyyymmdd): when its first item is not listed (a kind filter hides it,
+  // it went), the card opens at the first listed item in this range instead.
+  std::int32_t day_lo = 0, day_hi = 0;
+};
+
 // Declared in full (not just `@class`) because MvMetalView's own methods,
 // defined below, send it messages (navigatePrev etc.) -- a bare forward
 // declaration only lets the compiler know the type exists, not what it
@@ -530,6 +558,9 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 // PR 10: the export sheet, built fresh each time it opens so it starts from
 // the last choice.
 @property(nonatomic, strong) NSView* exportHost;
+// docs/plans/albums.md (#819): the Collections view, built fresh each time it opens
+// (CollectionsView.swift), over the whole window like the export sheet.
+@property(nonatomic, strong) NSView* collectionsHost;
 @property(nonatomic, strong) NSView* transportHost;
 @property(nonatomic, strong) NSLayoutConstraint* transportBottom;
 // docs/plans/edit-refresh.md S3: the canvas tools' context bar, in the
@@ -757,6 +788,7 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (NSInteger)currentIndex;
 - (BOOL)itemNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (void)requestThumbAtIndex:(NSInteger)index;
+- (void)thumbGoneAtIndex:(NSInteger)index;
 - (BOOL)filmstripVisible;
 - (BOOL)galleryVisible;
 - (void)runMenuCmd:(NSInteger)cmd;
@@ -817,6 +849,12 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (int32_t)exportChoice;
 - (void)setExportVisible:(BOOL)visible;
 - (void)confirmExport:(int32_t)packed;
+// docs/plans/albums.md (#819): the Collections view (CollectionsView.swift).
+- (BOOL)showCollections:(int)mode;
+- (void)setCollectionsVisible:(BOOL)visible;
+- (std::string)collectionsRequest;
+- (BOOL)openCollectionTitled:(const std::string&)title paths:(std::vector<std::string>)paths
+                      select:(std::size_t)select how:(int32_t)how;
 - (int32_t)viewFlags;
 - (void)setViewFlags:(int32_t)flags;
 - (void)beginKeyCaptureForRow:(int)row;
@@ -834,6 +872,21 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 // resize the cells. Enter just closes the gallery -- the selection is already
 // what the canvas shows.
 - (void)galleryMoveRows:(NSInteger)rows;
+// #814 (docs/design/16 "Gallery"): the gallery's date groups. The setting (None /
+// Days / Months / Years, NSUserDefaults mv.galleryGroup), whether the listing is in
+// date order (a folder sorted by date taken, a list opened with "dated"), each
+// item's capture day, and a dated list's memories row.
+- (int32_t)galleryGroup;
+- (void)setGalleryGroup:(int32_t)group;
+- (BOOL)galleryDated;
+- (BOOL)galleryGroupable;
+- (uint64_t)itemDaysGeneration;
+- (const std::vector<std::int32_t>&)itemDays;
+- (const std::string&)listMemoriesJSON;
+- (void)setListDays:(std::unordered_map<std::string, std::int32_t>)days
+              dated:(BOOL)dated
+              group:(int32_t)group
+           memories:(std::vector<MvListMemory>)memories;
 - (void)adjustGalleryCellSize:(NSInteger)direction;
 // PR 26 multi-folder browsing: child-folder tiles, breadcrumb, up. The
 // folder cursor is the gallery's keyboard position while it is on a folder
@@ -843,6 +896,9 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 - (BOOL)subfolderNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (void)openSubfolderAtIndex:(NSInteger)index;
 - (void)requestFolderSummaryAtIndex:(NSInteger)index;
+- (NSInteger)otherFileCount;
+- (const mv::io::dir_entry*)otherFileAtIndex:(NSInteger)index;
+- (BOOL)otherFileText:(NSInteger)index name:(BOOL)name into:(char*)buf size:(int32_t)size;
 - (NSInteger)crumbCount;
 - (BOOL)crumbPathAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (void)openCrumbAtIndex:(NSInteger)index;
@@ -999,6 +1055,8 @@ constexpr CGFloat kPageSidebarWidthPoints = 148.0;
 // PR 12
 - (int32_t)metaRating;
 - (std::string)metaComment;
+- (std::string)metaLabel;
+- (void)cullHudPublish:(BOOL)flash;
 - (BOOL)metaCanEdit;
 - (BOOL)metaCanRevert;
 - (void)metaSetRating:(int32_t)stars;
@@ -1230,6 +1288,11 @@ extern "C" void mv_chrome_set_thumb_ready_callback(mv_chrome_thumb_ready_fn call
 extern "C" void mv_chrome_request_thumb(int32_t index) {
   if (!g_chrome_app || index < 0) return;
   [g_chrome_app requestThumbAtIndex:index];
+}
+// Issue #835: the cell of the item at `index` left the screen before its tile came.
+extern "C" void mv_chrome_thumb_gone(int32_t index) {
+  if (!g_chrome_app || index < 0) return;
+  [g_chrome_app thumbGoneAtIndex:index];
 }
 // Issue #429: the page sidebar.
 extern "C" void mv_chrome_request_page_thumbs(int32_t first, int32_t count) {
@@ -1494,6 +1557,25 @@ extern "C" bool mv_chrome_subfolder_name(int32_t index, char* out_buf, int32_t o
   if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
   return [g_chrome_app subfolderNameAtIndex:index into:out_buf size:out_buf_size] == YES;
 }
+extern "C" int32_t mv_chrome_file_count(void) {
+  return g_chrome_app ? static_cast<int32_t>([g_chrome_app otherFileCount]) : 0;
+}
+extern "C" bool mv_chrome_file_path(int32_t index, char* out_buf, int32_t out_buf_size) {
+  if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
+  return [g_chrome_app otherFileText:index name:NO into:out_buf size:out_buf_size] == YES;
+}
+extern "C" bool mv_chrome_file_name(int32_t index, char* out_buf, int32_t out_buf_size) {
+  if (!g_chrome_app || !out_buf || out_buf_size <= 0) return false;
+  return [g_chrome_app otherFileText:index name:YES into:out_buf size:out_buf_size] == YES;
+}
+extern "C" bool mv_chrome_file_info(int32_t index, int64_t* out_size, int64_t* out_mtime_unix) {
+  if (!g_chrome_app) return false;
+  const mv::io::dir_entry* e = [g_chrome_app otherFileAtIndex:index];
+  if (!e) return false;
+  if (out_size) *out_size = static_cast<int64_t>(e->size);
+  if (out_mtime_unix) *out_mtime_unix = e->mtime_unix;
+  return true;
+}
 extern "C" void mv_chrome_open_subfolder(int32_t index) {
   if (g_chrome_app) [g_chrome_app openSubfolderAtIndex:index];
 }
@@ -1622,6 +1704,58 @@ extern "C" bool mv_chrome_open_list(const char* title_utf8, const char* const* p
                               gallery:gallery ? YES : NO] == YES;
 }
 extern "C" bool mv_chrome_list_open(void) { return g_chrome_app && [g_chrome_app listOpen] == YES; }
+// ---- docs/plans/albums.md (#819): the Collections view ---------------------------------
+// One verb of mv_albums_call. A read whose answer outgrows the buffer is asked again
+// here with room (reads change nothing); an edit's answer is never cut short by the
+// core, so no edit is ever made twice. A refusal comes back as {"error":"<status>"}.
+namespace {
+int32_t MvCopyOut(const std::string& out, char* buf, int32_t size);  // below: as much as fits, the length needed
+}  // namespace
+extern "C" int32_t mv_chrome_albums_call(const char* request_json, char* buf, int32_t size) {
+  if (!request_json) return MvCopyOut("{\"error\":\"MV_ERR_INVALID_ARG\"}", buf, size);
+  std::string out(64 * 1024, '\0');
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    std::uint32_t needed = 0;
+    const mv_status st = mv_albums_call(request_json, out.data(), static_cast<std::uint32_t>(out.size()), &needed);
+    if (st == MV_OK) {
+      // An edit's answer is never cut (album_abi.cpp keeps it short), but never read past the buffer.
+      out.resize(std::min<std::size_t>(needed, out.size()) > 0 ? std::min<std::size_t>(needed, out.size()) - 1 : 0);
+      return MvCopyOut(out, buf, size);
+    }
+    if (st != MV_ERR_INVALID_ARG || needed <= out.size()) {
+      return MvCopyOut(std::string("{\"error\":\"MV_ERR_") + mv::status_name(static_cast<mv::status>(st)) + "\"}",
+                       buf, size);
+    }
+    out.assign(static_cast<std::size_t>(needed) + 1024, '\0');
+  }
+  return MvCopyOut("{\"error\":\"MV_ERR_OUT_OF_MEMORY\"}", buf, size);
+}
+extern "C" uint64_t mv_chrome_albums_generation(void) { return mv_albums_generation(); }
+extern "C" int32_t mv_chrome_collections_request(char* buf, int32_t size) {
+  return MvCopyOut(g_chrome_app ? [g_chrome_app collectionsRequest] : std::string{}, buf, size);
+}
+extern "C" void mv_chrome_collections_close(void) {
+  if (g_chrome_app) [g_chrome_app setCollectionsVisible:NO];
+}
+extern "C" void mv_chrome_collections_notice(const char* text_utf8) {
+  if (g_chrome_app && text_utf8 && *text_utf8) [g_chrome_app noticeShow:std::string(text_utf8)];
+}
+extern "C" bool mv_chrome_open_collection(const char* title_utf8, const char* const* paths_utf8, int32_t count,
+                                          int32_t select_index, int32_t how) {
+  if (!g_chrome_app || !paths_utf8 || count <= 0) return false;
+  (void)mv::shell::crash::note_native_call();
+  std::vector<std::string> paths;
+  std::size_t select = 0;
+  for (int32_t i = 0; i < count; ++i) {
+    if (!paths_utf8[i] || !*paths_utf8[i]) continue;
+    if (i == select_index) select = paths.size();
+    paths.emplace_back(paths_utf8[i]);
+  }
+  return [g_chrome_app openCollectionTitled:std::string(title_utf8 ? title_utf8 : "")
+                                      paths:std::move(paths)
+                                     select:select
+                                        how:how] == YES;
+}
 bool MvViewerSeekShownClip(int64_t position_ms) {
   if (!g_chrome_app || [g_chrome_app liveClipIsShown] != YES) return false;
   mv_chrome_video_seek(position_ms, true);
@@ -2007,7 +2141,7 @@ extern "C" int32_t mv_chrome_remote_servers(char* buf, int32_t size) {
   if (lib) {
     for (const auto& s : lib->servers()) {
       out += MvFlat(s.name) + "\t" + mv::remote::server_key(s.id) + "\t" + mv::remote::reach_name(s.state) + "\t" +
-             s.role + "\n";
+             s.role + "\t" + s.admin + "\n";
     }
   }
   return MvCopyOut(out, buf, size);
@@ -2817,6 +2951,74 @@ extern "C" void mv_chrome_jobs_blur(void) {
 
 extern "C" void mv_chrome_set_gallery_columns(int32_t columns) {
   g_gallery_columns = columns < 1 ? 1 : columns;
+}
+// #814: the gallery's date groups (mv_chrome_bridge.h).
+extern "C" int32_t mv_chrome_gallery_group(void) {
+  return g_chrome_app ? [g_chrome_app galleryGroup] : 0;
+}
+extern "C" void mv_chrome_set_gallery_group(int32_t group) {
+  if (g_chrome_app) [g_chrome_app setGalleryGroup:group];
+}
+extern "C" bool mv_chrome_gallery_dated(void) {
+  return g_chrome_app && [g_chrome_app galleryDated] == YES;
+}
+extern "C" bool mv_chrome_gallery_groupable(void) {
+  return g_chrome_app && [g_chrome_app galleryGroupable] == YES;
+}
+extern "C" uint64_t mv_chrome_item_days_generation(void) {
+  return g_chrome_app ? [g_chrome_app itemDaysGeneration] : 0;
+}
+extern "C" int32_t mv_chrome_item_days(int32_t* out, int32_t capacity) {
+  if (!g_chrome_app) return 0;
+  const std::vector<std::int32_t>& days = [g_chrome_app itemDays];
+  if (out && capacity > 0) {
+    const std::size_t n = std::min<std::size_t>(days.size(), static_cast<std::size_t>(capacity));
+    std::copy_n(days.begin(), n, out);
+  }
+  return static_cast<int32_t>(days.size());
+}
+extern "C" int32_t mv_chrome_list_memories_json(char* out, int32_t cap) {
+  return MvCopyOut(g_chrome_app ? [g_chrome_app listMemoriesJSON] : std::string{}, out, cap);
+}
+extern "C" bool mv_chrome_set_list_days(const char* const* paths_utf8, const int32_t* days, int32_t count,
+                                        bool dated, int32_t group, const char* memories_json) {
+  if (!g_chrome_app || ![g_chrome_app listOpen] || count < 0 || (count > 0 && !paths_utf8)) return false;
+  std::unordered_map<std::string, std::int32_t> by_path;
+  if (days) {
+    by_path.reserve(static_cast<std::size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+      if (paths_utf8[i] && *paths_utf8[i] && days[i] > 0) by_path.emplace(paths_utf8[i], days[i]);
+    }
+  }
+  std::vector<MvListMemory> memories;
+  if (memories_json && *memories_json) {
+    if (const auto doc = mv::json::parse(memories_json); doc && doc->k == mv::json::kind::array) {
+      const auto path_at = [&](std::optional<std::int64_t> pos) -> std::string {
+        if (!pos || *pos < 0 || *pos >= count || !paths_utf8[*pos]) return {};
+        return paths_utf8[*pos];
+      };
+      for (const mv::json::value& m : doc->a) {
+        MvListMemory out;
+        out.first = path_at(m.integer("first"));
+        if (out.first.empty()) continue;
+        out.cover = path_at(m.integer("cover"));
+        out.count = std::max<std::int64_t>(0, m.integer("count").value_or(0));
+        if (days) {
+          const std::int64_t f = *m.integer("first");
+          const std::int64_t l = std::min<std::int64_t>(count - 1, f + std::max<std::int64_t>(1, out.count) - 1);
+          // Newest first: the first item is the latest day.
+          out.day_hi = days[f];
+          out.day_lo = days[l];
+          if (out.day_lo > out.day_hi) std::swap(out.day_lo, out.day_hi);
+        }
+        if (const std::string* t = m.str("title")) out.title = *t;
+        if (const std::string* d = m.str("detail")) out.detail = *d;
+        memories.push_back(std::move(out));
+      }
+    }
+  }
+  [g_chrome_app setListDays:std::move(by_path) dated:dated ? YES : NO group:group memories:std::move(memories)];
+  return true;
 }
 extern "C" int32_t mv_chrome_update_phase(void) {
   return g_chrome_app ? [g_chrome_app updatePhase] : 0;
@@ -3965,6 +4167,9 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // breadcrumb trail through the tree, and the gallery's keyboard position
   // while it is on a folder tile (-1 = on the images).
   std::vector<mv::io::subdir_entry> _subdirs;
+  // The open folder's other files (folder_model::listing::files), the
+  // gallery's Files section.
+  std::vector<mv::io::dir_entry> _otherFiles;
   mv::shell::browse_path _browsePath;
   NSInteger _folderCursor;
   // Child folder we just left. Applied once, when that parent's listing arrives,
@@ -4297,6 +4502,12 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // The running backup or check holds Import's mv.import.1 table.
   BOOL _photosBackupUsesIndex;
   BOOL _exportVisible;
+  // docs/plans/albums.md: the Collections view is up (it owns the keyboard), what it
+  // was opened for ({"mode","paths","folder"}), and a collection opened as a
+  // slideshow that starts once its list has loaded.
+  BOOL _collectionsVisible;
+  std::string _collectionsRequest;
+  BOOL _slideshowWhenListed;
   int32_t _exportChoice;  // pack_export; 0 until the first export picks defaults
   // PR 11 (docs/design/07, docs/design/16). The adjust pane's state and the preview-sized
   // FP16 working image the histogram reduces (the render thread holds its own
@@ -4468,6 +4679,30 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   std::string _listReturnDir;
   std::vector<std::int64_t> _moments;
   std::vector<std::string> _listNames;
+  // #814 (docs/design/16 "Gallery"): the gallery's date groups. `_galleryGroup` is
+  // io::date_group's value (mv.galleryGroup). A list opened "dated" (All photos)
+  // carries each item's day by path and its memories; a folder's days come from
+  // the tag pass (calendar::capture_day of date_key). `_itemDays` is per listing
+  // item, made when Swift asks and kept until the days generation moves.
+  std::int32_t _galleryGroup;
+  BOOL _listDated;
+  std::unordered_map<std::string, std::int32_t> _listDays;
+  std::vector<MvListMemory> _listMemories;
+  std::uint64_t _daysBump;
+  std::vector<std::int32_t> _itemDays;
+  std::uint64_t _itemDaysAt;
+  BOOL _itemDaysValid;
+  std::string _memoriesJSON;
+  std::uint64_t _memoriesAt;
+  BOOL _memoriesValid;
+  // The arrow keys' group starts over the shown photos (io::section_starts),
+  // kept until the days, the filter or the grid's filtering moves.
+  std::vector<std::size_t> _galleryStarts;
+  std::uint64_t _galleryStartsDays;
+  std::uint64_t _galleryStartsFilter;
+  BOOL _galleryStartsFiltered;
+  BOOL _galleryStartsValid;
+  std::uint64_t _galleryFilterSeq;
   // The AI chrome's match markers for one clip (mv_chrome_set_scrub_markers).
   std::vector<std::int64_t> _scrubMs;
   std::string _scrubPath;
@@ -5253,7 +5488,7 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
         }
         return key;
       });
-  _folder.set_virtual_items(std::string(mv::shell::photos::kKeyPrefix), [](const std::string& key) {
+  _folder.set_virtual_items(std::string(mv::shell::photos::kKeyPrefix), [](const std::string& key, const mv::job_context*) {
     return mv::shell::photos::thumb_jpeg(key, mv::image::kThumbLongEdge);
   });
   [self startRemoteFolders];
@@ -5926,6 +6161,7 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
     _listReturnDir.clear();
     _moments.clear();
     _listNames.clear();
+    [self endListDays];
     ++_listingGeneration;
   }
   if (navigation) {
@@ -6162,6 +6398,7 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
     }
   }
   _subdirs = std::move(listing.subdirs);
+  _otherFiles = std::move(listing.files);
   if (_folderCursor >= static_cast<NSInteger>(_subdirs.size())) {
     _folderCursor = static_cast<NSInteger>(_subdirs.size()) - 1;
   }
@@ -6241,6 +6478,11 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // Another computer's folder of folders alone: the keyboard starts on its first tile.
   if (_listOpen && !revealed && _items.empty() && !_subdirs.empty() && _folderCursor < 0) _folderCursor = 0;
   [self refreshSiblings];
+  // docs/plans/albums.md: a collection opened as a slideshow starts once its list is here.
+  if (_slideshowWhenListed && _listOpen && !_items.empty()) {
+    _slideshowWhenListed = NO;
+    [self startSlideshow];
+  }
 }
 
 - (void)selectIndex:(std::size_t)new_index {
@@ -7226,6 +7468,14 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
                         moment);
 }
 
+// Issue #835: only another computer's tiles are called off (each a fetch over the network); a
+// local or Photos tile is cheap to finish and is kept for when it scrolls back.
+- (void)thumbGoneAtIndex:(NSInteger)index {
+  if (index < 0 || static_cast<std::size_t>(index) >= _items.size()) return;
+  const std::string& path = _items[static_cast<std::size_t>(index)].path_utf8;
+  if (mv::remote::is_key(path)) _folder.thumb_gone(path);
+}
+
 - (BOOL)filmstripVisible {
   return _filmstripVisible && !_items.empty();
 }
@@ -7456,6 +7706,160 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   return it == f.end() ? -1 : static_cast<NSInteger>(it - f.begin());
 }
 
+// ---- #814: the gallery's date groups (docs/design/16 "Gallery") ------------------------
+- (int32_t)galleryGroup {
+  return _galleryGroup;
+}
+// Days, Months or Years in a folder not sorted by date taken sorts it so, newest
+// first: groups are drawn over a date-ordered listing only.
+- (void)setGalleryGroup:(int32_t)group {
+  const auto g = static_cast<std::int32_t>(mv::io::date_group_of(group));
+  const bool wasGrouped = _galleryGroup != 0;
+  if (g != _galleryGroup) {
+    _galleryGroup = g;
+    ++_daysBump;
+    [[NSUserDefaults standardUserDefaults] setInteger:g forKey:@"mv.galleryGroup"];
+  }
+  if (g != 0 && !_listOpen && !_currentDir.empty() && _sort.key != mv::io::sort_key::date_taken) {
+    [self setSortOrder:mv::io::pack_sort(mv::io::sort_order{mv::io::sort_key::date_taken, true})];
+  } else if ((g != 0) != wasGrouped && !_listOpen && _sort.key == mv::io::sort_key::date_taken) {
+    [self resortKeepingSelection];  // No date moves to the end, or back among the dated
+  }
+}
+- (BOOL)galleryDated {
+  if (_listOpen) return _listDated;
+  return !_currentDir.empty() && _sort.key == mv::io::sort_key::date_taken;
+}
+// Whether the Group control shows: any folder; a list only when it is dated.
+- (BOOL)galleryGroupable {
+  return _listOpen ? _listDated : !_currentDir.empty();
+}
+- (BOOL)galleryGrouped {
+  return _galleryGroup != 0 && [self galleryDated];
+}
+// Moves with every relist and re-sort (the listing generation: a folder's days are
+// read in the order the sort left, so a header never splits what the order joins),
+// the setting, the sort and a list's days.
+- (uint64_t)itemDaysGeneration {
+  return _listingGeneration + _daysBump;
+}
+// Memory only (the tag pass's keys, the list's map): no file is read.
+- (const std::vector<std::int32_t>&)itemDays {
+  const std::uint64_t at = [self itemDaysGeneration];
+  if (_itemDaysValid && _itemDaysAt == at && _itemDays.size() == _items.size()) return _itemDays;
+  _itemDaysValid = YES;
+  _itemDaysAt = at;
+  _itemDays.assign(_items.size(), 0);
+  if (_listOpen) {
+    if (_listDated && !_listDays.empty()) {
+      for (std::size_t i = 0; i < _items.size(); ++i) {
+        const auto it = _listDays.find(_items[i].path_utf8);
+        if (it != _listDays.end()) _itemDays[i] = it->second;
+      }
+    }
+  } else if (_tags && [self galleryDated]) {
+    for (std::size_t i = 0; i < _items.size(); ++i) {
+      _itemDays[i] = mv::calendar::capture_day(_tags->date_key(_items[i])).value_or(0);
+    }
+  }
+  return _itemDays;
+}
+// [{"title","detail","first":index,"count":n,"cover":index}], indices into the
+// listing as it is now; "" with none. A memory whose first item the listing
+// left out is dropped.
+- (const std::string&)listMemoriesJSON {
+  const std::uint64_t at = [self itemDaysGeneration];
+  if (_memoriesValid && _memoriesAt == at) return _memoriesJSON;
+  _memoriesValid = YES;
+  _memoriesAt = at;
+  _memoriesJSON.clear();
+  if (!_listOpen || !_listDated || _listMemories.empty() || _items.empty()) return _memoriesJSON;
+  std::unordered_map<std::string_view, std::size_t> wanted;
+  for (const MvListMemory& m : _listMemories) {
+    wanted.emplace(m.first, SIZE_MAX);
+    if (!m.cover.empty()) wanted.emplace(m.cover, SIZE_MAX);
+  }
+  for (std::size_t i = 0; i < _items.size(); ++i) {
+    const auto it = wanted.find(_items[i].path_utf8);
+    if (it != wanted.end() && it->second == SIZE_MAX) it->second = i;
+  }
+  mv::json::writer w;
+  w.begin_array();
+  std::size_t written = 0;
+  for (const MvListMemory& m : _listMemories) {
+    std::size_t first = wanted[m.first];
+    if (first == SIZE_MAX && m.day_lo > 0) {
+      for (std::size_t i = 0; i < _items.size(); ++i) {
+        const auto d = _listDays.find(_items[i].path_utf8);
+        if (d != _listDays.end() && d->second >= m.day_lo && d->second <= m.day_hi) {
+          first = i;
+          break;
+        }
+      }
+    }
+    if (first == SIZE_MAX) continue;
+    std::size_t cover = m.cover.empty() ? first : wanted[m.cover];
+    if (cover == SIZE_MAX) cover = first;
+    w.begin_object();
+    w.key("title").string(m.title);
+    w.key("detail").string(m.detail);
+    w.key("first").integer(static_cast<std::int64_t>(first));
+    w.key("count").integer(m.count);
+    w.key("cover").integer(static_cast<std::int64_t>(cover));
+    w.end_object();
+    ++written;
+  }
+  w.end_array();
+  if (written > 0) _memoriesJSON = w.take();
+  return _memoriesJSON;
+}
+// After -openListTitled: (which made the list undated): the AI chrome's All photos.
+- (void)setListDays:(std::unordered_map<std::string, std::int32_t>)days
+              dated:(BOOL)dated
+              group:(int32_t)group
+           memories:(std::vector<MvListMemory>)memories {
+  if (!_listOpen) return;
+  _listDated = dated;
+  _listDays = std::move(days);
+  _listMemories = std::move(memories);
+  ++_daysBump;
+  // A list that asks for a grouping gets it when the setting is None; a choice
+  // the user made stays.
+  if (dated && _galleryGroup == 0 && mv::io::date_group_of(group) != mv::io::date_group::none) {
+    [self setGalleryGroup:group];
+  }
+}
+- (void)endListDays {
+  _listDated = NO;
+  _listDays.clear();
+  _listMemories.clear();
+  ++_daysBump;
+}
+// The arrow keys' groups: section_starts over the shown photos' keys, in grid
+// positions (the filter's, when it decides), the same rule GalleryView draws by.
+- (const std::vector<std::size_t>&)galleryStarts {
+  const std::uint64_t days = [self itemDaysGeneration];
+  const BOOL filtered = [self galleryFiltered];
+  if (_galleryStartsValid && _galleryStartsDays == days && _galleryStartsFilter == _galleryFilterSeq &&
+      _galleryStartsFiltered == filtered) {
+    return _galleryStarts;
+  }
+  const std::vector<std::int32_t>& item_days = [self itemDays];
+  const auto group = mv::io::date_group_of(_galleryGroup);
+  const auto count = static_cast<std::size_t>([self galleryItemCount]);
+  std::vector<std::int32_t> keys(count, 0);
+  for (std::size_t pos = 0; pos < count; ++pos) {
+    const std::size_t i = [self galleryItemAt:static_cast<NSInteger>(pos)];
+    keys[pos] = mv::io::group_key(i < item_days.size() ? item_days[i] : 0, group);
+  }
+  _galleryStarts = mv::io::section_starts(keys);
+  _galleryStartsValid = YES;
+  _galleryStartsDays = days;
+  _galleryStartsFilter = _galleryFilterSeq;
+  _galleryStartsFiltered = filtered;
+  return _galleryStarts;
+}
+
 - (void)galleryMoveRows:(NSInteger)rows {
   const NSInteger cols = std::max<NSInteger>(1, g_gallery_columns);
   const NSInteger folders = [self galleryFolderCount];
@@ -7490,7 +7894,13 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
         }
         const NSInteger col = fpos % cols;
         _folderCursor = -1;
-        [self selectIndex:[self galleryItemAt:std::min(col, count - 1)]];
+        // #814: grouped, the first row is the first group's.
+        NSInteger last = count - 1;
+        if ([self galleryGrouped]) {
+          const std::vector<std::size_t>& starts = [self galleryStarts];
+          if (starts.size() > 1) last = static_cast<NSInteger>(starts[1]) - 1;
+        }
+        [self selectIndex:[self galleryItemAt:std::min(col, last)]];
         return;
       }
     }
@@ -7501,6 +7911,25 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   if (cur < 0) {
     // The selection is filtered out: the first tile shown.
     if (count > 0) [self selectIndex:[self galleryItemAt:0]];
+    return;
+  }
+  if ([self galleryGrouped]) {
+    // #814: each date group starts a row of its own (GalleryView draws it so):
+    // io::step_row over the shown photos' groups, so the keys and the grid agree.
+    const std::vector<std::size_t>& starts = [self galleryStarts];
+    const auto n = static_cast<std::size_t>(count);
+    const auto pos = static_cast<std::size_t>(cur);
+    const std::size_t next = mv::io::move_rows(pos, rows, static_cast<std::size_t>(cols), starts, n);
+    if (next != pos) {
+      [self selectIndex:[self galleryItemAt:static_cast<NSInteger>(next)]];
+      return;
+    }
+    // Up from the first row of the first group: onto the folder tiles, same column.
+    const std::size_t first_end = starts.size() > 1 ? starts[1] : n;
+    if (rows < 0 && folders > 0 && cur < cols && pos < first_end) {
+      const NSInteger col = cur % cols;
+      _folderCursor = [self galleryFolderAt:std::min<NSInteger>(folders - 1, ((folders - 1) / cols) * cols + col)];
+    }
     return;
   }
   NSInteger target = cur + rows * cols;
@@ -7557,6 +7986,7 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
                    count:(int32_t)folderCount {
   _galleryFilterOn = active;
   _galleryFilterGeneration = generation;
+  ++_galleryFilterSeq;
   _galleryFilterItems.clear();
   _galleryFilterFolders.clear();
   if (!active) return;
@@ -7619,6 +8049,21 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
   return MvCopyUtf8(_subdirs[static_cast<std::size_t>(index)].path_utf8, buf, size);
 }
 
+- (NSInteger)otherFileCount {
+  return static_cast<NSInteger>(_otherFiles.size());
+}
+
+- (const mv::io::dir_entry*)otherFileAtIndex:(NSInteger)index {
+  if (index < 0 || static_cast<std::size_t>(index) >= _otherFiles.size()) return nullptr;
+  return &_otherFiles[static_cast<std::size_t>(index)];
+}
+
+- (BOOL)otherFileText:(NSInteger)index name:(BOOL)name into:(char*)buf size:(int32_t)size {
+  const mv::io::dir_entry* e = [self otherFileAtIndex:index];
+  if (!e) return NO;
+  return MvCopyUtf8(name ? e->name_utf8 : e->path_utf8, buf, size);
+}
+
 // A tile's name: a remote folder's key names nothing a person knows.
 - (BOOL)subfolderNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size {
   if (index < 0 || static_cast<std::size_t>(index) >= _subdirs.size()) return NO;
@@ -7638,9 +8083,6 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
 - (void)requestFolderSummaryAtIndex:(NSInteger)index {
   if (index < 0 || static_cast<std::size_t>(index) >= _subdirs.size()) return;
   const std::string dir = _subdirs[static_cast<std::size_t>(index)].path_utf8;
-  // Another computer's folder: no count or cover (each would be a listing over
-  // the network); the tile is a plain folder.
-  if (mv::remote::is_key(dir)) return;
   mv::shell::folder_model* folder = &_folder;
   auto deliver = [](std::string dir_path, bool ok, std::uint32_t media, std::uint32_t subs,
                     int32_t flags, std::string thumb) {
@@ -7651,8 +8093,7 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
                                 thumb.empty() ? nullptr : thumb.c_str());
     });
   };
-  _folder.request_summary(
-      dir, [folder, deliver](std::string dir_path, bool ok, mv::io::folder_summary summary) {
+  auto summarized = [folder, deliver](std::string dir_path, bool ok, mv::io::folder_summary summary) {
         if (!ok) {
           deliver(dir_path, false, 0, 0, 0, {});
           return;
@@ -7660,6 +8101,7 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
         int32_t flags = 0;
         if (summary.photos_inside) flags |= 1;
         if (summary.search_incomplete) flags |= 2;
+        if (summary.has_other_files) flags |= 4;
         if (!summary.has_cover) {
           deliver(dir_path, true, summary.media_count, summary.subdir_count, flags, {});
           return;
@@ -7689,7 +8131,38 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
                     });
               }
             });
-      });
+      };
+  if (mv::remote::is_key(dir)) {
+    // Issue #835: another computer's folder. Its counts and covers from the listing kept on
+    // disk and the tiles already made here (no network); with a server that makes small JPEGs
+    // (`thumb`), a folder never listed here is listed once and its covers come from the server.
+    // The covers' tiles ride the virtual provider (library::tile) like any cell's.
+    _jobs.submit_at(mv::background_generation, [dir, summarized](const mv::job_context&) -> mv::status {
+      mv::remote::library* lib = mv::remote::library::shared();
+      auto got = lib ? lib->cover(dir, /*live=*/true) : mv::result<mv::remote::folder_cover>(mv::err(mv::status::not_found));
+      if (!got || !got->listed) {
+        summarized(dir, false, {});
+        return got ? mv::status::ok : got.error();
+      }
+      mv::io::folder_summary summary;
+      summary.media_count = got->media;
+      summary.subdir_count = got->folders;
+      for (const auto& f : got->covers) {
+        mv::io::dir_entry e;
+        e.path_utf8 = f.key;
+        e.name_utf8 = f.name;
+        e.size = f.size;
+        e.mtime_unix = f.mtime;
+        summary.covers.push_back(std::move(e));
+      }
+      summary.has_cover = !summary.covers.empty();
+      if (summary.has_cover) summary.cover = summary.covers.front();
+      summarized(dir, true, std::move(summary));
+      return mv::status::ok;
+    });
+    return;
+  }
+  _folder.request_summary(dir, std::move(summarized));
 }
 
 // docs/design/16 "Folder navigation": another computer's folder has the same path bar as a
@@ -8181,7 +8654,7 @@ static void MvRemoteListParts(const mv::remote::listing& l, const std::string& w
   const std::string tile = [self herePlace].folder;  // the folder tile the keyboard is on
   const std::uint64_t open_seq = _remoteOpenSeq;
   MvLabApp* __weak weakSelf = self;
-  _jobs.submit_at(mv::background_generation, [weakSelf, lib, key, selected, tile, open_seq](const mv::job_context&) -> mv::status {
+  _jobs.submit_front(mv::background_generation, [weakSelf, lib, key, selected, tile, open_seq](const mv::job_context&) -> mv::status {
     auto listed = lib->list(key, /*person=*/true);
     auto out = std::make_shared<std::optional<mv::remote::listing>>();
     if (listed) *out = std::move(listed).value();
@@ -8397,6 +8870,12 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuEnclosing: return folder_up;
     case kMenuNewFolder: return new_folder;
     case kMenuPasteFiles: return paste_files;
+    case kMenuCollections: return open_collections;
+    case kMenuAddToAlbum: return add_to_album;
+    case kMenuAlbumFromFolder: return album_from_folder;
+    case kMenuCompare: return compare_two_up;
+    case kMenuComparePin: return compare_pin;
+    case kMenuViewMode: return view_mode_cycle;
     default: return none;
   }
 }
@@ -8414,6 +8893,8 @@ static mv::shell::command_id MvMenuChordCommand(NSMenuItem* item) {
     case kMenuOpen: return open;
     case kMenuFolderTree: return folder_tree;
     case kMenuPrint: return print;
+    case kMenuCollections: return open_collections;
+    case kMenuAddToAlbum: return add_to_album;
     default: return none;
   }
 }
@@ -8584,6 +9065,15 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuEnclosing: if (![self navigateUp]) NSBeep(); break;
     case kMenuNewFolder: if (![self newFolderHere]) NSBeep(); break;
     case kMenuPasteFiles: if (![self pasteFilesHere]) NSBeep(); break;
+    case kMenuCollections:
+      if (_collectionsVisible) [self setCollectionsVisible:NO];
+      else (void)[self showCollections:0];
+      break;
+    case kMenuAddToAlbum: if (![self showCollections:1]) NSBeep(); break;
+    case kMenuAlbumFromFolder: if (![self showCollections:2]) NSBeep(); break;
+    case kMenuCompare: (void)[self runCommand:mv::shell::command_id::compare_two_up back:mv::shell::back_target::none]; break;
+    case kMenuComparePin: (void)[self runCommand:mv::shell::command_id::compare_pin back:mv::shell::back_target::none]; break;
+    case kMenuViewMode: (void)[self runCommand:mv::shell::command_id::view_mode_cycle back:mv::shell::back_target::none]; break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
     case kMenuMetadata: [self runCommand:mv::shell::command_id::metadata_pane back:mv::shell::back_target::none]; break;
@@ -8706,6 +9196,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   }
   if (tag == kMenuFolderTree) item.state = _treeVisible ? NSControlStateValueOn : NSControlStateValueOff;
   if (tag == kMenuPageSidebar) item.state = _pageSidebarWanted ? NSControlStateValueOn : NSControlStateValueOff;
+  // Issue #578: compare and its pin show their state, as levels.
+  if (tag == kMenuCompare) item.state = _snap.compare ? NSControlStateValueOn : NSControlStateValueOff;
+  if (tag == kMenuComparePin) {
+    item.state = _snap.compare_pinned ? NSControlStateValueOn : NSControlStateValueOff;
+    if (!_snap.compare_pinned && [self currentViewState].item != mv::shell::item_kind::still) return NO;
+  }
   if ([self menuCmdBlocked:tag]) return NO;
   switch (static_cast<MvMenuCmd>(item.tag)) {
     case kMenuOpen: case kMenuOpenFolder: case kMenuFit: case kMenuOneToOne: case kMenuFullscreen: case kMenuHelp: case kMenuSettings: case kMenuOverlay:
@@ -8724,6 +9220,11 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
       }
       return e != nullptr && !_listOpen && !_slideshowActive && !_edits.crop_active();
     }
+    case kMenuCollections:
+      item.state = _collectionsVisible ? NSControlStateValueOn : NSControlStateValueOff;
+      return YES;
+    case kMenuAddToAlbum: return !_collectionsVisible && !_slideshowActive && ![self markedOrCurrentEntries].empty();
+    case kMenuAlbumFromFolder: return !_collectionsVisible && ![self albumFolder].empty();
     case kMenuNewFolder:
     case kMenuPasteFiles: {
       const std::string here = [self changeFolder];
@@ -8878,6 +9379,11 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   _openRecentMenu.delegate = self;
   openRecent.submenu = _openRecentMenu;
   [file addItem:[NSMenuItem separatorItem]];
+  // docs/plans/albums.md: albums and collections. ⌘L and ⇧⌘L come from the live table.
+  [self addMenuItem:@"Collections" cmd:kMenuCollections key:@"" mods:0 toMenu:file];
+  [self addMenuItem:@"Add to Album…" cmd:kMenuAddToAlbum key:@"" mods:0 toMenu:file];
+  [self addMenuItem:@"New Album from Folder…" cmd:kMenuAlbumFromFolder key:@"" mods:0 toMenu:file];
+  [file addItem:[NSMenuItem separatorItem]];
   [self addMenuItem:@"Mark / Unmark" cmd:kMenuMark key:@"" mods:0 toMenu:file];
   // "Drag and drop into folders": the keyboard's twins of a drop.
   [self addMenuItem:@"New Folder…" cmd:kMenuNewFolder key:@"" mods:0 toMenu:file];
@@ -8937,6 +9443,12 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   [self addMenuItem:@"Folder Tree" cmd:kMenuFolderTree key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Wider Side Pane" cmd:kMenuPaneWider key:@"" mods:0 toMenu:view];
   [self addMenuItem:@"Narrower Side Pane" cmd:kMenuPaneNarrower key:@"" mods:0 toMenu:view];
+  // The culling set: compare, its pin (issue #578).
+  [view addItem:[NSMenuItem separatorItem]];
+  [self addMenuItem:@"Compare with Previous" cmd:kMenuCompare key:@"" mods:0 toMenu:view];
+  [self addMenuItem:@"Pin Compare Reference" cmd:kMenuComparePin key:@"" mods:0 toMenu:view];
+  [self addMenuItem:@"Cycle View Aids" cmd:kMenuViewMode key:@"" mods:0 toMenu:view];  // #581
+  [view addItem:[NSMenuItem separatorItem]];
   NSMenuItem* sortHolder = [view addItemWithTitle:@"Sort By" action:nil keyEquivalent:@""];
   NSMenu* sortMenu = [[NSMenu alloc] initWithTitle:@"Sort By"];
   sortHolder.submenu = sortMenu;
@@ -9493,6 +10005,8 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
   s.tool = [self toolArmed] == YES;
   s.tool_pending = [self toolPending] == YES;
+  s.compare = _snap.compare;  // issue #578: Esc unpins, then leaves compare
+  s.compare_pinned = _snap.compare_pinned;
   return s;
 }
 
@@ -9509,6 +10023,15 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   if (_settingsVisible) {
     if (!up && k == key::escape && mods == mod_none && _captureRow < 0) {
       if (![MVChromeHost settingsBack]) [self setSettingsVisible:NO];
+      return YES;
+    }
+    return NO;
+  }
+  // docs/plans/albums.md: the Collections view owns the keyboard while it is up (it
+  // is first responder; this only catches a key that still reached the canvas).
+  if (_collectionsVisible) {
+    if (!up && k == key::escape && mods == mod_none) {
+      [self setCollectionsVisible:NO];
       return YES;
     }
     return NO;
@@ -9621,6 +10144,15 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
           break;
         case mv::shell::back_target::trim: [self setTrimArmed:NO]; break;
         case mv::shell::back_target::tool: [self toolDown]; break;
+        case mv::shell::back_target::compare_unpin:  // issue #578: the pin goes first
+          _snap.compare_pinned = false;
+          ++_snap.compare_pin_seq;
+          [self pokeSnapshot];
+          break;
+        case mv::shell::back_target::compare:
+          _snap.compare = false;
+          [self pokeSnapshot];
+          break;
         case mv::shell::back_target::pane:
           if (_ws.open) {
             [self editClose];
@@ -9700,7 +10232,18 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
       return YES;
     }
     // View state the render thread draws from (levels, not edges).
-    case clipping: _snap.clipping = !_snap.clipping; [self pokeSnapshot]; return YES;
+    case clipping:
+      // Issue #581: off -> blink -> steady -> off (gfx/view_aids.h).
+      _snap.clipping = static_cast<std::uint8_t>(
+          mv::gfx::next_clipping(static_cast<mv::gfx::clipping_mode>(_snap.clipping)));
+      [self pokeSnapshot];
+      return YES;
+    case view_mode_cycle:
+      // Issue #581: peaking, R, G, B, luma, normal; one cbuffer value, no decode.
+      _snap.view_mode = static_cast<std::uint8_t>(
+          mv::gfx::next_view_mode(static_cast<mv::gfx::view_mode>(_snap.view_mode)));
+      [self pokeSnapshot];
+      return YES;
     case loupe: case loupe_release:
       // The loupe magnifies a still. On a clip or an empty canvas Z is not
       // ours: do not swallow it and then draw nothing.
@@ -9724,6 +10267,16 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case compare_two_up:
       // A level: the render thread splits only while a still is up.
       _snap.compare = !_snap.compare;
+      [self pokeSnapshot];
+      return YES;
+    case compare_pin:
+      // Issue #578: pin the still on screen as compare's left half (turning
+      // compare on), or drop the pin. The render thread shares the resident
+      // texture on the edge; nothing is decoded. A clip has nothing to pin.
+      if (!_snap.compare_pinned && [self currentViewState].item != mv::shell::item_kind::still) return YES;
+      _snap.compare_pinned = !_snap.compare_pinned;
+      if (_snap.compare_pinned) _snap.compare = true;
+      ++_snap.compare_pin_seq;
       [self pokeSnapshot];
       return YES;
     // PR 9. The overlays are levels the render thread draws from `_snap.meta`;
@@ -9803,8 +10356,23 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
           mv::shell::photos::is_key(_items[_index.current()].path_utf8)) {
         return mv::shell::photos::show_in_photos(_items[_index.current()].path_utf8) ? YES : NO;
       }
+      // In the gallery the outlined folder tile is what is shown; with no file
+      // selected at all, the open folder itself opens in Finder.
+      if (_galleryVisible && _folderCursor >= 0 && static_cast<std::size_t>(_folderCursor) < _subdirs.size()) {
+        const std::string& dir = _subdirs[static_cast<std::size_t>(_folderCursor)].path_utf8;
+        if (!mv::remote::is_key(dir)) {
+          NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dir.c_str()] isDirectory:YES];
+          [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ url ]];
+          return YES;
+        }
+      }
       NSString* path = [self currentItemPathForDrag];
-      if (!path) return NO;
+      if (!path) {
+        if (_currentDir.empty() || mv::remote::is_key(_currentDir)) return NO;
+        NSString* dir = [NSString stringWithUTF8String:_currentDir.c_str()];
+        if (!dir) return NO;
+        return [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:dir isDirectory:YES]] ? YES : NO;
+      }
       [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:path] ]];
       return YES;
     }
@@ -9963,6 +10531,13 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
       return YES;
     case help: [self toggleHelp]; return YES;
     case open_settings: [self setSettingsVisible:!_settingsVisible]; return YES;
+    // docs/plans/albums.md (#819): the Collections view, and its two ways in with a target.
+    case open_collections:
+      if (_collectionsVisible) [self setCollectionsVisible:NO];
+      else (void)[self showCollections:0];
+      return YES;
+    case add_to_album: return [self showCollections:1];
+    case album_from_folder: return [self showCollections:2];
     // Milestone G (docs/design/18 "Commands"): ⌘⇧I and ⌘⇧F7, while Import is loaded.
     case open_import: {
       if (!mv::shell::addon_commands_available()) return NO;
@@ -10018,8 +10593,11 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case search_similar:
     case search_next_match:
     case search_prev_match:
-    case search_this_person: {
+    case search_this_person:
+    case timeline_open: {
       if (!mv::shell::addon_command_available(command)) {
+        // #814: ⌘⇧T starts a pack waiting since launch, and its Timeline opens on attach.
+        if (command == timeline_open) return MvAddonsTimelineOnDemand() ? YES : NO;
         if (command != search_open) return NO;
         // The pack waiting since launch (issue #292), or a later window's
         // reader (docs/design/18 "One host process"), starts now.
@@ -10031,6 +10609,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
                          : command == search_similar     ? "search_similar"
                          : command == search_next_match  ? "search_next_match"
                          : command == search_prev_match  ? "search_prev_match"
+                         : command == timeline_open      ? "timeline_open"
                                                          : "search_this_person";
       return MvAddonsRunCommand(name) ? YES : NO;
     }
@@ -11270,6 +11849,89 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   _exportChoice = packed;
   [self setExportVisible:NO];
   [self exportCurrentItem:mv::shell::unpack_export(packed)];
+}
+
+// ---- docs/plans/albums.md (#819): the Collections view -------------------------------
+// Albums and kept collections, the suggestions on offer, and Recently deleted; built
+// by CollectionsView.swift, which reads and edits them through mv_albums_call on a
+// worker (mv_chrome_albums_call). The host only says what it was opened for and
+// opens a collection as a list, as a search result is (openListTitled:).
+
+// The folder on screen when it is one on this computer: a folder album follows only
+// those (albums.md §1.1). "" for a result list, a Photos library or a server's folder.
+- (std::string)albumFolder {
+  if (_listOpen || _currentDir.empty()) return {};
+  if (mv::remote::is_key(_currentDir) || mv::shell::photos::is_key(_currentDir)) return {};
+  return _currentDir;
+}
+
+// mode 0: the view; 1: add the selection (marks, a gallery range, else the item on
+// screen) to an album; 2: the folder on screen as an album. False (nothing opens)
+// when 1 has nothing selected or 2 has no folder here.
+- (BOOL)showCollections:(int)mode {
+  const std::string folder = [self albumFolder];
+  mv::json::writer w;
+  w.begin_object();
+  w.key("mode").string(mode == 1 ? "add" : mode == 2 ? "folder" : "browse");
+  w.key("paths").begin_array();
+  std::size_t picked = 0;
+  if (mode == 1) {
+    for (const auto& entry : [self markedOrCurrentEntries]) {
+      w.string(entry.path_utf8);
+      ++picked;
+    }
+  }
+  w.end_array();
+  w.key("folder").string(folder);
+  w.end_object();
+  if (mode == 1 && picked == 0) return NO;
+  if (mode == 2 && folder.empty()) return NO;
+  if (_slideshowActive) [self leaveSlideshow];
+  _collectionsRequest = w.str();
+  [self setCollectionsVisible:NO];  // built fresh for what it is asked
+  [self setCollectionsVisible:YES];
+  return YES;
+}
+
+- (std::string)collectionsRequest {
+  return _collectionsRequest;
+}
+
+- (void)setCollectionsVisible:(BOOL)visible {
+  if (visible == _collectionsVisible) return;
+  _collectionsVisible = visible;
+  if (visible) {
+    [self cancelKeyHolds];
+    [self setSettingsVisible:NO];
+    NSView* container = self.window.contentView;
+    self.collectionsHost = [MVChromeHost makeCollectionsView];
+    self.collectionsHost.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:self.collectionsHost];
+    [NSLayoutConstraint activateConstraints:@[
+      [self.collectionsHost.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+      [self.collectionsHost.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+      [self.collectionsHost.topAnchor constraintEqualToAnchor:container.topAnchor],
+      [self.collectionsHost.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+    [self.window makeFirstResponder:self.collectionsHost];
+  } else {
+    [self.collectionsHost removeFromSuperview];
+    self.collectionsHost = nil;
+    [self.window makeFirstResponder:self.view];
+  }
+}
+
+// A collection in the viewer: its items as a list (Back to folder returns), on the
+// canvas (how 0), as the gallery (1) or as a slideshow (2) once loaded. Items whose
+// file is gone are left out by the list; the view has already said how many.
+- (BOOL)openCollectionTitled:(const std::string&)title paths:(std::vector<std::string>)paths
+                      select:(std::size_t)select how:(int32_t)how {
+  if (paths.empty()) return NO;
+  [self setCollectionsVisible:NO];
+  if (_slideshowActive) [self leaveSlideshow];
+  if (![self openListTitled:title paths:std::move(paths) moments:{} select:select gallery:how == 1]) return NO;
+  _slideshowWhenListed = how == 2;
+  return YES;
 }
 
 // ---- PR 13 / 14: trim mode, the clip tools and the Jobs pane (docs/design/08) --------
@@ -12577,6 +13239,10 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
     return;
   }
 #if MV_APP_BUNDLE
+  if (!runs_from_app_bundle()) {
+    [self quitFromBackground];
+    return;
+  }
   // An XPC call off the main thread; quit once it has answered.
   __weak MvLabApp* weakSelf = self;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -12597,7 +13263,8 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
 // add-on never kept the process (another window, an add-on still loading)
 // leaves the login item alone, and the list emptying while the app quits is
 // not the person turning it off. The bundled app only: the lab binary is not
-// an app LaunchServices can start at login.
+// an app LaunchServices can start at login, and neither is MediaViewer's own
+// executable run straight from the build tree (runs_from_app_bundle).
 - (void)syncLoginItem:(bool)kept {
   const int now = kept ? 1 : 0;
   const int was = _loginItemKept;
@@ -12605,6 +13272,7 @@ static constexpr int kEditorIdleTicks = 30;  // half a second
   if (was == now || (was == -1 && !kept)) return;
   if (_terminating || _quitForReal) return;
 #if MV_APP_BUNDLE
+  if (!runs_from_app_bundle()) return;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     NSError* error = nil;
     SMAppService* app = SMAppService.mainAppService;
@@ -15130,6 +15798,7 @@ static double mv_wall_seconds() {
   if (_metaRecord) _metaRecord.reset();
   ++_metaGeneration;
   _snap.meta = mv::shell::meta_overlay{};
+  _snap.cull_flash_until_ms = 0;  // issue #582: a flash belongs to the item left
   if (_items.empty() || ![self metadataWanted]) return;
   _metaDebounce = [NSTimer scheduledTimerWithTimeInterval:0.09
                                                    target:self
@@ -15194,6 +15863,12 @@ static double mv_wall_seconds() {
     o.af[i][3] = af[i].h;
     o.af[i][4] = af[i].in_focus ? 1.0f : 0.0f;
     o.af_count = static_cast<std::uint8_t>(i + 1);
+  }
+  // Issue #582: the cull HUD's values; a write still queued counts.
+  if ([self currentEntry]) {
+    o.rating = static_cast<std::int8_t>([self metaRating]);
+    o.label = mv::shell::cull_label_of([self metaLabel]);
+    o.cull_known = true;
   }
   _snap.meta = o;
   [self pokeSnapshot];
@@ -15448,6 +16123,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   // The keystroke shows at once; the file catches up a moment later.
   [self noticeShow:stars == 0 ? std::string("Rating cleared") : mv::meta::format_rating(stars)];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15460,6 +16136,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   _metaWriter.submit(entry->path_utf8, mv::shell::rating_fields(next));
   [self noticeShow:next == 0 ? std::string("Rating cleared") : mv::meta::format_rating(next)];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15475,11 +16152,13 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   const std::string next = mv::shell::label_toggled(pressed, now);
   if (next.empty() && now.empty()) {
     [self noticeShow:"No label"];
+    [self cullHudPublish:YES];
     return YES;
   }
   _metaWriter.submit(entry->path_utf8, mv::shell::label_fields(next));
   [self noticeShow:next.empty() ? std::string("Label cleared") : "Label: " + next];
   [self scheduleMetaWrite:0.25];
+  [self cullHudPublish:YES];
   return YES;
 }
 
@@ -15499,6 +16178,30 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   if (!entry) return 0;
   if (const auto pending = _metaWriter.pending_rating(entry->path_utf8)) return *pending;
   return _metaRecord ? _metaRecord->s.rating : 0;
+}
+
+// Issue #582: the label the file has now (a queued one counts).
+- (std::string)metaLabel {
+  const mv::io::dir_entry* entry = [self currentEntry];
+  if (!entry) return {};
+  if (auto pending = _metaWriter.pending_label(entry->path_utf8)) return std::move(*pending);
+  return _metaRecord ? _metaRecord->s.label : std::string{};
+}
+
+// Issue #582: the cull HUD's values for the item on screen. In fullscreen or a
+// slideshow the chrome that shows the notice is hidden, so the canvas flashes
+// the line for shell::kCullFlashMs.
+- (void)cullHudPublish:(BOOL)flash {
+  if (![self currentEntry]) return;
+  _snap.meta.rating = static_cast<std::int8_t>([self metaRating]);
+  _snap.meta.label = mv::shell::cull_label_of([self metaLabel]);
+  _snap.meta.cull_known = true;
+  const bool fullscreen = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+  if (flash && (fullscreen || _slideshowActive)) {
+    _snap.cull_flash_until_ms = mv::shell::steady_ms() + mv::shell::kCullFlashMs;
+  }
+  ++_snap.meta_seq;
+  [self pokeSnapshot];
 }
 
 - (std::string)metaComment {
@@ -15811,7 +16514,10 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 // current item current without reloading its image.
 - (void)sortItems {
   const mv::meta::tag_index* tags = _tags.get();
-  mv::io::sort_entries(_items, _sort, [tags](const mv::io::dir_entry& e) {
+  // #814: while the gallery groups by date, No date is one group at the end.
+  mv::io::sort_order order = _sort;
+  order.undated_last = _galleryGroup != 0;
+  mv::io::sort_entries(_items, order, [tags](const mv::io::dir_entry& e) {
     return tags ? tags->date_key(e) : std::optional<std::int64_t>{};
   });
   // Sorting never starts the tag pass: resortKeepingSelection runs when the
@@ -16044,6 +16750,11 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   _listOpen = YES;
   _listTitle = title;
   _listNames.clear();
+  // #814: a list is dated only when its opener says so (-setListDays:, after this).
+  _listDated = NO;
+  _listDays.clear();
+  _listMemories.clear();
+  ++_daysBump;
   _moments.clear();
   _folderFind = NO;
   _folderQuery.clear();
@@ -16073,7 +16784,10 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   const std::uint64_t my_generation = _openGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
   std::atomic<std::uint64_t>* open_generation = &_openGeneration;
   std::mutex* open_mutex = &_folderOpenMutex;
-  _jobs.submit_at(mv::background_generation,
+  // At the front of the background lane: the person is waiting on it, and that lane may hold a
+  // backlog of tiles from the folder being left (another computer's: each a whole original over
+  // the network, #836). Opening the list makes those stale, so they then end at once.
+  _jobs.submit_front(mv::background_generation,
                   [folder, jobs, title, entries = std::move(entries), subfolders = std::move(subfolders),
                    my_generation, open_generation, open_mutex](const mv::job_context&) mutable -> mv::status {
                     std::lock_guard<std::mutex> lock(*open_mutex);
@@ -16159,6 +16873,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   _listReturnDir.clear();
   _moments.clear();
   _listNames.clear();
+  [self endListDays];
   _items.clear();
   _subdirs.clear();
   _siblings.clear();
@@ -16547,10 +17262,13 @@ class remote_clip_source final : public mv::player::byte_source {
     mv::remote::library* lib = mv::remote::library::shared();
     return lib && lib->can_write(key);
   });
-  _folder.set_virtual_items(std::string(mv::remote::kKeyPrefix), [](const std::string& key) -> mv::result<std::vector<std::uint8_t>> {
+  // Issue #835: `ctx` is called off when the tile's cell leaves the screen or another folder
+  // opens; the library waits its turn (two tiles on the network at once) and stops there.
+  _folder.set_virtual_items(std::string(mv::remote::kKeyPrefix),
+                            [](const std::string& key, const mv::job_context* ctx) -> mv::result<std::vector<std::uint8_t>> {
     mv::remote::library* lib = mv::remote::library::shared();
     if (!lib) return mv::err(mv::status::unsupported_format);
-    return lib->tile(key, nullptr);
+    return lib->tile(key, ctx);
   });
   MvLabApp* __weak weakSelf = self;
   _jobs.submit_at(mv::background_generation, [weakSelf, data_dir, cache_dir, dev_keys_dir](const mv::job_context&) -> mv::status {
@@ -16633,7 +17351,9 @@ class remote_clip_source final : public mv::player::byte_source {
   const std::uint64_t open_seq = ++_remoteOpenSeq;
   const std::uint64_t listing_seq = _listingGeneration;
   MvLabApp* __weak weakSelf = self;
-  _jobs.submit_at(mv::background_generation, [weakSelf, lib, key, server = k->server, opening, open_seq,
+  // At the front of the background lane: the person is waiting on it, and that lane may hold a
+  // backlog of tiles (each a whole original over the network) from the folder being left.
+  _jobs.submit_front(mv::background_generation, [weakSelf, lib, key, server = k->server, opening, open_seq,
                                               listing_seq, reveal](const mv::job_context&) -> mv::status {
     auto listed = lib->list(key, /*person=*/true);
     const auto srv = lib->server(server);
@@ -16728,6 +17448,20 @@ class remote_clip_source final : public mv::player::byte_source {
         tile = lib->cached_tile(key);
         local = lib->cached(key);
       }
+      if (tile) {
+        // The same picture for the photo's own filmstrip and gallery cell, which would otherwise
+        // wait for its turn behind every tile queued before it.
+        const std::string made = *tile;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          MvLabApp* s = weakSelf;
+          if (!s || !g_thumb_ready_callback) return;
+          for (std::size_t i = 0; i < s->_items.size(); ++i) {
+            if (s->_items[i].path_utf8 != key) continue;
+            g_thumb_ready_callback([s thumbKeyAtIndex:static_cast<NSInteger>(i)].c_str(), made.c_str());
+            break;
+          }
+        });
+      }
       if (!local && tile) {
         const std::string preview = *tile;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -16795,7 +17529,8 @@ class remote_clip_source final : public mv::player::byte_source {
   }
   if (near.empty()) return;
   MvLabApp* __weak weakSelf = self;
-  _jobs.submit_at(mv::background_generation, [weakSelf, lib, near, seq](const mv::job_context&) -> mv::status {
+  // Ahead of the tiles queued on the background lane, so an arrow lands on a fetched neighbour.
+  _jobs.submit_front(mv::background_generation, [weakSelf, lib, near, seq](const mv::job_context&) -> mv::status {
     auto got = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
     for (const auto& [k, sz] : near) {
       (void)sz;
@@ -17058,6 +17793,10 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   out->retrying = p.retrying;
   out->retried = p.retried;
   out->trashed = p.trashed;
+  out->by_other = p.by_other;
+  out->elsewhere = p.elsewhere;
+  out->unstamped = p.unstamped;
+  std::snprintf(out->others, sizeof(out->others), "%s", p.others.c_str());
   out->bytes = p.bytes;
   out->bytes_total = p.bytes_total;
   out->started_unix = p.started_unix;
@@ -17367,6 +18106,7 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
   const mv::io::sort_order next = mv::io::unpack_sort(packed);
   if (next.key == _sort.key && next.descending == _sort.descending) return;
   _sort = next;
+  ++_daysBump;  // dated or not (#814)
   [[NSUserDefaults standardUserDefaults] setInteger:packed forKey:@"mv.sort"];
   [self resortKeepingSelection];
   // The tag pass gives the date keys; it reads nothing it already has.
@@ -18263,6 +19003,8 @@ static NSString* const kDefaultsPinnedFolders = @"mv.pinnedFolders";  // issue #
   mv::shell::apply_addon_key_remaps(addonRemaps);
   [self rebuildKeys];
   _sort = mv::io::unpack_sort(static_cast<std::int32_t>([d integerForKey:@"mv.sort"]));
+  _galleryGroup = static_cast<std::int32_t>(
+      mv::io::date_group_of(static_cast<std::int32_t>([d integerForKey:@"mv.galleryGroup"])));
   _recentFolders.clear();
   for (id entry in [d arrayForKey:kDefaultsRecentFolders]) {
     if ([entry isKindOfClass:[NSString class]] && [entry length] > 0 &&

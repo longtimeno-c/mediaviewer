@@ -85,6 +85,8 @@ final class ServerAdmin: ObservableObject {
   let serverKey: String
   let serverName: String
   @Published var offered: Bool?  // nil while asking
+  /// Why not, as the server said (ServerAdminRefusal.words): "" until asked or from an older one.
+  @Published var refusal = ""
   @Published var unlocked = false
   @Published var busy = false
   @Published var message = ""
@@ -127,6 +129,7 @@ final class ServerAdmin: ObservableObject {
       return n > 0 && Int(n) < buf.count ? String(cString: buf) : ""
     }.value
     offered = await Task.detached(priority: .userInitiated) { key.withCString { mv_chrome_remote_admin_offered($0) } }.value
+    if offered == false { refusal = RemoteServerList.read().first { $0.key == key }?.admin ?? "" }
     // Unlocked in the last ten minutes (the core kept the key): straight in.
     if offered == true {
       let probe = await request(["do": "devices"])
@@ -241,7 +244,7 @@ struct ServerAdminSheet: View {
             Text("Asking the server…").font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
           }
         } else if admin.offered == false {
-          Text("This server can't be administered from this Mac. It may need the latest update, it may be offline, or this Mac may have been paired with a guest code.")
+          Text(ServerAdminRefusal.words(admin.refusal, server: admin.serverName))
             .font(MVTheme.font(12)).foregroundStyle(MVTheme.body).fixedSize(horizontal: false, vertical: true)
         } else if !admin.unlocked {
           unlockView
@@ -333,13 +336,9 @@ struct ServerAdminSheet: View {
     Task { await admin.unlock(typed) }
   }
 
-  /// A short list sits at its own height; only a long one scrolls in a fixed box.
-  @ViewBuilder private var manageView: some View {
-    if admin.devices.count + admin.people.count > 6 {
-      ScrollView { manageList }.frame(minHeight: 260, maxHeight: 460)
-    } else {
-      manageList
-    }
+  /// In a box that scrolls: the Trash section (#834) can open long lists of files.
+  private var manageView: some View {
+    ScrollView { manageList }.frame(minHeight: 260, maxHeight: 520)
   }
 
   private var manageList: some View {
@@ -369,6 +368,10 @@ struct ServerAdminSheet: View {
           .font(MVTheme.font(12)).foregroundStyle(MVTheme.body)
       }
       ForEach(admin.people) { personRow($0) }
+
+      // A shared folder's trash (#834): ServerAdminTrash.swift.
+      Spacer().frame(height: MVTheme.space(10))
+      ServerTrashSection(serverKey: admin.serverKey) { [weak admin] in admin?.unlocked = false }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }

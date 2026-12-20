@@ -41,6 +41,9 @@
 #include "wire/known.h"
 #include "wire/net.h"
 #include "wire/secrets.h"
+#if defined(MV_SERVE_ALBUMS)
+#include "addons/driftwire/serve_albums.h"
+#endif
 #include "wire/serve.h"
 #include "wire/splice.h"
 
@@ -557,6 +560,10 @@ struct host_service::state {
   std::string conv_helper;  // the helper `conv` (or the failed check) was made for
   bool conv_checked = false;
   convert_check conv_found;
+  // A desktop's tiles (issue #835): the small JPEGs' maker, and the helper it was checked for.
+  std::shared_ptr<serve::thumbs::service> thumbs;
+  std::string thumbs_helper;
+  bool thumbs_checked = false;
   std::unique_ptr<mac_tidy> tidy;  // host_tidy.h: its own thread, told the folders each pass
   std::chrono::steady_clock::time_point serve_retry{}, relay_retry{}, next_roots{};
   std::size_t offline = 0;
@@ -658,12 +665,16 @@ struct host_service::state {
     so.claimable = true;
     so.devices_lock = o.where.serve + "/serve-devices.lock";
     so.save_config = [this](const serve::config& c) { return save_from_service(c); };
+#if defined(MV_SERVE_ALBUMS)
+    so.albums = serve::album_hooks_for(std::make_shared<serve::album_book>(o.where.serve));
+#endif
     so.root_present = o.present;
     so.storage = [this] {
       std::lock_guard g(storage_m);
       return storage;
     };
     so.converter = conv;
+    so.thumbs = thumbs;
     auto s = serve::server::start(so);
     if (!s) {
       serve_retry = std::chrono::steady_clock::now() + std::chrono::milliseconds(o.retry_ms);
@@ -867,6 +878,7 @@ struct host_service::state {
   // On with a helper: checked once per helper, then given to the service. Off: gone, and the
   // cache emptied (what was converted is not kept for a feature turned off).
   void apply_convert_locked() {
+    apply_thumbs_locked();
     const bool want = settings.convert && !settings.convert_helper.empty();
     if (!want) {
       if (conv) {
@@ -887,6 +899,20 @@ struct host_service::state {
     if (srv) srv->set_converter(conv);
     print(conv ? "driftwire host: converting clips for phones with " + conv_found.family + "\n"
                : std::string("driftwire host: no hardware video encoder found; phones keep the download\n"));
+  }
+
+  // Small JPEGs of the pictures for a desktop's tiles (issue #835): made by the app's clip
+  // helper whenever the host knows it, whether or not clips are converted (a picture's tile
+  // is not the owner's "convert" switch). A helper that moved is checked again.
+  void apply_thumbs_locked() {
+    const std::string& helper = settings.convert_helper;
+    if (thumbs_checked && thumbs_helper == helper) return;
+    thumbs_checked = true;
+    thumbs_helper = helper;
+    if (srv) srv->set_thumbs(nullptr);
+    thumbs.reset();
+    if (!helper.empty()) thumbs = start_thumbs(helper, o.where.serve + "/thumb-cache");
+    if (srv) srv->set_thumbs(thumbs);
   }
 
   // Each folder's drive: offline counted, a new letter taken (and written).

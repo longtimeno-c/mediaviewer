@@ -324,11 +324,14 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/face_refine.h
   ${R}/src/addons/ai/query.cpp
   ${R}/src/addons/ai/query.h
+  ${R}/src/addons/ai/timeline.cpp
+  ${R}/src/addons/ai/timeline.h
   ${R}/src/addons/ai/faces.cpp
   ${R}/src/addons/ai/faces.h
   ${R}/src/addons/ai/transfer.cpp
   ${R}/src/addons/ai/transfer.h
   ${R}/src/addons/ai/engine.cpp
+  ${R}/src/addons/ai/engine_timeline.cpp
   ${R}/src/addons/ai/engine.h
   ${R}/src/addons/ai/pack.cpp
   ${R}/src/addons/ai/pack.h
@@ -343,6 +346,8 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/text_reader.h
   ${R}/src/addons/ai/passages.cpp
   ${R}/src/addons/ai/passages.h
+  ${R}/src/addons/ai/suggest.cpp
+  ${R}/src/addons/ai/suggest.h
   ${R}/src/addons/ai/pdf_reader.h
   ${MV_AI_PDF}
   ${MV_AI_PLATFORM}

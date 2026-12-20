@@ -222,6 +222,13 @@ public final class LocalCatalogue: @unchecked Sendable {
     CatalogueInfo(source: .synology, updatedAt: Date(timeIntervalSince1970: TimeInterval(g.createdUnix)), itemCount: g.itemCount)
   }
 
+  /// One photo or clip of the generation in force by its catalogue id, as the library lists it; nil
+  /// when there is none (an album's item that is gone, docs/plans/albums.md §7).
+  public func item(asset: Int64) async -> MediaItem? {
+    guard let g = try? await generation() else { return nil }
+    return try? itemFor(g, asset: asset)
+  }
+
   public var library: LibraryStore { CoreLibrary(catalogue: self) }
   public var images: ImageLadder { CoreImages(catalogue: self) }
   public var search: SearchService { CoreSearch(catalogue: self) }
@@ -242,6 +249,33 @@ private struct CoreLibrary: LibraryStore {
     case .person(let p): list = try CoreMediaList(generation: g, scope: MV_MOBILE_SCOPE_PERSON, key: p.id)
     }
     return list
+  }
+
+  func timeline(days: String?) async throws -> any MediaList {
+    let g = try await catalogue.generation()
+    try Task.checkCancellation()
+    return try CoreMediaList(generation: g, scope: days == nil ? MV_MOBILE_SCOPE_TIMELINE : MV_MOBILE_SCOPE_DAYS,
+                             key: days)
+  }
+
+  func moments(today: Int) async throws -> [Memory] {
+    let g = try await catalogue.generation()
+    try Task.checkCancellation()
+    final class Found { var rows: [(mv_mobile_moment, String, String)] = [] }
+    let found = Found()
+    let status = mv_mobile_library_moments(g.raw, Int32(clamping: today), { user, m in
+      guard let user, let m else { return }
+      let name = m.pointee.name.map { String(cString: $0) } ?? ""
+      let id = m.pointee.id.map { String(cString: $0) } ?? ""
+      Unmanaged<Found>.fromOpaque(user).takeUnretainedValue().rows.append((m.pointee, name, id))
+    }, Unmanaged.passUnretained(found).toOpaque())
+    guard status == MV_MOBILE_OK else { throw CatalogueOpenFailure.unreadable }
+    return found.rows.map { m, name, id in
+      var row = mv_mobile_row()
+      let cover = mv_mobile_library_row(g.raw, m.cover_asset_id, &row) == MV_MOBILE_OK ? mediaItem(row, in: g) : nil
+      return Memory(kind: m.kind == MV_MOBILE_MOMENT_TRIP ? .trip : .onThisDay, first: Int(m.first_day),
+                    last: Int(m.last_day), count: Int(m.count), cover: cover, name: name, id: id.isEmpty ? nil : id)
+    }
   }
 
   func folders(under parent: Folder?) async throws -> [Folder] {
