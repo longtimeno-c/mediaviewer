@@ -1064,8 +1064,7 @@ blurred.
   - An album's cover skips a blurred picture as the desktop's does (`CollectionCover`, MobileKit):
     the first item that is not blurred stands in, a cover the album stores stays, and an album with
     nothing else shows its blurred one. A suggestion's cover moves the same way before it is
-    offered. Unlike on the desktop, a picture shown with Show can be a cover until the app leaves
-    the screen. The server sends nothing new for this: the phone has the whole album and the
+    offered. A picture shown with Show is still skipped, as on the desktop. The server sends nothing new for this: the phone has the whole album and the
     catalogue's set.
 - Explorer and Finder previews are not blurred: see [the spike](../plans/sensitive-shell-previews.md).
 

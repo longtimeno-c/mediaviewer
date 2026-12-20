@@ -1,7 +1,6 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
 import MobileKit
-import UIKit
 import XCTest
 
 private func item(_ name: String) -> MediaItem {
@@ -9,27 +8,17 @@ private func item(_ name: String) -> MediaItem {
             pixelWidth: 4, pixelHeight: 3, duration: nil, fileName: name)
 }
 
-/// Pictures of nothing: only `SensitiveImages`' own state is under test.
-private struct NoImages: ImageLadder {
-  func cachedImage(for id: MediaID) -> UIImage? { nil }
-  func thumbnail(for item: MediaItem) async -> UIImage? { nil }
-  func ladder(for item: MediaItem, fittingPixels: CGSize) -> AsyncThrowingStream<LadderEvent, Error> {
-    AsyncThrowingStream { $0.finish() }
-  }
-  func prefetch(_ items: [MediaItem], fittingPixels: CGSize) {}
-}
-
-/// #833: an album's cover skips the pictures blurred for sensitive content, by the desktop's rule.
+/// #833: an album's cover skips the pictures flagged as sensitive content, by the desktop's rule.
 final class CollectionCoverTests: XCTestCase {
   /// The cover of an album holding `names` whose first item is its cover, and how many of its items
   /// were looked up for it. `gone`: not found on this phone.
   private func cover(_ names: [String], chosen: Bool = false, gone: Set<String> = [],
-                     blurred: (MediaItem) -> Bool) async -> (name: String?, looked: Int, listed: Bool) {
+                     flagged: (MediaItem) -> Bool) async -> (name: String?, looked: Int, listed: Bool) {
     var looked = 0
     var listed = false
     let first = names.first.flatMap { gone.contains($0) ? nil : item($0) }
     let out = await CollectionCover.item(
-      first, chosen: chosen, blurred: blurred,
+      first, chosen: chosen, flagged: flagged,
       names: { listed = true; return names },
       find: { looked += 1; return gone.contains($0) ? nil : item($0) })
     return (out?.id.raw, looked, listed)
@@ -80,18 +69,6 @@ final class CollectionCoverTests: XCTestCase {
     XCTAssertFalse(gone.listed)
   }
 
-  func testShowMakesAPictureACoverAgainUntilItIsBlurredAgain() async {
-    let images = SensitiveImages(base: NoImages(), flagged: { $0.raw == "a" })
-    let before = await cover(["a", "b"]) { images.isBlurred($0) }
-    XCTAssertEqual(before.name, "b")
-    images.reveal(item("a"))
-    let shown = await cover(["a", "b"]) { images.isBlurred($0) }
-    XCTAssertEqual(shown.name, "a")
-    images.blurAgain()
-    let after = await cover(["a", "b"]) { images.isBlurred($0) }
-    XCTAssertEqual(after.name, "b")
-  }
-
   func testASuggestionsCoverMovesOffAFlaggedPicture() {
     let items = ["a", "b", "c"].map(item)
     XCTAssertEqual(CollectionCover.index(1, in: items) { _ in false }, 1)
@@ -101,23 +78,5 @@ final class CollectionCoverTests: XCTestCase {
     XCTAssertEqual(CollectionCover.index(2, in: items) { _ in true }, 2)
     XCTAssertEqual(CollectionCover.index(5, in: items) { _ in true }, 5)  // out of range: left alone
     XCTAssertEqual(CollectionCover.index(0, in: []) { _ in true }, 0)
-  }
-
-  /// Leaving the app with nothing shown tells no screen to draw again (Collections would reload).
-  func testBlurAgainSpeaksOnlyWhenSomethingWasShown() {
-    let images = SensitiveImages(base: NoImages(), flagged: { _ in true })
-    let quiet = expectation(forNotification: SensitiveImages.changed, object: nil)
-    quiet.isInverted = true
-    images.blurAgain()
-    wait(for: [quiet], timeout: 0.3)
-    XCTAssertEqual(images.revision, 0)
-
-    let shown = expectation(forNotification: SensitiveImages.changed, object: nil)
-    images.reveal(item("a"))
-    wait(for: [shown], timeout: 2)
-    let blurred = expectation(forNotification: SensitiveImages.changed, object: nil)
-    images.blurAgain()
-    wait(for: [blurred], timeout: 2)
-    XCTAssertEqual(images.revision, 2)
   }
 }

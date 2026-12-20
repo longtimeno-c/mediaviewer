@@ -278,8 +278,8 @@ phone's `list` answer says whether the cover is stored or the first item standin
 (`cover_chosen`, `mv_mobile_albums.h`). When a first item standing in is blurred, `LinkCollections`
 takes the first item that is not (`CollectionCover`), the desktop's `album::cover_of` rule: a stored
 cover stays, and an album of blurred pictures only keeps its blurred cover. A suggestion's cover is
-moved before it is offered, so Keep stores the one shown. Covers are picked again after Show and when
-the app leaves the screen. With the blur off no album is read for this.
+moved before it is offered, so Keep stores the one shown. Show does not make a flagged picture a
+cover, as on the desktop. With the blur off no album is read for this.
 
 ## 8. Suggested albums (Local search)
 

@@ -21,9 +21,9 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
   /// Runs before the first call for a library with no store yet (the sample's demo albums); false
   /// when it could not yet (no catalogue), so it is tried again on the next call.
   private let seed: (@Sendable (LinkCollections, URL) async -> Bool)?
-  /// #833: blurred for sensitive content now (in the desktop's set and not shown): not a cover
-  /// while the collection has another item.
-  private let blurred: @Sendable (MediaItem) -> Bool
+  /// #833: in the desktop's sensitive set, shown or not: not a cover while the collection has
+  /// another item.
+  private let flagged: @Sendable (MediaItem) -> Bool
   private let lock = NSLock()
   private var seeding: [String: Task<Bool, Never>] = [:]
   /// The sync with the server in flight (one at a time), and when this phone last pulled; under lock.
@@ -35,13 +35,13 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
 
   public init(connection: LinkConnection, files: LinkFiles, catalogueItem: @escaping @Sendable (Int64) async -> MediaItem?,
               sources: @escaping @Sendable (LinkCollections) -> [SuggestionSource] = { _ in [] },
-              blurred: @escaping @Sendable (MediaItem) -> Bool = { _ in false },
+              flagged: @escaping @Sendable (MediaItem) -> Bool = { _ in false },
               seed: (@Sendable (LinkCollections, URL) async -> Bool)? = nil) {
     self.connection = connection
     self.files = files
     self.catalogueItem = catalogueItem
     self.sources = sources
-    self.blurred = blurred
+    self.flagged = flagged
     self.seed = seed
   }
 
@@ -273,7 +273,7 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
       let cover = (row["cover"] as? String).flatMap { $0.isEmpty ? nil : $0 }
       let id = row["id"] as? String ?? ""
       let shown = await CollectionCover.item(
-        await coverItem(cover, server: server), chosen: row["cover_chosen"] as? Bool ?? false, blurred: blurred,
+        await coverItem(cover, server: server), chosen: row["cover_chosen"] as? Bool ?? false, flagged: flagged,
         names: { await self.itemNames(of: id) }, find: { await self.item(named: $0, server: server) })
       live.append(CollectionSummary(
         id: id, name: row["name"] as? String ?? "",
@@ -382,7 +382,7 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
       guard offered.indices.contains(index), ids.indices.contains(index) else { return nil }
       var s = offered[index]
       s.id = ids[index]
-      s.cover = CollectionCover.index(s.cover, in: s.items, blurred: blurred)
+      s.cover = CollectionCover.index(s.cover, in: s.items, flagged: flagged)
       return s
     }
   }
