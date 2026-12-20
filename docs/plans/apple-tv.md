@@ -14,14 +14,23 @@ It edits nothing and sends nothing: no editing, no uploads, no backup, no VPN.
 | The phone core built for tvOS (device and Simulator) | the `ios-core` CMake path: `CMAKE_SYSTEM_NAME=tvOS` sets `IOS` and `MV_TVOS` (root `CMakeLists.txt`); triplets `tools/vcpkg/triplets/arm64-tvos{,-simulator}.cmake`; `tools/ios/build-core.sh` picks the system from `PLATFORM_NAME` |
 | Its run-time smoke and licence check | `tools/ios/run-simulator-smoke.sh <binary> tvOS`; `cmake/ios.cmake` (no ONNX Runtime in the tvOS licence list) |
 | CI | `ios-core` runs four legs: iPhone and Apple TV, device and Simulator, the smoke on both Simulators |
-| Shared logic, tested | `src.ios/TV/TVPackage` `TVKit`: the stage rule, slideshow order and timer, settings, the pairing-link reader. `TVKitTests` (22 tests) |
+| Shared logic, tested | `src.ios/TV/TVPackage` `TVKit`: the stage rule, the connection's notices and wording, slideshow order and timer, settings, the pairing-link reader. `TVKitTests` (33 tests) also covers `MobileKit/LibraryStorage.swift` |
 | The screens | `TVUI`: welcome, pairing, first copy, Library / Folders / Settings tabs, viewer, clip player, slideshow |
 | The app target | `src.ios/TV/MediaViewerTV.xcodeproj` (scheme `MediaViewerTV`), its own folder; it reuses `MobileKit`, `MobileCore`, `MobileLink` and the phone's `App/MediaViewer/LiveServices.swift` unchanged |
 
 **Reused, not forked.** The TV composes the phone's real services (`LiveServices.services()`): the
-same connection, catalogue copy, image ladder, clip routes and SAMPLE. `MobileLink` gained only
-`#if os(iOS)` guards around `BGContinuedProcessingTask`, which tvOS does not have. `MobileUI` is
-not used: its idiom is touch, and another session is changing it.
+same connection, catalogue copy, image ladder, clip routes and SAMPLE. In the shared packages tvOS
+differs in three places: `#if os(iOS)` guards around `BGContinuedProcessingTask`, which tvOS does
+not have; where the library is kept (below); and sound search's model (152 MB) is never downloaded,
+since the TV has no search. `MobileUI` is not used: its idiom is touch.
+
+**Storage.** A tvOS app is given no lasting files of its own beyond a small `UserDefaults`; what it
+keeps must be something the system may delete, and Application Support is reported not writable on
+a real Apple TV (the Simulator does not enforce it). So on tvOS the library, its albums and its
+catalogue live in `Caches` (`LibraryStorage`). The system may clear that while the app is not
+running. Launch checks that every file of the installed generation is still there; if not, it
+removes the rest and goes back to the first copy. The pairing itself is in the Keychain. Albums
+kept only on the TV's copy would go with a clear, but the TV makes none.
 
 **SAMPLE opens with no server.** "Try the sample library" on the welcome screen runs the same
 `SAMPLE` pairing as the phone, copies it (130 MB) and opens it. Every TV feature can be demoed
@@ -30,11 +39,12 @@ from it, folders and clips included.
 ### Browse and view
 
 - The library grid and the folder grid are `LazyVGrid`s of `.card` buttons that the focus engine
-  moves between. Tiles start from the catalogue's 64 px tile and are replaced by a tile-sized
-  picture from the ladder (the phone's grid thumbnail, or the original when there is no server to
-  make one, as in SAMPLE).
+  moves between. Tiles start from the catalogue's 64 px tile and are replaced by the phone's grid
+  thumbnail. SAMPLE has no server to make thumbnails, so there, and only there, a photo's tile is
+  made from its original. A clip's original is never fetched for a still.
 - Select opens a picture full screen at the screen's native size; left and right step through the
-  list; the neighbours are prefetched. On a clip, Select plays it in `AVPlayerViewController`, the
+  list; the neighbours' 512 px thumbnails are prefetched, and the original follows when one is
+  opened. On a clip, Select or Play/Pause plays it in `AVPlayerViewController`, the
   system player with the standard transport bar and hardware decode. Clips that need converting
   follow the phone's `ClipRoute`s.
 
@@ -45,7 +55,8 @@ from it, folders and clips included.
 - Settings: 3, 5, 8, 15 or 30 seconds per picture; shuffle on or off. Shuffle is a seeded
   Fisher–Yates that starts with the chosen picture.
 - A 1.2 s cross-fade: the next picture is decoded at screen size while the current one shows, and
-  fades in over it. Play/Pause pauses; left and right skip; Menu leaves.
+  fades in over it. On a slow link the timer holds the current picture until the next has come, for
+  at most 20 s. Play/Pause pauses; left and right skip; Menu leaves.
 - The screen stays awake (`isIdleTimerDisabled`) from start to stop, paused included, and is
   released when the slideshow closes.
 
@@ -56,6 +67,17 @@ pairing link with the **Continuity Keyboard**: an iPhone near the Apple TV offer
 TV's text field, and the link is pasted there. `PairingInput` takes the first `mediaviewer://pair`
 or `mediaviewer://sample` link out of whatever arrives. Then the fingerprint check is the phone's.
 "SAMPLE" typed by hand also works.
+
+A library whose owner requires a locked app ("Phones must lock MediaViewer", `mobile.md` §12) is
+refused at pairing, and hidden if the rule is turned on later: an Apple TV has no passcode or Face
+ID to lock with. Allowing it anyway is the owner's decision to make.
+
+### When the connection changes
+
+A newer catalogue lists again behind what is on screen; it never closes a slideshow or a clip.
+Access that ended, a removed device, an old service or a server out of reach is said in a line
+above the library, with "Try again" where that helps. A library with no catalogue yet (folders
+only) has no Library tab.
 
 ## 2. Left out, and why
 

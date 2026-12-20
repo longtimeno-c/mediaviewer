@@ -17,6 +17,10 @@
 	<array>
 		<string>_mediaviewer._tcp</string>
 	</array>
+	<!-- The TV never asks for Photos; the code it shares with the iPhone app links the framework, and
+	     App Store Connect wants the sentence from any app that does. -->
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>MediaViewer on Apple TV does not read your Photos library. It shows the library on your own server.</string>
 	<!-- As the iPhone app (App/Info/MediaViewer.plist): standard encryption only. -->
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>

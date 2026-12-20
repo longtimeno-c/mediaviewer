@@ -72,6 +72,10 @@ struct PairScreen: View {
   @State private var pasted = ""
   @State private var code = ""
 
+  private var isSample: Bool {
+    ["SAMPLE", "GUEST"].contains(code.uppercased()) || code.lowercased().hasPrefix("mediaviewer://sample")
+  }
+
   var body: some View {
     VStack(spacing: 40) {
       switch phase {
@@ -82,7 +86,10 @@ struct PairScreen: View {
       case .failed(let line):
         Text(line).font(.title3).multilineTextAlignment(.center)
         HStack(spacing: 40) {
-          Button("Try again") { phase = .askForLink }
+          // A code given (the sample library) is asked for again; a pasted one goes back to the field.
+          Button("Try again") {
+            if given != nil { Task { await read() } } else { phase = .askForLink }
+          }
           Button("Cancel", action: close)
         }
       }
@@ -124,6 +131,7 @@ struct PairScreen: View {
         Text("The sample library").font(.title2.weight(.semibold))
         Text("A few photos and videos to try MediaViewer with. Nothing of yours is involved.")
           .foregroundStyle(.secondary)
+        guestLine(identity)
         HStack(spacing: 40) {
           Button("Open it") { Task { await pair(identity) } }
             .accessibilityIdentifier("tv.pair.confirm")
@@ -136,6 +144,7 @@ struct PairScreen: View {
           .font(.system(.title3, design: .monospaced))
           .padding(24)
           .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        guestLine(identity)
         HStack(spacing: 40) {
           Button("They match") { Task { await pair(identity) } }
             .accessibilityIdentifier("tv.pair.confirm")
@@ -144,6 +153,13 @@ struct PairScreen: View {
           }
         }
       }
+    }
+  }
+
+  @ViewBuilder
+  private func guestLine(_ identity: LibraryIdentity) -> some View {
+    if let guestFor = identity.guestFor {
+      Text(TVWords.guestAccess(for: guestFor)).foregroundStyle(.secondary)
     }
   }
 
@@ -156,11 +172,12 @@ struct PairScreen: View {
   private func read() async {
     phase = .reading
     do {
-      phase = .check(try await model.services.connection.identify(code: code))
+      let identity = try await model.services.connection.identify(code: code)
+      phase = identity.lockRequired ? .failed(TVWords.lockRequired) : .check(identity)
     } catch let failure as PairingFailure {
-      phase = .failed(Self.line(for: failure))
+      phase = .failed(TVWords.line(for: failure, sample: isSample))
     } catch {
-      phase = .failed(Self.line(for: .codeNotReadable))
+      phase = .failed(TVWords.line(for: .codeNotReadable, sample: isSample))
     }
   }
 
@@ -174,9 +191,9 @@ struct PairScreen: View {
       model.paired()
       close()
     } catch let failure as PairingFailure {
-      phase = .failed(Self.line(for: failure))
+      phase = .failed(TVWords.line(for: failure, sample: isSample))
     } catch {
-      phase = .failed(Self.line(for: .codeNotReadable))
+      phase = .failed(TVWords.line(for: .codeNotReadable, sample: isSample))
     }
   }
 
@@ -185,16 +202,6 @@ struct PairScreen: View {
     case .mac: return "Checking the code…"
     case .synology: return "Connecting to your server…"
     case .outsideRoute: return "Checking it can be reached from outside your home…"
-    }
-  }
-
-  static func line(for failure: PairingFailure) -> String {
-    switch failure {
-    case .codeExpired: return "That code has run out. Make a new one on your computer."
-    case .codeNotReadable: return "That isn't a MediaViewer pairing link. Copy the whole link your computer shows."
-    case .synologyUnreachable: return "Your server didn't answer. Check this Apple TV is on the same network as it, then try again."
-    case .serviceTooOld: return "Your server's MediaViewer service is too old for this app. Update it, then try again."
-    case .catalogueRejected: return "The library wasn't signed by the key in the code, so it wasn't opened."
     }
   }
 }
@@ -248,9 +255,7 @@ struct FirstCopyScreen: View {
       model.copied()
     } catch {
       guard !Task.isCancelled else { return }
-      state = .failed(model.connection.isSample
-        ? "The sample library didn't download. Check this Apple TV is online, then try again."
-        : "Your library didn't copy. Check your server is on and reachable, then try again.")
+      state = .failed(TVWords.line(for: (error as? CopyFailure) ?? .synologyUnreachable, sample: model.connection.isSample))
     }
   }
 }

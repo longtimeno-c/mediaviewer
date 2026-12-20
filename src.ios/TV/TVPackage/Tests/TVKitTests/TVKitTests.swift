@@ -18,6 +18,38 @@ final class TVStageTests: XCTestCase {
     return s
   }
 
+  func testACopyUnderWayIsNotCutShortByItsCatalogueButIsByAnEndedAccess() {
+    XCTAssertEqual(TVStage.firstCopy.following(snapshot(hasLibrary: true, catalogue: true)), .firstCopy)
+    XCTAssertEqual(TVStage.firstCopy.following(snapshot(hasLibrary: true, catalogue: false, synology: .accessEnded)), .library)
+    XCTAssertEqual(TVStage.firstCopy.following(snapshot(hasLibrary: false, catalogue: false)), .welcome)
+    XCTAssertEqual(TVStage.library.following(snapshot(hasLibrary: true, catalogue: false)), .firstCopy)
+  }
+
+  func testALibraryThatMustBeLockedIsNotShown() {
+    var s = snapshot(hasLibrary: true, catalogue: true)
+    s.lockRequired = true
+    XCTAssertEqual(TVStage.stage(for: s), .lockRequired)
+    XCTAssertEqual(TVStage.library.following(s), .lockRequired)
+    s.lockRequired = false
+    XCTAssertEqual(TVStage.lockRequired.following(s), .library)
+  }
+
+  func testNoticesSayWhatCanBeDone() {
+    XCTAssertNil(TVNotice.notice(for: snapshot(hasLibrary: true, catalogue: true)))
+    XCTAssertNil(TVNotice.notice(for: .noLibrary))
+    let away = TVNotice.notice(for: snapshot(hasLibrary: true, catalogue: true, synology: .unreachable([])))
+    XCTAssertEqual(away?.waits, true, "every launch starts unconnected")
+    XCTAssertEqual(away?.canRetry, true)
+    XCTAssertEqual(TVNotice.notice(for: snapshot(hasLibrary: true, catalogue: true, synology: .deviceRevoked))?.canRetry, false)
+    XCTAssertEqual(TVNotice.notice(for: snapshot(hasLibrary: true, catalogue: false, synology: .accessEnded))?.canRetry, true)
+  }
+
+  func testGuestAccessInWholeUnits() {
+    XCTAssertEqual(TVWords.guestAccess(for: 86_400), "Guest access for 1 day, from when you connect.")
+    XCTAssertEqual(TVWords.guestAccess(for: 7_200), "Guest access for 2 hours, from when you connect.")
+    XCTAssertEqual(TVWords.guestAccess(for: 5_400), "Guest access for 90 minutes, from when you connect.")
+  }
+
   func testNoLibraryIsWelcome() {
     XCTAssertEqual(TVStage.stage(for: snapshot(hasLibrary: false, catalogue: false)), .welcome)
   }
@@ -63,14 +95,16 @@ final class SlideshowOrderTests: XCTestCase {
     XCTAssertEqual(SlideshowOrder(candidates: [1, 2], startingAt: 0, shuffle: false, seed: 0).indices, [1, 2])
   }
 
-  func testClipsAreLeftOut() {
+  @MainActor
+  func testClipsAreLeftOut() async {
     let day = Date(timeIntervalSince1970: 1_700_000_000)
     func item(_ n: Int, _ kind: MediaKind) -> MediaItem {
       MediaItem(id: MediaID("\(n)"), kind: kind, capturedAt: day, pixelWidth: 4, pixelHeight: 3,
                 duration: kind == .clip ? 3 : nil, fileName: "\(n)")
     }
     let list = ArrayMediaList([item(0, .photo), item(1, .clip), item(2, .photo), item(3, .clip)])
-    XCTAssertEqual(SlideshowOrder.photoCandidates(of: list), [0, 2])
+    let photos = await SlideshowOrder.photoCandidates(of: list)
+    XCTAssertEqual(photos, [0, 2])
   }
 
   func testNoPhotosIsEmptyAndMovesNowhere() {
@@ -173,7 +207,101 @@ final class SlideshowRunnerTests: XCTestCase {
   }
 }
 
+@MainActor
+final class SlideshowHoldTests: XCTestCase {
+  private func runner(slept: @escaping @Sendable () -> Void = {}) -> SlideshowRunner {
+    SlideshowRunner(order: SlideshowOrder(candidates: [0, 1, 2], shuffle: false, seed: 0),
+                    settings: SlideshowSettings(), waitsForPictures: true, keepAwake: { _ in },
+                    sleep: { _ in
+                      slept()
+                      try await Task.sleep(for: .milliseconds(2))
+                    })
+  }
+
+  func testHoldsUntilTheNextPictureIsReady() async {
+    let held = expectation(description: "asked several times")
+    held.expectedFulfillmentCount = 5
+    held.assertForOverFulfill = false
+    let show = runner { held.fulfill() }
+    show.start()
+    await fulfillment(of: [held], timeout: 5)
+    XCTAssertEqual(show.currentIndex, 0, "the next picture has not come")
+    show.ready = [1]
+    for _ in 0..<500 where show.currentIndex == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertEqual(show.currentIndex, 1)
+    show.stop()
+  }
+
+  func testMovesOnWithoutAPictureThatNeverComes() async {
+    let show = runner()
+    show.start()
+    for _ in 0..<1_000 where show.currentIndex == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertEqual(show.currentIndex, 1)
+    show.stop()
+  }
+}
+
+/// The copy an Apple TV may clear between launches (MobileKit LibraryStorage).
+final class LibraryStorageTests: XCTestCase {
+  private var library: URL!
+  private var generation: URL { library.appendingPathComponent("gen/e1-g7") }
+
+  override func setUpWithError() throws {
+    library = FileManager.default.temporaryDirectory.appendingPathComponent("library-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: generation, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: library.appendingPathComponent("models"), withIntermediateDirectories: true)
+    try write("installed.json", #"{"library_id":"x","dir":"e1-g7","epoch":1}"#)
+    try write("gen/e1-g7/manifest.json",
+              #"{"files":[{"name":"catalogue.db","size":3}],"model_files":[{"name":"t","path":"models/t.onnx","size":1}]}"#)
+    try write("gen/e1-g7/catalogue.db", "abc")
+    try write("models/t.onnx", "m")
+  }
+
+  override func tearDown() { try? FileManager.default.removeItem(at: library) }
+
+  private func write(_ path: String, _ text: String) throws {
+    try Data(text.utf8).write(to: library.appendingPathComponent(path))
+  }
+
+  private func has(_ path: String) -> Bool {
+    FileManager.default.fileExists(atPath: library.appendingPathComponent(path).path)
+  }
+
+  func testAWholeCopyIsKept() {
+    XCTAssertTrue(LibraryStorage.keepOnlyWholeCopy(in: library))
+    XCTAssertTrue(has("gen/e1-g7/catalogue.db"))
+  }
+
+  func testAPartlyClearedCopyIsRemovedSoItIsCopiedAgain() throws {
+    for gone in ["gen/e1-g7/catalogue.db", "gen/e1-g7/manifest.json", "models/t.onnx"] {
+      try setUpWithError()
+      try FileManager.default.removeItem(at: library.appendingPathComponent(gone))
+      XCTAssertFalse(LibraryStorage.keepOnlyWholeCopy(in: library), gone)
+      XCTAssertFalse(has("gen/e1-g7"), gone)
+      XCTAssertTrue(has("installed.json"), "it remembers the newest catalogue accepted")
+      tearDown()
+    }
+  }
+
+  func testNothingCopiedIsNotWhole() throws {
+    try FileManager.default.removeItem(at: library.appendingPathComponent("installed.json"))
+    XCTAssertFalse(LibraryStorage.keepOnlyWholeCopy(in: library))
+  }
+
+  func testARecordCannotNameAFolderOutside() throws {
+    try write("installed.json", #"{"dir":".."}"#)
+    XCTAssertFalse(LibraryStorage.keepOnlyWholeCopy(in: library))
+    XCTAssertTrue(has("models/t.onnx"))
+  }
+}
+
 final class PairingInputTests: XCTestCase {
+  func testPunctuationAroundTheLinkIsNotPartOfIt() {
+    let link = "mediaviewer://pair#v1.AbC-12_x"
+    XCTAssertEqual(PairingInput.code(in: "Here it is (\(link))."), link)
+    XCTAssertEqual(PairingInput.code(in: "“\(link)”"), link)
+  }
+
   func testFindsTheLinkInWhatWasPasted() {
     let link = "mediaviewer://pair#v1.AbC-12_x"
     XCTAssertEqual(PairingInput.code(in: link), link)

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Full screen on the TV (docs/plans/apple-tv.md): a photo fitted to the screen, sharpened as the
 // ladder brings better copies; left and right on the remote move through the list; Play/Pause
-// starts a slideshow from here; Select on a clip plays it in AVPlayerViewController, which decodes
+// starts a slideshow from a photo; Select or Play/Pause on a clip plays it in AVPlayerViewController, which decodes
 // in hardware and gives tvOS's own transport controls (scrubbing, skip, info). Menu goes back.
 import AVKit
 import MobileKit
@@ -11,7 +11,8 @@ import TVKit
 
 #if os(tvOS)  // the TV's own screens; the package also builds for iOS, for TVKit's tests
 
-/// The best picture of one item that has arrived so far, fitted to the screen.
+/// The best picture of one item that has arrived so far, fitted to the screen. A clip's is its
+/// thumbnail only: the ladder's last step is the whole original, which for a clip is the film.
 struct FittedPicture: View {
   let item: MediaItem
   let images: ImageLadder
@@ -36,12 +37,20 @@ struct FittedPicture: View {
   private func load() async {
     image = images.cachedImage(for: item.id)
     failed = false
+    if item.kind == .clip {
+      let thumb = await images.thumbnail(for: item)
+      guard !Task.isCancelled else { return }
+      if let thumb { image = thumb } else if image == nil { failed = true }
+      return
+    }
     let screen = UIScreen.main.nativeBounds.size
     do {
       for try await event in images.ladder(for: item, fittingPixels: screen) {
+        guard !Task.isCancelled else { return }
         if case .image(let picture, _) = event { image = picture }
       }
     } catch {
+      guard !Task.isCancelled else { return }
       if image == nil { failed = true }
     }
   }
@@ -101,7 +110,9 @@ struct ViewerScreen: View {
       default: break
       }
     }
-    .onPlayPauseCommand { slideshow = true }
+    .onPlayPauseCommand {  // a clip plays; from a photo, the slideshow
+      if item.kind == .clip { playing = item } else { slideshow = true }
+    }
     .onTapGesture {  // Select on the remote
       if item.kind == .clip { playing = item }
     }
@@ -156,7 +167,9 @@ struct ClipPlayerScreen: View {
   }
 
   private func open() async {
-    switch await clips.route(for: item) {
+    let route = await clips.route(for: item)
+    guard !Task.isCancelled else { return }  // left while it was asked: nothing plays behind the list
+    switch route {
     case .stream(let asset), .converted(let asset):
       let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
       self.player = player
@@ -191,28 +204,49 @@ struct PlayerController: UIViewControllerRepresentable {
   }
 }
 
-/// The slideshow (TVKit's SlideshowRunner): one picture after another with a gentle cross-fade,
-/// the screen kept awake while it runs. Play/Pause pauses it, left and right skip, Menu ends it.
+/// Opens a slideshow of a list: finds its photos, then runs it.
 struct SlideshowScreen: View {
   @Bindable var model: TVModel
   let list: any MediaList
-  @State private var runner: SlideshowRunner
+  let start: Int?
+  @State private var runner: SlideshowRunner?
+
+  var body: some View {
+    ZStack {
+      Color.black.ignoresSafeArea()
+      if let runner {
+        SlideshowPlayer(model: model, list: list, runner: runner)
+      } else {
+        ProgressView()
+      }
+    }
+    .task {
+      guard runner == nil else { return }
+      let photos = await SlideshowOrder.photoCandidates(of: list)
+      guard !Task.isCancelled else { return }
+      let settings = model.slideshowSettings
+      let order = SlideshowOrder(candidates: photos, startingAt: start, shuffle: settings.shuffle,
+                                 seed: UInt64.random(in: 0...UInt64.max))
+      runner = SlideshowRunner(order: order, settings: settings, waitsForPictures: true,
+                               keepAwake: { UIApplication.shared.isIdleTimerDisabled = $0 })
+    }
+  }
+}
+
+/// The slideshow (TVKit's SlideshowRunner): one picture after another with a gentle cross-fade,
+/// the screen kept awake while it runs. Play/Pause pauses it, left and right skip, Menu ends it.
+struct SlideshowPlayer: View {
+  @Bindable var model: TVModel
+  let list: any MediaList
+  let runner: SlideshowRunner
   /// The pictures decoded at screen size: the one showing and the next, so a fade is to a sharp
   /// picture rather than a tile or a spinner.
   @State private var pictures: [Int: UIImage] = [:]
   @State private var shown: Int?
   @State private var leaving: Int?
   @State private var arrival: Double = 1
-
-  init(model: TVModel, list: any MediaList, start: Int?) {
-    self.model = model
-    self.list = list
-    let settings = model.slideshowSettings
-    let order = SlideshowOrder(candidates: SlideshowOrder.photoCandidates(of: list), startingAt: start,
-                               shuffle: settings.shuffle, seed: UInt64.random(in: 0...UInt64.max))
-    _runner = State(initialValue: SlideshowRunner(order: order, settings: settings,
-                                                  keepAwake: { UIApplication.shared.isIdleTimerDisabled = $0 }))
-  }
+  /// Counts the fades, so one cut short by a skip does not end the next one's.
+  @State private var fade = 0
 
   var body: some View {
     ZStack {
@@ -250,10 +284,12 @@ struct SlideshowScreen: View {
     .onChange(of: runner.currentIndex) { old, _ in
       leaving = old
       arrival = 0
+      fade += 1
+      let mine = fade
       withAnimation(.easeInOut(duration: SlideshowSettings.crossFade)) {
         arrival = 1
       } completion: {
-        if arrival == 1 { leaving = nil }
+        if fade == mine { leaving = nil }
       }
     }
     .onAppear { runner.start() }
@@ -282,6 +318,7 @@ struct SlideshowScreen: View {
     let leaving = shown
     shown = runner.currentIndex
     pictures = pictures.filter { wanted.contains($0.key) || $0.key == leaving }
+    runner.ready = Set(pictures.keys)
     for index in wanted where pictures[index] == nil {
       var best: UIImage?
       do {
@@ -292,6 +329,7 @@ struct SlideshowScreen: View {
       } catch {}  // FittedPicture shows what it can, or says it isn't available
       guard !Task.isCancelled else { return }
       if let best { pictures[index] = best }
+      runner.ready.insert(index)  // also when it will not come: the show goes on
     }
   }
 }

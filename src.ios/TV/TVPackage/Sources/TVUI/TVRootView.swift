@@ -19,6 +19,7 @@ public struct TVRootView: View {
       case .welcome: WelcomeScreen(model: model)
       case .firstCopy: FirstCopyScreen(model: model)
       case .library: LibraryTabs(model: model)
+      case .lockRequired: LockRequiredScreen(model: model)
       }
     }
     .animation(.easeInOut(duration: 0.3), value: model.stage)
@@ -30,9 +31,12 @@ struct LibraryTabs: View {
 
   var body: some View {
     TabView {
-      Tab("Library", systemImage: "photo.on.rectangle") {
-        NavigationStack {
-          ScopeGrid(model: model, scope: .everything, title: libraryTitle)
+      // A library with no catalogue yet is its folders only: there is no list of everything.
+      if !model.connection.fileMode {
+        Tab("Library", systemImage: "photo.on.rectangle") {
+          NavigationStack {
+            ScopeGrid(model: model, scope: .everything, title: libraryTitle)
+          }
         }
       }
       Tab("Folders", systemImage: "folder") {
@@ -45,12 +49,72 @@ struct LibraryTabs: View {
         TVSettingsScreen(model: model)
       }
     }
-    .id(model.libraryGeneration)
+    // Another library, or the same one seen another way, starts again at the top; a newer
+    // catalogue does not.
+    .id("\(model.connection.libraryID)|\(model.connection.fileMode)")
   }
 
   private var libraryTitle: String {
     if model.connection.isSample { return "Sample library" }
     return model.connection.libraryName.isEmpty ? "Library" : model.connection.libraryName
+  }
+}
+
+/// The owner requires a locked app, which an Apple TV cannot be: the library is not shown.
+struct LockRequiredScreen: View {
+  @Bindable var model: TVModel
+
+  var body: some View {
+    VStack(spacing: 40) {
+      Image(systemName: "lock").font(.system(size: 96, weight: .light)).foregroundStyle(.secondary)
+      Text(TVWords.lockRequired).font(.title3).multilineTextAlignment(.center)
+      HStack(spacing: 40) {
+        Button("Check again") { Task { await model.retryConnection() } }
+        Button("Forget this library") { model.forgetLibrary() }
+      }
+    }
+    .frame(maxWidth: 1200)
+  }
+}
+
+/// What the server has to say (TVNotice), above the library.
+struct NoticeBar: View {
+  @Bindable var model: TVModel
+  @State private var shown: TVNotice?
+  @State private var retrying = false
+
+  var body: some View {
+    let notice = TVNotice.notice(for: model.connection)
+    Group {
+      if let shown, shown == notice {
+        HStack(spacing: 32) {
+          Image(systemName: "exclamationmark.circle").foregroundStyle(.secondary)
+          Text(shown.message).frame(maxWidth: .infinity, alignment: .leading)
+          if shown.canRetry {
+            Button("Try again") {
+              Task {
+                retrying = true
+                await model.retryConnection()
+                retrying = false
+              }
+            }
+            .disabled(retrying)
+          }
+        }
+        .font(.callout)
+        .padding(28)
+        .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 20))
+        .focusSection()
+        .accessibilityIdentifier("tv.notice")
+      }
+    }
+    .task(id: notice) {
+      if notice?.waits == true, shown != notice {
+        try? await Task.sleep(for: .seconds(6))
+        guard !Task.isCancelled else { return }
+      }
+      shown = notice
+    }
   }
 }
 #endif

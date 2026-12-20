@@ -14,16 +14,18 @@ import TVKit
 struct Thumbnail: View {
   let item: MediaItem
   let images: ImageLadder
+  /// The sample library: no server makes its thumbnails, so its small photos stand in for them.
+  let isSample: Bool
   @State private var image: UIImage?
 
   var body: some View {
-    ZStack {
-      Color(white: 0.12)
-      if let image {
-        Image(uiImage: image).resizable().scaledToFill()
+    // The picture is laid over the tile, not beside it: filling, it is larger than the tile, and
+    // would push the clip's length off the edge.
+    Color(white: 0.12)
+      .overlay {
+        if let image { Image(uiImage: image).resizable().scaledToFill() }
       }
-    }
-    .clipped()
+      .clipped()
     .overlay(alignment: .bottomTrailing) {
       if item.kind == .clip {
         HStack(spacing: 6) {
@@ -36,7 +38,7 @@ struct Thumbnail: View {
         .padding(10)
       }
     }
-    .task(id: item.id) { await load() }
+    .task(id: item) { await load() }  // the whole item: a newer catalogue may give its id to another
   }
 
   /// A tile on a TV is several hundred pixels wide, so the phone's 64 px catalogue tile is only a
@@ -96,6 +98,7 @@ struct ScopeGrid: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 40) {
+        NoticeBar(model: model)
         header
         if !subfolders.isEmpty { FolderRow(model: model, folders: subfolders) }
         if let list {
@@ -107,7 +110,7 @@ struct ScopeGrid: View {
                 // picture's own shape.
                 Color.clear
                   .aspectRatio(16.0 / 10.0, contentMode: .fit)
-                  .overlay { Thumbnail(item: item, images: model.services.images) }
+                  .overlay { Thumbnail(item: item, images: model.services.images, isSample: model.connection.isSample) }
                   .clipped()
               }
               .buttonStyle(.card)
@@ -158,6 +161,7 @@ struct ScopeGrid: View {
       let loaded = try await model.services.library.list(in: scope)
       guard !Task.isCancelled else { return }
       list = loaded
+      failed = false
     } catch {
       guard !Task.isCancelled else { return }
       failed = true
@@ -201,7 +205,7 @@ struct FolderCard: View {
       ZStack {
         Color(white: 0.12)
         if let cover {
-          Thumbnail(item: cover, images: model.services.images)
+          Thumbnail(item: cover, images: model.services.images, isSample: model.connection.isSample)
         } else {
           Image(systemName: "folder.fill").font(.system(size: 64)).foregroundStyle(.secondary)
         }
@@ -236,6 +240,7 @@ struct FolderBrowser: View {
       } else if let folders {
         ScrollView {
           VStack(alignment: .leading, spacing: 20) {
+            NoticeBar(model: model)
             Text("Folders").font(.title2.weight(.semibold))
             if folders.isEmpty { Text("This library has no folders.").foregroundStyle(.secondary) }
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(400), spacing: 40), count: 4), spacing: 48) {
@@ -264,9 +269,10 @@ struct FolderBrowser: View {
       if parent == nil { found += await model.services.library.offlineFolders() }
       guard !Task.isCancelled else { return }
       folders = found
+      failed = false
     } catch {
       guard !Task.isCancelled else { return }
-      if parent == nil { failed = true } else { folders = [] }
+      if parent == nil { failed = true } else if folders == nil { folders = [] }
     }
   }
 }

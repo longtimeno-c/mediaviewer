@@ -18,8 +18,11 @@ public enum PairingInput {
       guard let range = lower.range(of: prefix) else { continue }
       let start = trimmed.index(trimmed.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: range.lowerBound))
       // A link ends at the first space, line break or quoting character after it.
-      let end = trimmed[start...].firstIndex { $0.isWhitespace || "<>\"'".contains($0) } ?? trimmed.endIndex
-      return String(trimmed[start..<end])
+      let end = trimmed[start...].firstIndex { $0.isWhitespace || "<>\"'“”‘’«»".contains($0) } ?? trimmed.endIndex
+      // Nor is the punctuation of a sentence around it part of it.
+      var link = trimmed[start..<end]
+      while let last = link.last, ".,;:!?)]}”’»".contains(last) { link.removeLast() }
+      return String(link)
     }
     return nil
   }

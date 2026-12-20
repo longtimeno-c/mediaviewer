@@ -103,10 +103,16 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
   public init() {
     // What launch paints first comes from a stored value: no Keychain, no files on the main thread.
     let paired = defaults.bool(forKey: Self.pairedKey)
+    var catalogue = Self.catalogue(from: defaults.object(forKey: Self.catalogueKey) as? [String: Any])
+    // An Apple TV may have cleared the copy since the last launch: then there is none, and it is
+    // copied again. The one look at the disk here, and only there.
+    if LibraryStorage.mayBeCleared, paired, catalogue != nil, !LibraryStorage.keepOnlyWholeCopy(in: LinkFolders.library) {
+      catalogue = nil
+    }
     var first = paired
       ? ConnectionSnapshot(hasLibrary: true, synology: defaults.bool(forKey: Self.endedKey) ? .accessEnded : .unreachable([]),
                            macNearby: false,
-                           catalogue: Self.catalogue(from: defaults.object(forKey: Self.catalogueKey) as? [String: Any]),
+                           catalogue: catalogue,
                            cacheBytes: 0)
       : .noLibrary
     if paired {
@@ -1142,6 +1148,15 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     return String(cString: mv_sound_base())
   }
 
+  /// Not on an Apple TV: it has no search, so the model (152 MB) would never be used.
+  private static var hearsClips: Bool {
+    #if os(tvOS)
+    return false
+    #else
+    return true
+    #endif
+  }
+
   public func downloadSoundSearch(overMobileData: Bool) async {
     lock.withLock {
       if overMobileData { soundOverMobileData = true }
@@ -1171,6 +1186,7 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
   /// or on mobile data once the person allowed it. One at a time; a later call while one runs
   /// finds it running and leaves it.
   private func soundSync(_ link: LinkHandle) async {
+    guard Self.hearsClips else { return }
     let start = lock.withLock { () -> Bool in
       guard !forgotten, handle === link else { return false }
       if soundRunning {

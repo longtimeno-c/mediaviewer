@@ -34,10 +34,19 @@ public struct SlideshowOrder: Equatable, Sendable {
   }
 
   /// The photos of a list, the clips left out: a slideshow is of pictures (a clip plays on its own).
-  public static func photoCandidates(of list: any MediaList) -> [Int] {
+  /// A list is read on the main thread (MediaList), so a long one is read in pieces, letting the
+  /// screen draw in between. Cut short when the task is cancelled.
+  @MainActor
+  public static func photoCandidates(of list: any MediaList) async -> [Int] {
     var out: [Int] = []
     out.reserveCapacity(list.count)
-    for i in 0..<list.count where list.item(at: i).kind == .photo { out.append(i) }
+    for i in 0..<list.count {
+      if i > 0, i % 1_000 == 0 {
+        await Task.yield()
+        if Task.isCancelled { break }
+      }
+      if list.item(at: i).kind == .photo { out.append(i) }
+    }
     return out
   }
 
@@ -109,18 +118,26 @@ public final class SlideshowRunner {
   public private(set) var position = 0
   public private(set) var isPaused = false
   public private(set) var isRunning = false
+  /// The list indexes whose pictures are decoded, or known not to come. With `waitsForPictures`,
+  /// the timer holds a picture a while longer rather than move on to one still on its way.
+  public var ready: Set<Int> = []
+  /// How long the timer holds for the next picture before it moves on without it.
+  public static let longestHold: TimeInterval = 20
+  static let holdStep: TimeInterval = 0.25
 
+  private let waitsForPictures: Bool
   private let keepAwake: @MainActor (Bool) -> Void
   private let sleep: @Sendable (TimeInterval) async throws -> Void
   private var timer: Task<Void, Never>?
 
   /// `keepAwake(true)` when it starts, `keepAwake(false)` when it stops (on tvOS, the idle timer).
   /// `sleep` waits one interval, and throws when cancelled; a test passes its own.
-  public init(order: SlideshowOrder, settings: SlideshowSettings,
+  public init(order: SlideshowOrder, settings: SlideshowSettings, waitsForPictures: Bool = false,
               keepAwake: @escaping @MainActor (Bool) -> Void,
               sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
     self.order = order
     self.settings = settings
+    self.waitsForPictures = waitsForPictures
     self.keepAwake = keepAwake
     self.sleep = sleep
   }
@@ -170,6 +187,11 @@ public final class SlideshowRunner {
     position = order.position(after: position)
   }
 
+  private var mustHold: Bool {
+    guard waitsForPictures, let nextIndex else { return false }
+    return !ready.contains(nextIndex)
+  }
+
   private func restartTimer() {
     timer?.cancel()
     guard isRunning, !isPaused else { timer = nil; return }
@@ -177,7 +199,14 @@ public final class SlideshowRunner {
     let sleep = self.sleep
     timer = Task { [weak self] in
       while !Task.isCancelled {
-        do { try await sleep(interval) } catch { return }
+        do {
+          try await sleep(interval)
+          var held: TimeInterval = 0
+          while held < Self.longestHold, self?.mustHold == true {
+            try await sleep(Self.holdStep)
+            held += Self.holdStep
+          }
+        } catch { return }
         guard !Task.isCancelled else { return }
         self?.timerFired()
       }

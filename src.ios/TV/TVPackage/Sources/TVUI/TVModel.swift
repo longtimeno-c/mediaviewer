@@ -20,7 +20,8 @@ public final class TVModel {
     didSet { slideshowSettings.save() }
   }
   /// Bumped when the library the screens list has changed under them (a new catalogue, another
-  /// library paired): each screen reloads on it.
+  /// library paired): each screen lists again on it, keeping what it shows until the new list is
+  /// here, so a catalogue arriving never closes a slideshow or a clip.
   public private(set) var libraryGeneration = 0
 
   public init(services: Services) {
@@ -36,15 +37,17 @@ public final class TVModel {
       let changed = snapshot.catalogue != connection.catalogue || snapshot.libraryID != connection.libraryID
         || snapshot.fileMode != connection.fileMode
       connection = snapshot
-      // A copy that ends moves on by itself (`copied`); anything else follows the connection.
-      if stage != .firstCopy || TVStage.stage(for: snapshot) == .welcome { stage = TVStage.stage(for: snapshot) }
-      if changed { libraryGeneration += 1 }
+      let next = stage.following(snapshot)
+      let moved = next != stage
+      if moved { stage = next }
+      if changed || moved { libraryGeneration += 1 }
     }
   }
 
   /// Pairing finished: the library's first copy comes next (none for a folder-only library).
   func paired() {
-    stage = TVStage.stage(for: services.connection.current) == .library ? .library : .firstCopy
+    let now = TVStage.stage(for: services.connection.current)
+    stage = now == .welcome ? .firstCopy : now
     libraryGeneration += 1
   }
 
@@ -53,6 +56,9 @@ public final class TVModel {
     stage = .library
     libraryGeneration += 1
   }
+
+  /// Try again on a notice: races the server's addresses, or keeps a link that is live.
+  func retryConnection() async { await services.connection.retry() }
 
   public func forgetLibrary() {
     Task {
