@@ -2972,6 +2972,14 @@ void engine::send_on(std::shared_ptr<channel> ch, std::vector<outgoing_file> fil
 }
 
 void engine::on_link_event(bool sending, link_event e, const channel& ch) {
+  // Fixed text (rule 6): the side, what happened and, once up, the bearer.
+  {
+    std::string line = sending ? "driftwire: send link " : "driftwire: receive link ";
+    line += e == link_event::suspect ? "suspect (nothing heard for 3 s)"
+            : e == link_event::down  ? "down; waiting for a rejoin"
+                                     : std::string("up again over ") + transport_name(ch.via());
+    host_.log(1, line.c_str());
+  }
   {
     std::lock_guard lock(m_);
     bool& reconnecting = sending ? v_.out_reconnecting : v_.in_reconnecting;
@@ -3010,6 +3018,22 @@ void engine::run_mover(std::shared_ptr<channel> ch, std::string peer_id, const s
                        std::optional<net::endpoint> internet_place) {
   using clock = std::chrono::steady_clock;
   clock::time_point last_move{};  // none yet: the first move for speed may come at once
+  bool said_nowhere = false;      // the "not heard on any bearer" line, once until a race runs
+  // The race lines, each one at most every 5 s: a race that keeps failing
+  // runs every half second, and its lines alternate. A handful of distinct
+  // lines at most (fixed text and counts).
+  std::vector<std::pair<std::string, clock::time_point>> said;
+  auto say = [&](const std::string& line) {
+    const auto now = clock::now();
+    auto it = std::find_if(said.begin(), said.end(), [&](const auto& e) { return e.first == line; });
+    if (it != said.end()) {
+      if (now - it->second < std::chrono::seconds(5)) return;
+      it->second = now;
+    } else {
+      said.emplace_back(line, now);
+    }
+    host_.log(1, line.c_str());
+  };
   std::vector<std::unique_ptr<rejoin_race>> races;
   auto stopped = [&] { return stop.load() || stopping_.load() || cancel_.load() || ch->closed(); };
   while (!stopped()) {
@@ -3058,7 +3082,21 @@ void engine::run_mover(std::shared_ptr<channel> ch, std::string peer_id, const s
     }
     const bool over_internet = rescue && internet_place.has_value();
     const bool over_handover = rescue && !handover.empty();
-    if (!wifi && !bt && !over_internet && !over_handover) continue;  // nowhere to try yet: the next beacon kicks this
+    if (!wifi && !bt && !over_internet && !over_handover) {
+      // Nowhere to try yet: the next beacon kicks this. Said once a spell.
+      if (!said_nowhere) host_.log(1, "driftwire: send rescue: the peer is not heard on any bearer yet");
+      said_nowhere = true;
+      continue;
+    }
+    said_nowhere = false;
+    {
+      // Counts only (rule 6): which bearers this race tries.
+      std::string line = std::string("driftwire: send ") + (rescue ? "rescue" : "move to Wi-Fi") +
+                         ": racing wifi=" + (wifi ? "1" : "0") + " bluetooth=" + (bt ? "1" : "0") +
+                         " internet=" + (over_internet ? "1" : "0") +
+                         " handover=" + std::to_string(over_handover ? handover.size() : 0);
+      say(line);
+    }
     // #502: each bearer connects and begins the rejoin; the first whose
     // answer proves it holds the session's secret wins, and only it goes on
     // to resume_at. A bearer that only connects fast (a machine beaconing the
@@ -3097,10 +3135,13 @@ void engine::run_mover(std::shared_ptr<channel> ch, std::string peer_id, const s
     }
     channel::pending_ptr p = race->wait(stopped);
     races.push_back(std::move(race));
-    if (!p) continue;
+    if (!p) {
+      if (!stopped()) say("driftwire: send race: no bearer answered");
+      continue;
+    }
     if (stopped()) break;  // p closes its link
     if (auto r = ch->complete_rejoin(std::move(p)); r) {
-      last_move = clock::now();
+      last_move = clock::now();  // on_link_event says "up again over" the bearer
     } else if (r.error() == status::cancelled || r.error() == status::busy) {
       break;  // the session ended (or flapped and ended)
     } else {

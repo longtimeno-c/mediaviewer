@@ -1359,6 +1359,28 @@ it Photos access). The viewer's on-view downloads and previews live in
 fetched originals wait in `~/Library/Caches/MediaViewer/Photos Backup/` and are removed when
 the run ends.
 
+### Add-on log lines
+
+An add-on's `log` lines go to the OS's log on that machine, never a file
+([12](design/12-decision-log.md#crash-reporting-and-privacy)). Driftwire's say where a send or
+receive ended (`driftwire: send ended failed (transfer.cpp:N)`, with the channel's status when a
+read or write failed) and what the link did on the way: `send link suspect (nothing heard for 3
+s)`, `send rescue: racing wifi=1 bluetooth=0 internet=0 handover=0` (which bearers a rescue tried,
+as counts), `send race: no bearer answered`, `send rescue: the peer is not heard on any bearer yet`,
+`send link up again over Wi-Fi` (a rejoin, and the bearer it moved to), and the receiver's
+`receive link …` lines. Watch one add-on live while you retry (in zsh use `/usr/bin/log`, `log` is a builtin):
+
+```bash
+/usr/bin/log stream --level info --predicate 'subsystem == "org.mediaviewer" AND category == "driftwire"'
+```
+
+or look back: `/usr/bin/log show --last 30m --info --predicate '…same…'`. On Windows the lines are
+the MediaViewer provider's `AddonLog` events ({6f4d1b2e-9c3a-4f57-9d21-0a7c4f8e2b16}) and
+`OutputDebugString` (`[addon driftwire] …`): watch with Sysinternals DebugView (Capture Win32), or
+record with `logman start mvaddon -p {6f4d1b2e-9c3a-4f57-9d21-0a7c4f8e2b16} -o mvaddon.etl -ets`,
+`logman stop mvaddon -ets`, then `tracerpt mvaddon.etl -of CSV -o mvaddon.csv`. A build from before
+this change logs nothing.
+
 ## Test
 
 ```powershell
