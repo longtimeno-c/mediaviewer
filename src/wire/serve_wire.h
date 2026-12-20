@@ -64,7 +64,8 @@ enum class op : std::uint8_t {
   writes_at_once = 11,
   claims = 12,
   albums = 13,  // docs/plans/albums.md §3.2
-  restore = 14,  // #832 S3: back out of the folder's trash
+  thumb = 14,
+  restore = 15,  // #832 S3: back out of the folder's trash
 };
 // What a phone can use to read. `admin` is apart: granted only to the owner's session.
 inline constexpr std::uint32_t kAllOps = (1u << 4) - 1;
@@ -142,10 +143,15 @@ struct claims_reply {
 // device that may not edit is refused {"why":"not-allowed"}. Listed only by a service that keeps
 // albums; an older one leaves it out of serve_caps, and a client then shows no server albums.
 inline constexpr std::uint32_t kAlbumsOp = 1u << 13;
+// `thumb` (issue #835): a picture's small JPEG made on the server, so a desktop's tile costs one
+// round trip of tens of KB instead of a whole original. Listed only when the service has a tile
+// maker (the host's clip helper, serve_thumb.h); an older service leaves it out, and a client
+// then reads the file as before. See "thumb" below.
+inline constexpr std::uint32_t kThumbOp = 1u << 14;
 // `restore` (#832 S3, Clear-out's Put back): a `delete` undone. Apart from kChangeOps so that
 // a service from before it still changes files; a client offers Put back only when it is listed.
 // Granted with kChangeOps, and checked against the device's role like them.
-inline constexpr std::uint32_t kRestoreOp = 1u << 14;
+inline constexpr std::uint32_t kRestoreOp = 1u << 15;
 inline constexpr std::size_t kMaxCandidates = 8;
 inline constexpr int kPunchMs = 10000;
 struct candidate {
@@ -350,6 +356,8 @@ struct open_request {
   // albums: the revision the device has, and its changes (an mv::album state's JSON text, "" none)
   std::int64_t since = 0;
   std::string put;
+  // thumb: the longest edge wanted (kMinThumbEdge .. kMaxThumbEdge)
+  std::uint32_t edge = 0;
 };
 [[nodiscard]] std::vector<std::uint8_t> encode_open(const open_request& r);
 // nullopt: not a well-formed request at all. A name this build does not know
@@ -443,6 +451,19 @@ struct convert_plan {
 [[nodiscard]] std::string convert_plan_json(const convert_plan& p);
 [[nodiscard]] std::optional<convert_plan> parse_convert_plan(std::string_view json);
 
+// ---- thumb (issue #835) --------------------------------------------------------------------
+// {"op":"thumb","root","rel","edge":512,"credit"}: a JPEG of the file whose longest edge is at
+// most `edge` (never enlarged), as stream_data then stream_end ok {"sent"}, as read_range. It
+// is made on the server (its own decoders, out of process) and kept in its cache, so the next
+// ask is a file read. A file it cannot make one of (a clip, a document, a damaged picture):
+// unsupported {"why":"not-a-picture"}; the maker gone since the caps: unsupported {"why":"off"}.
+// A hidden or escaping `rel` is refused before any file is looked at, as every request is.
+inline constexpr std::uint32_t kMinThumbEdge = 32;
+inline constexpr std::uint32_t kMaxThumbEdge = 1024;
+inline constexpr std::uint32_t kDefaultThumbEdge = 512;
+inline constexpr std::uint64_t kMaxThumbBytes = 4ull << 20;  // a made JPEG past this is not one
+inline constexpr const char* kWhyNotAPicture = "not-a-picture";
+
 // ---- pairing, claiming and the owner's requests -------------------------------------------
 // A single-use pairing code: 32 lowercase hex digits.
 inline constexpr std::size_t kPairCodeChars = 32;
@@ -508,6 +529,10 @@ struct config {
   // Phones must lock the app (Face ID or the phone's passcode) to open this library, as the
   // owner set it (serve_admin set_phone_lock): sent in every paired device's caps (kCapsLock).
   bool phone_lock = false;
+  // A shared folder's trash empties itself (#834, serve_admin set_trash_days): every day folder
+  // this many days old or more is deleted for good, at the service's start and once a day.
+  // 0: never (the default); the owner chooses 30, 90 or 365.
+  std::int64_t trash_days = 0;
 };
 
 // What a paired device's waiter at the relay is called: BLAKE2b-128 keyed by

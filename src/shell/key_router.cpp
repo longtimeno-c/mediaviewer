@@ -66,6 +66,11 @@ back_target resolve_back(const view_state& s) noexcept {
   // The gallery covers the canvas like an overlay, so it goes before the
   // window-level states (docs/design/16 "Esc walks out").
   if (s.gallery_open) return back_target::gallery;
+  // Issue #578: compare is a view of the still on the canvas, inside the
+  // window states; with focus in a strip, Esc returns to the canvas first.
+  if (s.item == item_kind::still && s.compare && s.focus == focus_kind::canvas) {
+    return s.compare_pinned ? back_target::compare_unpin : back_target::compare;
+  }
   if (s.slideshow) return back_target::slideshow;
   if (s.fullscreen) return back_target::fullscreen;
   // The runner sits on an empty canvas, under every overlay above; Esc leaves

@@ -359,6 +359,8 @@ clip_meta meta_of(const infer::clip_spec& s) {
   m.result_margin = s.result_margin;
   m.similar_min = s.similar_min;
   m.generic_prompts = s.generic_prompts;
+  m.sensitive_file = s.sensitive_file;
+  m.sensitive_levels = s.sensitive_levels;
   return m;
 }
 
@@ -1022,6 +1024,22 @@ engine_deps pack_deps(const host& h, const std::string& self_dir, const std::str
     auto [first, rest] = p->downloads();
     first.insert(first.end(), rest.begin(), rest.end());
     prune_fetched(join(p->data_dir, "fetched"), first);
+  };
+  d.clip_meta_of = [p](const std::string& spec_key) -> std::optional<clip_meta> {
+    tier_set all;
+    {
+      std::lock_guard lock(p->tier_m);
+      p->refresh_locked();
+      all = p->tiers;
+    }
+    for (const tier_profile& t : all.tiers) {
+      for (const std::string* folder : {&t.picture_fast, &t.picture_high}) {
+        if (folder->empty()) continue;
+        auto spec = p->picture_spec(*folder);
+        if (spec && spec->spec_key() == spec_key) return meta_of(*spec);
+      }
+    }
+    return std::nullopt;
   };
   // A tower of any tier, by its index key, on CPU: after a change of tier the
   // vectors in the index came from the old one, which answers until the new

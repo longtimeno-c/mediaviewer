@@ -66,6 +66,11 @@ class stmt {
   sqlite3_stmt* s_ = nullptr;
 };
 
+bool has_table(sqlite3* db, const char* table) {
+  stmt s(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1");
+  return s.bind(1, std::string(table)).step_row();
+}
+
 asset_row asset_from(const stmt& s, int c0) {
   asset_row a;
   a.id = s.i64(c0);
@@ -480,6 +485,25 @@ result<std::unique_ptr<index_db>> index_db::open(const std::string& path) {
       return err(status::corrupt);
     }
   }
+  // #833 sensitive content: tables of their own, made when missing. Not a
+  // schema step (a reader refuses any schema but 12 and 11, so a step would
+  // make every phone on an older app say "needs an update"); a reader that
+  // predates them never asks for them.
+  // One row per asset and tower: during a tower migration the answering
+  // tower's rows keep blurring while the new tower's are scored beside them.
+  // A table from an early build keyed by asset alone is dropped (scores are
+  // made again; marks are in their own table).
+  {
+    stmt pk(d->db_, "SELECT COUNT(*) FROM pragma_table_info('sensitive') WHERE pk > 0");
+    if (pk.step_row() && pk.i64(0) == 1 && !d->exec("DROP TABLE sensitive;")) return err(status::corrupt);
+  }
+  if (!d->exec("CREATE TABLE IF NOT EXISTS sensitive(asset_id INTEGER NOT NULL REFERENCES assets(id)"
+               " ON DELETE CASCADE, spec TEXT NOT NULL, score REAL NOT NULL, pts_ms INTEGER NOT NULL,"
+               " frames INTEGER NOT NULL, PRIMARY KEY(asset_id, spec));"
+               "CREATE TABLE IF NOT EXISTS sensitive_mark(name TEXT NOT NULL, mtime INTEGER NOT NULL,"
+               " size INTEGER NOT NULL, state INTEGER NOT NULL, PRIMARY KEY(name, mtime, size));")) {
+    return err(status::corrupt);
+  }
   return d;
 }
 
@@ -538,6 +562,17 @@ std::string index_db::content_stamp(const std::string& spec, std::span<const std
     stmt s(db_, q.c_str());
     if (q.find("?1") != std::string::npos) s.bind(1, spec);
     if (s.step_row()) out += "," + std::to_string(s.i64(0));
+  }
+  {
+    // #833: a new score or mark changes what a phone blurs.
+    std::lock_guard lock(m_);
+    if (has_table(db_, "sensitive")) {
+      stmt s(db_, ("SELECT COUNT(*), TOTAL(score), (SELECT COUNT(*) || ':' || TOTAL(state * 2 - 1) || ':' ||"
+                   " TOTAL(mtime) FROM sensitive_mark) FROM sensitive WHERE spec = ?1 AND " + of_roots).c_str());
+      if (s.bind(1, spec).step_row()) {
+        out += ";s" + std::to_string(s.i64(0)) + "," + std::to_string(s.real(1)) + "," + s.text(2);
+      }
+    }
   }
   return out;
 }
@@ -986,7 +1021,9 @@ expected index_db::commit_frames(std::int64_t asset, const std::string& spec,
     exec("ROLLBACK");
     return err(status::io);
   }
-  return exec("COMMIT") ? expected{} : err(status::io);
+  if (!exec("COMMIT")) return err(status::io);
+  frames_version_.fetch_add(1);
+  return {};
 }
 
 expected index_db::commit_pages(std::int64_t asset, const std::string& frame_spec, const std::string& progress_spec,
@@ -1659,6 +1696,110 @@ expected index_db::each_frame_of(std::int64_t asset, const std::string& spec,
   return {};
 }
 
+// ---- sensitive content (#833) ----------------------------------------------------
+
+std::string index_db::mark_name(std::string_view path) {
+  const std::size_t cut = path.find_last_of("/\\");
+  return std::string(cut == std::string_view::npos ? path : path.substr(cut + 1));
+}
+
+std::vector<index_db::sensitive_todo> index_db::sensitive_pending(const std::string& spec, std::size_t limit) {
+  std::lock_guard lock(m_);
+  std::vector<sensitive_todo> out;
+  if (!has_table(db_, "sensitive")) return out;
+  // Pages are a document's (kFramePage): documents and audio are never scored.
+  stmt s(db_, "SELECT f.asset_id, COUNT(*) AS n FROM frames f JOIN assets a ON a.id = f.asset_id"
+              " WHERE f.spec = ?1 AND a.kind IN (1, 2) AND (f.flags & ?3) = 0 GROUP BY f.asset_id"
+              " HAVING n != COALESCE((SELECT frames FROM sensitive x WHERE x.asset_id = f.asset_id"
+              " AND x.spec = ?1), -1) ORDER BY f.asset_id LIMIT ?2");
+  s.bind(1, spec).bind(2, static_cast<std::int64_t>(limit)).bind(3, std::int64_t{kFramePage});
+  while (s.step_row()) out.push_back({s.i64(0), s.i64(1)});
+  return out;
+}
+
+expected index_db::put_sensitive(const std::string& spec, std::span<const sensitive_score_in> rows) {
+  std::lock_guard lock(m_);
+  if (!exec("BEGIN")) return err(status::io);
+  {
+    stmt ins(db_, "INSERT INTO sensitive(asset_id, spec, score, pts_ms, frames) VALUES(?1, ?2, ?3, ?4, ?5)"
+                  " ON CONFLICT(asset_id, spec) DO UPDATE SET score = excluded.score,"
+                  " pts_ms = excluded.pts_ms, frames = excluded.frames");
+    for (const sensitive_score_in& r : rows) {
+      ins.reset();
+      ins.bind(1, r.asset).bind(2, spec).bind_real(3, r.score).bind(4, r.pts_ms).bind(5, r.frames);
+      // An asset removed since it was read: its foreign key fails; skip it.
+      (void)ins.run();
+    }
+  }
+  return exec("COMMIT") ? expected{} : err(status::io);
+}
+
+std::vector<index_db::sensitive_row> index_db::sensitive_rows(const std::string& spec) {
+  std::lock_guard lock(m_);
+  std::vector<sensitive_row> out;
+  if (!has_table(db_, "sensitive")) return out;
+  std::map<std::string, std::int32_t> marks;  // name \x1f mtime \x1f size -> state
+  const auto key = [](const std::string& name, std::int64_t mtime, std::int64_t size) {
+    return name + '\x1f' + std::to_string(mtime) + '\x1f' + std::to_string(size);
+  };
+  {
+    stmt m(db_, "SELECT name, mtime, size, state FROM sensitive_mark");
+    while (m.step_row()) marks[key(m.text(0), m.i64(1), m.i64(2))] = static_cast<std::int32_t>(m.i64(3));
+  }
+  stmt s(db_, "SELECT a.id, a.path, a.mtime, a.size, x.score, x.pts_ms FROM assets a"
+              " LEFT JOIN sensitive x ON x.asset_id = a.id AND x.spec = ?1 WHERE a.kind IN (1, 2)");
+  s.bind(1, spec);
+  while (s.step_row()) {
+    sensitive_row r;
+    r.asset = s.i64(0);
+    r.path = s.text(1);
+    const bool scored = !s.is_null(4);
+    if (!marks.empty()) {
+      if (auto it = marks.find(key(mark_name(r.path), s.i64(2), s.i64(3))); it != marks.end()) r.mark = it->second;
+    }
+    if (!scored && r.mark < 0) continue;
+    if (scored) {
+      r.score = static_cast<float>(s.real(4));
+      r.pts_ms = s.i64(5);
+    }
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+expected index_db::set_sensitive_mark(const std::string& path, std::int32_t state) {
+  std::lock_guard lock(m_);
+  stmt a(db_, "SELECT mtime, size FROM assets WHERE path = ?1");
+  if (!a.bind(1, path).step_row()) return err(status::not_found);
+  const std::int64_t mtime = a.i64(0), size = a.i64(1);
+  if (state < 0) {
+    stmt d(db_, "DELETE FROM sensitive_mark WHERE name = ?1 AND mtime = ?2 AND size = ?3");
+    return d.bind(1, mark_name(path)).bind(2, mtime).bind(3, size).run() ? expected{} : err(status::io);
+  }
+  stmt s(db_, "INSERT INTO sensitive_mark(name, mtime, size, state) VALUES(?1, ?2, ?3, ?4)"
+              " ON CONFLICT(name, mtime, size) DO UPDATE SET state = excluded.state");
+  return s.bind(1, mark_name(path)).bind(2, mtime).bind(3, size).bind(4, std::int64_t{state > 0 ? 1 : 0}).run()
+             ? expected{}
+             : err(status::io);
+}
+
+expected index_db::clear_sensitive_marks() {
+  std::lock_guard lock(m_);
+  return exec("DELETE FROM sensitive_mark;") ? expected{} : err(status::io);
+}
+
+expected index_db::clear_sensitive_scores() {
+  std::lock_guard lock(m_);
+  return exec("DELETE FROM sensitive;") ? expected{} : err(status::io);
+}
+
+std::uint64_t index_db::sensitive_scored(const std::string& spec) {
+  std::lock_guard lock(m_);
+  if (!has_table(db_, "sensitive")) return 0;
+  stmt s(db_, "SELECT COUNT(*) FROM sensitive WHERE spec = ?1");
+  return s.bind(1, spec).step_row() ? static_cast<std::uint64_t>(s.i64(0)) : 0;
+}
+
 std::vector<std::int64_t> index_db::moment_times(std::int64_t asset, const std::string& spec) {
   std::lock_guard lock(m_);
   std::vector<std::int64_t> out;
@@ -1719,6 +1860,7 @@ expected index_db::clear() {
   speech_totals_valid_ = false;  // may remove or add speech lines (cascades included)
   if (!exec("DELETE FROM speech; DELETE FROM cues; DELETE FROM passage_vecs; DELETE FROM passages;"
             " DELETE FROM passage_text; DELETE FROM tracks;"
+            " DELETE FROM sensitive; DELETE FROM sensitive_mark;"
             " DELETE FROM frames; DELETE FROM progress; DELETE FROM asset_text; DELETE FROM assets; DELETE FROM roots;")) {
     return err(status::io);
   }

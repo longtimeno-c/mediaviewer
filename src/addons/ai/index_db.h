@@ -97,6 +97,7 @@
 // serialised; every call is a worker-thread call.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -725,6 +726,48 @@ class index_db {
   // Specs that have rows (a half-migrated index has two).
   [[nodiscard]] std::vector<std::string> specs();
 
+  // ---- sensitive content (#833) --------------------------------------------------
+  // Tables made by open() when missing, never a schema step: schema 12 stays
+  // 12, so a phone or reader that predates them opens the index as before.
+  //   sensitive(asset_id, spec, score, pts_ms, frames)   the model's, per spec
+  //   sensitive_mark(name, mtime, size, state)            a person's: 1 blur, 0 not sensitive
+  // A mark is kept by file name, mtime and size, so it holds when the
+  // picture is moved or indexed again; it is never written to the file.
+  struct sensitive_todo {
+    std::int64_t asset = 0;
+    std::int64_t frames = 0;  // the picture rows it has now under the spec
+  };
+  // Photos and clips whose picture rows under `spec` changed since they were
+  // scored (or never were); documents and audio are never scored.
+  [[nodiscard]] std::vector<sensitive_todo> sensitive_pending(const std::string& spec, std::size_t limit);
+  struct sensitive_score_in {
+    std::int64_t asset = 0;
+    float score = 0;
+    std::int64_t pts_ms = -1;
+    std::int64_t frames = 0;
+  };
+  [[nodiscard]] expected put_sensitive(const std::string& spec, std::span<const sensitive_score_in> rows);
+  struct sensitive_row {
+    std::int64_t asset = 0;
+    std::string path;
+    float score = -1;          // -1: not scored under the spec
+    std::int64_t pts_ms = -1;
+    std::int32_t mark = -1;    // -1 none, 0 not sensitive, 1 blur
+  };
+  // Every asset with a score under `spec` or a mark, with both.
+  [[nodiscard]] std::vector<sensitive_row> sensitive_rows(const std::string& spec);
+  // `state` -1 forgets the mark. not_found: no such asset.
+  [[nodiscard]] expected set_sensitive_mark(const std::string& path, std::int32_t state);
+  [[nodiscard]] expected clear_sensitive_marks();
+  [[nodiscard]] expected clear_sensitive_scores();
+  // The scored count and the marks, for content_stamp and status.
+  [[nodiscard]] std::uint64_t sensitive_scored(const std::string& spec);
+  // Moves on every commit_frames on this connection: the scoring pass asks
+  // for pending work only when it has (a GROUP BY over every frame).
+  [[nodiscard]] std::uint64_t frames_version() const noexcept { return frames_version_.load(); }
+  // A file name as marks key it: after the last slash or backslash.
+  [[nodiscard]] static std::string mark_name(std::string_view path);
+
   // ---- housekeeping ---------------------------------------------------------------
   [[nodiscard]] std::string meta(const std::string& key);
   [[nodiscard]] expected set_meta(const std::string& key, const std::string& value);
@@ -750,6 +793,7 @@ class index_db {
   std::int64_t speech_totals_version_ = -1;
   [[nodiscard]] const std::map<std::string, std::int64_t>& speech_totals_locked();
   std::string path_;
+  std::atomic<std::uint64_t> frames_version_{1};
 };
 
 }  // namespace mv::ai

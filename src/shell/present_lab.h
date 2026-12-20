@@ -391,6 +391,7 @@ class present_lab {
   // docs/plans/edit-refresh.md S3: a tool's label or pulse was drawn while live;
   // one more frame clears it once its deadline passes.
   bool tool_hud_drawn_ = false;
+  bool cull_hud_drawn_ = false;  // issue #582: the cull flash was on the last frame
   std::atomic<std::uint64_t> shown_key_{0};
   std::atomic<std::uint32_t> shown_w_{0};
   std::atomic<std::uint32_t> shown_h_{0};
@@ -478,6 +479,11 @@ class present_lab {
   // canvas, or !valid for one-up. The camera frames the current still in the
   // right half; the left half is previous_image_ through linked_camera.
   compare_split compare_split_;
+  // Issue #578: P's pinned reference for the left half (a share of the still
+  // that was on screen, never a decode), and the pin edge last seen. One held
+  // texture outside the LRU's accounting, at most; a tiled still's overview only.
+  mv::abi::gpu_image_ptr pinned_image_;
+  std::uint32_t seen_compare_pin_seq_ = 0;
   // Presented frames that drew both halves, for the --json report: a compare
   // soak must show it measured two draws, not one.
   std::uint64_t compare_frames_ = 0;
@@ -515,6 +521,8 @@ class present_lab {
   void draw_before(const input_snapshot& snapshot, const compare_frame& f, double elapsed,
                    const float theme_rgb[3]) noexcept;
   std::uint8_t seen_view_flags_ = 0;
+  std::uint8_t seen_clipping_ = 0;   // issue #581
+  std::uint8_t seen_view_mode_ = 0;
   // Issue #408: the theme's tokens (one redraw when they change) and the
   // home's ground effect, which ticks at 10 Hz by its rest rule.
   home_theme seen_home_{};

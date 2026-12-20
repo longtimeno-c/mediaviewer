@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
@@ -251,6 +252,39 @@ TEST_CASE("the timeline groups by the day taken, with No date last", "[mobile][t
   CHECK(got[0].id == "0204d06bfedab366926928d2f292afcb");  // albums' suggestion_id
   CHECK(mv_mobile_library_moments(lib, 19900230, [](void*, const mv_mobile_moment*) {}, nullptr) ==
         MV_MOBILE_ERR_INVALID_ARG);
+  mv_mobile_library_close(lib);
+}
+
+TEST_CASE("a phone blurs what the desktop blurred, and only that", "[mobile][sensitive]") {
+  generation_fixture f("sensitive");
+  mv_mobile_library* lib = f.open();
+  REQUIRE(lib);
+  CHECK(mv_mobile_library_sensitive(lib, 2) == 1);  // trip/b.jpg
+  CHECK(mv_mobile_library_sensitive(lib, 1) == 0);
+  CHECK(mv_mobile_library_sensitive(lib, 3) == 0);
+  CHECK(mv_mobile_library_sensitive(lib, 999) == 0);
+  CHECK(mv_mobile_library_sensitive(nullptr, 2) == 0);
+  // S5: its tile in tiny.pack is the blurred one; the others are as they were.
+  const uint8_t* bytes = nullptr;
+  uint32_t length = 0;
+  REQUIRE(mv_mobile_library_tile(lib, 2, &bytes, &length) == MV_MOBILE_OK);
+  CHECK(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
+  REQUIRE(mv_mobile_library_tile(lib, 1, &bytes, &length) == MV_MOBILE_OK);
+  CHECK_FALSE(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
+  REQUIRE(mv_mobile_library_tile(lib, 3, &bytes, &length) == MV_MOBILE_OK);
+  CHECK_FALSE(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
+  // Its JPEG-512 is zeroed in the shared pack the phone reads; the others' stay.
+  std::size_t packs = 0, zero_runs = 0;
+  for (const auto& e : fs::recursive_directory_iterator(f.nas / ".mediaviewer")) {
+    if (!e.is_regular_file() || e.path().extension() != ".pack" || e.path().filename().string() == "tiny.pack") continue;
+    if (e.path().parent_path().filename() != "thumbs") continue;
+    ++packs;
+    std::ifstream in(e.path(), std::ios::binary);
+    const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (body.find(std::string(64, '\0')) != std::string::npos) ++zero_runs;
+  }
+  CHECK(packs >= 1);
+  CHECK(zero_runs == 1);
   mv_mobile_library_close(lib);
 }
 

@@ -433,7 +433,12 @@ public unsafe struct MvAiApi
     public delegate* unmanaged[Cdecl]<IntPtr, ulong, byte*, uint, uint*, MvStatus> AssetsOfSizeJson;
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, uint, uint*, MvStatus> AlbumSuggestionsJson;
 
-    // Clear-out (#832): appended after AlbumSuggestionsJson. Read only when StructSize covers it and it is non-null (AiApi.HasClearout).
+    // Sensitive content (#833): appended after the albums'. The core reads them (the add-on
+    // host's sensitive set); the chrome reads none, but the struct's size must match the pack's.
+    public delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, ulong*, MvStatus> EachSensitive;
+    public delegate* unmanaged[Cdecl]<IntPtr, ulong> SensitiveGeneration;
+
+    // Clear-out (#832): appended after SensitiveGeneration (#833). Read only when StructSize covers it and it is non-null (AiApi.HasClearout).
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, byte*, uint, uint*, MvStatus> ClearoutJson;
 }
 

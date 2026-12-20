@@ -14,8 +14,11 @@ cbuffer Camera : register(b0) {
   float2 image_size;
   float2 origin;
   float2 texture_size;
-  float unused0;  // the retired background mode (issue #408)
-  float clipping;
+  // Issue #581 (gfx/view_aids.h): 0 normal, 1 focus peaking, 2..4 R / G / B
+  // only, 5 luma. The retired background mode's slot (issue #408), so the
+  // constant buffer does not grow.
+  float view_mode;
+  float clipping;  // 0 off, 1 blink, 2 steady (gfx::clipping_mode)
   float time;
   float grid;
   // PR 10 geometry, twin of blit_metal.mm: output uv -> source uv. map0.w >
@@ -47,6 +50,9 @@ cbuffer Lut : register(b1) {
 #define MV_ADJUST_LUT_PARAM
 #include "adjust_kernel_tokens.h"
 MV_ADJUST_KERNEL
+// Issue #581: the view aids, the same tokens the MSL and C++ twins expand.
+#include "view_aids_tokens.h"
+MV_VIEW_AIDS_KERNEL
 Texture2D img : register(t0);
 SamplerState samp_aniso : register(s0);
 SamplerState samp_point : register(s1);
@@ -150,22 +156,47 @@ float2 image_px_at(float2 screen) {
   return pan + (screen - (origin + window_size * 0.5)) / zoom;
 }
 
-float4 finish(float4 c, float2 screen, float2 image_px) {
+// Issue #581: focus peaking's nine samples, one screen pixel apart, at the
+// mip that matches the screen; `src_at` is the edit map's output -> source.
+float2 src_at(float2 image_px) {
+  float3 h = float3(image_px / image_size, 1.0);
+  return float2(dot(map0.xyz, h), dot(map1.xyz, h));
+}
+
+float peak_at(Texture2D tex, float2 image_px, float2 tex_size) {
+  float2 per = float2(length(float2(map0.x, map1.x)), length(float2(map0.y, map1.y)));
+  float texels = max(tex_size.x * per.x / image_size.x, tex_size.y * per.y / image_size.y) / zoom;
+  float lod = max(0.0, log2(max(texels, 1e-6)));
+  float l[9];
+  [unroll] for (int j = -1; j <= 1; ++j) {
+    [unroll] for (int i = -1; i <= 1; ++i) {
+      float3 c = tex.SampleLevel(samp_aniso, src_at(image_px + float2(i, j) / zoom), lod).rgb;
+      l[(j + 1) * 3 + (i + 1)] = mv_peak_luma(c);
+    }
+  }
+  return mv_peak_strength(l[0], l[1], l[2], l[3], l[5], l[6], l[7], l[8]);
+}
+
+float4 finish(float4 c, float2 screen, float2 image_px, float peak) {
   // PR 11: the edit's colour, in linear light, before anything is composited.
   // The vignette's place: offset from the output's centre, corner at 1.
   if (adj1.w > 0.5) {
     float4 pos = float4((image_px - image_size * 0.5) * (2.0 / length(image_size)), 0.0, 0.0);
     c.rgb = mv_adjust(c.rgb, pos, adj0, adj1, adj2, adj3, adj4, adj5);
   }
+  // Issue #581: R / G / B / luma isolation shows a channel as grey.
+  if (view_mode > 1.5) c.rgb = mv_isolate(c.rgb, view_mode);
   float3 bg = background_at(screen);
   float3 rgb = lerp(bg, c.rgb, saturate(c.a));
+  if (peak > 0.0) rgb = mv_peak_tint(rgb, peak);
 
   // Display-referred blinkies (docs/design/16 `C`): a channel at sRGB 254+ is a
   // clipped highlight, every channel at sRGB 1 or below is a crushed shadow.
   // Same thresholds as edit::kClipHighLinear / kClipLowLinear (the adjust
   // pane's readout). They test the adjusted colour, so on an edited RAW they
   // read LibRaw's linear develop through the working texture (PR 11).
-  if (clipping > 0.5 && frac(time * 2.0) < 0.5) {
+  // Issue #581: clipping 2 is steady (no flash, the canvas idles with it up).
+  if (clipping > 0.5 && (clipping > 1.5 || frac(time * 2.0) < 0.5)) {
     float hi = max(c.r, max(c.g, c.b));
     if (hi >= 0.9911) rgb = float3(1.0, 0.0, 0.0);
     else if (hi <= 0.0003) rgb = float3(0.0, 0.25, 1.0);
@@ -191,7 +222,8 @@ float4 ps_main(VSOut vin) : SV_Target {
   if (map0.w > 0.5 && (any(src < 0.0) || any(src > 1.0))) {
     return float4(background_at(vin.pos.xy), opacity);
   }
-  return finish(sample_filtered(src, texture_size), vin.pos.xy, image_px);
+  float peak = (view_mode > 0.5 && view_mode < 1.5) ? peak_at(img, image_px, texture_size) : 0.0;
+  return finish(sample_filtered(src, texture_size), vin.pos.xy, image_px, peak);
 }
 
 // Issue #164: the background alone, for a frame whose ready tiles at the drawn
@@ -216,5 +248,18 @@ float4 ps_tile(TileOut vin) : SV_Target {
   float2 source_px = float2(dot(map0.xyz, h), dot(map1.xyz, h)) * source_size.xy;
   float2 level_px = source_px / tile_scale;
   float2 uv = (level_px - tile_origin + tile_border) / tile_tex;
-  return finish(sample_filtered(uv, float2(tile_tex, tile_tex)), vin.pos.xy, image_px);
+  // Issue #581: peaking on a tile samples its own texture (2-texel border).
+  float peak = 0.0;
+  if (view_mode > 0.5 && view_mode < 1.5) {
+    float l[9];
+    [unroll] for (int j = -1; j <= 1; ++j) {
+      [unroll] for (int i = -1; i <= 1; ++i) {
+        float2 sp = src_at(image_px + float2(i, j) / zoom) * source_size.xy / tile_scale;
+        float2 tuv = (sp - tile_origin + tile_border) / tile_tex;
+        l[(j + 1) * 3 + (i + 1)] = mv_peak_luma(img.SampleLevel(samp_aniso, tuv, 0).rgb);
+      }
+    }
+    peak = mv_peak_strength(l[0], l[1], l[2], l[3], l[5], l[6], l[7], l[8]);
+  }
+  return finish(sample_filtered(uv, float2(tile_tex, tile_tex)), vin.pos.xy, image_px, peak);
 }
