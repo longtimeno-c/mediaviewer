@@ -67,7 +67,7 @@ serve::client::options options_for(const service_config& c) {
   // Changing the shared folders (docs/design/28 "Changing files"): asked for always; a
   // service older than them, or a "view" device, leaves them out or refuses each request.
   o.ops = serve::kAllOps | serve::kWriteOp | serve::kWritesAtOnceOp | serve::kConvertOp | serve::kChangeOps |
-          serve::kClaimsOp | serve::kAlbumsOp;
+          serve::kClaimsOp | serve::kAlbumsOp | serve::kThumbOp;
   if (c.upgrade) o.ops |= serve::kUpgradeOp;  // granted only on a relayed link
   if (c.admin) o.ops |= serve::kAdminOp;  // granted to a device paired for good, behind the passphrase
   return o;
@@ -1139,6 +1139,65 @@ expected link_session::convert_read(const std::string& root, const std::string& 
       return err(status::cancelled);
     }
   }
+}
+
+result<bool> link_session::can_thumb() {
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  return ((*c)->caps().ops & serve::kThumbOp) != 0;
+}
+
+result<std::vector<std::uint8_t>> link_session::thumb(const std::string& root, const std::string& rel,
+                                                      std::uint32_t edge, const std::function<bool()>& stop) {
+  const auto stopped = [&] { return stop && stop(); };
+  stream_slot slot(*this, nullptr);
+  if (!slot.held()) return err(status::cancelled);
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  if (stopped()) return err(status::cancelled);
+  auto stream = (*c)->thumb(root, rel, edge, static_cast<std::uint32_t>(serve::kMaxThumbBytes));
+  if (!stream) {
+    if (stream.error() != status::unsupported_format) dropped(*c);
+    return err(stream.error());
+  }
+  std::vector<std::uint8_t> out;
+  auto last_data = clock::now();
+  bool any = false;
+  for (;;) {
+    if (stopped()) {
+      (*stream)->cancel();
+      return err(status::cancelled);
+    }
+    auto chunk = (*stream)->next(100);
+    if (!chunk) {
+      if (chunk.error() == status::timeout) {
+        // The server's maker (a helper run), not the link: the link stays.
+        if (clock::now() - last_data > std::chrono::milliseconds(any ? kStallMs : kConvertStallMs)) {
+          (*stream)->cancel();
+          return err(status::io);
+        }
+        continue;
+      }
+      dropped(*c);
+      return err(status::io);
+    }
+    if (!*chunk) {
+      const auto code = (*stream)->code();
+      if (code == serve::end_code::ok) break;
+      if (code == serve::end_code::unsupported) return err(status::unsupported_format);
+      if (code == serve::end_code::too_many) return err(status::busy);
+      return err(status_of(code));
+    }
+    any = true;
+    last_data = clock::now();
+    if ((*chunk)->offset != out.size() || out.size() + (*chunk)->bytes.size() > serve::kMaxThumbBytes) {
+      (*stream)->cancel();
+      return err(status::corrupt);
+    }
+    out.insert(out.end(), (*chunk)->bytes.begin(), (*chunk)->bytes.end());
+  }
+  if (out.size() < 4 || out[0] != 0xFF || out[1] != 0xD8) return err(status::corrupt);
+  return out;
 }
 
 result<bool> link_session::can_write() {

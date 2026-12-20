@@ -510,7 +510,9 @@ add_library(mv::clip ALIAS mv_clip)
 # MediaViewerClipJob -- encode and decode jobs out of process (docs/design/12
 # 2026-09-25). Beside mediaviewer_lab; macpack.py puts it in Contents/Helpers.
 add_executable(MediaViewerClipJob tools/clipjob/main.cpp)
-target_link_libraries(MediaViewerClipJob PRIVATE mv_clip)
+target_link_libraries(MediaViewerClipJob PRIVATE mv_clip mv_image)
+# Issue #835: the server's small JPEGs (--thumb), through the viewer's own still pipeline.
+target_compile_definitions(MediaViewerClipJob PRIVATE MV_CLIPJOB_THUMBS=1)
 target_include_directories(MediaViewerClipJob PRIVATE src)
 
 # ---------------------------------------------------------------------------

@@ -788,6 +788,7 @@ struct MvListMemory {
 - (NSInteger)currentIndex;
 - (BOOL)itemNameAtIndex:(NSInteger)index into:(char*)buf size:(int32_t)size;
 - (void)requestThumbAtIndex:(NSInteger)index;
+- (void)thumbGoneAtIndex:(NSInteger)index;
 - (BOOL)filmstripVisible;
 - (BOOL)galleryVisible;
 - (void)runMenuCmd:(NSInteger)cmd;
@@ -1284,6 +1285,11 @@ extern "C" void mv_chrome_set_thumb_ready_callback(mv_chrome_thumb_ready_fn call
 extern "C" void mv_chrome_request_thumb(int32_t index) {
   if (!g_chrome_app || index < 0) return;
   [g_chrome_app requestThumbAtIndex:index];
+}
+// Issue #835: the cell of the item at `index` left the screen before its tile came.
+extern "C" void mv_chrome_thumb_gone(int32_t index) {
+  if (!g_chrome_app || index < 0) return;
+  [g_chrome_app thumbGoneAtIndex:index];
 }
 // Issue #429: the page sidebar.
 extern "C" void mv_chrome_request_page_thumbs(int32_t first, int32_t count) {
@@ -5493,7 +5499,7 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
         }
         return key;
       });
-  _folder.set_virtual_items(std::string(mv::shell::photos::kKeyPrefix), [](const std::string& key) {
+  _folder.set_virtual_items(std::string(mv::shell::photos::kKeyPrefix), [](const std::string& key, const mv::job_context*) {
     return mv::shell::photos::thumb_jpeg(key, mv::image::kThumbLongEdge);
   });
   [self startRemoteFolders];
@@ -7482,6 +7488,14 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
                         moment);
 }
 
+// Issue #835: only another computer's tiles are called off (each a fetch over the network); a
+// local or Photos tile is cheap to finish and is kept for when it scrolls back.
+- (void)thumbGoneAtIndex:(NSInteger)index {
+  if (index < 0 || static_cast<std::size_t>(index) >= _items.size()) return;
+  const std::string& path = _items[static_cast<std::size_t>(index)].path_utf8;
+  if (mv::remote::is_key(path)) _folder.thumb_gone(path);
+}
+
 - (BOOL)filmstripVisible {
   return _filmstripVisible && !_items.empty();
 }
@@ -8089,9 +8103,6 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
 - (void)requestFolderSummaryAtIndex:(NSInteger)index {
   if (index < 0 || static_cast<std::size_t>(index) >= _subdirs.size()) return;
   const std::string dir = _subdirs[static_cast<std::size_t>(index)].path_utf8;
-  // Another computer's folder: no count or cover (each would be a listing over
-  // the network); the tile is a plain folder.
-  if (mv::remote::is_key(dir)) return;
   mv::shell::folder_model* folder = &_folder;
   auto deliver = [](std::string dir_path, bool ok, std::uint32_t media, std::uint32_t subs,
                     int32_t flags, std::string thumb) {
@@ -8102,8 +8113,7 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
                                 thumb.empty() ? nullptr : thumb.c_str());
     });
   };
-  _folder.request_summary(
-      dir, [folder, deliver](std::string dir_path, bool ok, mv::io::folder_summary summary) {
+  auto summarized = [folder, deliver](std::string dir_path, bool ok, mv::io::folder_summary summary) {
         if (!ok) {
           deliver(dir_path, false, 0, 0, 0, {});
           return;
@@ -8150,7 +8160,38 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
                     });
               }
             });
-      });
+      };
+  if (mv::remote::is_key(dir)) {
+    // Issue #835: another computer's folder. Its counts and covers from the listing kept on
+    // disk and the tiles already made here (no network); with a server that makes small JPEGs
+    // (`thumb`), a folder never listed here is listed once and its covers come from the server.
+    // The covers' tiles ride the virtual provider (library::tile) like any cell's.
+    _jobs.submit_at(mv::background_generation, [dir, summarized](const mv::job_context&) -> mv::status {
+      mv::remote::library* lib = mv::remote::library::shared();
+      auto got = lib ? lib->cover(dir, /*live=*/true) : mv::result<mv::remote::folder_cover>(mv::err(mv::status::not_found));
+      if (!got || !got->listed) {
+        summarized(dir, false, {});
+        return got ? mv::status::ok : got.error();
+      }
+      mv::io::folder_summary summary;
+      summary.media_count = got->media;
+      summary.subdir_count = got->folders;
+      for (const auto& f : got->covers) {
+        mv::io::dir_entry e;
+        e.path_utf8 = f.key;
+        e.name_utf8 = f.name;
+        e.size = f.size;
+        e.mtime_unix = f.mtime;
+        summary.covers.push_back(std::move(e));
+      }
+      summary.has_cover = !summary.covers.empty();
+      if (summary.has_cover) summary.cover = summary.covers.front();
+      summarized(dir, true, std::move(summary));
+      return mv::status::ok;
+    });
+    return;
+  }
+  _folder.request_summary(dir, std::move(summarized));
 }
 
 // docs/design/16 "Folder navigation": another computer's folder has the same path bar as a
@@ -17151,10 +17192,13 @@ class remote_clip_source final : public mv::player::byte_source {
     mv::remote::library* lib = mv::remote::library::shared();
     return lib && lib->can_write(key);
   });
-  _folder.set_virtual_items(std::string(mv::remote::kKeyPrefix), [](const std::string& key) -> mv::result<std::vector<std::uint8_t>> {
+  // Issue #835: `ctx` is called off when the tile's cell leaves the screen or another folder
+  // opens; the library waits its turn (two tiles on the network at once) and stops there.
+  _folder.set_virtual_items(std::string(mv::remote::kKeyPrefix),
+                            [](const std::string& key, const mv::job_context* ctx) -> mv::result<std::vector<std::uint8_t>> {
     mv::remote::library* lib = mv::remote::library::shared();
     if (!lib) return mv::err(mv::status::unsupported_format);
-    return lib->tile(key, nullptr);
+    return lib->tile(key, ctx);
   });
   MvLabApp* __weak weakSelf = self;
   _jobs.submit_at(mv::background_generation, [weakSelf, data_dir, cache_dir, dev_keys_dir](const mv::job_context&) -> mv::status {

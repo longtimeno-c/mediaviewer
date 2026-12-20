@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -327,6 +328,11 @@ struct mv_session {
   std::atomic<std::uint64_t> sensitive_seen{0};  // #833: the set's generation the listing was flagged by
   // #833: the selected item is on screen as its blurred copy (folder_mutex).
   bool selected_blurred = false;
+  // Issue #835: another computer's tiles asked for and not yet made, by index, each with the
+  // generation its job's ctx compares with (1 until called off). Under folder_mutex. A tile
+  // whose cell left the range mv_folder_thumbs_visible names is called off there; a new
+  // listing calls off every one.
+  std::map<std::uint32_t, std::pair<std::uint32_t, std::shared_ptr<std::atomic<mv::generation>>>> remote_tiles;
   mv::io::directory_watcher watcher;
   mv::image::thumb_store thumbs;
 
@@ -839,6 +845,7 @@ status copy_utf8(const std::string& s, char* buf, uint32_t cap, uint32_t* out_by
 void submit_thumb_at(mv_session* session, uint32_t index, bool front = false) {
   mv_session::folder_item item;
   std::uint32_t folder_gen = 0;
+  std::shared_ptr<std::atomic<mv::generation>> wanted;  // a remote tile's: called off when its cell goes
   {
     std::lock_guard lock(session->folder_mutex);
     if (index >= session->folder_items.size()) return;
@@ -846,6 +853,21 @@ void submit_thumb_at(mv_session* session, uint32_t index, bool front = false) {
     if (!have.thumb_path.empty() && (!have.blur_path.empty() || !mv::addon::is_sensitive(have.path))) return;
     item = session->folder_items[index];
     folder_gen = session->folder_generation.load(std::memory_order_relaxed);
+    if (mv::remote::is_key(item.path)) {
+      // An entry of an earlier listing (another folder at the same index) is not this one.
+      for (auto it = session->remote_tiles.begin(); it != session->remote_tiles.end();) {
+        if (it->second.first != folder_gen) {
+          it->second.second->store(2, std::memory_order_release);
+          it = session->remote_tiles.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      auto& slot = session->remote_tiles[index];
+      if (slot.second && slot.second->load(std::memory_order_acquire) == 1) return;  // already asked, not called off
+      slot = {folder_gen, std::make_shared<std::atomic<mv::generation>>(1)};
+      wanted = slot.second;
+    }
   }
   if (!session->thumbs.is_open()) {
     if (auto dir = mv::io::thumb_cache_dir()) {
@@ -854,7 +876,7 @@ void submit_thumb_at(mv_session* session, uint32_t index, bool front = false) {
   }
 
   const auto correlation = mv::abi::current_correlation_id();
-  auto job = [session, item, index, folder_gen](const mv::job_context& ctx) -> status {
+  auto job = [session, item, index, folder_gen, wanted](const mv::job_context& ctx) -> status {
     if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
       return status::cancelled;
     }
@@ -926,7 +948,16 @@ void submit_thumb_at(mv_session* session, uint32_t index, bool front = false) {
     if (mv::remote::is_key(item.path)) {
       // 0.44: another computer's file: its tile (whole for a small still,
       // its head for a large one, a clip's poster by range reads).
-      auto tile = mv::abi::remote_source::tile(item.path, &ctx);
+      // Issue #835: cancelled once its cell leaves the screen (mv_folder_thumbs_visible); the
+      // library waits for a turn (two tiles on the network at once) and stops there.
+      const mv::job_context tile_ctx = wanted ? mv::job_context(ctx.id(), 1, wanted.get(), ctx.worker_index()) : ctx;
+      auto tile = mv::abi::remote_source::tile(item.path, &tile_ctx);
+      {
+        std::lock_guard lock(session->folder_mutex);
+        if (auto it = session->remote_tiles.find(index); it != session->remote_tiles.end() && it->second.second == wanted) {
+          session->remote_tiles.erase(it);
+        }
+      }
       if (!tile) return tile.error();
       jpeg_bytes = std::move(tile).value();
     } else if (video_path(item.path)) {
@@ -983,6 +1014,22 @@ void submit_visible_thumbs(mv_session* session, uint32_t first, uint32_t count) 
   }
   if (first >= n || count == 0) return;
   const uint32_t last = count > n - first ? n : first + count;
+  {
+    // Issue #835: another computer's tiles whose cells have left the screen are called off
+    // (a few cells either side are kept: the strip scrolls back by them often).
+    constexpr uint32_t kKeep = 8;
+    const uint32_t lo = first > kKeep ? first - kKeep : 0;
+    const uint32_t hi = last + kKeep;
+    std::lock_guard lock(session->folder_mutex);
+    for (auto it = session->remote_tiles.begin(); it != session->remote_tiles.end();) {
+      if ((it->first < lo || it->first >= hi) && it->first != session->folder_selected) {
+        it->second.second->store(2, std::memory_order_release);
+        it = session->remote_tiles.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   for (uint32_t i = last; i > first; --i) submit_thumb_at(session, i - 1, true);
 }
 
@@ -1449,7 +1496,13 @@ mv::result<std::string> cached_thumb_path(mv_session* session, const std::string
   const mv::image::thumb_key key{path, mtime_unix, size};
   if (auto hit = session->thumbs.lookup(key); hit && !hit.value().empty()) return hit.value();
   std::vector<std::uint8_t> jpeg_bytes;
-  if (video_path(path)) {
+  if (mv::remote::is_key(path)) {
+    // Issue #835: a remote folder's cover: its tile as a cell's (made here already, or the
+    // server's small JPEG).
+    auto tile = mv::abi::remote_source::tile(path, &ctx);
+    if (!tile) return mv::err(tile.error());
+    jpeg_bytes = std::move(tile).value();
+  } else if (video_path(path)) {
     auto poster = mv::player::poster_frame(path.c_str(), mv::image::kThumbLongEdge, &ctx);
     if (!poster) return mv::err(poster.error());
     if (session->folder_generation.load(std::memory_order_relaxed) != folder_gen) {
@@ -1481,9 +1534,6 @@ void submit_folder_summary(mv_session* session, uint32_t index) {
     auto& card = session->folder_subdirs[index];
     if (card.requested || card.loaded) return;
     card.requested = true;
-    // Another computer's folder: no count or cover (each a listing over the
-    // network); the tile stays a plain folder, asked for once.
-    if (mv::remote::is_key(card.path)) return;
     path = card.path;
     folder_gen = session->folder_generation.load(std::memory_order_relaxed);
   }
@@ -1501,7 +1551,30 @@ void submit_folder_summary(mv_session* session, uint32_t index) {
           }
           return status::cancelled;
         }
-        auto summary = mv::io::summarize_dir(path);
+        // Issue #835: another computer's folder, from the listing kept here and the tiles made
+        // already; a server that makes small JPEGs lists a folder never listed here once.
+        const auto remote_summary = [&]() -> mv::result<mv::io::folder_summary> {
+          mv::remote::library* lib = mv::abi::remote_source::library();
+          if (!lib) return mv::err(status::not_found);
+          auto got = lib->cover(path, /*live=*/true);
+          if (!got) return mv::err(got.error());
+          if (!got->listed) return mv::err(status::not_found);
+          mv::io::folder_summary out;
+          out.media_count = got->media;
+          out.subdir_count = got->folders;
+          for (const auto& f : got->covers) {
+            mv::io::dir_entry e;
+            e.path_utf8 = f.key;
+            e.name_utf8 = f.name;
+            e.size = f.size;
+            e.mtime_unix = f.mtime;
+            out.covers.push_back(std::move(e));
+          }
+          out.has_cover = !out.covers.empty();
+          if (out.has_cover) out.cover = out.covers.front();
+          return out;
+        };
+        auto summary = mv::remote::is_key(path) ? remote_summary() : mv::io::summarize_dir(path);
         if (!summary) {
           std::lock_guard lock(session->folder_mutex);
           for (auto& card : session->folder_subdirs) {
@@ -1905,9 +1978,18 @@ void apply_folder_list(mv_session* session, std::vector<mv::io::listed_item> lis
     n = static_cast<uint32_t>(session->folder_items.size());
     if (selected < n) selected_path = session->folder_items[selected].path;
   }
+  // Another computer's files are not backfilled (issue #835): each tile is a fetch over the
+  // network, so only the ones on screen are made, as mv_folder_thumbs_visible asks, and the
+  // selected one for the viewer.
+  std::vector<bool> remote_item;
+  {
+    std::lock_guard lock(session->folder_mutex);
+    remote_item.reserve(session->folder_items.size());
+    for (const auto& it : session->folder_items) remote_item.push_back(mv::remote::is_key(it.path));
+  }
   submit_thumb_at(session, selected);
   for (uint32_t i = 0; i < n; ++i) {
-    if (i != selected) submit_thumb_at(session, i);
+    if (i != selected && !(i < remote_item.size() && remote_item[i])) submit_thumb_at(session, i);
   }
   bool shown_early = false;
   bool loading = false;
