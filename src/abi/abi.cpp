@@ -320,6 +320,14 @@ struct mv_session {
   std::string folder_select_path;
   std::uint32_t folder_selected = 0;
   std::atomic<std::uint32_t> folder_generation{1};
+  // Bumped under folder_mutex by every open and close (not by a watcher refresh, which re-lists
+  // the same folder). A listing pass carries the epoch it began in and publishes nothing once it
+  // has moved on: a pass that ended after mv_folder_close wrote the closed folder's other files
+  // and stops back (msvc-asan, PR #846, 2026-12-19).
+  std::uint64_t folder_epoch = 0;
+  // Held across the watcher's stop and the epoch bump in an open or close, and by an open's job
+  // around its start, so a job that lost the race never re-arms a watcher on a closed folder.
+  std::mutex watcher_mutex;
   // Issue #835: another computer's tiles asked for and not yet made, by index, each with the
   // generation its job's ctx compares with (1 until called off). Under folder_mutex. A tile
   // whose cell left the range mv_folder_thumbs_visible names is called off there; a new
@@ -1398,21 +1406,28 @@ void submit_prefetch(mv_session* session, uint32_t index, mv::generation gen) {
 }
 
 void apply_folder_list(mv_session* session, std::vector<mv::io::listed_item> listed,
-                       bool changed);
+                       bool changed, std::uint64_t epoch);
 
 // 0.48: the folder's other files, published before the listing's FOLDER_READY
 // so a host reading them on that completion sees this pass's set.
-void set_folder_files(mv_session* session, std::vector<mv::io::dir_entry> files) {
+void set_folder_files(mv_session* session, std::uint64_t epoch, std::vector<mv::io::dir_entry> files) {
   std::lock_guard lock(session->folder_mutex);
+  if (session->folder_epoch != epoch) return;  // closed or replaced meanwhile
   session->folder_files = std::move(files);
+}
+
+std::uint64_t folder_epoch_now(mv_session* session) {
+  std::lock_guard lock(session->folder_mutex);
+  return session->folder_epoch;
 }
 
 // Child folders for gallery tiles. Additive: a failed subdir scan leaves the
 // previous tiles rather than wiping a listing that still has files.
-void refresh_subdirs(mv_session* session) {
+void refresh_subdirs(mv_session* session, std::uint64_t epoch) {
   std::string dir;
   {
     std::lock_guard lock(session->folder_mutex);
+    if (session->folder_epoch != epoch) return;
     dir = session->folder_dir;
   }
   if (dir.empty()) return;
@@ -1420,6 +1435,7 @@ void refresh_subdirs(mv_session* session) {
   if (!scanned) return;
   std::vector<mv::io::subdir_entry> listed = std::move(scanned).value();
   std::lock_guard lock(session->folder_mutex);
+  if (session->folder_epoch != epoch) return;
   std::vector<mv_session::folder_card> next;
   next.reserve(listed.size());
   for (auto& e : listed) {
@@ -1635,13 +1651,15 @@ void start_tag_pass(mv_session* session) {
         session->tag_generation.fetch_add(1, std::memory_order_relaxed);
         if (session->tags->progress().reading) return;
         std::vector<mv::io::listed_item> again;
+        std::uint64_t epoch = 0;
         {
           std::lock_guard lock(session->folder_mutex);
           if (session->folder_dir != dir) return;  // the user moved on
           again = session->folder_listing;
+          epoch = session->folder_epoch;
         }
         if (mv::io::unpack_sort(session->sort_packed.load()).key == mv::io::sort_key::date_taken) {
-          apply_folder_list(session, std::move(again), true);
+          apply_folder_list(session, std::move(again), true, epoch);
         }
       },
       [] { return mv::abi::present_busy(); });
@@ -1746,14 +1764,16 @@ void resolve_cull_stamps(mv_session* session) {
       [session, dir, missing = std::move(missing)](const mv::job_context&) -> status {
         const bool same = read_cull_stamps(session, dir, missing);
         std::vector<mv::io::listed_item> again;
+        std::uint64_t epoch = 0;
         {
           std::lock_guard lock(session->folder_mutex);
           session->cull_resolving = false;
           if (!same || session->folder_dir != dir) return status::ok;
           again = session->folder_listing;
+          epoch = session->folder_epoch;
         }
         if (!again.empty() && mv::io::needs_cull_marks(session->kind_filter.load())) {
-          apply_folder_list(session, std::move(again), true);
+          apply_folder_list(session, std::move(again), true, epoch);
         }
         return status::ok;
       });
@@ -1766,15 +1786,15 @@ void resolve_cull_stamps(mv_session* session) {
 // `listed` is already paired (docs/design/16 speed rule 4: pairing happens at scan,
 // never per next), so every folder_items entry is one arrow-key stop. It arrives
 // in scan order; this puts it in the session's sort order.
+// `epoch`: the folder_epoch the pass began in. A pass that ends after the folder was closed or
+// replaced changes nothing and says nothing.
 void apply_folder_list(mv_session* session, std::vector<mv::io::listed_item> listed,
-                       bool changed) {
-  {
-    std::lock_guard lock(session->folder_mutex);
-    session->folder_listing = listed;
-  }
+                       bool changed, std::uint64_t epoch) {
   bool is_list = false;
   {
     std::lock_guard lock(session->folder_mutex);
+    if (session->folder_epoch != epoch) return;
+    session->folder_listing = listed;
     is_list = session->folder_is_list;
   }
   const std::uint32_t hide = session->hidden_kinds.load();
@@ -1853,7 +1873,7 @@ void apply_folder_list(mv_session* session, std::vector<mv::io::listed_item> lis
     }
   }
   if (!is_list) {
-    refresh_subdirs(session);
+    refresh_subdirs(session, epoch);
     sort_listed(session, listed);
     if (mv::io::unpack_sort(session->sort_packed.load()).key == mv::io::sort_key::date_taken) {
       start_tag_pass(session);
@@ -1867,6 +1887,7 @@ void apply_folder_list(mv_session* session, std::vector<mv::io::listed_item> lis
   uint32_t previous_index = 0;
   {
     std::lock_guard lock(session->folder_mutex);
+    if (session->folder_epoch != epoch) return;  // closed while this pass sorted
     want = session->folder_select_path;
     previous_index = session->folder_selected;
     if (changed && previous_index < session->folder_items.size()) {
@@ -1976,17 +1997,19 @@ void on_folder_watch(void* user) {
   auto* session = static_cast<mv_session*>(user);
   (void)session->jobs.submit_at(mv::background_generation, [session](const mv::job_context&) -> status {
     std::string dir;
+    std::uint64_t epoch = 0;
     {
       std::lock_guard lock(session->folder_mutex);
       dir = session->folder_dir;
+      epoch = session->folder_epoch;
     }
     if (dir.empty()) return status::ok;
     session->folder_generation.fetch_add(1, std::memory_order_relaxed);
     std::vector<mv::io::dir_entry> others;
     auto listed = mv::io::list_still_files(dir, &others);
     if (!listed) return listed.error();
-    set_folder_files(session, std::move(others));
-    apply_folder_list(session, mv::io::pair_listing(std::move(listed).value()), true);
+    set_folder_files(session, epoch, std::move(others));
+    apply_folder_list(session, mv::io::pair_listing(std::move(listed).value()), true, epoch);
     return status::ok;
   });
 }
@@ -1994,11 +2017,14 @@ void on_folder_watch(void* user) {
 // 0.44 (docs/plans/desktop-client.md): a remote folder opens as a list (no
 // watcher, no stat): its files from the server, named and stamped by it.
 status open_remote_folder(mv_session* session, std::string key, uint64_t* out_job_id) {
+  std::unique_lock watch(session->watcher_mutex);
   session->watcher.stop();
   const std::uint32_t folder_gen = session->folder_generation.fetch_add(1, std::memory_order_relaxed) + 1;
   (void)session->jobs.bump_generation();
+  std::uint64_t epoch = 0;
   {
     std::lock_guard lock(session->folder_mutex);
+    epoch = ++session->folder_epoch;
     session->folder_dir.clear();
     session->folder_is_list = true;
     session->folder_list_title.clear();
@@ -2012,13 +2038,14 @@ status open_remote_folder(mv_session* session, std::string key, uint64_t* out_jo
     session->folder_files.clear();
     session->folder_selected = 0;
   }
+  watch.unlock();
   if (!session->thumbs.is_open()) {
     if (auto cache = mv::io::thumb_cache_dir()) (void)session->thumbs.open(cache.value());
   }
   const auto correlation = mv::abi::current_correlation_id();
   const mv::job_id id = session->jobs.submit_at(
       mv::background_generation,
-      [session, key, folder_gen](const mv::job_context&) -> status {
+      [session, key, folder_gen, epoch](const mv::job_context&) -> status {
         auto listed = mv::abi::remote_source::list(key);
         if (!listed) return listed.error();
         // A listing can take a connect timeout: the user may have opened
@@ -2049,7 +2076,7 @@ status open_remote_folder(mv_session* session, std::string key, uint64_t* out_jo
           item.primary.mtime_unix = f.mtime;
           items.push_back(std::move(item));
         }
-        apply_folder_list(session, std::move(items), false);
+        apply_folder_list(session, std::move(items), false, epoch);
         return status::ok;
       },
       [session, correlation](mv::job_id id, mv::generation gen, status result) {
@@ -2410,10 +2437,13 @@ mv_status MV_CALL mv_folder_open(mv_session_t session, const char* utf8_dir,
     std::string dir(utf8_dir);
     std::string select = utf8_select_path ? std::string(utf8_select_path) : std::string{};
     if (mv::remote::is_key(dir)) return open_remote_folder(session, std::move(dir), out_job_id);
+    std::unique_lock watch(session->watcher_mutex);
     session->watcher.stop();
     session->folder_generation.fetch_add(1, std::memory_order_relaxed);
+    std::uint64_t epoch = 0;
     {
       std::lock_guard lock(session->folder_mutex);
+      epoch = ++session->folder_epoch;
       session->folder_dir = dir;
       session->folder_is_list = false;
       session->folder_list_title.clear();
@@ -2427,6 +2457,7 @@ mv_status MV_CALL mv_folder_open(mv_session_t session, const char* utf8_dir,
       session->folder_files.clear();
       session->folder_selected = 0;
     }
+    watch.unlock();
     if (!session->thumbs.is_open()) {
       if (auto cache = mv::io::thumb_cache_dir()) (void)session->thumbs.open(cache.value());
     }
@@ -2434,17 +2465,22 @@ mv_status MV_CALL mv_folder_open(mv_session_t session, const char* utf8_dir,
     const auto correlation = mv::abi::current_correlation_id();
     const mv::job_id id = session->jobs.submit_at(
         mv::background_generation,
-        [session, dir](const mv::job_context&) -> status {
+        [session, dir, epoch](const mv::job_context&) -> status {
           // Arm the watcher before listing: FOLDER_READY is pushed from inside
           // apply_folder_list, and a file that landed between that completion
           // and a later start() was never seen. A change during the scan now
-          // costs one extra refresh instead.
-          (void)session->watcher.start(dir, &on_folder_watch, session);
+          // costs one extra refresh instead. Not once the folder was closed or
+          // replaced: that left a watcher running on a folder nobody showed.
+          {
+            std::lock_guard watching(session->watcher_mutex);
+            if (folder_epoch_now(session) != epoch) return status::ok;
+            (void)session->watcher.start(dir, &on_folder_watch, session);
+          }
           std::vector<mv::io::dir_entry> others;
           auto listed = mv::io::list_still_files(dir, &others);
           if (!listed) return listed.error();
-          set_folder_files(session, std::move(others));
-          apply_folder_list(session, mv::io::pair_listing(std::move(listed).value()), false);
+          set_folder_files(session, epoch, std::move(others));
+          apply_folder_list(session, mv::io::pair_listing(std::move(listed).value()), false, epoch);
           return status::ok;
         },
         [session, correlation](mv::job_id id, mv::generation gen, status result) {
@@ -2496,8 +2532,10 @@ mv_status MV_CALL mv_folder_open_list(mv_session_t session, const char* title_ut
       moments.emplace(paths.back(), moments_ms ? moments_ms[i] : -1);
     }
     std::string select = select_index < count ? paths[select_index] : std::string{};
+    std::unique_lock watch(session->watcher_mutex);
     session->watcher.stop();
     session->folder_generation.fetch_add(1, std::memory_order_relaxed);
+    std::uint64_t epoch = 0;
     // A result list is navigation: the clip on screen when the search ran is
     // retired at the next tick. Without the bump video_session kept it as
     // current (same generation), so a clip opened from the results stayed
@@ -2505,6 +2543,7 @@ mv_status MV_CALL mv_folder_open_list(mv_session_t session, const char* title_ut
     (void)session->jobs.bump_generation();
     {
       std::lock_guard lock(session->folder_mutex);
+      epoch = ++session->folder_epoch;
       session->folder_dir.clear();
       session->folder_is_list = true;
       session->folder_list_title = title_utf8 ? title_utf8 : "";
@@ -2518,13 +2557,14 @@ mv_status MV_CALL mv_folder_open_list(mv_session_t session, const char* title_ut
       session->folder_files.clear();
       session->folder_selected = 0;
     }
+    watch.unlock();
     if (!session->thumbs.is_open()) {
       if (auto cache = mv::io::thumb_cache_dir()) (void)session->thumbs.open(cache.value());
     }
     const auto correlation = mv::abi::current_correlation_id();
     const mv::job_id id = session->jobs.submit_at(
         mv::background_generation,
-        [session, paths = std::move(paths)](const mv::job_context&) -> status {
+        [session, epoch, paths = std::move(paths)](const mv::job_context&) -> status {
           // One stat per result (size and mtime key the thumbnail cache); a
           // file deleted since it was indexed simply drops out.
           std::vector<mv::io::listed_item> listed;
@@ -2539,7 +2579,7 @@ mv_status MV_CALL mv_folder_open_list(mv_session_t session, const char* title_ut
             item.primary.mtime_unix = st->mtime_unix;
             listed.push_back(std::move(item));
           }
-          apply_folder_list(session, std::move(listed), false);
+          apply_folder_list(session, std::move(listed), false, epoch);
           return status::ok;
         },
         [session, correlation](mv::job_id id, mv::generation gen, status result) {
@@ -2640,12 +2680,14 @@ mv_status MV_CALL mv_folder_set_sort(mv_session_t session, int32_t packed) {
     const mv::job_id id = session->jobs.submit_at(
         mv::background_generation, [session](const mv::job_context&) -> status {
           std::vector<mv::io::listed_item> again;
+          std::uint64_t epoch = 0;
           {
             std::lock_guard lock(session->folder_mutex);
             again = session->folder_listing;
+            epoch = session->folder_epoch;
           }
           if (again.empty()) return status::ok;
-          apply_folder_list(session, std::move(again), true);
+          apply_folder_list(session, std::move(again), true, epoch);
           return status::ok;
         });
     return id == mv::invalid_job ? status::internal : status::ok;
@@ -2668,12 +2710,14 @@ mv_status MV_CALL mv_folder_set_hidden_kinds(mv_session_t session, uint32_t mask
     const mv::job_id id = session->jobs.submit_at(
         mv::background_generation, [session](const mv::job_context&) -> status {
           std::vector<mv::io::listed_item> again;
+          std::uint64_t epoch = 0;
           {
             std::lock_guard lock(session->folder_mutex);
             again = session->folder_listing;
+            epoch = session->folder_epoch;
           }
           if (again.empty()) return status::ok;
-          apply_folder_list(session, std::move(again), true);
+          apply_folder_list(session, std::move(again), true, epoch);
           return status::ok;
         });
     return id == mv::invalid_job ? status::internal : status::ok;
@@ -2737,12 +2781,14 @@ mv_status MV_CALL mv_folder_set_kind_filter(mv_session_t session, uint32_t mask,
             session->kind_filter_changed = same && !session->folder_listing.empty();
           }
           std::vector<mv::io::listed_item> again;
+          std::uint64_t epoch = 0;
           {
             std::lock_guard lock(session->folder_mutex);
             again = session->folder_listing;
+            epoch = session->folder_epoch;
           }
           if (again.empty()) return status::ok;
-          apply_folder_list(session, std::move(again), true);
+          apply_folder_list(session, std::move(again), true, epoch);
           return status::ok;
         });
     return id == mv::invalid_job ? status::internal : status::ok;
@@ -3285,20 +3331,24 @@ mv_status MV_CALL mv_folder_page_thumb_path(mv_session_t session, uint32_t page,
 mv_status MV_CALL mv_folder_close(mv_session_t session) {
   return static_cast<mv_status>(guard("mv_folder_close", [&]() -> status {
     MV_REQUIRE(valid(session), "session must not be null");
+    std::unique_lock watch(session->watcher_mutex);
     session->watcher.stop();
     session->folder_generation.fetch_add(1, std::memory_order_relaxed);
     {
       std::lock_guard lock(session->folder_mutex);
+      ++session->folder_epoch;  // a pass still listing the folder publishes nothing
       session->folder_dir.clear();
       session->folder_is_list = false;
       session->folder_list_title.clear();
       session->folder_list_moments.clear();
       session->folder_select_path.clear();
+      session->folder_listing.clear();  // or a sort or filter relist brought the stops back
       session->folder_items.clear();
       session->folder_subdirs.clear();
       session->folder_files.clear();
       session->folder_selected = 0;
     }
+    watch.unlock();
     // A host showing the listing learns it is empty (a result list closed
     // back to the empty window), the same way it learns of any listing.
     mv_completion c{};
