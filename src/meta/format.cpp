@@ -301,6 +301,7 @@ std::vector<field> summary_rows(const metadata& m) {
     if (s.ai_generated) v += v.empty() ? "AI-generated" : " \xC2\xB7 AI-generated";
     add("Made with", v);
   }
+  if (!s.credentials.empty()) add("Credentials", s.credentials);  // #605
   add("Rating", format_rating(s.rating));
   add("Label", s.label);
   add("Comment", s.comment);

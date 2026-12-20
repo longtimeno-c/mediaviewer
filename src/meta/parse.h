@@ -106,6 +106,8 @@ void read_bmff(byte_source& file, bool stills, sink& out);
 // A C2PA manifest store: one JUMBF superbox labelled "c2pa". Curated rows for
 // the active (last) manifest, then every assertion flattened to key paths.
 void read_c2pa(std::span<const std::uint8_t> jumbf, sink& out);
+// #605: who a DER certificate names, as summary rows show a signer: O, else CN.
+[[nodiscard]] std::string certificate_signer(std::span<const std::uint8_t> der);
 
 // The JUMBF store inside a JPEG's APP11 segments, reassembled; empty when none.
 [[nodiscard]] std::vector<std::uint8_t> jpeg_jumbf(std::span<const std::uint8_t> jpeg);

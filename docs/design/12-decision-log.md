@@ -812,6 +812,23 @@ search panel says Places is needed instead of guessing; the owner asked that `pl
 help line until Places is installed. The core still links no geocoder: the borders stay in the
 add-on.
 
+**Content Credentials are checked by our own C++, not c2pa-rs (2026-12-20, #605).** The checker
+(`meta/c2pa_verify`) sits on the JUMBF / CBOR / DER reader #290 already had, with SHA-2 in core and
+the signature maths left to the OS (Security.framework, BCrypt) behind one function in io. c2pa-rs
+covers the whole specification, but would add a Rust toolchain to CI on every desktop OS, and a
+large dependency tree to audit and license (doc 11), for a pane row. Cost: we carry the format.
+Only JPEG and PNG with `c2pa.hash.data` are checked; everything else says "Not checked" rather
+than guess, because wrongly calling someone's photo changed is the worse mistake. Checked on
+macOS against one real file (a ChatGPT PNG) besides our own fixtures; the Windows backend is
+exercised by the same tests in CI only. Reopen if HEIF and video credentials become common, or
+if a second real-world writer disagrees with us.
+
+**No C2PA trust list is bundled yet (open, owner).** The chain code is built and tested with test
+anchors, but `trust_anchors()` is empty and every issuer reads "issuer not checked". Open: which
+list to ship (the C2PA's own, the older Content Credentials interim list, or both), whether its
+terms allow bundling, and who refreshes it, since the app never fetches one and a stale list
+calls new signers unknown.
+
 ---
 
 ## Photo editing

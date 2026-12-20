@@ -1488,6 +1488,9 @@ cmake --build build-fuzz --config Release --target mv_fuzzers
 #     -Itools/fuzz tools/fuzz/fuzz_meta_png.cpp src/meta/{parse_common,c2pa,containers,xmp_raw,generators}.cpp \
 #     src/codec/xml.cpp -lz -o fuzz_meta_png
 #   ASAN_OPTIONS=detect_leaks=0 ./fuzz_meta_png -max_total_time=600 corpus tests/data/seeds/png tests/data/seeds/c2pa
+# meta_c2pa (#605) also needs src/meta/c2pa_verify.cpp; give it tests/data/c2pa as a seed folder too.
+# Those signed fixtures come from (needs Python's cryptography package; new throwaway keys each run):
+#   python3 tests/data/c2pa/make.py tests/data/seeds/jpeg/baseline.jpg tests/data/seeds/png/rgba8.png
 # Their seeds (tests/data/seeds/{c2pa,xmp,icc}) come from the test builders:
 #   MV_SEED_DIR=tests/data/seeds mv_tests "[.write-seeds]"
 # #352: fuzz_meta_location (meta::parse_location, the Location editor) is pure and builds

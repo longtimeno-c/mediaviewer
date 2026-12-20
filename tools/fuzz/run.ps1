@@ -58,7 +58,7 @@ $table = [ordered]@{
     docx        = @{ Seeds = @('docx');                                 MaxLen = 65536 }
     pptx        = @{ Seeds = @('pptx');                                 MaxLen = 65536 }
     # #290: the metadata readers beyond Exiv2 (meta/parse.h).
-    meta_c2pa   = @{ Seeds = @('c2pa');                                 MaxLen = 65536 }
+    meta_c2pa   = @{ Seeds = @('c2pa'); SeedDirs = @('tests\data\c2pa'); MaxLen = 65536 }
     meta_jpeg   = @{ Seeds = @('jpeg', 'c2pa');                         MaxLen = 65536 }
     meta_png    = @{ Seeds = @('png', 'c2pa');                          MaxLen = 65536 }
     meta_webp   = @{ Seeds = @('webp');                                 MaxLen = 65536 }

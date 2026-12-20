@@ -198,6 +198,10 @@ numbers, owner and creator names, edit history and file paths, AI prompts, Conte
 thumbnail that still shows what you cropped out. Remove a row from the file itself, or **Save a copy without these**:
 a new file beside the original, which is left untouched.
 
+For a signed JPEG or PNG, the card also says whether the file still **matches its Content Credentials** or has
+changed since it was signed. The check runs on your computer and never goes online. It does not yet say whether the
+signer is one to trust.
+
 ## Colour done right
 
 Images are converted from their embedded ICC profile through a linear working space to sRGB. A tagged image is

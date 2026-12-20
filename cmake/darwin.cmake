@@ -231,6 +231,9 @@ add_library(mv_io STATIC
   src/io/file_mac.cpp
   src/io/replace_mac.cpp
   src/io/replace.h
+  # #605: one signature, checked by the OS's crypto.
+  src/io/signature_check.h
+  src/io/signature_check_mac.cpp
   src/io/paths_mac.cpp
   # #612: Settings -> Storage, what MediaViewer keeps on disk.
   src/io/storage.cpp
@@ -259,7 +262,7 @@ add_library(mv_io STATIC
   src/io/mapped_file_posix.cpp
 )
 find_package(blake3 CONFIG REQUIRED)
-target_link_libraries(mv_io PUBLIC mv_core PRIVATE "-framework CoreServices"
+target_link_libraries(mv_io PUBLIC mv_core PRIVATE "-framework CoreServices" "-framework Security"
   "-framework CoreFoundation" "-framework DiskArbitration" BLAKE3::blake3)
 add_library(mv::io ALIAS mv_io)
 include("${CMAKE_CURRENT_LIST_DIR}/geo.cmake")
@@ -365,6 +368,9 @@ add_library(mv::player ALIAS mv_player)
 add_library(mv_meta_parse STATIC
   src/meta/parse_common.cpp
   src/meta/c2pa.cpp
+  src/meta/c2pa_parse.h
+  src/meta/c2pa_verify.cpp
+  src/meta/c2pa_verify.h
   src/meta/containers.cpp
   src/meta/xmp_raw.cpp
   src/meta/generators.cpp
@@ -1035,6 +1041,8 @@ if(MV_BUILD_TESTS)
     tests/test_meta_provenance.cpp
     # #604: What this file reveals (findings, Remove, the shareable copy).
     tests/test_meta_privacy.cpp
+  # #605: Content Credentials checked against the file (meta/c2pa_verify.h).
+  tests/test_c2pa_verify.cpp
     tests/test_meta_bench.cpp
     tests/test_meta_location.cpp
     # #606: GoPro GPMF and DJI subtitle telemetry, a clip's route.

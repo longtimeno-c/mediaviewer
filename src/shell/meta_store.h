@@ -92,6 +92,10 @@ class meta_store {
                                                            ready_fn on_ready);
   // Cache only (a held record, or a probe that landed) -- never submits.
   [[nodiscard]] std::optional<meta::provenance> peek_provenance(const io::dir_entry& e) const;
+  // #605: puts `updated` (the same record with its credentials verdict) where
+  // `held` is cached, so coming back to the file does not check it again. A
+  // record that has since been re-read or dropped is left alone.
+  void replace(const std::shared_ptr<const meta::metadata>& held, std::shared_ptr<const meta::metadata> updated);
   // How many probes have run: a test holds held-arrow and cache hits to zero.
   [[nodiscard]] std::uint64_t probes() const noexcept;
 

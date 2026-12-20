@@ -2424,6 +2424,12 @@ void meta_trust_request(app_state* app) noexcept {
 void on_meta_trust_done(app_state* app, std::unique_ptr<meta_trust_result> r) {
   if (!r || r->seq != app->meta_trust_seq || app->meta_trust_for != app->meta_record) return;
   app->meta_trust = std::move(r->trust);
+  if (const auto checked = app->meta_trust.checked) {  // #605: the same record, its credentials checked
+    app->meta.replace(app->meta_record, checked);
+    app->meta_record = checked;
+    app->meta_trust_for = checked;
+    ai_badge_refresh(app);
+  }
   push_meta_pane(app);
 }
 
