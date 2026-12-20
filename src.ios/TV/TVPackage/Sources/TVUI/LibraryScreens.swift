@@ -192,6 +192,7 @@ struct FolderRow: View {
       }
       .padding(.vertical, 30)
     }
+    .scrollClipDisabled()  // a focused card grows past the row's edges
   }
 }
 
