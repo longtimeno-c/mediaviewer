@@ -50,8 +50,9 @@ struct LibraryTabs: View {
       }
     }
     // Another library, or the same one seen another way, starts again at the top; a newer
-    // catalogue does not.
-    .id("\(model.connection.libraryID)|\(model.connection.fileMode)")
+    // catalogue does not. Nor does anything stay on screen of a library whose copy has been
+    // deleted (an access that ended).
+    .id("\(model.connection.libraryID)|\(model.connection.fileMode)|\(model.connection.catalogue == nil)")
   }
 
   private var libraryTitle: String {
@@ -85,7 +86,8 @@ struct NoticeBar: View {
 
   var body: some View {
     let notice = TVNotice.notice(for: model.connection)
-    Group {
+    // A stack, not a Group: the task below must run while there is nothing to show yet.
+    VStack(spacing: 0) {
       if let shown, shown == notice {
         HStack(spacing: 32) {
           Image(systemName: "exclamationmark.circle").foregroundStyle(.secondary)

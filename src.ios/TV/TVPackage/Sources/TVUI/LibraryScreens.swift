@@ -118,6 +118,8 @@ struct ScopeGrid: View {
               .accessibilityLabel(item.fileName)
             }
           }
+        } else if failed, TVNotice.notice(for: model.connection) != nil {
+          EmptyView()  // the notice above says why
         } else if failed {
           Text("This couldn't be listed. Check your server is on, then come back.").foregroundStyle(.secondary)
         } else {
@@ -256,7 +258,13 @@ struct FolderBrowser: View {
           .padding(.horizontal, 60)
         }
       } else if failed {
-        Text("The folders couldn't be listed. Check your server is on, then come back.").foregroundStyle(.secondary)
+        VStack(spacing: 40) {
+          NoticeBar(model: model)
+          if TVNotice.notice(for: model.connection) == nil {
+            Text("The folders couldn't be listed. Check your server is on, then come back.").foregroundStyle(.secondary)
+          }
+        }
+        .padding(.horizontal, 60)
       } else {
         ProgressView()
       }
