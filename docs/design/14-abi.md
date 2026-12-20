@@ -316,7 +316,11 @@ set; keymap packs native applies).
   answer one JSON line (`remote::admin_line`), MV_OK even when cut since a request may have changed
   something; they block, so the chrome calls them on a worker. The passphrase arrives already NFC
   (the C# chrome normalises it) and the core wipes its copy.
-- **`mv_geotag_*`** (0.48, #813, [06](06-metadata.md#geotagging-from-a-gpx-track-813)): geotag
+- **`mv_folder_file_*`** (0.50): the open folder's other files, neither media nor folders, listed
+  on the media's own pass and relist (natural order; none for a result list or a remote folder),
+  and `mv_folder_summary` flag bit 4 when a tile's folder holds some
+  ([10 "Other files"](10-roadmap.md#other-files)). `[any-thread][no-block]`.
+- **`mv_geotag_*`** (0.51, #813, [06](06-metadata.md#geotagging-from-a-gpx-track-813)): geotag
   from a GPX track. `mv_geotag_run(op, request, &bytes)` runs preview, offset-from-a-photo, write
   or undo on a JSON request and keeps the JSON answer for the calling thread (`mv_geotag_answer`
   copies it); every op reads or writes files, so the chrome calls it on a worker. `_cancel`,

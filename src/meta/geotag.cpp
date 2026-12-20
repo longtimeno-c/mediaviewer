@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "io/file_port.h"
 #include "meta/write.h"
 
 namespace mv::meta::geotag {
@@ -35,8 +36,9 @@ std::optional<int> zone_of_row(const property* p) {
 
 std::optional<int> stated_zone(const metadata& m) {
   if (m.is_clip) {
-    // The container date the stamp came from (clip.cpp's order), and its zone.
-    for (const char* key : {"creation_time", "com.apple.quicktime.creationdate", "date"}) {
+    // The container date the stamp came from, in read_clip's order (clip.cpp): the zone
+    // must be the one on the tag the wall clock was read from.
+    for (const char* key : {"com.apple.quicktime.creationdate", "creation_time", "date"}) {
       const property* p = named(m, "Container", key);
       if (!p) continue;
       const std::string& v = p->raw.empty() ? p->value : p->raw;
@@ -52,6 +54,20 @@ std::optional<int> stated_zone(const metadata& m) {
     if (auto z = zone_of_row(row(m, key))) return z;
   }
   return std::nullopt;
+}
+
+file_mark mark_of(std::string_view utf8_path) {
+  file_mark m;
+  if (const auto st = io::stat_path(utf8_path); st && !st->is_directory) {
+    m.size = st->size;
+    m.mtime_unix = st->mtime_unix;
+    m.mtime_ns = st->mtime_ns;
+  }
+  if (const auto st = io::stat_path(sidecar_path_for(utf8_path)); st && !st->is_directory) {
+    m.side_size = st->size;
+    m.side_mtime_ns = st->mtime_ns;
+  }
+  return m;
 }
 
 gpx::file_facts read_facts(std::string_view utf8_path) {
@@ -84,11 +100,13 @@ write_report write_plan(const std::vector<gpx::file_facts>& files, const std::ve
     step.previous = files[i].where;
     write_fields f;
     f.location = change<geo_point>::to(p[i].m.at);
+    step.before = mark_of(path);
     auto r = write(path, f, snapshot_dir);
     if (!r) {
       out.failed.push_back({path, r.error()});
       continue;
     }
+    step.after = mark_of(path);
     out.written.push_back(std::move(step));
   }
   return out;
@@ -100,7 +118,8 @@ undo_report undo(const std::vector<undo_step>& steps, std::string_view snapshot_
     const undo_step& s = *it;
     bool ok = false;
     status why = status::io;
-    if (s.by_revert) {
+    const file_mark before = mark_of(s.path);
+    if (s.by_revert && before == s.after) {
       auto r = revert(s.path, snapshot_dir);
       ok = static_cast<bool>(r);
       if (!ok) why = r.error();
@@ -116,6 +135,7 @@ undo_report undo(const std::vector<undo_step>& steps, std::string_view snapshot_
     } else {
       out.failed.push_back({s.path, why});
     }
+    out.files.push_back({s.path, before, mark_of(s.path)});
   }
   return out;
 }

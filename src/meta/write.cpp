@@ -15,11 +15,13 @@
 #include <exiv2/exiv2.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -1333,8 +1335,19 @@ result<write_target> write_target_for(std::string_view utf8_path) {
   return plan->target;
 }
 
+namespace {
+// A write reads the file and its sidecar, then replaces them: two at once on one file would
+// lose the first one's change (a queued rating under a geotag, #813). One lock per sidecar
+// name, which a RAW + JPEG pair shares; unrelated files seldom wait for each other.
+std::mutex& file_lock(std::string_view utf8_path) {
+  static std::array<std::mutex, 64> locks;
+  return locks[std::hash<std::string>{}(sidecar_path_for(utf8_path)) % locks.size()];
+}
+}  // namespace
+
 result<write_outcome> write(std::string_view utf8_path, const write_fields& fields,
                             std::string_view snapshot_dir) {
+  std::lock_guard<std::mutex> lock(file_lock(utf8_path));
   return apply(utf8_path, fields, fields, snapshot_dir, /*take_snapshot=*/true);
 }
 
@@ -1457,6 +1470,7 @@ bool exif_date_of(std::string_view stamp, std::string& exif_out, std::string& xm
 
 result<write_outcome> revert(std::string_view utf8_path, std::string_view snapshot_dir) {
   if (snapshot_dir.empty()) return err(status::io);
+  std::lock_guard<std::mutex> lock(file_lock(utf8_path));
   // PR 29: every tag, when this session's snapshot holds them.
   if (blob_snapshot b; load_blob_snapshot(blob_file(snapshot_dir, utf8_path), b)) {
     return revert_blobs(utf8_path, snapshot_dir, b);

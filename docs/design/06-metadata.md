@@ -60,7 +60,10 @@ Views:
    **The date row** (#415, `summary_date`) is one row whose label says which date it is.
    **Date taken** is the capture stamp (EXIF `DateTimeOriginal`, `DateTimeDigitized`,
    `DateTime`, then XMP `exif:DateTimeOriginal`, `photoshop:DateCreated`, `xmp:CreateDate`;
-   the XMP sidecar's wins, as its rating does) and always wins. Without one, the row falls back
+   the XMP sidecar's wins, as its rating does) and always wins. A clip's is QuickTime's
+   `com.apple.quicktime.creationdate` (the camera's wall clock with its zone), then the
+   container's `creation_time`, then `date`: an iPhone writes `creation_time` in UTC, which read
+   as a wall clock is hours out abroad or in summer and a day out near midnight. Without one, the row falls back
    to **Created** (the active C2PA manifest's `c2pa.created` action `when`, shown in UTC like
    Signed at, and listed in All tags beside it), else **Signed at** (`C2PA.signature.time`),
    else **File created** (Windows creation time / macOS birth time, local, taken from the
@@ -446,7 +449,7 @@ out, orientation written as 1, maker notes kept only while the block fits one AP
 
 ### Geotagging from a GPX track (#813)
 
-**File > Geotag from GPX Track…** (`Ctrl+Shift+L`, command `geotag_gpx`) takes the marked
+**File > Geotag from GPX Track…** (`Ctrl+Shift+G`, command `geotag_gpx`) takes the marked
 files (or the gallery's range), else every file in the folder, and a `.gpx` track log, and
 writes each file's position from where the track was when it was taken. Remote folders and
 (Mac) write-protected places are left out; audio and documents are dropped by the core.
@@ -461,7 +464,8 @@ writes each file's position from where the track was when it was taken. Remote f
   (`summary::date_taken_key`, the wall clock read as if UTC; this feature does not change how
   capture time is read) plus its zone, taken from the file when it says one: a still's
   `OffsetTimeOriginal` / `OffsetTimeDigitized` / `OffsetTime`, or the zone on its XMP date; a
-  clip's QuickTime `creationdate` zone, else a clip's container `creation_time` is UTC. A file
+  clip's from the container date its wall clock was read from (QuickTime's `creationdate` with its
+  zone, else `creation_time`, UTC). A file
   that says nothing is read in the **camera time zone** the sheet shows (default: this
   computer's zone at the track's start). The preview counts how many times came from each.
 - **Camera clock offset** is added to every file's time ("+1:02:03", "-45s", "2h", "1h 5m").
@@ -483,18 +487,20 @@ writes each file's position from where the track was when it was taken. Remote f
   rule as the Location row (altitude written when the track has elevation), on a worker
   (`meta::geotag::write_plan`), cancellable between files, reporting progress.
 - **Undo** (**Undo Geotag**, `⌘Z` / `Ctrl+Z` in the sheet) takes the whole last write back, in
-  reverse: a file whose first write this session was the geotag is restored byte for byte from
-  its session snapshot (`meta::revert`); one written before in the session gets its previous
-  position written back, or its position removed if it had none. Undo is held until the next
+  reverse: a file whose first write this session was the geotag, and that nothing has written
+  since, is restored byte for byte from its session snapshot (`meta::revert`); any other gets its
+  previous position written back, or its position removed if it had none, so a rating given
+  after the geotag stays. Undo is held until the next
   geotag write or the app quits.
 - **The hosts.** Both call `abi/geotag_session.h` (JSON in, JSON out; one op at a time;
-  the parsed track cached by path, size and mtime, facts read on up to four threads). Windows
+  the parsed track cached by path, size and mtime; facts by the file's stamp and its sidecar's,
+  read on up to four threads). Windows
   through `mv_geotag_*` ([14-abi.md](14-abi.md)), the Mac through `mv_chrome_geotag_*`. The Mac
   sheet is `GeotagSheet.swift`; Windows is `IslandHost.Geotag.cs` (a sheet flyout; `Ctrl+O`
   track, `Ctrl+Enter` write, `Ctrl+Z` undo, Esc closes). After a write or undo the host drops
-  what it cached for those files (records, tags, cull marks) and re-reads the one on screen; the
-  Mac patches its listing stamps from a stat on the sheet's worker, Windows waits for the
-  watcher's relist (`chrome_cmd_geotag_changed`).
+  what it cached for those files (records, tags, cull marks) and re-reads the one on screen.
+  The answer carries each file's stamp before and after, read on the worker, so edits filed by
+  stamp follow the file (Windows through `chrome_cmd_geotag_changed`).
 
 Tested in `mv_tests "[gpx]"` (parser, times and zones, offsets, interpolation, gap,
 antimeridian, the plan, set-from-a-photo, JPEG write and undo byte-exact) and, on the Mac,

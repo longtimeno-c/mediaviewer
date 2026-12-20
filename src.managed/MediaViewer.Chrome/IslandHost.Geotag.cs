@@ -1,7 +1,7 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Issue #813: geotag from a GPX track (docs/design/06 "Geotagging from a GPX
-// track"; the Mac twin is GeotagSheet.swift). Ctrl+Shift+L hands the files
+// track"; the Mac twin is GeotagSheet.swift). Ctrl+Shift+G hands the files
 // here (ShowGeotag); every read and write runs on a worker through
 // GeotagNative (mv_geotag_*), and what a write or an undo changed is parked
 // for native (Command.GeotagChanged) so it drops what it cached.
@@ -35,6 +35,7 @@ public static partial class IslandHost
         public string PhotoPlace = "";
 
         public bool Busy;
+        public bool Writing;  // a write or an undo: nothing may restart the preview, whose cancel would stop it
         public int Generation;
         public string Message = "";
         public string Result = "";
@@ -48,9 +49,10 @@ public static partial class IslandHost
     private static DispatcherTimer? _geoTicker;
     private static string _geoProgress = "";
     private static TextBlock? _geoStatus;
+    private static readonly List<UIElement> _geoStops = new();  // the sheet's tab stops, in order
 
     /// <summary>
-    /// Native: Ctrl+Shift+L. In: { int32 bytes; UTF-8 JSON {"files": [...], "scope": "..."} }.
+    /// Native: Ctrl+Shift+G. In: { int32 bytes; UTF-8 JSON {"files": [...], "scope": "..."} }.
     /// </summary>
     public static int ShowGeotag(IntPtr arg, int sizeBytes)
     {
@@ -82,7 +84,10 @@ public static partial class IslandHost
                 GeotagNative.Cancel();
                 _geo = state;
             }
-            return OpenGeotagSheet() ? 0 : 1;
+            state.CanUndo = GeotagNative.CanUndo();  // a write from an earlier sheet
+            if (!OpenGeotagSheet()) return 1;
+            if (state.Gpx.Length > 0) RefreshGeotag();  // the files may have changed since
+            return 0;
         }
         catch (Exception ex)
         {
@@ -141,8 +146,19 @@ public static partial class IslandHost
     private static void RedrawGeotag()
     {
         if (_geoFlyout is null || _geo is null) return;
-        _geoFlyout.Content = BuildGeotag(out UIElement focusTarget);
-        focusTarget.Focus(FocusState.Programmatic);
+        // Tab stops are in a fixed order, so the same one keeps the focus: "+" can be pressed
+        // again, and a preview landing does not move the keyboard.
+        int at = -1;
+        if (_geoFlyout.Content is UIElement { XamlRoot: XamlRoot root } &&
+            FocusManager.GetFocusedElement(root) is DependencyObject focused)
+        {
+            at = _geoStops.FindIndex(c => ReferenceEquals(c, focused));
+        }
+        UIElement next = BuildGeotag(out UIElement focusTarget);
+        _geoFlyout.Content = next;
+        UIElement target = at >= 0 && at < _geoStops.Count && _geoStops[at] is not Control { IsEnabled: false }
+            ? _geoStops[at] : focusTarget;
+        target.Focus(FocusState.Programmatic);
     }
 
     private static UIElement BuildGeotag(out UIElement focusTarget)
@@ -172,15 +188,20 @@ public static partial class IslandHost
         };
         AutomationProperties_SetName(offset, "Camera clock offset");
         panel.Children.Add(GeotagRow("Camera clock offset", offset,
-                                     Label("added to the camera's clock; Enter to apply", UiFontSize - 2, mute: true)));
+                                     Label("added to its time; Enter applies", UiFontSize - 2, mute: true)));
 
         // Set the offset from a photo taken where the track was: its name, and where it was taken.
         if (g.PhotoIndex >= g.Files.Length) g.PhotoIndex = 0;
         string photoName = g.Files.Length > 0 ? System.IO.Path.GetFileName(g.Files[g.PhotoIndex]) : "";
         var photoRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(4) };
         photoRow.Children.Add(EditButton("◀", () => StepGeotagPhoto(-1), tip: "Previous file"));
-        photoRow.Children.Add(Label(photoName, UiFontSize));
+        TextBlock photoLabel = Label(photoName, UiFontSize);
+        photoLabel.MaxWidth = 280;
+        photoLabel.TextTrimming = TextTrimming.CharacterEllipsis;
+        photoRow.Children.Add(photoLabel);
         photoRow.Children.Add(EditButton("▶", () => StepGeotagPhoto(1), tip: "Next file"));
+        panel.Children.Add(GeotagRow("Set from a photo", photoRow, null));
+        var placeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Space(4) };
         var place = new FakeInput("Where it was taken: 51.5072, -0.1276", 260);
         place.SetText(g.PhotoPlace);
         place.Changed += () => g.PhotoPlace = place.Text;
@@ -190,9 +211,9 @@ public static partial class IslandHost
             SetGeotagOffsetFromPhoto();
         };
         AutomationProperties_SetName(place, "Where " + photoName + " was taken");
-        photoRow.Children.Add(place);
-        photoRow.Children.Add(EditButton("Set", SetGeotagOffsetFromPhoto, tip: "Set the offset from this photo"));
-        panel.Children.Add(GeotagRow("Set from a photo", photoRow, null));
+        placeRow.Children.Add(place);
+        placeRow.Children.Add(EditButton("Set", SetGeotagOffsetFromPhoto, tip: "Set the offset from this photo"));
+        panel.Children.Add(GeotagRow("", placeRow, null));
 
         // Camera time zone, for stamps that state none.
         string zone = g.ZoneMin is int z ? ZoneName(z) : "This PC's" + PreviewZoneSuffix(g);
@@ -200,7 +221,9 @@ public static partial class IslandHost
         zoneRow.Children.Add(EditButton("−", () => StepGeotagZone(-15), tip: "15 minutes west"));
         zoneRow.Children.Add(Label(zone, UiFontSize));
         zoneRow.Children.Add(EditButton("+", () => StepGeotagZone(15), tip: "15 minutes east"));
-        if (g.ZoneMin is not null) zoneRow.Children.Add(EditButton("This PC's", () => { g.ZoneMin = null; RefreshGeotag(); }));
+        Button pcZone = EditButton("This PC's", () => { g.ZoneMin = null; RefreshGeotag(); });
+        pcZone.IsEnabled = g.ZoneMin is not null;
+        zoneRow.Children.Add(pcZone);
         panel.Children.Add(GeotagRow("Camera time zone", zoneRow,
                                      Label("for files that do not say", UiFontSize - 2, mute: true)));
 
@@ -242,7 +265,9 @@ public static partial class IslandHost
             string counts = $"{GInt(r, "matched")} to write ({GInt(r, "replace")} replacing)   " +
                             $"{GInt(r, "located")} already located   {GInt(r, "unmatched")} unmatched   " +
                             $"{GInt(r, "no_time")} no time   {GInt(r, "unreadable")} unreadable";
-            panel.Children.Add(Label(counts, UiFontSize));
+            TextBlock countLine = Label(counts, UiFontSize);
+            countLine.TextWrapping = TextWrapping.Wrap;
+            panel.Children.Add(countLine);
             if (r.TryGetProperty("zones", out JsonElement zones))
             {
                 panel.Children.Add(Label(
@@ -301,8 +326,19 @@ public static partial class IslandHost
             else if (e.Key == VirtualKey.Enter) { WriteGeotag(); e.Handled = true; }
             else if (e.Key == VirtualKey.Z) { UndoGeotag(); e.Handled = true; }
         });
+        _geoStops.Clear();
+        CollectGeotagStops(panel);
         focusTarget = g.Gpx.Length == 0 ? choose : offset;
         return panel;
+    }
+
+    private static void CollectGeotagStops(Panel panel)
+    {
+        foreach (UIElement child in panel.Children)
+        {
+            if (child is FakeInput or ButtonBase) _geoStops.Add(child);
+            else if (child is Panel inner) CollectGeotagStops(inner);
+        }
     }
 
     private static string GeotagStatus(GeotagState g) =>
@@ -397,7 +433,7 @@ public static partial class IslandHost
     {
         try
         {
-            if (_geo is null || _geoPicking) return;
+            if (_geo is null || _geoPicking || _geo.Writing) return;
             _geoPicking = true;
             Windows.Storage.StorageFile? file;
             try
@@ -423,17 +459,18 @@ public static partial class IslandHost
     }
 
     /// <summary>Previews again after a change; the newest request wins.</summary>
-    private static void RefreshGeotag()
+    /// <param name="keepNotes">What the last action said stays up.</param>
+    private static void RefreshGeotag(bool keepNotes = false)
     {
         GeotagState? g = _geo;
-        if (g is null) return;
+        if (g is null || g.Writing) return;
         if (g.Gpx.Length == 0)
         {
             RedrawGeotag();
             return;
         }
         int mine = ++g.Generation;
-        g.Result = "";
+        if (!keepNotes) g.Result = "";
         GeotagNative.Cancel();  // a preview still reading is not wanted any more
         g.Busy = true;
         StartGeotagTicker();
@@ -451,7 +488,7 @@ public static partial class IslandHost
                 string error = GStr(doc.RootElement, "error");
                 if (error.Length == 0)
                 {
-                    g.Message = "";
+                    if (!keepNotes) g.Message = "";
                     g.Preview?.Dispose();
                     g.Preview = doc;
                     g.CanUndo = doc.RootElement.TryGetProperty("can_undo", out JsonElement u) && u.GetBoolean();
@@ -496,7 +533,7 @@ public static partial class IslandHost
                     g.Offset = GStr(a, "offset");
                     g.Message = $"{GStr(a, "name")}: the track passed {GInt(a, "distance_m")} m from there at " +
                                 $"{GStr(a, "track_utc")} UTC; its clock said {GStr(a, "photo_utc")} UTC ({GStr(a, "zone")}).";
-                    RefreshGeotag();
+                    RefreshGeotag(keepNotes: true);
                 }
                 else
                 {
@@ -512,7 +549,7 @@ public static partial class IslandHost
         GeotagState? g = _geo;
         if (g is null || g.Busy || g.Preview is null || GInt(g.Preview.RootElement, "matched") == 0) return;
         string request = JsonSerializer.Serialize(GeotagRequest(g));
-        g.Busy = true;
+        g.Busy = g.Writing = true;
         StartGeotagTicker();
         RedrawGeotag();
         _ = Task.Run(() =>
@@ -520,7 +557,7 @@ public static partial class IslandHost
             string answer = GeotagNative.Run(GeotagNative.Write, request);
             DispatcherQueueControllerTryEnqueue(() =>
             {
-                g.Busy = false;
+                g.Busy = g.Writing = false;
                 StopGeotagTicker();
                 using JsonDocument doc = JsonDocument.Parse(answer);
                 JsonElement a = doc.RootElement;
@@ -538,12 +575,7 @@ public static partial class IslandHost
                     g.Message = failed > 0 ? $"{failed} not written: {GStr(f[0], "name")} ({GStr(f[0], "why")})" : error;
                 }
                 g.CanUndo = a.TryGetProperty("can_undo", out JsonElement u) && u.GetBoolean();
-                string keep = g.Result;
-                if (ReferenceEquals(_geo, g))
-                {
-                    RefreshGeotag();
-                    g.Result = keep;
-                }
+                if (ReferenceEquals(_geo, g)) RefreshGeotag(keepNotes: true);
             });
         });
     }
@@ -552,14 +584,14 @@ public static partial class IslandHost
     {
         GeotagState? g = _geo;
         if (g is null || g.Busy || !g.CanUndo) return;
-        g.Busy = true;
+        g.Busy = g.Writing = true;
         RedrawGeotag();
         _ = Task.Run(() =>
         {
             string answer = GeotagNative.Run(GeotagNative.Undo, "{}");
             DispatcherQueueControllerTryEnqueue(() =>
             {
-                g.Busy = false;
+                g.Busy = g.Writing = false;
                 g.CanUndo = false;
                 using JsonDocument doc = JsonDocument.Parse(answer);
                 JsonElement a = doc.RootElement;
@@ -569,21 +601,20 @@ public static partial class IslandHost
                 int failed = a.TryGetProperty("failed", out JsonElement f) ? f.GetArrayLength() : 0;
                 g.Result = error.Length == 0 ? $"Undone: {undone} file{(undone == 1 ? "" : "s")} back as they were." : "";
                 g.Message = error.Length > 0 ? error : failed > 0 ? $"{failed} could not be undone: {GStr(f[0], "why")}" : "";
-                string keep = g.Result;
-                if (ReferenceEquals(_geo, g))
-                {
-                    RefreshGeotag();
-                    g.Result = keep;
-                }
+                if (ReferenceEquals(_geo, g)) RefreshGeotag(keepNotes: true);
             });
         });
     }
 
-    // What a write or an undo changed goes to native, one path per line.
+    // What a write or an undo changed goes to native, one file per line: its size and time
+    // before and after, then its path, so native reads no stamp itself.
     private static void ParkGeotagChanged(JsonElement answer)
     {
-        if (!answer.TryGetProperty("paths", out JsonElement paths) || paths.GetArrayLength() == 0) return;
-        _treePending = string.Join("\n", paths.EnumerateArray().Select(p => p.GetString() ?? "").Where(p => p.Length > 0));
+        if (!answer.TryGetProperty("changed", out JsonElement files) || files.GetArrayLength() == 0) return;
+        _treePending = string.Join("\n", files.EnumerateArray().Select(f => string.Join("\t",
+            new[] { "old_size", "old_mtime", "size", "mtime" }
+                .Select(k => f.GetProperty(k).GetInt64().ToString(System.Globalization.CultureInfo.InvariantCulture))
+                .Append(GStr(f, "path")))));
         Send(Command.GeotagChanged);
     }
 

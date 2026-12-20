@@ -7,7 +7,7 @@ using System.Text;
 namespace MediaViewer.Interop;
 
 /// <summary>
-/// Issue #813: geotagging from a GPX track (mv_geotag_*, ABI 0.48). Every op
+/// Issue #813: geotagging from a GPX track (mv_geotag_*, ABI 0.51). Every op
 /// reads or writes files: call <see cref="Run"/> from a worker, never the UI
 /// thread. The requests and answers are JSON (src/abi/geotag_session.h); the
 /// Mac sheet speaks the same.

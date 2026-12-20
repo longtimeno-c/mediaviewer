@@ -29,6 +29,7 @@ extern "C" {
 
 #include "fixtures.h"
 #include "meta/af.h"
+#include "meta/geotag.h"
 #include "meta/meta.h"
 #include "meta/meta_cache.h"
 #include "meta/search.h"
@@ -133,7 +134,9 @@ bool encode_into(AVFormatContext* oc, AVCodecContext* enc, AVStream* st, AVFrame
   return ok;
 }
 
-bool write_mp4(const std::string& path, const char* muxer = "mp4") {
+// `quicktime_date`: also written as QuickTime's com.apple.quicktime.creationdate, as an iPhone does
+// beside creation_time (the same moment in UTC).
+bool write_mp4(const std::string& path, const char* muxer = "mp4", const char* quicktime_date = nullptr) {
   AVFormatContext* oc = nullptr;
   if (avformat_alloc_output_context2(&oc, nullptr, muxer, path.c_str()) < 0) return false;
   const AVCodec* vcodec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
@@ -166,8 +169,14 @@ bool write_mp4(const std::string& path, const char* muxer = "mp4") {
   av_dict_set(&oc->metadata, "title", "Fixture clip", 0);
   av_dict_set(&oc->metadata, "creation_time", "2024-05-01T14:03:22.000000Z", 0);
   av_dict_set(&as->metadata, "language", "eng", 0);
+  AVDictionary* mux = nullptr;
+  if (quicktime_date) {
+    av_dict_set(&oc->metadata, "com.apple.quicktime.creationdate", quicktime_date, 0);
+    av_dict_set(&mux, "movflags", "use_metadata_tags", 0);  // keeps keys the muxer has no atom for
+  }
   ok = ok && avio_open(&oc->pb, path.c_str(), AVIO_FLAG_WRITE) >= 0 &&
-       avformat_write_header(oc, nullptr) >= 0;
+       avformat_write_header(oc, &mux) >= 0;
+  av_dict_free(&mux);
 
   if (ok) {
     AVFrame* vf = av_frame_alloc();
@@ -493,6 +502,26 @@ TEST_CASE("an MP4 populates the container card and per-stream inspector", "[meta
   const auto* title = find_tag(*m, "Container.title");
   REQUIRE(title != nullptr);
   CHECK(title->value == "Fixture clip");
+}
+
+TEST_CASE("an iPhone clip is dated by its own wall clock, not by UTC", "[meta][clip]") {
+  // Shot at 00:03 on 2 May in Paris. The fixture's creation_time (1 May, UTC) is not its date.
+  temp_file f("phone.mov");
+  REQUIRE(write_mp4(f.utf8(), "mov", "2024-05-02T00:03:22+0200"));
+  auto m = mv::meta::read(f.utf8());
+  REQUIRE(m);
+  CHECK(m->s.date_taken == "2024-05-02 00:03:22");
+  CHECK(m->s.date_taken_key == *mv::meta::parse_date_key("2024-05-02T00:03:22"));
+
+  // #813: geotagging takes the zone from the tag the stamp came from, so the clip lands at the
+  // moment it was shot and not two hours along the track.
+  const auto facts = mv::meta::geotag::read_facts(f.utf8());
+  REQUIRE(facts.wall_key);
+  CHECK(facts.file_zone == 120);
+  const auto when = mv::meta::gpx::to_utc(facts, -300);
+  REQUIRE(when);
+  CHECK(when->source == mv::meta::gpx::zone_source::file);
+  CHECK(when->utc_s * 1000 == mv::meta::gpx::parse_time("2024-05-01T22:03:22Z"));
 }
 
 TEST_CASE("a clip's facts are also numbers (PR 15, Spotlight)", "[meta][clip]") {

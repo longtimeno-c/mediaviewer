@@ -1,7 +1,7 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
 // #813 (docs/design/06 "Geotagging from a GPX track"): File > Geotag from GPX
-// Track… (Cmd+Shift+L). Pick a .gpx track log; the marked files (or the
+// Track… (Cmd+Shift+G). Pick a .gpx track log; the marked files (or the
 // folder's) are matched to it by capture time and previewed -- how many are
 // matched, unmatched and already located, with the place of each group -- and
 // one Write puts the coordinates in through the metadata writer. Undo takes the
@@ -116,7 +116,13 @@ final class GeotagModel: ObservableObject {
   private var generation = 0
   private var ticker: Timer?
 
-  init(files: [String]) { self.files = files }
+  /// A write or an undo is running: nothing may restart the preview, whose cancel would stop it.
+  @Published var writing = false
+
+  init(files: [String]) {
+    self.files = files
+    canUndo = mv_chrome_geotag_can_undo()  // a write from an earlier sheet
+  }
 
   var request: [String: Any] {
     var r: [String: Any] = ["gpx": gpx, "files": files, "offset": offset, "max_gap_s": gapMinutes * 60,
@@ -139,12 +145,13 @@ final class GeotagModel: ObservableObject {
     refresh()
   }
 
-  /// Previews again after a change; the newest request wins.
-  func refresh() {
-    guard !gpx.isEmpty else { return }
+  /// Previews again after a change; the newest request wins. `keepNotes`: what the last action
+  /// said stays up, instead of going with the preview it is about.
+  func refresh(keepNotes: Bool = false) {
+    guard !gpx.isEmpty, !writing else { return }
     generation += 1
     let mine = generation
-    result = ""
+    if !keepNotes { result = "" }
     mv_chrome_geotag_cancel()  // a preview still reading is not wanted any more
     busy = true
     startTicker()
@@ -155,7 +162,7 @@ final class GeotagModel: ObservableObject {
       busy = false
       stopTicker()
       if a.error.isEmpty {
-        message = ""
+        if !keepNotes { message = "" }
         apply(a)
       } else if a.error != "Cancelled" {
         message = a.error
@@ -168,7 +175,6 @@ final class GeotagModel: ObservableObject {
 
   private func apply(_ a: GeotagAnswer) {
     preview = a
-    if zone == nil, a.bool("zone_default") { /* keep following the Mac's zone */ }
     let list = a.doc["files"] as? [[String: Any]] ?? []
     rows = list.enumerated().map { i, f in
       let at = f["at"] as? [String: Any] ?? [:]
@@ -189,7 +195,7 @@ final class GeotagModel: ObservableObject {
   }
 
   func setOffset(fromFile index: Int, place: String) {
-    guard !gpx.isEmpty, files.indices.contains(index) else { return }
+    guard !gpx.isEmpty, !writing, files.indices.contains(index) else { return }
     var req = request
     req["file"] = files[index]
     req["point"] = place
@@ -200,7 +206,7 @@ final class GeotagModel: ObservableObject {
       if a.error.isEmpty {
         offset = a.str("offset")
         message = "\(a.str("name")): the track passed \(a.int("distance_m")) m from there at \(a.str("track_utc")) UTC; its clock said \(a.str("photo_utc")) UTC (\(a.str("zone")))."
-        refresh()
+        refresh(keepNotes: true)
       } else {
         message = a.error
       }
@@ -210,11 +216,13 @@ final class GeotagModel: ObservableObject {
   func write() {
     guard toWrite > 0, !busy else { return }
     busy = true
+    writing = true
     startTicker()
     let req = request
     Task {
       let a = await GeotagAnswer.run(2, req)
       busy = false
+      writing = false
       stopTicker()
       let failed = a.doc["failed"] as? [[String: Any]] ?? []
       if !a.error.isEmpty && a.int("written") == 0 {
@@ -225,25 +233,23 @@ final class GeotagModel: ObservableObject {
           : "\(failed.count) not written: " + failed.prefix(3).map { "\($0["name"] as? String ?? "") (\($0["why"] as? String ?? ""))" }.joined(separator: "; ")
         canUndo = a.bool("can_undo")
       }
-      let keep = result
-      refresh()
-      result = keep
+      refresh(keepNotes: true)
     }
   }
 
   func undo() {
     guard canUndo, !busy else { return }
     busy = true
+    writing = true
     Task {
       let a = await GeotagAnswer.run(3, [:])
       busy = false
+      writing = false
       canUndo = false
       let failed = a.doc["failed"] as? [[String: Any]] ?? []
       result = a.error.isEmpty ? "Undone: \(a.int("undone")) file\(a.int("undone") == 1 ? "" : "s") back as they were." : ""
       message = a.error.isEmpty ? (failed.isEmpty ? "" : "\(failed.count) could not be undone: \(failed.first?["why"] as? String ?? "")") : a.error
-      let keep = result
-      refresh()
-      result = keep
+      refresh(keepNotes: true)
     }
   }
 
@@ -304,7 +310,7 @@ struct GeotagSheet: View {
         }
       }
       trackRow
-      settings
+      settings.disabled(model.writing)
       Divider()
       previewView
       if !model.message.isEmpty {
@@ -346,6 +352,7 @@ struct GeotagSheet: View {
       Spacer()
       Button("Choose…") { model.chooseTrack() }
         .keyboardShortcut("o", modifiers: .command)
+        .disabled(model.writing)
     }
   }
 

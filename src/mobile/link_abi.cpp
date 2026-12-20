@@ -3,6 +3,7 @@
 #include <sodium.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -766,6 +767,79 @@ int32_t mv_asset_place(mv_mobile_link* l, int64_t asset, char* root_out, size_t 
   });
 }
 
+int32_t mv_asset_find(mv_mobile_link* l, const char* root, const char* rel, int64_t* asset) {
+  return catch_all([&]() -> int32_t {
+    if (!l || !root || !rel || !asset || !*root || !*rel) return MV_LINK_INVALID;
+    const std::string want_root(root), want_rel(rel);
+    std::map<std::string, generation_view::root_ref> roots;
+    {
+      std::shared_lock lock(l->view_m);
+      if (!l->view) return MV_LINK_NOT_FOUND;
+      roots = l->view->roots();
+    }
+    // Which of the catalogue's roots can be under this service folder, and with what prefix: the
+    // reverse of resolve_in_root.
+    std::vector<std::pair<std::string, std::string>> tries;  // uuid, prefix
+    {
+      std::lock_guard lock(l->roots_m);
+      if (!l->roots_known) {
+        auto listed = l->remote->roots();
+        if (!listed) return status_of_read(listed.error());
+        l->label_to_root.clear();
+        l->served.clear();
+        l->found_places.clear();
+        for (const auto& r : *listed) {
+          l->label_to_root[r.label] = r.id;
+          l->served.push_back({r.id, r.label});
+        }
+        l->roots_known = true;
+      }
+      for (const auto& [uuid, ref] : roots) {
+        if (const auto f = l->label_to_root.find(ref.share); f != l->label_to_root.end() && f->second == want_root) {
+          tries.emplace_back(uuid, ref.sub);
+        } else if (const auto p = l->found_places.find(uuid); p != l->found_places.end() && p->second.root == want_root) {
+          tries.emplace_back(uuid, p->second.prefix);
+        }
+      }
+    }
+    std::shared_lock lock(l->view_m);
+    if (!l->view) return MV_LINK_NOT_FOUND;
+    for (const auto& [uuid, prefix] : tries) {
+      std::string in_root = want_rel;
+      if (!prefix.empty()) {
+        if (want_rel.size() <= prefix.size() + 1 || want_rel.compare(0, prefix.size(), prefix) != 0 ||
+            want_rel[prefix.size()] != '/') {
+          continue;
+        }
+        in_root = want_rel.substr(prefix.size() + 1);
+      }
+      if (const auto found = l->view->find(uuid, in_root)) {
+        *asset = *found;
+        return MV_LINK_OK;
+      }
+    }
+    return MV_LINK_NOT_FOUND;
+  });
+}
+
+int32_t mv_link_server_id(mv_mobile_link* l, char* out, size_t out_size) {
+  return catch_all([&]() -> int32_t {
+    if (!l || !out || out_size < 17 || sodium_init() < 0) return MV_LINK_INVALID;
+    // The desktop's remote:<server> id (src/remote/library.cpp id_of): 8 bytes of BLAKE2b over
+    // the service's key. The sample has no service: its publisher's key stands in.
+    const key32& key = l->fixed ? l->sync.publisher_key : l->service.identity;
+    unsigned char h[8];
+    crypto_generichash(h, sizeof h, key.data(), key.size(), nullptr, 0);
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (std::size_t i = 0; i < sizeof h; ++i) {
+      out[2 * i] = kHex[h[i] >> 4];
+      out[2 * i + 1] = kHex[h[i] & 0xF];
+    }
+    out[16] = '\0';
+    return MV_LINK_OK;
+  });
+}
+
 int32_t mv_moments_get(mv_mobile_link* l, int64_t asset, mv_moment_fn fn, void* ctx) {
   return catch_all([&]() -> int32_t {
     if (!l || !fn) return MV_LINK_INVALID;
@@ -1101,6 +1175,29 @@ int32_t mv_link_can_convert(mv_mobile_link* l, int32_t* out) {
   });
 }
 
+int32_t mv_link_albums(mv_mobile_link* l, int64_t since, const char* put, int64_t* rev, char** state_json) {
+  if (state_json) *state_json = nullptr;
+  return catch_all([&]() -> int32_t {
+    if (!l || !rev || !state_json || since < 0) return MV_LINK_INVALID;
+    if (!l->session) return MV_LINK_UNSUPPORTED;  // the sample: its albums stay on the phone
+    auto a = l->session->albums(since, put ? std::string(put) : std::string());
+    if (!a) {
+      if (a.error() == status::unsupported_format) return MV_LINK_UNSUPPORTED;
+      if (a.error() == status::invalid_arg) return MV_LINK_INVALID;
+      return status_of_read(a.error());
+    }
+    char* text = static_cast<char*>(std::malloc(a->state.size() + 1));
+    if (!text) return MV_LINK_INTERNAL;
+    std::memcpy(text, a->state.data(), a->state.size());
+    text[a->state.size()] = '\0';
+    *rev = a->rev;
+    *state_json = text;
+    return MV_LINK_OK;
+  });
+}
+
+void mv_link_free_text(char* text) { std::free(text); }
+
 int32_t mv_files_convert_plan(mv_mobile_link* l, const char* root, const char* rel, mv_convert_plan* out) {
   return catch_all([&]() -> int32_t {
     if (!l || !root || !rel || !out) return MV_LINK_INVALID;
@@ -1422,6 +1519,18 @@ int32_t mv_backup_run(mv_backup* b, const char* folder_id, int32_t layout, mv_ca
       out.trashed = r.trashed;
       out.retrying = r.retrying;
       out.retried = r.retried;
+      out.by_other = r.by_other;
+      out.elsewhere = r.elsewhere;
+      out.unstamped = r.unstamped;
+      {
+        std::string names;
+        for (const auto& n : r.others) {
+          if (n.find('\n') != std::string::npos) continue;
+          if (names.size() + n.size() + 1 >= sizeof(out.others)) break;
+          names += (names.empty() ? "" : "\n") + n;
+        }
+        put(out.others, names);
+      }
       put(out.current, r.current);
       status_fn(ctx, &out);
     });

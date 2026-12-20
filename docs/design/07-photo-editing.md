@@ -416,4 +416,4 @@ kernel or one more pass, evaluated in the order above.
   kernel on the blit does not need them).
 - Batch export with a filename template; export to other formats, bit depths, ICC conversion,
   output sharpening or watermark.
-- Focus peaking, zebras, channel isolation.
+- Zebras. (Focus peaking and channel isolation are built: `Shift+P`, issue #581, [16](16-commands.md).)

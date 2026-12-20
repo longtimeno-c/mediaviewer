@@ -78,4 +78,24 @@ struct compare_camera {
   return c;
 }
 
+// Issue #578: what the left half shows, and its label. A pinned reference
+// (P) wins over the previous still, so walking a burst compares every frame
+// with one fixed pick; with no pin the left half is the previous still, as
+// before. Both labs draw the same words.
+enum class compare_left : unsigned char { none, previous, pinned };
+
+[[nodiscard]] constexpr compare_left compare_left_source(bool has_pinned,
+                                                         bool has_previous) noexcept {
+  return has_pinned ? compare_left::pinned
+                    : has_previous ? compare_left::previous : compare_left::none;
+}
+
+[[nodiscard]] constexpr const char* compare_left_label(compare_left s) noexcept {
+  switch (s) {
+    case compare_left::pinned: return "|  pinned";
+    case compare_left::previous: return "|  previous";
+    default: return "|  no previous still yet";
+  }
+}
+
 }  // namespace mv::shell

@@ -32,16 +32,26 @@ using json_writer = json::writer;
 constexpr std::uint64_t kMaxGpxBytes = 512ull * 1024 * 1024;
 constexpr std::size_t kMaxFiles = 100000;
 
-struct stamp {
-  std::uint64_t size = 0;
-  std::int64_t mtime_ns = 0;
-  bool operator==(const stamp&) const = default;
-};
+// The file's stamp and its sidecar's: a position written to a sidecar (the Location row, another
+// app) leaves a RAW's or a clip's own stamp alone, and must not be missed.
+using stamp = meta::geotag::file_mark;
 
 std::optional<stamp> stamp_of(const std::string& path) {
   auto st = io::stat_path(path);
   if (!st || st->is_directory) return std::nullopt;
-  return stamp{st->size, st->mtime_ns != 0 ? st->mtime_ns : st->mtime_unix * 1000000000LL};
+  return meta::geotag::mark_of(path);
+}
+
+// What a host that files records and edits by (path, size, mtime) needs to follow a write.
+void write_changed(json::writer& w, const std::vector<meta::geotag::moved>& files) {
+  w.key("changed").begin_array();
+  for (const auto& f : files) {
+    w.begin_object().key("path").string(f.path);
+    w.key("old_size").integer(static_cast<std::int64_t>(f.before.size)).key("old_mtime").integer(f.before.mtime_unix);
+    w.key("size").integer(static_cast<std::int64_t>(f.after.size)).key("mtime").integer(f.after.mtime_unix);
+    w.end_object();
+  }
+  w.end_array();
 }
 
 struct cached_track {
@@ -477,7 +487,11 @@ std::string write(std::string_view request_json) {
     ++g_done;
   }
   std::vector<std::string> paths;
-  for (const auto& s : rep.written) paths.push_back(s.path);
+  std::vector<meta::geotag::moved> changed;
+  for (const auto& s : rep.written) {
+    paths.push_back(s.path);
+    changed.push_back({s.path, s.before, s.after});
+  }
   forget_facts(paths);
   if (!rep.written.empty()) {
     g_undo = rep.written;
@@ -493,9 +507,7 @@ std::string write(std::string_view request_json) {
     w.key("why").string(why(f.why)).end_object();
   }
   w.end_array();
-  w.key("paths").begin_array();
-  for (const auto& s : paths) w.string(s);
-  w.end_array();
+  write_changed(w, changed);
   w.key("can_undo").boolean(!g_undo.empty());
   w.end_object();
   return w.take();
@@ -524,9 +536,7 @@ std::string undo() {
     w.end_object();
   }
   w.end_array();
-  w.key("paths").begin_array();
-  for (const auto& s : paths) w.string(s);
-  w.end_array();
+  write_changed(w, rep.files);
   w.key("can_undo").boolean(false);
   w.end_object();
   return w.take();

@@ -46,6 +46,13 @@ class remote_file {
   [[nodiscard]] virtual result<std::vector<driftwire::serve::list_entry>> list(const std::string& root,
                                                                                const std::string& rel) = 0;
   [[nodiscard]] virtual result<driftwire::serve::stat_info> stat(const std::string& root, const std::string& rel) = 0;
+  // The library's albums (docs/plans/albums.md §3.2, serve_client.h albums). status::unsupported_format
+  // from a service without them, and from a port that has none (the default).
+  [[nodiscard]] virtual result<driftwire::serve::client::albums_answer> albums(std::int64_t since, const std::string& put) {
+    (void)since;
+    (void)put;
+    return err(status::unsupported_format);
+  }
   // Reads `length` bytes from `at` (or to the end of the file). status::not_found,
   // ::permission_denied (outside the named folders), ::io (the link went: the
   // caller asks again from where it got to), ::cancelled.
@@ -91,6 +98,12 @@ struct service_config {
   // was relayed (link.cpp kRelayDelayMs, kRelayAgainMs; the tests set their own).
   int relay_delay_ms = 1500;
   int relay_again_ms = 300;
+  // When the public name starts after the LAN address (link.cpp kPublicDelayMs), or at once once
+  // every LAN attempt failed: at home the LAN wins even where the router loops its public
+  // address back as fast. A LAN address that has answered by then holds it back until that
+  // attempt ends, however slow its handshake (kAnsweredLanWaitMs at most). 0: both at once, as
+  // before 2026-12-14.
+  int public_delay_ms = 400;
 };
 
 enum class route_problem : std::uint8_t {
@@ -177,6 +190,10 @@ class link_session final : public remote_file {
   // The caps' "role" for this device (serve_wire.h kCapsRole): "view", "change" or "admin"; "" from
   // a service older than roles. -1 (as grant) with no live link.
   [[nodiscard]] int role(std::string& word) const;
+  // Whether the live session was given the admin op and, if not, why (kCapsAdminRefused):
+  // "offered", "not-computer", "limited", "guest", or "older" from a service that gives no
+  // reason (before 2026-12-14). -1 with no live link.
+  [[nodiscard]] int admin_word(std::string& word) const;
   // A computer at home: its own login to the server's LAN SMB share, from the live link's caps
   // (serve_wire.h kCapsShare). False with no live link or none given. The caller wipes `password`.
   [[nodiscard]] bool share_login(std::string& user, std::string& password) const;
@@ -189,6 +206,7 @@ class link_session final : public remote_file {
   [[nodiscard]] result<std::vector<driftwire::serve::list_entry>> list(const std::string& root,
                                                                        const std::string& rel) override;
   [[nodiscard]] result<driftwire::serve::stat_info> stat(const std::string& root, const std::string& rel) override;
+  [[nodiscard]] result<driftwire::serve::client::albums_answer> albums(std::int64_t since, const std::string& put) override;
   [[nodiscard]] expected read_range(const std::string& root, const std::string& rel, std::uint64_t at,
                                     std::uint64_t length, const byte_sink& sink, const cancel_flag* cancel,
                                     bool bulk) override;
@@ -209,11 +227,23 @@ class link_session final : public remote_file {
                                                                     const cancel_flag* cancel);
   [[nodiscard]] expected convert_read(const std::string& root, const std::string& rel, std::uint32_t segment,
                                       const byte_sink& sink, const cancel_flag* cancel);
+  // A picture's small JPEG made on the server (issue #835): whether the service offers `thumb`,
+  // and the JPEG. status::unsupported_format: not offered, or a file it makes none of (read
+  // the file instead); ::cancelled once `stop` answers true (polled while waiting).
+  [[nodiscard]] result<bool> can_thumb();
+  [[nodiscard]] result<std::vector<std::uint8_t>> thumb(const std::string& root, const std::string& rel,
+                                                        std::uint32_t edge, const std::function<bool()>& stop);
   [[nodiscard]] result<driftwire::serve::client::write_done> write(
       const std::string& root, const std::string& rel, std::uint64_t size, const std::string& hash_hex,
       std::uint64_t at, const driftwire::serve::client::read_fn& read, const std::function<void(std::uint64_t)>& progress,
       const cancel_flag* cancel, driftwire::serve::client::write_refused* why, bool meta = false,
-      std::int64_t taken = driftwire::serve::kNoTime);
+      std::int64_t taken = driftwire::serve::kNoTime, const std::string& asset = {});
+  // Before fetching photos for a backup: what another device has delivered into the folder, or is
+  // delivering now (serve::kClaimsOp; issue #818). status::unsupported_format: a service without
+  // it, or a folder that is not a backup folder: back up alone.
+  [[nodiscard]] result<driftwire::serve::claims_reply> claims(const std::string& root,
+                                                              const std::vector<driftwire::serve::asset_ref>& asks,
+                                                              const std::vector<driftwire::serve::asset_ref>& drops);
   // Changing the shared folders (serve_client.h "changing the shared folders"): plain
   // pass-throughs to the live client, each blocking (a worker). changes_files(): the
   // service has mkdir, move and delete; show New folder / Move / Rename / Delete only then,
@@ -223,7 +253,8 @@ class link_session final : public remote_file {
   [[nodiscard]] result<driftwire::serve::client::change_done> add(
       const std::string& root, const std::string& rel, std::uint64_t size, const std::string& hash_hex,
       std::uint64_t at, const driftwire::serve::client::read_fn& read, const std::function<void(std::uint64_t)>& progress,
-      const cancel_flag* cancel, driftwire::serve::client::change_refused* why = nullptr);
+      const cancel_flag* cancel, driftwire::serve::client::change_refused* why = nullptr,
+      std::int64_t taken = driftwire::serve::kNoTime, const std::string& asset = {});
   // The phone's Add: the file at `local_path`, hashed here, sent with add() and carried on after an
   // offset refusal (a cancel or a drop left this device's unfinished copy), once more from the start
   // after a hash refusal, and once more on a new link after a drop (waiting out "busy" while the
@@ -231,7 +262,8 @@ class link_session final : public remote_file {
   [[nodiscard]] result<driftwire::serve::client::change_done> add_file(
       const std::string& root, const std::string& rel, const std::string& local_path,
       const std::function<void(std::uint64_t done, std::uint64_t total)>& progress, const cancel_flag* cancel,
-      driftwire::serve::client::change_refused* why);
+      driftwire::serve::client::change_refused* why, std::int64_t taken = driftwire::serve::kNoTime,
+      const std::string& asset = {});
   [[nodiscard]] result<driftwire::serve::client::change_done> make_folder(
       const std::string& root, const std::string& rel, driftwire::serve::client::change_refused* why = nullptr);
   [[nodiscard]] result<driftwire::serve::client::change_done> move(

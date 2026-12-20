@@ -160,6 +160,14 @@ Arrow keys or `A`/`D` browse, `Space` advances, `Insert` marks, `F7`/`F8` copy o
 `Delete` sends to the Recycle Bin, `F11` goes fullscreen, `F5` starts a slideshow. Cull a card on the keypad: `0`–`5` rate,
 `6`–`9` colour-label and `X` rejects, in the XMP that Lightroom and Bridge read, then View ▸ Show just the picks or one colour. Every key can be remapped in Settings (`Ctrl+,`).
 
+**Pick the keeper from a burst.** `|` puts the previous frame beside the current one under one linked
+camera (pan and zoom move both), and `P` pins a reference, so every frame you walk to is judged against that
+one pick. `Esc` unpins, then closes the compare.
+In fullscreen, where the toolbar is hidden, every rating, label or reject flashes on the photo
+for a moment, and `O` adds a live RGB histogram with the share of clipped highlights and crushed shadows.
+`Shift+P` lights the sharp edges in green (focus peaking) or shows one colour channel at a time, and
+`C` pressed twice holds the clipping warning steady instead of blinking.
+
 ## Video that lives with your photos
 
 Hardware-accelerated decode on the same surface as your photos. H.264, HEVC, VP9, AV1 and MPEG-2 (and Apple ProRes on the Mac),
@@ -199,7 +207,7 @@ never assumed to be sRGB, and camera JPEGs are never tone-mapped. HDR video is m
 - **Lossless rotate and flip** for JPEGs, with no re-encode. **Crop** with aspect presets, and **straighten**.
 - **Colour adjustments**: exposure, contrast and white balance. They are non-destructive, with a before/after view.
 - **Every metadata tag is editable**: date taken, location, and any EXIF, IPTC or XMP tag can be changed or removed, with a byte-exact Revert.
-- **Geotag from a GPX track** (`Ctrl+Shift+L`): match the marked photos and clips to a track log by capture time, with a camera clock offset (or set it from one photo), time zones handled, and a preview grouped by place before anything is written. One step, undoable; existing positions are kept unless you ask.
+- **Geotag from a GPX track** (`Ctrl+Shift+G`): match the marked photos and clips to a track log by capture time, with a camera clock offset (or set it from one photo), time zones handled, and a preview grouped by place before anything is written. One step, undoable; existing positions are kept unless you ask.
 - **Export** writes a new file with the metadata carried over. RAW, HEIC and video edits go to an XMP sidecar.
 
 ## Cut video in seconds
@@ -246,6 +254,12 @@ An optional, deletable **People** piece finds faces (YuNet) and groups them into
 - **Corrections that stick.** Answer *Yes* or *Not them* on a face, move it to someone else, or name the unknown faces it is surest about first, and every answer can be undone. *Refine* and *Merge duplicates* show what they will change before they do it. In a held-out test on a real library, 519 of the first 600 one-click suggestions were right and none was wrong.
 - **Scope it** to the folder you are in, with or without its subfolders.
 
+### Timeline, On this day and trips
+
+- **Your index by date.** `Ctrl+Shift+T` (`⌘⇧T` on a Mac) opens the indexed library by year, then month, then day. Each has a count and a cover picked from its best-rated shot. The arrow keys move, `Enter` opens that day in the viewer, and `Esc` goes back up. Anything without a trustworthy capture time is kept together under **No date**.
+- **On this day.** The same day in earlier years, at the top.
+- **Trips.** Runs of days away from home, found from where your photos were taken. "Home" is simply where most of them are. Each trip is named from its places and dates (with the Places add-on) and is worked out on this computer, never online.
+
 ### Your Mac Photos library
 
 On a Mac, Local search can also search your **Photos library**, iCloud Photos included.
@@ -265,7 +279,7 @@ and small thumbnails still come up, and the photos and clips stream from home wh
 | ![Search for "dog on a beach" on an iPhone](docs/img/phone-search.jpg) | ![A photo open on an iPhone with the filmstrip underneath](docs/img/phone-viewer.jpg) | ![The sample library's folders on an iPhone](docs/img/phone-folders.jpg) | ![Search for "bridge at night" on an iPhone 17e](docs/img/phone-small-search.jpg) |
 
 - **Search the way you do on your computer.** By meaning ("dog on a beach", "snow in the mountains"), words on a sign or a menu, words said in a clip (which plays from that moment), the people you named, place, date, camera and file name. Sound search ("dog barking") is a one-time download on Wi-Fi.
-- **Browse it as it is.** Your whole library by date, or folder by folder as it is on the server, each folder a tile of what is inside. Photos full screen with pinch, swipe and a filmstrip; clips open at the moment that matched.
+- **Browse it as it is.** Your whole library by date, or folder by folder as it is on the server, each folder a tile of what is inside. All media shows On this day and your trips under the folders, and groups everything by year, month or day with a scrubber down the side, all worked out on the phone. Photos full screen with pinch, swipe and a filmstrip; clips open at the moment that matched.
 - **Clips the phone can't play still play.** MP4 and MOV play as they are, and so do camcorder MTS and M2TS with H.264. Your server converts the rest (MKV, WebM, AVI, MPG, MPEG-2, HEVC in a transport stream) on its hardware encoder as you watch: on a Mac, 5.6–7.4 times real time for 1080p; on a Windows PC with NVENC, the first frame of a 1080p AVI or MKV in 0.57–0.75 s and a seek in 0.36–0.53 s.
 - **Share and save.** Send a photo or clip anywhere from the share sheet, or save a copy to Photos.
 - **Yours, on your own hardware.** No account, no cloud, no subscription, no data collected. The phone pairs by scanning a code on your computer and checking a code on both screens; every connection is encrypted end to end, and the app checks it is your server before it asks for anything. Hand someone a guest code that lasts as long as you choose, and *Forget this library* removes everything the app kept.

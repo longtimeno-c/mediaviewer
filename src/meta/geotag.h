@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstddef>
 #include <optional>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,6 +37,24 @@ namespace mv::meta::geotag {
 // from ("...Z" is UTC). nullopt when none says. Pure, for tests.
 [[nodiscard]] std::optional<int> stated_zone(const metadata& m);
 
+// A file and the sidecar its metadata may be in, as they were at one moment. Equal: neither was
+// written since. `size` and `mtime_unix` are 0 for a file that cannot be read.
+struct file_mark {
+  std::uint64_t size = 0;
+  std::int64_t mtime_unix = 0;
+  std::int64_t mtime_ns = 0;
+  std::uint64_t side_size = 0;  // the sidecar's; 0 without one
+  std::int64_t side_mtime_ns = 0;
+  friend bool operator==(const file_mark&, const file_mark&) = default;
+};
+[[nodiscard]] file_mark mark_of(std::string_view utf8_path);
+
+// A file a write or an undo touched, before and after, for a host that files things by stamp.
+struct moved {
+  std::string path;
+  file_mark before, after;
+};
+
 // How one file's write can be taken back.
 struct undo_step {
   std::string path;
@@ -43,7 +62,10 @@ struct undo_step {
   // the file as it was just before; `revert` puts it back byte for byte.
   bool by_revert = false;
   // Else the position it had (nullopt: none), written back -- or removed.
+  // Also the way back when something else was written since (a rating, a caption): reverting
+  // would take that away with the position.
   std::optional<geo_point> previous;
+  file_mark before, after;  // around this write
 };
 
 struct failure {
@@ -67,7 +89,8 @@ struct write_report {
 
 struct undo_report {
   std::size_t undone = 0;
-  std::vector<failure> failed;  // e.g. another app changed the sidecar since (revert refuses)
+  std::vector<failure> failed;
+  std::vector<moved> files;  // every step's file, undone or not
 };
 
 // Takes a write_plan back, last file first.

@@ -192,6 +192,45 @@ TEST_CASE("geotag session: set the offset from a photo, then match with it", "[g
   CHECK(str(no_place, "error") == "Say where this photo was taken");
 }
 
+TEST_CASE("geotag session: a position added to a sidecar since the preview is kept", "[geotag][session]") {
+  scratch s;
+  s.put("walk.gpx", kTrack);
+  s.put("a.jpg", camera_jpeg("2024:05:01 14:00:25"));
+  CHECK(answer(gt::preview(request(s, {"a.jpg"}))).integer("matched") == 1);  // its facts are cached
+  // What the Location row or another app leaves beside a RAW: the file's own stamp does not move.
+  s.put("a.xmp", R"(<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="51,30.000000N" exif:GPSLongitude="0,6.000000W"/>
+</rdf:RDF></x:xmpmeta>)");
+  const auto pv = answer(gt::preview(request(s, {"a.jpg"})));
+  CHECK(pv.integer("matched") == 0);
+  CHECK(pv.integer("located") == 1);
+  CHECK(answer(gt::write(request(s, {"a.jpg"}))).integer("written") == 0);
+}
+
+TEST_CASE("geotag session: undo keeps a rating given after the geotag", "[geotag][session]") {
+  scratch s;
+  s.put("walk.gpx", kTrack);
+  s.put("a.jpg", camera_jpeg("2024:05:01 14:00:25"));
+  const auto w = answer(gt::write(request(s, {"a.jpg"})));
+  REQUIRE(w.integer("written") == 1);
+  // The stamps a host files its edits by, before and after.
+  const mv::json::value* changed = w.find("changed");
+  REQUIRE(changed);
+  REQUIRE(changed->a.size() == 1);
+  CHECK(str(changed->a[0], "path") == s.path("a.jpg"));
+  CHECK(changed->a[0].integer("size") == static_cast<std::int64_t>(fs::file_size(s.path("a.jpg"))));
+  CHECK(changed->a[0].integer("old_size") != changed->a[0].integer("size"));
+
+  mv::meta::write_fields rating;
+  rating.rating = mv::meta::change<int>::to(4);
+  REQUIRE(mv::meta::write(s.path("a.jpg"), rating, (s.dir / "snapshots").string()));
+  CHECK(answer(gt::undo()).integer("undone") == 1);
+  const auto m = mv::meta::read(s.path("a.jpg"));
+  REQUIRE(m);
+  CHECK_FALSE(m->s.where);
+  CHECK(m->s.rating == 4);
+}
+
 TEST_CASE("geotag session: errors a person can act on", "[geotag][session]") {
   scratch s;
   CHECK(str(answer(gt::preview("not json")), "error") == "Bad request");

@@ -381,7 +381,9 @@ private func sameBackup(_ a: mv_chrome_photos_backup, _ b: mv_chrome_photos_back
     && a.failed == b.failed && a.fetched == b.fetched && a.bytes == b.bytes
     && a.found == b.found && a.bytes_total == b.bytes_total && a.held == b.held
     && a.left_deleted == b.left_deleted && a.retrying == b.retrying && a.retried == b.retried
-    && a.trashed == b.trashed
+    && a.trashed == b.trashed && a.by_other == b.by_other && a.elsewhere == b.elsewhere
+    && a.unstamped == b.unstamped
+    && withUnsafeBytes(of: a.others) { Array($0) } == withUnsafeBytes(of: b.others) { Array($0) }
     && a.started_unix == b.started_unix && a.finished_unix == b.finished_unix
     && withUnsafeBytes(of: a.current) { Array($0) } == withUnsafeBytes(of: b.current) { Array($0) }
     && withUnsafeBytes(of: a.error) { Array($0) } == withUnsafeBytes(of: b.error) { Array($0) }
@@ -458,7 +460,7 @@ struct PhotosBackupSection: View {
   private var progressFraction: Double {
     let p = store.run
     guard p.total > 0 else { return 0 }
-    return min(1, Double(p.done + p.skipped + p.failed) / Double(p.total))
+    return min(1, Double(p.done + p.skipped + p.failed + p.by_other + p.elsewhere) / Double(p.total))
   }
 
   /// The run's numbers for the shared progress line ("Backing up · 1,234 of
@@ -471,7 +473,7 @@ struct PhotosBackupSection: View {
     // The end-of-run pass over the files that failed: its own count, since
     // the whole run's is already at its end.
     if retryingNow { return "\(countText(p.retried)) of \(countText(p.retrying))" }
-    var parts = ["\(countText(p.done + p.skipped + p.failed)) of \(countText(p.total))"]
+    var parts = ["\(countText(p.done + p.skipped + p.failed + p.by_other + p.elsewhere)) of \(countText(p.total))"]
     if p.failed > 0 { parts.append("\(countText(p.failed)) failed") }
     return parts.joined(separator: " · ")
   }
@@ -514,7 +516,15 @@ struct PhotosBackupSection: View {
     if p.held > 0 { parts.append("\(countText(p.held)) removed from the folder, not copied back") }
     if p.trashed > 0 { parts.append("\(countText(p.trashed)) deleted from Photos, moved to the folder's trash") }
     parts.append("\(countText(p.skipped)) already there")
+    // Another device backing up into the same server folder (issue #818).
+    let others = cString(p.others)
+    let who = others.isEmpty ? "another device" : others
+    if p.by_other > 0 { parts.append("\(countText(p.by_other)) already backed up by \(who)") }
+    if p.elsewhere > 0 { parts.append("\(countText(p.elsewhere)) being backed up by \(who)") }
     if p.failed > 0 { parts.append("\(countText(p.failed)) failed") }
+    if p.unstamped > 0 {
+      parts.append("\(countText(p.unstamped)) \(p.unstamped == 1 ? "copy" : "copies") on the server could not take the date the photo was taken; it tries again next time")
+    }
     return parts.joined(separator: " · ")
   }
 

@@ -106,6 +106,16 @@ inline constexpr std::size_t kNoMediaExtension = sizeof(kMediaExtensions) / size
   return name.substr(dot);
 }
 
+// A photo's sidecar (docs/design/04 companion hiding): edits, camera thumbnails,
+// Apple adjustments. Never listed, not even with a folder's other files.
+[[nodiscard]] constexpr bool is_sidecar_extension(std::string_view ext) noexcept {
+  using media_extension_detail::equals_lower;
+  return equals_lower(ext, ".xmp") || equals_lower(ext, ".thm") || equals_lower(ext, ".aae");
+}
+
+static_assert(is_sidecar_extension(".XMP") && is_sidecar_extension(".thm") &&
+              !is_sidecar_extension(".exe") && !is_sidecar_extension(""));
+
 static_assert(is_listed_extension(".JPG") && is_media_extension(".Cr3", media_kind::raw) &&
               is_media_extension(".mov", media_kind::video) &&
               is_media_extension(".MTS", media_kind::video) &&
