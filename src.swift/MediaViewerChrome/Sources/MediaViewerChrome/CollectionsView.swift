@@ -45,6 +45,9 @@ final class CollectionsStore: ObservableObject {
 
   private var active = false
   private var generation: UInt64 = .max
+  /// #833: covers are chosen again when the sensitive set changes (a blurred picture is a
+  /// cover only when chosen or alone).
+  private var sensitiveGeneration: UInt64 = .max
   private var askedSuggestionsAt: CFAbsoluteTime = 0
 
   private init() {
@@ -138,8 +141,10 @@ final class CollectionsStore: ObservableObject {
   private func poll() -> Bool {
     guard active else { return false }
     let g = mv_chrome_albums_generation()
-    if g != generation {
+    let sensitive = mv_chrome_sensitive_generation()
+    if g != generation || sensitive != sensitiveGeneration {
       generation = g
+      sensitiveGeneration = sensitive
       reload()
     }
     let now = CFAbsoluteTimeGetCurrent()

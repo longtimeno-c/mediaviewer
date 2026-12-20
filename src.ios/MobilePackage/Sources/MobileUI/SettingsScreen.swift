@@ -32,6 +32,7 @@ struct SettingsScreen: View {
   @AppStorage(Preferences.appearance) private var appearance = "dark"
   @AppStorage(Preferences.directOnMobileData) private var directOnMobileData = true
   @AppStorage(LinkPreferences.serverFolders) private var serverFolders = false
+  @AppStorage(Preferences.sensitiveCheck) private var sensitiveCheck = false
   @Environment(\.scenePhase) private var scenePhase
   /// What locks this phone; read again on coming back, as a passcode may have been set meanwhile.
   @State private var lockKind: OwnerCheckKind?
@@ -174,6 +175,28 @@ struct SettingsScreen: View {
             .tint(Theme.accent)
           }
           section(LockCopy.section) { lockToggle }
+          // #833: shown only when this phone has something to blur, or Face ID to ask for.
+          if model.services.sensitive != nil, lockKind != nil {
+            section(SensitiveCopy.settingsTitle) {
+              Toggle(isOn: $sensitiveCheck) {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(SensitiveCopy.checkToggle).font(.subheadline).foregroundStyle(Theme.title)
+                  Text(SensitiveCopy.footer)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+              }
+              .tint(Theme.accent)
+              .accessibilityElement(children: .ignore)
+              .accessibilityLabel(SensitiveCopy.checkToggle)
+              .accessibilityValue(sensitiveCheck ? "On" : "Off")
+              .accessibilityHint(SensitiveCopy.footer)
+              .accessibilityAddTraits(.isToggle)
+              .accessibilityAction { sensitiveCheck.toggle() }
+              .accessibilityIdentifier("settings.sensitiveCheck")
+            }
+          }
           section("About") {
             InfoRow(label: "Version", value: Self.version)
             NavigationLink {

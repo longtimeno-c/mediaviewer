@@ -280,6 +280,12 @@ expected catalogue::read_rows() {
       ++folders_[static_cast<std::size_t>(f)].items;
     }
   }
+  // #833: what the desktop blurs (a missing table, an older desktop: none).
+  stmt flagged(db_, "SELECT asset_id FROM sensitive WHERE score > 0");
+  if (flagged.ok()) {
+    while (flagged.next()) sensitive_.push_back(flagged.i64(0));
+    std::sort(sensitive_.begin(), sensitive_.end());
+  }
   // Documents and audio: their folders, and a count, never rows (the phone opens them from the
   // server's folder, with the files Local search does not index).
   stmt others(db_, "SELECT path FROM assets WHERE kind IN (3, 4)");
@@ -338,8 +344,10 @@ listing catalogue::timeline_of(std::vector<std::uint32_t> indices) const {
       out.months.push_back(month{mkey, r.day != 0 ? r.wall_seconds : 0, i, 0});
     }
     ++out.months.back().count;
+    // #833: a picture the desktop blurs is a cover only when its day has nothing else.
+    const std::int32_t preference = (r.kind == 1 ? 1 : 0) + (sensitive(r.id) ? ai::timeline::kSensitivePreference : 0);
     items.push_back(ai::timeline::item{r.id, r.day != 0 ? std::optional<std::int32_t>(r.day) : std::nullopt,
-                                       r.day != 0 ? r.wall_seconds : 0, r.kind == 1 ? 1 : 0});
+                                       r.day != 0 ? r.wall_seconds : 0, preference});
   }
   // Covers by timeline.h's rule, so the phone and the desktop pick alike.
   const ai::timeline::buckets b = ai::timeline::bucket_days(items);
