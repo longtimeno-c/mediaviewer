@@ -50,6 +50,8 @@ public static partial class IslandHost
         public Control? FocusFirst;
 
         public bool LockedOut => LockedUntil > DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        // The shared folders' trash (#834): IslandHost.ServerTrash.cs.
+        public TrashView Trash = new();
     }
 
     private static AdminSheet? _adminSheet;
@@ -237,6 +239,7 @@ public static partial class IslandHost
         sheet.Unlocked = false;
         sheet.Devices = new();
         sheet.People = new();
+        sheet.Trash = new();
         sheet.Renaming = sheet.Removing = "";
         sheet.AddingPerson = false;
         string key = sheet.Key;
@@ -280,6 +283,7 @@ public static partial class IslandHost
             }
             sheet.Devices = ServerAdminWords.Devices(got.phones.Answer, got.limited.Answer);
             sheet.People = ServerAdminWords.People(got.folk.Answer);
+            TrashRefresh(sheet);  // the shared folders' trash (#834)
         });
     }
 
@@ -444,9 +448,10 @@ public static partial class IslandHost
             list.Children.Add(Text("No one yet. A person's role is every one of their devices' role.", Body, TypeSize(TypeNote)));
         }
         foreach (AdminPerson p in sheet.People) list.Children.Add(AdminPersonRow(sheet, p));
+        AdminTrashSection(sheet, list);  // #834: IslandHost.ServerTrash.cs
 
         // A short list sits at its own height; only a long one scrolls in a box.
-        if (sheet.Devices.Count + sheet.People.Count > 6)
+        if (sheet.Devices.Count + sheet.People.Count + sheet.Trash.Folders.Count > 4 || sheet.Trash.Open.Count > 0)
         {
             r.Children.Add(new ScrollViewer
             {

@@ -391,6 +391,18 @@ level is D3D11's size rule `max(1, floor(prev / 2))`. The same decimation builds
 pyramid. Uploads are `CreateTexture2D(IMMUTABLE)` with `D3D11_SUBRESOURCE_DATA` on a decode
 worker (free-threaded device).
 
+## The overlay histogram (issue #582)
+
+The upload worker that builds the mips also measures each still's histogram
+([`image/histogram64.h`](../../src/image/histogram64.h)): a grid of at most 256 × 256 samples
+over the 8-bit display pixels, R, G, B and linear-light luma, packed into 64 bins per channel
+in the Adjust pane's layout (`edit::pack_histogram`, which `image/` may not include), plus the
+clipped-highlight and crushed-shadow shares at the blinkies' thresholds (sRGB 254+, sRGB 1 or
+below). It rides on `gpu_image` / `gpu_image_mac`, so an LRU or still-cache hit carries it and
+the `O` overlay draws it with no file read and no reduction on the render thread. It describes
+the unedited still; the Adjust pane's histogram is the edited one. Tests: `tests/test_culling.cpp`
+(same packing as the pane; clipped share within 1 % of the pane's on the same pixels).
+
 ## Pages
 
 A multi-page file is one navigation stop; its pages are `Ctrl+PageUp` / `Ctrl+PageDown` inside it

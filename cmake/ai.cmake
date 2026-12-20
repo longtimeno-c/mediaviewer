@@ -320,6 +320,8 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/vectors.h
   ${R}/src/addons/ai/vocabulary.cpp
   ${R}/src/addons/ai/vocabulary.h
+  ${R}/src/addons/ai/sensitive.cpp
+  ${R}/src/addons/ai/sensitive.h
   ${R}/src/addons/ai/face_refine.cpp
   ${R}/src/addons/ai/face_refine.h
   ${R}/src/addons/ai/query.cpp

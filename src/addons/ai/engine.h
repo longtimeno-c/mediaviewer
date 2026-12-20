@@ -49,6 +49,7 @@
 #include "addons/ai/photos_source.h"
 #include "addons/ai/platform.h"
 #include "addons/ai/query.h"
+#include "addons/ai/sensitive.h"
 #include "addons/ai/text_reader.h"
 #include "addons/ai/transfer.h"
 #include "addons/ai/vectors.h"
@@ -72,6 +73,8 @@ struct clip_meta {
   float result_margin = 0.015f;
   float similar_min = 0.62f;
   std::vector<std::string> generic_prompts;
+  std::string sensitive_file;  // #833: this tower's head file, or ""
+  std::array<float, 3> sensitive_levels{0.9986f, 0.9925f, 0.985f};  // L/14's, docs/perf/sensitive-eval.md
 };
 
 struct loaded_clip {
@@ -194,6 +197,10 @@ struct engine_deps {
   // The index key of a quality's tower, without opening it (sharing an
   // index: which Quality a file's vectors belong to). "" when not carried.
   std::function<std::string(std::uint32_t quality)> clip_spec;
+  // #833: a tower's meta by its index key, read from its model.json without
+  // opening it (nullopt: no installed tower has that key). Lets the flagged
+  // set be read at start, before any model loads.
+  std::function<std::optional<clip_meta>(const std::string& spec_key)> clip_meta_of;
   std::function<std::string()> runtime_version;
   // A vendor piece installed or removed since the runtime loaded: the
   // change needs the app to start again (the runtime cannot be swapped live).
@@ -369,6 +376,11 @@ struct settings {
   // the add-on's picker opens and nothing is fetched (the pack's default runs
   // whatever the pack already carries).
   std::string tier;
+  // #833: blur pictures likely to be sensitive. Off by default (owner call
+  // 2026-12-14): nothing is scored until it is turned on. `sensitive_level`
+  // is the Sensitivity: 0 Low (blurs least), 1 Standard, 2 High.
+  bool sensitive = false;
+  std::uint32_t sensitive_level = 1;
 };
 
 // A spoken-phrase search's share of the query's words a transcript line must
@@ -398,6 +410,17 @@ class engine {
   [[nodiscard]] std::string settings_json() const;
   [[nodiscard]] expected set_setting(const std::string& key, const std::string& value_json);
   void pause(bool paused);
+
+  // ---- sensitive content (#833) ------------------------------------------------
+  // The pictures to blur now: under the answering tower's scores, the
+  // Sensitivity setting and the marks; empty while the setting is off. Index
+  // paths (photos: keys included), sorted. `generation` moves whenever the
+  // set may have changed (MV_ADDON_EVENT_AI_SENSITIVE says so).
+  [[nodiscard]] std::vector<std::string> sensitive_paths(std::uint64_t* generation = nullptr) const;
+  // 0 while the setting is off (the app then offers no sensitive commands).
+  [[nodiscard]] std::uint64_t sensitive_generation() const noexcept {
+    return sensitive_on_.load() ? sensitive_gen_.load() : 0;
+  }
 
   // ---- roots -------------------------------------------------------------------
   [[nodiscard]] std::string roots_json();                                  // [worker-thread]
@@ -868,6 +891,14 @@ class engine {
   std::atomic<bool> pixel_stats_pending_{true};
   // Stills the backfill could not read since the last walk (control thread).
   std::unordered_set<std::int64_t> stats_skipped_;
+  // #833: scores the pictures whose rows changed since they were scored, from
+  // their stored vectors (no decode), a few seconds per turn, yielding to the
+  // viewer. True while more remain. Only while the setting is on.
+  bool score_sensitive();
+  // Recomputes sensitive_paths_ and posts MV_ADDON_EVENT_AI_SENSITIVE when it changed.
+  void refresh_sensitive();
+  // The tower's head, opened once per spec (nullptr: none, or unreadable).
+  std::shared_ptr<sensitive_head> head_for(const clip_meta& m);
   // Pixels and files for an asset path: a file goes to the host, a Photos
   // library key ("photos:...") to the Photos source.
   [[nodiscard]] result<rgb_frame> still_of(const std::string& path, std::uint32_t edge) const;
@@ -961,6 +992,15 @@ class engine {
   std::mutex photos_tags_m_;
   std::unordered_map<std::string, photos_tag> photos_tags_;
   std::atomic<bool> tags_pending_{true};
+  // #833 (sensitive_m_ guards the maps and the set).
+  mutable std::mutex sensitive_m_;
+  std::map<std::string, std::shared_ptr<sensitive_head>> heads_;  // spec key -> head (or null)
+  std::vector<std::string> sensitive_paths_;
+  std::atomic<std::uint64_t> sensitive_gen_{1};
+  std::atomic<bool> sensitive_on_{false};
+  clip_meta sensitive_start_meta_;  // the stored tower's, until a model loads (models_m_)  // settings_.sensitive, readable without settings_m_
+  std::atomic<bool> sensitive_refresh_{true};  // the set needs recomputing
+  std::uint64_t sensitive_seen_ = 0;           // frames_version when nothing was pending (control thread)
   // The tag level this host can serve (#405): kTagsLevel, or 1 once its
   // tag_facts came back without the rating and exposure fields.
   std::atomic<int> tags_level_{kTagsLevel};

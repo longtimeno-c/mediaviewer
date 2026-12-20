@@ -50,6 +50,11 @@ struct item {
   std::int32_t preference = 0;
 };
 
+// #833: the preference of a picture Local search blurs (Sensitive content on), below any other:
+// it stands for its day, month or memory only when nothing else is there, as a folder's and a
+// person's covers leave it out. The desktop and the phone both subtract it.
+inline constexpr std::int32_t kSensitivePreference = -1000000;
+
 struct bucket {
   std::int32_t key = 0;     // yyyymmdd, yyyymm or yyyy; 0: No date
   std::uint32_t count = 0;

@@ -297,6 +297,10 @@ merge_report merge(state& into, const state& from);
 [[nodiscard]] std::vector<const collection*> deleted(const state& s);
 // The entry the album shows as its cover: the chosen one while present, else the first.
 [[nodiscard]] const entry* cover_of(const collection& a);
+// The same, but with no cover chosen (or the chosen one removed) the first item `avoid` does not
+// refuse, else the first: #833, a picture blurred for sensitive content stands for an album only
+// when the owner chose it or every item is one. `avoid` may be empty (cover_of above).
+[[nodiscard]] const entry* cover_of(const collection& a, const std::function<bool(const item_ref&)>& avoid);
 [[nodiscard]] const collection* find(const state& s, std::string_view id);
 
 // ---- the file format ---------------------------------------------------------------------

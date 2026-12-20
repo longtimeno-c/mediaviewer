@@ -18,6 +18,21 @@ public sealed record AdminDevice(string Key, string Name, bool Computer, string 
 /// <summary>A person the server's devices may belong to (<c>people</c>).</summary>
 public sealed record AdminPerson(string Name, string Role, int Devices);
 
+/// <summary>A shared folder the server lists (<c>roots</c>), with what its trash holds (#834).</summary>
+public sealed record AdminFolder(string Id, string Label, long TrashBytes, long TrashFiles);
+
+/// <summary>One file in a shared folder's trash: the day it was deleted (UTC, "2026-12-14") and
+/// where it was in the folder.</summary>
+public sealed record TrashItem(string Day, string Rel, long Size, long Mtime);
+
+/// <summary>One day of a shared folder's trash: its files and bytes, all of them (not one page).</summary>
+public sealed record TrashDay(string Day, long Count, long Bytes);
+
+/// <summary>One page of <c>trash_list</c>: the whole trash's count and size, its days newest
+/// first, this page's files, and where the next page starts (-1: none).</summary>
+public sealed record TrashPage(long Count, long Bytes, bool Capped, IReadOnlyList<TrashDay> Days,
+                               IReadOnlyList<TrashItem> Items, long Next);
+
 /// <summary>
 /// docs/plans/remote-admin.md: one answer of mv_remote_admin_unlock / _request (the core's one JSON
 /// line, <c>remote::admin_line</c>), the lists it carries, the refusal in the person's words, and
@@ -200,6 +215,132 @@ public static class ServerAdminWords
 
     public static string ShortDate(long unix) =>
         DateTimeOffset.FromUnixTimeSeconds(unix).ToLocalTime().ToString("g", CultureInfo.CurrentCulture);
+
+    // ---- a shared folder's trash (#834) ------------------------------------------------------
+
+    /// <summary>The shared folders from <c>roots</c>, as listed, with their trash's size.</summary>
+    public static List<AdminFolder> Folders(string rootsAnswer) =>
+        Rows(rootsAnswer, "roots")
+            .Select(r =>
+            {
+                long bytes = 0, files = 0;
+                if (r.TryGetProperty("trash", out JsonElement t) && t.ValueKind == JsonValueKind.Object)
+                {
+                    bytes = Long(t, "bytes");
+                    files = Long(t, "files");
+                }
+                return new AdminFolder(Str(r, "id"), Str(r, "label"), bytes, files);
+            })
+            .Where(f => f.Id.Length > 0)
+            .ToList();
+
+    /// <summary>One <c>trash_list</c> answer. Anything unreadable is an empty trash.</summary>
+    public static TrashPage Trash(string listAnswer)
+    {
+        var days = Rows(listAnswer, "days").Select(d => new TrashDay(Str(d, "day"), Long(d, "count"), Long(d, "bytes")))
+                                           .Where(d => d.Day.Length > 0).ToList();
+        var items = Rows(listAnswer, "entries")
+                        .Select(e => new TrashItem(Str(e, "day"), Str(e, "rel"), Long(e, "size"), Long(e, "mtime")))
+                        .Where(e => e.Day.Length > 0 && e.Rel.Length > 0).ToList();
+        long count = 0, bytes = 0, next = -1;
+        bool capped = false;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(listAnswer);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                count = Long(doc.RootElement, "count");
+                bytes = Long(doc.RootElement, "bytes");
+                capped = Bool(doc.RootElement, "capped");
+                if (doc.RootElement.TryGetProperty("next", out JsonElement n) && n.ValueKind == JsonValueKind.Number &&
+                    n.TryGetInt64(out long at)) next = at;
+            }
+        }
+        catch (JsonException)
+        {
+        }
+        return new TrashPage(count, bytes, capped, days, items, next);
+    }
+
+    /// <summary>"Empty", "1 item · 850 bytes", "12 items · 4.21 MB".</summary>
+    public static string TrashSummary(long files, long bytes) =>
+        files <= 0 && bytes <= 0 ? "Empty" : $"{ItemsWords(files)} · {ByteSize.Text(bytes)}";
+
+    public static string ItemsWords(long n) => n == 1 ? "1 item" : $"{n} items";
+
+    /// <summary>A trash day's heading: "Deleted Monday 14 December 2026" in the person's own
+    /// date words. The day is UTC, as the server files it.</summary>
+    public static string DayWords(string day, CultureInfo? culture = null)
+    {
+        if (!DateOnly.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly d))
+            return day;
+        return "Deleted " + d.ToString("D", culture ?? CultureInfo.CurrentCulture);
+    }
+
+    /// <summary>The name a trash item is shown by: its file name, with the folder it was in
+    /// as the note ("" at the top of the shared folder).</summary>
+    public static (string Name, string Folder) ItemWords(TrashItem item)
+    {
+        int slash = item.Rel.LastIndexOf('/');
+        return slash < 0 ? (item.Rel, "") : (item.Rel[(slash + 1)..], item.Rel[..slash]);
+    }
+
+    /// <summary>What "Empty Trash…" asks, with the count and size it deletes.</summary>
+    public static string EmptyQuestion(string folder, long files, long bytes) =>
+        $"Permanently delete {ItemsWords(files)} ({ByteSize.Text(bytes)}) from the trash of “{folder}”? "
+        + "This can't be undone.";
+
+    /// <summary>What a restore says: where the file went back to, and that it was renamed
+    /// when its name was taken.</summary>
+    public static string RestoredWords(string asked, string placed) =>
+        placed.Length == 0 || placed == asked
+            ? $"Put back “{asked}”."
+            : $"Put back as “{placed}”: “{asked}” was taken.";
+
+    /// <summary>What emptying says it did.</summary>
+    public static string EmptiedWords(long files, long bytes, long left) =>
+        (files <= 0 ? "Nothing was deleted." : $"Deleted {ItemsWords(files)} ({ByteSize.Text(bytes)}) for good.")
+        + (left > 0 ? " Some of it is in use and was left; try again later." : "");
+
+    public static string TrashList(string root, long offset = 0) =>
+        offset > 0
+            ? new JsonObject { ["do"] = "trash_list", ["root"] = root, ["offset"] = offset }.ToJsonString(VerbJson)
+            : Verb("trash_list", ("root", root));
+    public static string TrashRestore(string root, string day, string rel) =>
+        Verb("trash_restore", ("root", root), ("day", day), ("rel", rel));
+    public static string TrashEmpty(string root) => Verb("trash_empty", ("root", root));
+
+    /// <summary>The automatic emptying's choices (<c>set_trash_days</c>): 0 is off.</summary>
+    public static readonly long[] TrashDaysChoices = { 0, 30, 90, 365 };
+
+    /// <summary>The server's automatic emptying from <c>roots</c>: days, 0 off; null from a
+    /// server too old to have it (the sheet then shows no choice).</summary>
+    public static long? TrashDays(string rootsAnswer)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(rootsAnswer);
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                   doc.RootElement.TryGetProperty("trash_days", out JsonElement d) &&
+                   d.ValueKind == JsonValueKind.Number && d.TryGetInt64(out long days)
+                ? days : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>"Never", "After 30 days", "After 1 year".</summary>
+    public static string TrashDaysWords(long days) => days switch
+    {
+        <= 0 => "Never",
+        365 => "After 1 year",
+        _ => $"After {days} days",
+    };
+
+    public static string SetTrashDays(long days) =>
+        new JsonObject { ["do"] = "set_trash_days", ["days"] = days }.ToJsonString(VerbJson);
 
     // ---- the verbs, as the host's own card sends them ----------------------------------------
 
