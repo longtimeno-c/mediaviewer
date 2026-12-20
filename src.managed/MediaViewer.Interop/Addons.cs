@@ -24,6 +24,7 @@ public enum MvAddonEvent : uint
     AiRoots = 22,
     AiCompute = 23,     // payload = MvAiBackend
     AiPeople = 24,
+    AiSensitive = 25,   // #833: the pictures to blur may have changed
 }
 
 /// <summary>Mirrors <c>mv_import_job_state</c>.</summary>

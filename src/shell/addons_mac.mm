@@ -56,10 +56,12 @@
 #include "addon/ai_resume.h"
 #include "addon/host.h"
 #include "addon/index_locations.h"
+#include "addon/sensitive_set.h"
 #include "addon/manifest.h"
 #include "addon/open_json.h"
 #include "addon/script_host.h"
 #include "abi/addon_media.h"
+#include "image/sensitive_blur.h"
 #include "addon/store.h"
 #include "core/json.h"
 #include "image/thumb.h"
@@ -455,14 +457,21 @@ mv::result<std::string> thumbnail(const std::string& path) {
   }
   MV_TRY(mv::io::file_stat st, mv::io::stat_path(path));
   const mv::image::thumb_key key{path, st.mtime_unix, st.size};
-  MV_TRY(std::string hit, s.thumbs.lookup(key));
-  if (!hit.empty()) return hit;
-  // Stills only: a clip's poster needs the player, and reading a whole clip
-  // to find that out would cost gigabytes (Windows' twin says the same).
-  if (mv::shell::is_video_name(path)) return mv::err(mv::status::unsupported_format);
-  MV_TRY(auto bytes, mv::io::read_all(path));
-  MV_TRY(auto jpeg, mv::image::make_thumb_jpeg(bytes));
-  return s.thumbs.store(key, jpeg);
+  MV_TRY(std::string tile, s.thumbs.lookup(key));
+  if (tile.empty()) {
+    // Stills only: a clip's poster needs the player, and reading a whole clip
+    // to find that out would cost gigabytes (Windows' twin says the same).
+    if (mv::shell::is_video_name(path)) return mv::err(mv::status::unsupported_format);
+    MV_TRY(auto bytes, mv::io::read_all(path));
+    MV_TRY(auto jpeg, mv::image::make_thumb_jpeg(bytes));
+    MV_TRY(std::string made, s.thumbs.store(key, jpeg));
+    tile = std::move(made);
+  }
+  // #833: a picture blurred now (addon/sensitive_set) gives its blurred copy, as
+  // the folder's tiles do: Local search's result tiles, Collections' covers and
+  // items, an add-on screen's grid (Windows' twin: addon_abi.cpp thumbnail()).
+  if (!mv::addon::is_sensitive(path)) return tile;
+  return mv::image::blurred_thumb_file(s.thumbs, path, st.mtime_unix, st.size, -1, tile);
 }
 
 bool import_installed_ok() {
@@ -695,6 +704,7 @@ mv::addon::host_services ai_services() {
   svc.jpeg_shrink = &mv::addon::media::jpeg_shrink;     // the phone's catalogue
   svc.jpeg_face_crop = &mv::addon::media::jpeg_face_crop;  // its People covers
   svc.face_hints = &mv::addon::media::face_hints;          // People: faces the camera marked
+  svc.jpeg_sensitive_blur = &mv::image::blur_thumb_jpeg;  // #833: blurred tiles in shared packs
   svc.thumbnail_make = &mv::addon::media::make_thumbnail_jpeg;
   // piece_dir is left empty: loaded_addon::load serves the family's own
   // verified pieces from the store.
@@ -723,6 +733,7 @@ void unload_ai() {
   // pack runs on addon_queue(), ahead of the retire queued there: never on
   // the main thread.
   mv::addon::retract_index_locations();
+  mv::addon::retract_sensitive();  // #833: a copy of the set in flight finishes first (no file, no SQL)
   if (!g_quitting.load(std::memory_order_relaxed)) {
     dispatch_async(addon_queue(), ^{
       mv::addon::wait_index_locations_idle();
@@ -784,6 +795,7 @@ bool attach_ai(std::unique_ptr<mv::addon::loaded_addon>& loaded) {
   // both read index.db), its index's coordinates serve every add-on's
   // locations_of_index (Places' place: over the whole index).
   mv::addon::publish_index_locations(mv::addon::ai_index_locations(static_cast<const mv_ai_api*>(table)));
+  mv::addon::publish_sensitive(mv::addon::ai_sensitive(static_cast<const mv_ai_api*>(table)));  // #833
   mv::addon::publish_ai_eyes(mv::addon::ai_eyes(static_cast<const mv_ai_api*>(table)));  // edit-adjust slice 6
   mv::addon::publish_ai_faces(mv::addon::ai_faces(static_cast<const mv_ai_api*>(table)));  // edit-refresh S10
   mv::addon::publish_ai_person_faces(mv::addon::ai_person_faces(static_cast<const mv_ai_api*>(table)));  // Faces donors
@@ -1380,6 +1392,7 @@ void MvAddonsQuit() {
   s.ai.loading = false;
   // #398: no index walk starts now (not waited on: quit does not wait on a pack).
   mv::addon::retract_index_locations();
+  mv::addon::retract_sensitive();
   if (idle) {
     mv::addon::stop_for_exit(std::move(s.ai.addon));
   } else {
@@ -2415,6 +2428,19 @@ extern "C" bool mv_chrome_slot_addon_reload(const char* id) {
     note_slot_addons_changed();
   });
   return true;
+}
+
+// [main-thread] #833: "This isn't sensitive" / "Blur this one".
+bool MvAddonsSensitiveMark(const std::string& path, int mark) {
+  const auto* api = static_cast<const mv_ai_api*>(state().ai.table);
+  if (!api || !api->set_setting || path.empty()) return false;
+  mv::json::writer w;
+  w.begin_object();
+  w.key("path").string(path);
+  w.key("state").integer(mark);
+  w.end_object();
+  const std::string body = w.take();
+  return api->set_setting(api->ctx, "sensitive_mark", body.c_str()) == MV_OK;
 }
 
 std::string MvAddonsThumbnailPath(const std::string& path) {

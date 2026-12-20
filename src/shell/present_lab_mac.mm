@@ -7,6 +7,7 @@
 #include "shell/edit_view.h"
 #include "shell/af_focus.h"
 #include "shell/compare.h"
+#include "shell/cull_hud_draw.h"
 #include "shell/compare_overlay.h"
 #include "shell/loupe.h"
 #include "shell/dino_draw.h"
@@ -53,6 +54,7 @@
 #include "core/crash_context.h"
 #include "core/trace.h"
 #include "gfx/pace_json.h"
+#include "gfx/view_aids.h"
 #include "image/pipeline_mac.h"
 #include "image/upload_mac.h"
 #include "io/file.h"
@@ -1667,6 +1669,22 @@ void present_lab_mac::render_thread_main() noexcept {
           }
         }
 
+        // Issue #578: P pins the still on screen as compare's left half; P
+        // again (or Esc) drops it. A share of the resident texture, never a
+        // decode; it outlives a folder change.
+        if (snapshot.compare_pin_seq != seen_compare_pin_seq_) {
+          seen_compare_pin_seq_ = snapshot.compare_pin_seq;
+          pinned_image_.reset();
+          if (snapshot.compare_pinned && current_image_ && current_image_->valid() && !video_frame_ &&
+              !anim_frame_) {
+            pinned_image_ = std::make_unique<image::gpu_image_mac>(current_image_->share());
+          }
+          redraw = true;
+        } else if (!snapshot.compare_pinned && pinned_image_) {
+          pinned_image_.reset();
+          redraw = true;
+        }
+
         // close_item(): the canvas goes back to the welcome. A clip closes on
         // a worker (retire_media), never here.
         const std::uint64_t cleared = cleared_through_.load(std::memory_order_acquire);
@@ -2092,6 +2110,15 @@ void present_lab_mac::render_thread_main() noexcept {
             tool_hud_drawn_ = false;
           }
         }
+        // Issue #582: the cull HUD's flash, as the tool HUD above: draw until
+        // its deadline (the last kCullFadeMs fading), then once more to clear.
+        if (snapshot.cull_flash_until_ms > steady_ms()) {
+          redraw = true;
+          cull_hud_drawn_ = true;
+        } else if (cull_hud_drawn_) {
+          redraw = true;
+          cull_hud_drawn_ = false;
+        }
         if (redraw) last_input_time_ = elapsed;
         if (fade_from_ && !fade_.active(elapsed)) {
           fade_from_.reset();
@@ -2108,7 +2135,7 @@ void present_lab_mac::render_thread_main() noexcept {
         // docs/design/03 rule 4's one labelled exception, as on Windows: blinkies
         // animate, so a still with them on presents until C turns them off.
         const bool blinkies =
-            snapshot.clipping && current_image_ && !video_frame_ && !snapshot.blackout;
+            snapshot.clipping == 1 && current_image_ && !video_frame_ && !snapshot.blackout;  // #581: steady idles
         req.animating = animating_ || blinkies;
         {
           float pw = 0, ph = 0;
@@ -2410,7 +2437,8 @@ void present_lab_mac::render_thread_main() noexcept {
             // view_x is the right half here; the left one starts at the split.
             const float pad = 12.0f * scale;
             const float fs = 16.0f * scale;
-            const char* label = previous_image_ ? "|  previous" : "|  no previous still yet";
+            const char* label =
+                compare_left_label(compare_left_source(pinned_image_ != nullptr, previous_image_ != nullptr));
             const float lx = compare_split_.left_x + pad;
             fg->AddText(ImGui::GetFont(), fs, ImVec2(lx + scale, view_y + pad + scale),
                         IM_COL32(0, 0, 0, 200), label);
@@ -2418,6 +2446,31 @@ void present_lab_mac::render_thread_main() noexcept {
           }
           if (before.valid && !snapshot.before_whole) {
             draw_compare_divider(fg, before, scale, snapshot.home.accent, snapshot.before_hot);
+          }
+          // Issue #582: the histogram (measured at upload, carried on the
+          // texture: no file read, no reduction here) top-right under the
+          // marks line, and the cull HUD bottom-centre: up with O, flashed
+          // after a cull key.
+          const bool still_shown = still_up && !anim_frame_;
+          const float pad = 12.0f * scale;
+          const float fs = 16.0f * scale;
+          if (snapshot.info_overlay && still_shown) {
+            draw_histogram(fg, ImGui::GetFont(), current_image_->histogram, view_x + view_w - pad,
+                           view_y + pad + fs * 1.6f, scale);
+          }
+          const float flash = cull_flash_alpha(steady_ms(), snapshot.cull_flash_until_ms);
+          if (snapshot.meta.cull_known && (current_image_ || video_frame_) &&
+              ((snapshot.info_overlay && still_shown) || flash > 0.0f)) {
+            draw_cull_hud(fg, ImGui::GetFont(), cull_hud_of(snapshot.meta.rating, snapshot.meta.label),
+                          view_x + view_w * 0.5f, view_y + view_h - pad, scale,
+                          snapshot.info_overlay ? 1.0f : flash);
+          }
+          // Issue #581: what the view aids are showing, top-centre.
+          if (still_shown) {
+            char aids[64];
+            gfx::view_aids_line(static_cast<gfx::clipping_mode>(snapshot.clipping),
+                                static_cast<gfx::view_mode>(snapshot.view_mode), aids, sizeof(aids));
+            draw_view_aids_label(fg, ImGui::GetFont(), aids, view_x + view_w * 0.5f, view_y + pad, scale);
           }
         }
 
@@ -2497,6 +2550,7 @@ void present_lab_mac::render_thread_main() noexcept {
           for (int i = 0; i < 3; ++i) bp.theme_background[i] = theme_rgb[i];
           bp.time_seconds = static_cast<float>(elapsed);
           bp.clipping = snapshot.clipping;
+          bp.view_mode = snapshot.view_mode;
           // PR 11: the colour kernel's uniforms, and the FP16 working texture
           // in place of the 8-bit one once it has landed for this still; until
           // then the same kernel runs on the 8-bit texture.
@@ -2586,11 +2640,12 @@ void present_lab_mac::render_thread_main() noexcept {
               }
             }
           }
-          if (split && previous_image_) {
+          if (split && (pinned_image_ || previous_image_)) {
             // The previous still in the left half: a second draw of a texture
             // already resident, in this same present (shell/compare.h). The
             // camera is the current one's, linked as a fraction of each picture.
-            const image::gpu_image_mac& prev = *previous_image_;
+            // Issue #578: a pinned reference wins over the previous still.
+            const image::gpu_image_mac& prev = pinned_image_ ? *pinned_image_ : *previous_image_;
             const edit::placement pp = place_image(prev);
             const edit_view* pev = edit_for(prev.item_id);
             gfx::blit_params_mac pb;
@@ -2615,6 +2670,7 @@ void present_lab_mac::render_thread_main() noexcept {
             for (int i = 0; i < 3; ++i) pb.theme_background[i] = theme_rgb[i];
             pb.time_seconds = static_cast<float>(elapsed);
             pb.clipping = snapshot.clipping;
+            pb.view_mode = snapshot.view_mode;
             if (scissor_to(compare_split_.left_x, view_y, compare_split_.left_w, view_h)) {
               blitter_.draw((__bridge void*)enc, prev.texture, pb);
             }
@@ -2738,6 +2794,7 @@ void present_lab_mac::render_thread_main() noexcept {
     }
     current_image_.reset();
     previous_image_.reset();
+    pinned_image_.reset();
     fade_from_.reset();
     fade_.cancel();
     result_fade_.cancel();

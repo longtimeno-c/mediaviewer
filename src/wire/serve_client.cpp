@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "wire/serve_client.h"
 
+#include <algorithm>
+
 #include <sodium.h>
 
 #include <atomic>
@@ -420,6 +422,29 @@ result<std::unique_ptr<client::read_stream>> client::convert_segment(const std::
   r.root = root;
   r.rel = rel;
   r.segment = k;
+  r.credit = std::min(window, kMaxStreamCredit);
+  auto slot = st_->open_slot(r);
+  slot->window = r.credit;
+  if (auto s = st_->ch->send(msg::stream_open, encode_open(r)); !s) {
+    st_->remove(r.id);
+    return err(s.error());
+  }
+  std::unique_ptr<read_stream> rs(new read_stream());
+  rs->st_ = std::make_shared<read_stream::state>();
+  rs->st_->c = st_;
+  rs->st_->slot = std::move(slot);
+  rs->st_->id = r.id;
+  return rs;
+}
+
+result<std::unique_ptr<client::read_stream>> client::thumb(const std::string& root, const std::string& rel,
+                                                          std::uint32_t edge, std::uint32_t window) {
+  if ((st_->caps.ops & kThumbOp) == 0) return err(status::unsupported_format);
+  open_request r;
+  r.kind = op::thumb;
+  r.root = root;
+  r.rel = rel;
+  r.edge = std::clamp(edge, kMinThumbEdge, kMaxThumbEdge);
   r.credit = std::min(window, kMaxStreamCredit);
   auto slot = st_->open_slot(r);
   slot->window = r.credit;

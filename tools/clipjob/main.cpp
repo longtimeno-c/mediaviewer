@@ -12,6 +12,12 @@
 //   --convert-segment SRC K SEGMENT_MS OUT   segment K's MPEG-TS into OUT
 // Exit 0 done, 1 failed, 2 not a clip (or unreadable), 3 no hardware encoder.
 //
+// The server's small JPEGs (issue #835, wire/serve_thumb.h), started by the `driftwire` server
+// the same way, where the helper is built with the image pipeline (MV_CLIPJOB_THUMBS):
+//   --thumb-check                            exit 0: this helper makes them; 3: it does not
+//   --thumb SRC EDGE OUT_JPG                 a JPEG whose longest edge is at most EDGE
+// Exit 0 done, 1 failed, 2 not a picture (a clip, a document, unreadable).
+//
 // Everything that opens a decoder or a hardware encoder happens here, so a
 // crash in a GPU driver's encoder or a decoder bug ends this process and one
 // job, never the viewer. Nothing here logs a path (rule 6): stdout carries the
@@ -43,6 +49,11 @@
 #endif
 
 #include "edit/clip.h"
+#if defined(MV_CLIPJOB_THUMBS)
+#include "codec/decode.h"
+#include "core/result.h"
+#include "image/thumb.h"
+#endif
 #include "edit/clip_convert.h"
 #include "edit/clip_wire.h"
 #if defined(MV_CLIPJOB_TEST_HOOKS)
@@ -202,6 +213,32 @@ int run_convert(const std::vector<std::string>& a) {
   return 1;
 }
 
+int run_thumb(const std::vector<std::string>& a) {
+  lower_priority();
+  const std::string& mode = a[1];
+#if defined(MV_CLIPJOB_THUMBS)
+  if (mode == "--thumb-check" && a.size() == 2) return 0;
+  std::uint32_t edge = 0;
+  if (mode == "--thumb" && a.size() == 5 && parse_u32(a[3], edge) && edge >= 16 && edge <= 4096) {
+    std::ifstream f(std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(a[2].data()), a[2].size())),
+                    std::ios::binary);
+    if (!f) return 2;
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (bytes.empty()) return 2;
+    auto px = mv::image::make_thumb_rgba(bytes, edge);
+    if (!px) return px.error() == mv::status::out_of_memory || px.error() == mv::status::internal ? 1 : 2;
+    mv::image::composite_thumb_matte(*px);
+    auto jpeg = mv::codec::encode_jpeg_rgba(px->rgba, px->width, px->height, mv::image::kThumbJpegQuality);
+    if (!jpeg) return 1;
+    return write_file(a[4], std::string(reinterpret_cast<const char*>(jpeg->data()), jpeg->size())) ? 0 : 1;
+  }
+#else
+  if (mode == "--thumb-check") return 3;
+#endif
+  std::fputs("usage: MediaViewerClipJob --thumb-check | --thumb SRC EDGE OUT_JPG\n", stderr);
+  return 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -213,6 +250,7 @@ int main(int argc, char** argv) {
   _setmode(_fileno(stdout), _O_BINARY);
 #endif
   if (argc >= 2 && std::strncmp(argv[1], "--convert-", 10) == 0) return run_convert(utf8_args(argc, argv));
+  if (argc >= 2 && std::strncmp(argv[1], "--thumb", 7) == 0) return run_thumb(utf8_args(argc, argv));
   if (argc != 2 || std::strcmp(argv[1], "--job") != 0) {
     std::fputs("MediaViewerClipJob is started by MediaViewer.\n", stderr);
     return 2;

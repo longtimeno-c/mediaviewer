@@ -101,11 +101,15 @@ suggestion make(std::string kind, const std::vector<const photo*>& ps, float (*s
     return a->when != b->when ? a->when < b->when : a->path < b->path;
   });
   float best = -1;
+  bool best_sensitive = true;
   for (std::size_t i = 0; i < sorted.size(); ++i) {
     s.items.push_back(sorted[i]->path);
     const float sc = score(*sorted[i]);
-    if (sc > best) {
+    // #833: a picture that is blurred is the cover only when every item is.
+    const bool sensitive = sorted[i]->sensitive;
+    if ((best_sensitive && !sensitive) || (sensitive == best_sensitive && sc > best)) {
       best = sc;
+      best_sensitive = sensitive;
       s.cover = i;
     }
   }
@@ -299,7 +303,7 @@ void highlights(const std::vector<const photo*>& all, const options& o, std::vec
     const std::int32_t day = day_of(p->when);
     if (day < first || day > last) continue;
     ++month_total;
-    if (!p->near_dup && !p->video) in.push_back(p);
+    if (!p->near_dup && !p->video && !p->sensitive) in.push_back(p);  // #833: never a Highlight
   }
   if (in.size() < o.highlights_min) return;
   std::stable_sort(in.begin(), in.end(), [](const photo* a, const photo* b) {

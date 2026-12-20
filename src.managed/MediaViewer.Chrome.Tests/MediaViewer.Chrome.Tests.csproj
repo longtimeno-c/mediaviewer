@@ -50,6 +50,7 @@
     <!-- docs/plans/remote-admin.md: the server admin sheet's answers, lists, words and verbs. -->
     <Compile Include="..\Shared\ServerAdminWords.cs" Link="Shared\ServerAdminWords.cs" />
     <Compile Include="..\Shared\CollectionWords.cs" Link="Shared\CollectionWords.cs" />
+    <Compile Include="..\Shared\ByteSize.cs" Link="Shared\ByteSize.cs" />
   </ItemGroup>
 
 </Project>

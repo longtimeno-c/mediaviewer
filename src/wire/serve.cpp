@@ -31,6 +31,7 @@
 #include "wire/keys.h"
 #include "wire/owner_pass.h"
 #include "wire/serve_backup.h"
+#include "wire/serve_trash.h"
 #include "wire/share_users.h"
 #include "wire/udp_hub.h"
 #include "core/json.h"
@@ -392,6 +393,16 @@ struct server::state {
   std::condition_variable watch_cv;
   std::thread acceptor, watcher;
 
+  // The trash's automatic emptying (#834, config::trash_days): at start, then once a UTC day.
+  std::mutex trash_m;
+  std::condition_variable trash_cv;
+  bool trash_poke = false;  // under trash_m: the setting changed
+  std::thread trasher;
+  std::chrono::milliseconds trash_check{trash::kAutoCheckMs};
+  void trash_loop();
+  // Each folder's trash days `days` old or more, deleted now. The files gone.
+  std::uint64_t empty_old_trash(std::int64_t days);
+
   std::atomic<std::uint64_t> n_evicted{0};
   std::atomic<std::uint64_t> n_accepted{0}, n_over{0}, n_hello{0}, n_key{0}, n_replay{0}, n_unpaired{0}, n_sessions{0};
   std::atomic<std::uint64_t> n_paired{0}, n_bad_codes{0}, n_wrong_pass{0}, n_unlocks{0}, n_expired{0}, n_remote_unlocks{0};
@@ -423,6 +434,11 @@ struct server::state {
   std::shared_ptr<convert::service> converter() {
     std::lock_guard lock(conv_m);
     return conv;
+  }
+  std::shared_ptr<thumbs::service> thumb_maker;  // under conv_m (options::thumbs)
+  std::shared_ptr<thumbs::service> thumbs_now() {
+    std::lock_guard lock(conv_m);
+    return thumb_maker;
   }
   // The NAS as a VPN host (options::vpn): this service's own forwarding relay,
   // started and stopped by the owner's set_vpn and at start, under vpn_m.
@@ -567,6 +583,33 @@ class session_state {
   }
   // The server's converter, asked at each convert request (it may be turned off).
   void set_converter(converter_fn fn) { converter_ = std::move(fn); }
+  using thumbs_fn = std::function<std::shared_ptr<thumbs::service>()>;
+  void set_thumbs(thumbs_fn fn) { thumbs_ = std::move(fn); }
+
+  // The tile maker's answer for stream `id` (a worker's thread, or the pump's on a hit).
+  void thumbed(std::uint32_t id, thumbs::outcome o, const std::string& file) {
+    io::file_reader reader;
+    const bool opened = o == thumbs::outcome::ok && reader.open(file, io::read_mode::sequential).has_value();
+    std::lock_guard lock(m_);
+    for (auto& t : streams_) {
+      if (t->id != id || t->kind != op::thumb || !t->waiting) continue;
+      t->waiting = false;
+      if (opened && reader.size() > 0 && reader.size() <= kMaxThumbBytes) {
+        t->reader = std::move(reader);
+        t->at = 0;
+        t->remaining = t->reader.size();
+      } else {
+        t->has_end = true;
+        t->end = o == thumbs::outcome::not_a_picture || o == thumbs::outcome::off ? end_code::unsupported
+                 : o == thumbs::outcome::busy                                     ? end_code::too_many
+                                                                                  : end_code::error;
+        if (o == thumbs::outcome::not_a_picture) t->end_json = why_json(kWhyNotAPicture);
+        if (o == thumbs::outcome::off) t->end_json = why_json(kWhyConvertOff);
+      }
+      cv_.notify_all();
+      break;
+    }
+  }
 
   // The converter's answer for stream `id` (its worker's thread, or the pump's on a hit).
   void converted(std::uint32_t id, convert::outcome o, const std::string& file, const convert_plan* plan) {
@@ -782,7 +825,7 @@ class session_state {
     return std::any_of(streams_.begin(), streams_.end(), [&](const auto& s) { return can_run(*s); });
   }
   [[nodiscard]] static bool finished(const stream& s) noexcept {
-    if (s.kind == op::convert) return !s.waiting && (s.has_end ? s.end_sent : s.remaining == 0);
+    if (s.kind == op::convert || s.kind == op::thumb) return !s.waiting && (s.has_end ? s.end_sent : s.remaining == 0);
     return s.kind == op::read_range ? s.remaining == 0 : s.body_at >= s.body.size();
   }
 
@@ -905,6 +948,7 @@ class session_state {
     if (r.kind == op::write) return open_write(r, *root);
     if (r.kind == op::claims) return open_claims(r, *root);
     if (r.kind == op::convert) return r.meta ? send_end(r.id, end_code::refused) : open_convert(r, *root);
+    if (r.kind == op::thumb) return r.meta ? send_end(r.id, end_code::refused) : open_thumb(r, *root);
     const std::string rel = r.meta ? (r.rel.empty() ? std::string(kBackupMetaFolder) : std::string(kBackupMetaFolder) + "/" + r.rel) : r.rel;
     if (r.kind == op::read_range && rel.empty()) return send_end(r.id, end_code::refused);
     if (r.kind == op::stat) {
@@ -1046,6 +1090,49 @@ class session_state {
         if (inbox->s) inbox->s->converted(id, o, file, nullptr);
       });
     }
+    return true;
+  }
+
+  // ---- thumb (issue #835) -------------------------------------------------------------------
+
+  bool open_thumb(const open_request& r, const root_config& root) {
+    const auto maker = thumbs_ ? thumbs_() : nullptr;
+    if (!maker) return send_end(r.id, end_code::unsupported, why_json(kWhyConvertOff));
+    // The same walk as a read: no link at any part. The maker gets the path it checked.
+    auto st = io::stat_beneath(root.path, r.rel);
+    if (!st) return send_failed(r.id, root, st.error());
+    if (st->is_directory) return send_end(r.id, end_code::refused);
+    thumbs::source src;
+    src.path = root.path;
+    if (!src.path.empty() && src.path.back() != '/' && src.path.back() != '\\') src.path += '/';
+    src.path += r.rel;
+    src.root_id = root.id;
+    src.rel = r.rel;
+    src.size = st->size;
+    src.mtime = st->mtime_unix;
+    auto s = std::make_unique<stream>();
+    s->id = r.id;
+    s->kind = op::thumb;
+    s->credit = r.credit;
+    s->waiting = true;
+    bool duplicate = false;
+    {
+      std::lock_guard lock(m_);
+      opening_ = 0;
+      if (opening_cancelled_) return true;
+      s->credit = static_cast<std::uint32_t>(
+          std::min<std::uint64_t>(std::uint64_t{s->credit} + opening_credit_, kMaxStreamCredit));
+      duplicate = std::any_of(streams_.begin(), streams_.end(), [&](const auto& t) { return t->id == r.id; });
+      if (!duplicate) streams_.push_back(std::move(s));
+    }
+    if (duplicate) return send_end(r.id, end_code::bad_request);
+    // Registered first: a cache hit answers on this thread, before this returns.
+    const auto inbox = inbox_;
+    const std::uint32_t id = r.id;
+    maker->thumb(src, r.edge, [inbox, id](thumbs::outcome o, const std::string& file) {
+      std::lock_guard lock(inbox->m);
+      if (inbox->s) inbox->s->thumbed(id, o, file);
+    });
     return true;
   }
 
@@ -1462,7 +1549,7 @@ class session_state {
       for (const auto& h : held) book->drop(h);
     }
   };
-  static constexpr const char* kChangeClaim = "\x01";
+  static constexpr const char* kChangeClaim = trash::kChangeClaim;  // a restore holds names as this does
   // Names a move's copy and a write's unfinished copy have: never carried, never walked into.
   static bool working_name(std::string_view name) {
     return name.ends_with(".mvpart") || name.ends_with(".mvmove");
@@ -1860,14 +1947,14 @@ class session_state {
 
   // One chunk of `s`. False ends the session.
   bool step(stream& s, std::vector<std::uint8_t>& buf) {
-    if (s.kind == op::convert && s.has_end) {
+    if ((s.kind == op::convert || s.kind == op::thumb) && s.has_end) {
       {
         std::lock_guard lock(m_);
         s.end_sent = true;
       }
       return send_end(s.id, s.end, s.end_json);
     }
-    if (s.kind == op::read_range || s.kind == op::convert) {
+    if (s.kind == op::read_range || s.kind == op::convert || s.kind == op::thumb) {
       const std::size_t chunk = s.bulk ? kBulkChunk : kInteractiveChunk;
       std::size_t want = 0;
       {
@@ -1932,6 +2019,7 @@ class session_state {
   config_fn cfg_;
   std::function<bool(const root_config&)> root_present_;
   converter_fn converter_;
+  thumbs_fn thumbs_;
   std::shared_ptr<convert_inbox> inbox_ = std::make_shared<convert_inbox>();
   const std::uint32_t ops_;
   admin_fn admin_;
@@ -2040,7 +2128,8 @@ void server::state::session(conn& c, std::optional<message> first_message) {
       const bool may_admin = c.is_owner || may_admin_remotely(c);
       ops = hello->ops & (kAllOps | (c.is_owner ? 0 : kWriteOp | kWritesAtOnceOp | kChangeOps | kClaimsOp) | (may_admin ? kAdminOp : 0) |
                           (c.relayed && !punched && !lan_only ? kUpgradeOp : 0) |
-                          (converter() ? kConvertOp : 0) | (albums.sync ? kAlbumsOp : 0));
+                          (converter() ? kConvertOp : 0) | (albums.sync ? kAlbumsOp : 0) |
+                          (thumbs_now() ? kThumbOp : 0));
     }
   }
   std::string extra = (ops & kAdminOp) != 0 ? owner_fields() : std::string();
@@ -2141,6 +2230,7 @@ void server::state::session(conn& c, std::optional<message> first_message) {
                   &book, c.device, [this, &c](const root_config& root) { return device_may_write(c, root); });
   s.set_root_present(root_present);
   s.set_converter([this] { return converter(); });
+  s.set_thumbs([this] { return thumbs_now(); });
   s.set_copy_moves(copy_moves);
   s.set_during_copy(during_copy);
   s.set_all_config([this] { return cfg(); });
@@ -2753,7 +2843,7 @@ std::string server::state::owner_fields() {
   const auto s = owner::load(*store, v);
   json::writer w;
   w.begin_object().key("features").begin_array().string(kFeaturePassphrase).string(kFeatureRelay).string(kFeatureBackup).string(kFeatureUsers);
-  w.string(kFeatureAddresses).string(kFeaturePhoneLock);
+  w.string(kFeatureAddresses).string(kFeaturePhoneLock).string(kFeatureTrash);
   if (vpn_offered) w.string(kFeatureVpn);
   w.end_array();
   w.key("relay").string(cfg()->relay);  // the address only: the key never leaves the store
@@ -3223,7 +3313,9 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
   // What adds access, or changes what is served, needs an unlocked session
   // once there is a passphrase (§3.4). Revoking and reading never do.
   if (*what == "add_device" || *what == "pair_code" || *what == "add_root" || *what == "remove_root" ||
-      *what == "set_relay" || *what == "set_backup" || *what == "set_vpn") {
+      *what == "set_relay" || *what == "set_backup" || *what == "set_vpn" ||
+      // A folder's trash (#834): putting a file back changes what is served, emptying deletes for good.
+      *what == "trash_restore" || *what == "trash_empty" || *what == "set_trash_days") {
     // (grant and guest_code check for themselves.)
     if (auto refused = needs_unlock(c)) return *refused;
   }
@@ -3642,10 +3734,59 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
         w.key("used").integer(static_cast<std::int64_t>(space.used)).key("room").integer(static_cast<std::int64_t>(space.room));
         w.end_object();
       }
+      // What its trash holds (#834): still on that disk, and in a backup folder's count, until emptied.
+      if (const auto t = trash::size_of(r); t.files != 0 || t.bytes != 0) {
+        w.key("trash").begin_object().key("bytes").integer(static_cast<std::int64_t>(t.bytes));
+        w.key("files").integer(static_cast<std::int64_t>(t.files)).end_object();
+      }
       w.end_object();
     }
-    w.end_array().end_object();
+    w.end_array();
+    w.key("trash_days").integer(cfg()->trash_days);  // the trash's automatic emptying (#834)
+    w.end_object();
     return {end_code::ok, w.take()};
+  }
+  if (*what == "set_trash_days") {
+    // {"days": 0 | 30 | 90 | 365}: every folder's trash empties itself of days that old (0: never).
+    const auto days = doc->integer("days");
+    if (!days || !trash::valid_auto_days(*days)) return {end_code::bad_request, {}};
+    {
+      std::lock_guard lock(claim_m);  // one change of serve.json at a time
+      config next = *cfg();
+      next.trash_days = *days;
+      if (!publish_config(std::move(next))) return {end_code::error, {}};
+    }
+    {
+      std::lock_guard lock(trash_m);
+      trash_poke = true;  // applied now, not at the next day
+    }
+    trash_cv.notify_all();
+    return {end_code::ok, "{}"};
+  }
+  // ---- a named folder's trash (#834, serve_trash.h): its owner sees, restores and empties it ----
+  if (*what == "trash_list" || *what == "trash_restore" || *what == "trash_empty") {
+    const auto all = cfg();
+    const std::string id = text("root");
+    const auto it = std::find_if(all->roots.begin(), all->roots.end(), [&](const root_config& r) { return r.id == id; });
+    if (it == all->roots.end()) return {end_code::not_found, {}};
+    // A drive that is gone reads as offline, never as an empty trash (nor a place to restore to).
+    const auto st = io::stat_beneath(it->path, "");
+    if ((root_present && !root_present(*it)) || !st || !st->is_directory) {
+      return {end_code::not_found, "{\"why\":\"offline\"}"};
+    }
+    if (*what == "trash_list") {
+      const auto offset = doc->integer("offset").value_or(0);
+      const auto limit = doc->integer("limit").value_or(0);
+      if (offset < 0 || limit < 0) return {end_code::bad_request, {}};
+      return trash::list(*it, static_cast<std::size_t>(offset), static_cast<std::size_t>(limit));
+    }
+    if (*what == "trash_restore") return trash::restore(*it, text("day"), text("rel"), &book);
+    std::optional<std::int64_t> older;
+    if (doc->find("older_than_days")) {
+      older = doc->integer("older_than_days");
+      if (!older || *older < 0) return {end_code::bad_request, {}};
+    }
+    return trash::empty(*it, older, now(), &book);
   }
   // A backup folder's storage limit and reserve, both bytes ({"limit","reserve"}).
   const auto backup_sizes = [&](const json::value& b, std::uint64_t& limit, std::uint64_t& reserve) {
@@ -3972,6 +4113,39 @@ void server::state::cut_unpaired() {
   }
 }
 
+void server::state::trash_loop() {
+  std::int64_t last_day = std::numeric_limits<std::int64_t>::min(), last_days = 0;
+  std::unique_lock lock(trash_m);
+  while (!stopping.load()) {
+    const std::int64_t days = cfg()->trash_days;
+    const std::int64_t today = now() / 86400 - (now() % 86400 < 0 ? 1 : 0);
+    if (days != 0 && (today != last_day || days != last_days)) {
+      lock.unlock();
+      (void)empty_old_trash(days);
+      lock.lock();
+      last_day = today;
+    }
+    last_days = days;
+    trash_cv.wait_for(lock, trash_check, [&] { return stopping.load() || trash_poke; });
+    trash_poke = false;
+  }
+}
+
+std::uint64_t server::state::empty_old_trash(std::int64_t days) {
+  std::uint64_t files = 0;
+  const auto all = cfg();
+  for (const auto& r : all->roots) {
+    if (stopping.load()) break;
+    // A folder whose drive is gone is left alone: its trash is not there to empty.
+    if (root_present && !root_present(r)) continue;
+    const auto st = io::stat_beneath(r.path, "");
+    if (!st || !st->is_directory) continue;
+    const auto done = trash::empty(r, days, now(), &book);
+    if (const auto doc = json::parse(done.second, 2)) files += static_cast<std::uint64_t>(doc->integer("count").value_or(0));
+  }
+  return files;
+}
+
 void server::state::watch_loop() {
   std::unique_lock lock(watch_m);
   while (!stopping.load()) {
@@ -4028,6 +4202,7 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   st.now_unix = o.now_unix;
   st.now_steady = o.now_steady;
   st.min_answer_gap = std::chrono::milliseconds(std::max(0, o.min_answer_gap_ms));
+  if (o.trash_check_ms > 0) st.trash_check = std::chrono::milliseconds(o.trash_check_ms);
   st.store = o.store;
   st.loopback_only = o.loopback_only;
   st.max_sessions = o.max_sessions;
@@ -4082,6 +4257,7 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   st.during_copy = o.during_copy;
   st.storage = o.storage;
   st.conv = o.converter;
+  st.thumb_maker = o.thumbs;
   st.vpn_offered = o.vpn && !o.lan_only;
   st.vpn_tweak = o.vpn_tweak;
   if (want_udp) {
@@ -4101,6 +4277,7 @@ result<std::unique_ptr<server>> server::start(const options& o) {
   }
   st.acceptor = std::thread([&st] { st.accept_loop(); });
   st.watcher = std::thread([&st] { st.watch_loop(); });
+  st.trasher = std::thread([&st] { st.trash_loop(); });  // at start, then once a day
   if (!o.lan_only) st.relayer = std::thread([&st] { st.relay_loop(); });  // the nearby one never waits at a relay
   if (st.vpn_offered && o.cfg.vpn_port != 0) {
     std::lock_guard vl(st.vpn_m);
@@ -4543,6 +4720,11 @@ void server::set_converter(std::shared_ptr<convert::service> c) {
   st_->conv = std::move(c);
 }
 
+void server::set_thumbs(std::shared_ptr<thumbs::service> t) {
+  std::lock_guard lock(st_->conv_m);
+  st_->thumb_maker = std::move(t);
+}
+
 void server::recheck_devices() noexcept {
   try {
     st_->forget_write_access();  // a revoked device's next change (or a copy's next file) is refused
@@ -4558,6 +4740,11 @@ void server::stop() noexcept {
   if (st_->udp) st_->udp->on_open(nullptr);  // no new stream; the ones running end below
   if (st_->acceptor.joinable()) st_->acceptor.join();
   if (st_->watcher.joinable()) st_->watcher.join();
+  {
+    std::lock_guard lock(st_->trash_m);  // no lost wakeup for the trash's thread
+  }
+  st_->trash_cv.notify_all();
+  if (st_->trasher.joinable()) st_->trasher.join();
   {
     std::lock_guard lock(st_->relay_m);  // no lost wakeup for the relay thread or a waiter
   }

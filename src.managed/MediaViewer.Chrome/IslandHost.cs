@@ -83,8 +83,9 @@ public static partial class IslandHost
         public const int OpenCollections = 233;  // command_id::open_collections
         public const int AddToAlbum = 234;       // command_id::add_to_album
         public const int AlbumFromFolder = 235;  // command_id::album_from_folder
-        public const int ClearoutOpen = 236;   // command_id::clearout_open (#832)
-        public const int ClearoutReview = 242; // command_id::clearout_review: arg 1 on, 0 off, 2 off + leave the list
+        public const int ViewModeCycle = 237;  // command_id::view_mode_cycle (#581)
+        public const int ClearoutOpen = 238;   // command_id::clearout_open (#832)
+        public const int ClearoutReview = 244; // command_id::clearout_review: arg 1 on, 0 off, 2 off + leave the list
         // Milestone G: arg 1/0 = the Import add-on is loaded / absent (its
         // commands exist only while it is). OpenPath: native pulls the path
         // with TakeTreePath and opens it in the viewer.
@@ -1567,6 +1568,7 @@ public static partial class IslandHost
         AddGoItems(flyout);  // issue #220 (IslandHost.FileMenu.cs)
         flyout.Items.Add(Sep());
         flyout.Items.Add(Item("Clipping warnings", KeyOf(Command.Clipping), () => Send(Command.Clipping)));
+        flyout.Items.Add(Item("View aids", KeyOf(Command.ViewModeCycle), () => Send(Command.ViewModeCycle)));
         flyout.Items.Add(Item("Frame-time overlay", KeyOf(Command.Overlay), () => Send(Command.Overlay)));
         flyout.Items.Add(Item("Keyboard shortcuts", KeyOf(Command.Help), () => Send(Command.Help)));
     }

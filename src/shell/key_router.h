@@ -56,6 +56,10 @@ struct view_state {
   // (owner call G: A/D are dead while strokes are pending).
   bool tool = false;
   bool tool_pending = false;
+  // Issue #578: two-up compare is up over a still, and whether its left half
+  // is a pinned reference. Esc unpins first, then leaves compare.
+  bool compare = false;
+  bool compare_pinned = false;
   // #832 S2: a Clear-out review is on the canvas (the AI chrome's list). Review
   // mode layers over the item's own mode while nothing covers the canvas.
   bool review = false;
@@ -84,6 +88,10 @@ enum class back_target : std::uint8_t {
   // docs/plans/edit-refresh.md S3: put the canvas tool down (strokes kept,
   // dimmed). Appended: after crop, before the pane.
   tool,
+  // Issue #578: drop compare's pinned reference, then leave compare. Appended;
+  // after the gallery (which covers the canvas), before slideshow / fullscreen.
+  compare_unpin,
+  compare,
   // #832 S2: leave the Clear-out review (its decisions are kept), before the
   // result list it is shown in. Appended.
   review,

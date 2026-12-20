@@ -30,8 +30,15 @@ struct MediaTile: View {
   /// Whether the last drawing painted a picture. A box, not state: written while drawing, read
   /// when a picture arrives, and never a reason to draw again.
   @State private var drawn = Drawn()
+  /// #833: bumped when an item is shown or blurred again, so the tile loads its picture again.
+  @State private var sensitiveTurn = 0
 
   private final class Drawn { var painted = false }
+
+  private struct LoadKey: Hashable {
+    let id: MediaID
+    let turn: Int
+  }
 
   private struct Loaded {
     let id: MediaID
@@ -65,7 +72,8 @@ struct MediaTile: View {
       .overlay(alignment: .bottomLeading) { caption }
       .overlay(alignment: .bottomTrailing) { badge }
       .contentShape(Rectangle())
-      .task(id: entry.item.id) { await load() }
+      .task(id: LoadKey(id: entry.item.id, turn: sensitiveTurn)) { await load() }
+      .onReceive(NotificationCenter.default.publisher(for: SensitiveImages.changed)) { _ in sensitiveTurn += 1 }
   }
 
   /// The ladder, off the main thread: the tile from the phone, then the sharper JPEG-512. Nothing
