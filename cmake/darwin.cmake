@@ -282,6 +282,8 @@ add_library(mv_image STATIC
   src/image/half.h
   src/image/pipeline.cpp
   src/image/pipeline_mac.cpp
+  src/image/histogram64.cpp
+  src/image/histogram64.h
   src/image/upload_mac.mm
   src/image/thumb.cpp
   src/image/sensitive_blur.cpp
@@ -508,7 +510,9 @@ add_library(mv::clip ALIAS mv_clip)
 # MediaViewerClipJob -- encode and decode jobs out of process (docs/design/12
 # 2026-09-25). Beside mediaviewer_lab; macpack.py puts it in Contents/Helpers.
 add_executable(MediaViewerClipJob tools/clipjob/main.cpp)
-target_link_libraries(MediaViewerClipJob PRIVATE mv_clip)
+target_link_libraries(MediaViewerClipJob PRIVATE mv_clip mv_image)
+# Issue #835: the server's small JPEGs (--thumb), through the viewer's own still pipeline.
+target_compile_definitions(MediaViewerClipJob PRIVATE MV_CLIPJOB_THUMBS=1)
 target_include_directories(MediaViewerClipJob PRIVATE src)
 
 # ---------------------------------------------------------------------------
@@ -1050,6 +1054,7 @@ if(MV_BUILD_TESTS)
     tests/test_print_layout.cpp
     tests/test_edit_workspace.cpp
     tests/test_compare_source.cpp
+    tests/test_culling.cpp
     tests/test_pane_width.cpp
     tests/test_video_timeline.cpp
     tests/test_export_carried.cpp

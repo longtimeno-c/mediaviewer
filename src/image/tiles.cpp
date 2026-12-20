@@ -554,6 +554,7 @@ result<gpu_image> upload_tiled(ID3D11Device* device, std::shared_ptr<const displ
   out.icc_tagged = full->icc_tagged;
   out.quality = gpu_quality::full;
   out.mean_luma = mean_luma(*full);
+  out.histogram = sample_histogram(*full);  // issue #582
   auto set = std::make_shared<tile_set>(device, std::move(source), gen, &service);
   service.serve(set);
   // The handle everyone outside the service holds. When its last holder lets

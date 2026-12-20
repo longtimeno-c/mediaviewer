@@ -781,6 +781,27 @@ lowers its own priority and encodes on the hardware encoder only. `driftwire hos
 names the helper); state.json `"convert":{"on","available","encoder","busy"}`; `driftwire serve
 --convert-helper PATH` for a bare service. Tests `"[convert]"`; timings `"[.convert-bench]"`.
 
+### A desktop's tiles: `thumb` (2026-12-14, #835)
+
+`src/wire/serve_thumb.*`, `cli/convert_run.*` (`start_thumbs`). Op 14 `thumb` (bit `1u << 14`,
+`kThumbOp`, not in `kAllOps`): listed in `serve_caps` only while the server has a tile maker
+(`server::options::thumbs`, `set_thumbs`); afterwards a request is `unsupported {"why":"off"}`.
+`{"op":"thumb","root","rel","edge":512}` (`edge` 32..1024) streams a JPEG whose longest edge is
+at most `edge`, as a `read_range` once made, then `stream_end ok {"sent"}`; a file it makes none
+of (a clip, a document, unreadable) is `unsupported {"why":"not-a-picture"}`. The path walks
+`stat_beneath` first; hidden and escaping names are refused before the maker hears of them.
+
+`thumbs::service`: two workers for all sessions, newest ask first (the cells on screen), one making
+per key, at most 512 waiting (older ones `too_many`). Cache `serve/thumb-cache/<xx>/<BLAKE2b(folder
+id, rel, size, mtime, edge, format)>.jpg`, 1 GiB, oldest-used out; a file that is not a picture is
+remembered as `.none`. Each making is one run of the app's clip helper (`MediaViewerClipJob --thumb
+SRC EDGE OUT`, exit 0/1/2 not a picture; `--thumb-check` exit 0 where the helper is built with the
+image pipeline, `MV_CLIPJOB_THUMBS`), the viewer's own still path (embedded preview, DCT scaling,
+ICC, matte). `driftwire host` uses the helper the host knows (host.json `convert_helper`) whether
+or not clips are converted; `driftwire serve --convert-helper PATH` likewise. The desktop's
+`remote::library::tile` uses it when listed and falls back to reading the file when not. Tests
+`"[serve-thumb]"`, `"[remote-thumb]"`.
+
 ### Through the person's own relay
 
 Plan [nas-relay.md](../plans/nas-relay.md). No public relay: away from home a phone reaches the NAS

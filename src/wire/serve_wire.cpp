@@ -21,7 +21,7 @@ namespace mv::driftwire::serve {
 
 namespace {
 
-constexpr std::array<std::pair<op, const char*>, 14> kOps = {{{op::roots, "roots"},
+constexpr std::array<std::pair<op, const char*>, 15> kOps = {{{op::roots, "roots"},
                                                              {op::list, "list"},
                                                              {op::stat, "stat"},
                                                              {op::read_range, "read_range"},
@@ -34,7 +34,8 @@ constexpr std::array<std::pair<op, const char*>, 14> kOps = {{{op::roots, "roots
                                                              {op::remove, "delete"},
                                                              {op::writes_at_once, "writes_at_once"},
                                                              {op::claims, "claims"},
-                                                             {op::albums, "albums"}}};
+                                                             {op::albums, "albums"},
+                                                             {op::thumb, "thumb"}}};
 
 void write_refs(json::writer& w, const char* key, const std::vector<asset_ref>& refs) {
   if (refs.empty()) return;
@@ -254,6 +255,7 @@ std::vector<std::uint8_t> encode_open(const open_request& r) {
     write_refs(w, "drop", r.drops);
   }
   if (r.kind == op::convert) w.key("seg").integer(r.segment);
+  if (r.kind == op::thumb) w.key("edge").integer(r.edge);
   if (r.kind == op::move) w.key("to_root").string(r.to_root).key("to_rel").string(r.to_rel);
   if (r.kind == op::albums) {
     w.key("since").integer(r.since);
@@ -334,6 +336,11 @@ std::optional<open_request> parse_open(std::span<const std::uint8_t> body, bool&
     const auto seg = doc->integer("seg");
     if (!in_range(seg, -1, kMaxConvertSegments - 1) || r.rel.empty()) return std::nullopt;
     r.segment = *seg;
+  }
+  if (r.kind == op::thumb) {
+    const auto edge = doc->integer("edge");
+    if (!in_range(edge, kMinThumbEdge, kMaxThumbEdge) || r.rel.empty()) return std::nullopt;
+    r.edge = static_cast<std::uint32_t>(*edge);
   }
   if (r.kind == op::move) {
     const std::string* to_root = doc->str("to_root");

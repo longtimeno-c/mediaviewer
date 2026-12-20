@@ -59,6 +59,9 @@ enum MvMenuCmd : int32_t {
   kMenuBack, kMenuForward, kMenuEnclosing, kMenuNewFolder, kMenuPasteFiles,
   // docs/plans/albums.md (#819): File > Collections, Add to Album…, New Album from Folder….
   kMenuCollections, kMenuAddToAlbum, kMenuAlbumFromFolder,
+  // The culling set, one appended block. Issue #578: View > Compare with
+  // Previous (|) and Pin Compare Reference (P).
+  kMenuCompare, kMenuComparePin, kMenuViewMode,
 };
 typedef enum MvMenuCmd MvMenuCmd;
 
@@ -196,6 +199,11 @@ void mv_chrome_set_thumb_ready_callback(mv_chrome_thumb_ready_fn callback);
 // folder_model job, same contract as folder_model::request_thumb).
 // A no-op if `index` is out of range.
 void mv_chrome_request_thumb(int32_t index);
+// Issue #835: the last cell showing the item at `index` left the screen before
+// its thumbnail came. Another computer's tile is called off (it is a fetch over
+// the network); its callback then fires with NULL. Asking again later makes a
+// new request. [main-thread]
+void mv_chrome_thumb_gone(int32_t index);
 
 // Issue #429, the page sidebar. The host tells the sidebar what to show
 // through MVChromeHost (setPageSidebar(count:current:serial:), and

@@ -33,6 +33,11 @@ MV_API void detach_device(mv_session_t session);
 // Caller owns it until release_gpu_image. Wait-free: no mutex.
 [[nodiscard]] MV_API image::gpu_image* take_ready_image(mv_session_t session);
 MV_API void release_gpu_image(image::gpu_image* image);
+// Issue #578: a second owner of an image's texture (com_ptr copies, as the LRU's
+// clone), allocated here so release_gpu_image frees it on the same heap. A tiled
+// image's copy keeps only its resident overview (no tile set): compare's pinned
+// reference draws the overview, as compare's left half always has. Null in, null out.
+[[nodiscard]] MV_API image::gpu_image* share_gpu_image(const image::gpu_image* image);
 
 // PR 7 tiled pyramid (docs/design/04), for an image whose `tiles` is set. Render
 // thread only, never blocks: marks and requests what `view` needs, evicts over

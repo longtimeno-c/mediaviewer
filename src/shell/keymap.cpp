@@ -242,6 +242,8 @@ constexpr slug_row kSlugs[] = {
     {open_collections, "open_collections"},
     {add_to_album, "add_to_album"},
     {album_from_folder, "album_from_folder"},
+    {compare_pin, "compare_pin"},  // #578
+    {view_mode_cycle, "view_mode_cycle"},  // #581
 };
 
 struct claim {

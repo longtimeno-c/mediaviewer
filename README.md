@@ -160,6 +160,14 @@ Arrow keys or `A`/`D` browse, `Space` advances, `Insert` marks, `F7`/`F8` copy o
 `Delete` sends to the Recycle Bin, `F11` goes fullscreen, `F5` starts a slideshow. Cull a card on the keypad: `0`–`5` rate,
 `6`–`9` colour-label and `X` rejects, in the XMP that Lightroom and Bridge read, then View ▸ Show just the picks or one colour. Every key can be remapped in Settings (`Ctrl+,`).
 
+**Pick the keeper from a burst.** `|` puts the previous frame beside the current one under one linked
+camera (pan and zoom move both), and `P` pins a reference, so every frame you walk to is judged against that
+one pick. `Esc` unpins, then closes the compare.
+In fullscreen, where the toolbar is hidden, every rating, label or reject flashes on the photo
+for a moment, and `O` adds a live RGB histogram with the share of clipped highlights and crushed shadows.
+`Shift+P` lights the sharp edges in green (focus peaking) or shows one colour channel at a time, and
+`C` pressed twice holds the clipping warning steady instead of blinking.
+
 ## Video that lives with your photos
 
 Hardware-accelerated decode on the same surface as your photos. H.264, HEVC, VP9, AV1 and MPEG-2 (and Apple ProRes on the Mac),

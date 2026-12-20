@@ -11,6 +11,7 @@
 #include <string>
 
 #include "wire/serve_convert.h"
+#include "wire/serve_thumb.h"
 
 namespace mv::driftwire::cli {
 
@@ -30,5 +31,12 @@ struct convert_check {
 [[nodiscard]] std::shared_ptr<serve::convert::service> start_converter(const std::string& helper,
                                                                        const std::string& cache_dir,
                                                                        convert_check* found = nullptr);
+
+// The server's small JPEGs (issue #835) from the same helper (`--thumb SRC EDGE OUT`), its
+// cache in `cache_dir`. nullptr when the helper is not there or makes none (`--thumb-check`:
+// one built without the image pipeline, or one from before).
+[[nodiscard]] serve::thumbs::maker helper_thumb_maker(const std::string& helper);
+[[nodiscard]] std::shared_ptr<serve::thumbs::service> start_thumbs(const std::string& helper,
+                                                                   const std::string& cache_dir);
 
 }  // namespace mv::driftwire::cli

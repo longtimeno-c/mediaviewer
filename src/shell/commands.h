@@ -461,6 +461,13 @@ enum class command_id : std::uint16_t {
   open_collections,   // Ctrl/Cmd+L: albums, kept collections and suggestions
   add_to_album,       // Ctrl/Cmd+Shift+L: the selection (or the item on screen) into an album
   album_from_folder,  // no default key: the folder on screen as an album (snapshot or kept in step)
+  // The culling set (issues #578, #579, #581, #582, #602), one appended block.
+  // Issue #578 (docs/design/16 "View"): P pins the still on screen as two-up
+  // compare's left half, so a burst walks against one fixed pick; again unpins.
+  compare_pin,
+  // Issue #581 (docs/design/16 "View"): Shift+P cycles the view mode: focus
+  // peaking, then red / green / blue / luma isolation, then back to normal.
+  view_mode_cycle,
   count
 };
 inline constexpr int kAddonCommandSlots = 8;

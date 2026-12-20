@@ -308,11 +308,13 @@ endfunction()
 set(MV_GFX_SHADERS "")
 set(_mv_blit_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/blit.hlsl")
 set(_mv_kernel_tokens "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/adjust_kernel_tokens.h")
-mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" vs_main vs_5_0 kBlitVsMain "${_mv_kernel_tokens}")
-mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" ps_main ps_5_0 kBlitPsMain "${_mv_kernel_tokens}")
-mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" ps_background ps_5_0 kBlitPsBackground "${_mv_kernel_tokens}")
-mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" vs_tile vs_5_0 kBlitVsTile "${_mv_kernel_tokens}")
-mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" ps_tile ps_5_0 kBlitPsTile "${_mv_kernel_tokens}")
+# Issue #581: blit.hlsl also includes the view aids' tokens.
+set(_mv_view_tokens "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/view_aids_tokens.h")
+mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" vs_main vs_5_0 kBlitVsMain "${_mv_kernel_tokens}" "${_mv_view_tokens}")
+mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" ps_main ps_5_0 kBlitPsMain "${_mv_kernel_tokens}" "${_mv_view_tokens}")
+mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" ps_background ps_5_0 kBlitPsBackground "${_mv_kernel_tokens}" "${_mv_view_tokens}")
+mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" vs_tile vs_5_0 kBlitVsTile "${_mv_kernel_tokens}" "${_mv_view_tokens}")
+mv_fxc(MV_GFX_SHADERS "${_mv_blit_hlsl}" ps_tile ps_5_0 kBlitPsTile "${_mv_kernel_tokens}" "${_mv_view_tokens}")
 set(_mv_video_blit_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/video_blit.hlsl")
 mv_fxc(MV_GFX_SHADERS "${_mv_video_blit_hlsl}" vs_main vs_5_0 kVideoBlitVsMain "${_mv_kernel_tokens}")
 mv_fxc(MV_GFX_SHADERS "${_mv_video_blit_hlsl}" ps_main ps_5_0 kVideoBlitPsMain "${_mv_kernel_tokens}")
@@ -324,6 +326,8 @@ add_library(mv_gfx STATIC
   src/gfx/device.cpp
   src/gfx/adjust_kernel.h
   src/gfx/adjust_kernel_tokens.h
+  src/gfx/view_aids.h
+  src/gfx/view_aids_tokens.h
   src/gfx/pacer.cpp
   src/gfx/swapchain.cpp
   src/gfx/blit.cpp
@@ -529,6 +533,8 @@ add_library(mv_image STATIC
   src/image/linear.h
   src/image/half.h
   src/image/pipeline.cpp
+  src/image/histogram64.cpp
+  src/image/histogram64.h
   src/image/upload.cpp
   src/image/tiles.cpp
   src/image/thumb.cpp
@@ -800,7 +806,9 @@ file(GENERATE
 # (docs/design/08 "Execution & UX"; docs/design/12 2026-09-25). Beside MediaViewer.exe; no
 # mv_ prefix, so tools/package/build-release.ps1 ships it in the payload.
 add_executable(MediaViewerClipJob tools/clipjob/main.cpp)
-target_link_libraries(MediaViewerClipJob PRIVATE mv_clip mv_project_options shell32)  # shell32: CommandLineToArgvW (the phone's conversion)
+target_link_libraries(MediaViewerClipJob PRIVATE mv_clip mv_image mv_project_options shell32)  # shell32: CommandLineToArgvW (the phone's conversion)
+# Issue #835: the server's small JPEGs (--thumb), through the viewer's own still pipeline.
+target_compile_definitions(MediaViewerClipJob PRIVATE MV_CLIPJOB_THUMBS=1)
 target_include_directories(MediaViewerClipJob PRIVATE src)
 mv_asan_runtime_beside(MediaViewerClipJob)
 
@@ -1308,6 +1316,8 @@ if(MV_BUILD_TESTS)
     src/shell/edit_workspace.cpp
     # docs/design/20 "Compare": what the still is compared with, the split's maths.
     tests/test_compare_source.cpp
+    # The culling set (issues #578, #579, #581, #582, #602): pure parts.
+    tests/test_culling.cpp
     # The right column's width (docs/plans/edit-refresh.md §2.1).
     tests/test_pane_width.cpp
     # PR 30: the Video Editor's timeline.

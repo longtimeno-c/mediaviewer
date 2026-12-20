@@ -10,6 +10,7 @@
 
 #include "codec/format.h"
 #include "gfx/device.h"
+#include "image/histogram64.h"
 
 namespace mv::image {
 
@@ -46,6 +47,9 @@ struct gpu_image {
   // embedded JPEG and LibRaw's render of the same frame differ by up to ~40
   // levels; the render thread lengthens the refinement fade when they do.
   std::uint8_t mean_luma = 0;
+  // Issue #582: the O overlay's histogram, measured on the same worker pass.
+  // Copied with the image (lru_put / clone_gpu), so an LRU hit carries it.
+  histogram64 histogram;
 
   // Images above ~64 MP or wider than the texture limit (docs/design/04 "Tiled
   // pyramid"): `texture` is the always-resident overview and the tiles are
