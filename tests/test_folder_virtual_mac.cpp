@@ -59,7 +59,7 @@ TEST_CASE("a list of virtual items lists as given and tiles through the provider
   std::atomic<int> asked{0};
   const std::vector<std::uint8_t> jpeg = red_jpeg();
   mv::shell::folder_model folder;
-  folder.set_virtual_items("photos:", [&](const std::string& key) -> mv::result<std::vector<std::uint8_t>> {
+  folder.set_virtual_items("photos:", [&](const std::string& key, const mv::job_context*) -> mv::result<std::vector<std::uint8_t>> {
     ++asked;
     if (key == "photos:GONE") return mv::err(mv::status::not_found);
     return jpeg;
@@ -241,7 +241,7 @@ TEST_CASE("another computer's tiles run newest first; Photos assets in order", "
   std::vector<std::string> order;
   std::atomic<bool> gate{false};
   mv::shell::folder_model folder;
-  const auto provider = [&](const std::string& key) -> mv::result<std::vector<std::uint8_t>> {
+  const auto provider = [&](const std::string& key, const mv::job_context*) -> mv::result<std::vector<std::uint8_t>> {
     {
       std::lock_guard lock(m);
       order.push_back(key);
@@ -295,6 +295,96 @@ TEST_CASE("another computer's tiles run newest first; Photos assets in order", "
     std::lock_guard lock(m);
     CHECK(order == want);
   }
+  folder.close();
+  jobs.shutdown();
+  mv::io::set_thumb_cache_dir_override("");
+}
+
+// #835: another computer's tile whose cell has gone is called off through the provider's ctx,
+// while it waits and while it fetches; one still on screen is made. Opening another list calls
+// off every one.
+TEST_CASE("a remote tile whose cell went is called off through the provider's ctx", "[shell][folder][remote]") {
+  scratch_dir d("folder_virtual_gone");
+  fs::create_directories(d / "thumbs");
+  mv::io::set_thumb_cache_dir_override(utf8(d / "thumbs"));
+  mv::job_system jobs;
+  REQUIRE(jobs.start(4) == mv::status::ok);
+  const std::vector<std::uint8_t> jpeg = red_jpeg();
+  std::atomic<int> running{0}, cancelled{0}, made{0};
+  mv::shell::folder_model folder;
+  folder.set_virtual_items("remote:", [&](const std::string&, const mv::job_context* ctx) -> mv::result<std::vector<std::uint8_t>> {
+    REQUIRE(ctx);
+    ++running;
+    // A fetch: it polls its ctx, as library::tile does, for up to 5 s.
+    for (int i = 0; i < 2500; ++i) {
+      if (ctx->cancelled()) {
+        ++cancelled;
+        return mv::err(mv::status::cancelled);
+      }
+      if (i == 50) break;  // 100 ms: done, unless called off first
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ++made;
+    return jpeg;
+  });
+  const std::string prefix = "remote:0123456789abcdef/0123456789abcdef/";
+  std::vector<mv::shell::folder_model::list_entry> entries;
+  for (int i = 0; i < 3; ++i) {
+    mv::shell::folder_model::list_entry e;
+    e.path_utf8 = prefix + "IMG_" + std::to_string(i) + ".JPG";
+    e.is_virtual = true;
+    e.name_utf8 = "IMG_" + std::to_string(i) + ".JPG";
+    e.mtime_unix = 1'700'000'000 + i;
+    e.size = 3'000'000;
+    entries.push_back(e);
+  }
+  REQUIRE(folder.open_list("List", entries, jobs));
+  std::mutex m;
+  std::vector<std::pair<std::string, std::string>> ready;
+  const auto on_ready = [&](std::string path, std::string thumb) {
+    std::lock_guard lock(m);
+    ready.emplace_back(std::move(path), std::move(thumb));
+  };
+  folder.request_thumb(entries[0].path_utf8, entries[0].mtime_unix, entries[0].size, on_ready);
+  folder.request_thumb(entries[1].path_utf8, entries[1].mtime_unix, entries[1].size, on_ready);
+  for (int i = 0; i < 500 && running.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  folder.thumb_gone(entries[0].path_utf8);  // scrolled away mid-fetch
+  for (int i = 0; i < 2000; ++i) {
+    {
+      std::lock_guard lock(m);
+      if (ready.size() == 2) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  {
+    std::lock_guard lock(m);
+    REQUIRE(ready.size() == 2);
+    for (const auto& [path, thumb] : ready) {
+      if (path == entries[0].path_utf8) CHECK(thumb.empty());
+      if (path == entries[1].path_utf8) CHECK_FALSE(thumb.empty());
+    }
+    ready.clear();
+  }
+  CHECK(cancelled.load() == 1);
+  CHECK(made.load() == 1);
+  // Asked again (it came back on screen): a new request, made.
+  folder.request_thumb(entries[0].path_utf8, entries[0].mtime_unix, entries[0].size, on_ready);
+  // And one asked as another list opens is called off by the open.
+  folder.request_thumb(entries[2].path_utf8, entries[2].mtime_unix, entries[2].size, on_ready);
+  for (int i = 0; i < 500 && running.load() < 4; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  REQUIRE(folder.open_list("Other", {}, jobs));
+  for (int i = 0; i < 2000; ++i) {
+    {
+      std::lock_guard lock(m);
+      if (ready.size() == 2) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  {
+    std::lock_guard lock(m);
+    CHECK(ready.size() == 2);
+  }
+  CHECK(cancelled.load() == 3);
   folder.close();
   jobs.shutdown();
   mv::io::set_thumb_cache_dir_override("");

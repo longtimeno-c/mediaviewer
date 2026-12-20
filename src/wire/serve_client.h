@@ -95,6 +95,13 @@ class client {
   [[nodiscard]] result<std::unique_ptr<read_stream>> convert_segment(const std::string& root, const std::string& rel,
                                                                      std::uint32_t k, std::uint32_t window = 1024 * 1024);
 
+  // A picture's small JPEG made on the service (issue #835; kThumbOp in caps), as a read_range
+  // of it: its first chunk comes once the service has made it. status::unsupported_format when
+  // the service lists no `thumb`; a stream that ends unsupported is a file it makes none of.
+  [[nodiscard]] result<std::unique_ptr<read_stream>> thumb(const std::string& root, const std::string& rel,
+                                                           std::uint32_t edge = kDefaultThumbEdge,
+                                                           std::uint32_t window = 1024 * 1024);
+
   [[nodiscard]] result<std::vector<root_info>> roots(end_code* code = nullptr);
   // `meta`: under a backup folder's kBackupMetaFolder (serve_wire.h, "writes").
   // `truncated`, when given, says the service cut the listing short (kMaxListBytes).

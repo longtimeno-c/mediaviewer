@@ -102,6 +102,7 @@ add_library(mv_wire STATIC
   ${_W}/known.cpp ${_W}/known.h
   ${_W}/serve_wire.cpp ${_W}/serve_wire.h
   ${_W}/serve_convert.cpp ${_W}/serve_convert.h
+  ${_W}/serve_thumb.cpp ${_W}/serve_thumb.h
   ${_W}/owner_pass.cpp ${_W}/owner_pass.h
   ${_W}/grants.cpp ${_W}/grants.h
   ${_W}/share_users.cpp ${_W}/share_users.h
