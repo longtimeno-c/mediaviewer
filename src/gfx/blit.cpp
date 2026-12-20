@@ -25,7 +25,7 @@ struct alignas(16) blit_cb {
   float image_w, image_h;
   float origin_x, origin_y;
   float texture_w, texture_h;
-  float unused0, clipping, time, grid;  // unused0: the retired background mode (#408)
+  float view_mode, clipping, time, grid;  // view_mode: issue #581, the retired background mode's slot (#408)
   float map0[4];
   float map1[4];
   float inv0[4];
@@ -193,7 +193,8 @@ void blitter::bind_camera(ID3D11DeviceContext* ctx, const blit_params& p, float 
   cb.origin_y = p.origin_y;
   cb.texture_w = texture_w;
   cb.texture_h = texture_h;
-  cb.clipping = p.clipping ? 1.0f : 0.0f;
+  cb.clipping = static_cast<float>(p.clipping);
+  cb.view_mode = static_cast<float>(p.view_mode);  // issue #581, the old unused0
   cb.time = p.time_seconds;
   cb.grid = p.pixel_grid ? 1.0f : 0.0f;
   for (int i = 0; i < 3; ++i) cb.theme_background[i] = p.theme_background[i];

@@ -253,6 +253,14 @@ struct CoverThumb: View {
   var side: CGFloat = 56
   @Environment(AppModel.self) private var model
   @State private var image: UIImage?
+  /// #833: bumped when a picture is shown or blurred again, so the cover is asked for again
+  /// (the image ladder blurs what is sensitive), as MediaTile does.
+  @State private var sensitiveTurn = 0
+
+  private struct LoadKey: Hashable {
+    let id: MediaID?
+    let turn: Int
+  }
 
   var body: some View {
     Theme.surface
@@ -266,9 +274,13 @@ struct CoverThumb: View {
       }
       .clipShape(RoundedRectangle(cornerRadius: 6))
       .accessibilityHidden(true)
-      .task(id: item?.id) {
+      .task(id: LoadKey(id: item?.id, turn: sensitiveTurn)) {
         guard let item else { return }
         image = await model.services.images.thumbnail(for: item)
+      }
+      .onReceive(NotificationCenter.default.publisher(for: SensitiveImages.changed)) { _ in
+        image = nil  // the cached image (blurred or not, as now) shows until the new one lands
+        sensitiveTurn += 1
       }
   }
 }

@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "codec/format.h"
+#include "image/histogram64.h"
 
 namespace mv::image {
 
@@ -38,6 +39,9 @@ struct gpu_image_mac {
   codec::format_family format = codec::format_family::unknown;
   bool icc_tagged = false;
   std::uint8_t mean_luma = 0;
+  // Issue #582: the O overlay's histogram, measured at upload; share() and the
+  // still cache carry it, so a cache hit never recomputes it.
+  histogram64 histogram;
   std::uint64_t item_id = 0;
   bool preview = false;
   // The file's page count (display_image::page_count): kept with the texture so

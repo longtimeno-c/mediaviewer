@@ -384,6 +384,10 @@ constexpr binding kBindings[] = {
     row(C('L'), mod_ctrl, kNotCrop, edge, open_collections),
     row(C('L'), mod_ctrl | mod_shift, kViewing, edge, add_to_album),
     row(key::none, mod_none, kViewing, edge, album_from_folder),
+    // The culling set, one appended block. Issue #578: plain P was trim
+    // preview only (kTrim); in browse it pins compare's reference.
+    row(C('P'), mod_none, kBrowse, edge, compare_pin),
+    row(C('P'), mod_shift, kViewing, edge, view_mode_cycle),  // #581
     // #832 S2: appended, unbound, the AI pack's while it is loaded. The review's
     // keys are live in mode::review only, which layers over the item's own mode.
     row(key::none, mod_none, kViewing, edge, clearout_open),
@@ -638,6 +642,8 @@ constexpr command_info kCommands[] = {
     {open_collections, "Collections"},
     {add_to_album, "Add to album…"},
     {album_from_folder, "Album from folder…"},
+    {compare_pin, "Pin compare reference"},
+    {view_mode_cycle, "View aids"},
     {clearout_open, "Clear out…"},
     {clearout_bin, "Bin (Clear out)"},
     {clearout_keep, "Keep (Clear out)"},

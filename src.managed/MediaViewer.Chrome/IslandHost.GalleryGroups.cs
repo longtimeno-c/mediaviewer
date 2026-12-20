@@ -633,7 +633,10 @@ public static partial class IslandHost
         FolderItemVm? vm = (uint)card.Cover < (uint)Items.Count ? Items[card.Cover] : null;
         var image = new Image { Width = MemoryCardSize, Height = MemoryCardSize, Stretch = Stretch.UniformToFill };
         Border placeholder = TilePlaceholder();
-        Grid box = ThumbBox(MemoryCardSize, 8, image, placeholder, out Border _);
+        // #833: the core picks a cover that is not blurred when the memory has one; a cover that
+        // is blurred (all of it is) carries the gallery's "hidden" glyph, as its tile does.
+        Grid box = ThumbBox(MemoryCardSize, 8, WithPlayBadge(image, false, 40, vm?.Sensitive == 1), placeholder,
+                            out Border _);
         void SetCover() => ShowTileImage(image, vm?.ThumbPath, Math.Min(512, (int)(MemoryCardSize * 2)), placeholder);
         SetCover();
         var title = new TextBlock

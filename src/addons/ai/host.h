@@ -168,6 +168,10 @@ class host {
   // unsupported_format on a host without (no Photos library, or older).
   [[nodiscard]] expected note_deleted_photos(const std::vector<std::string>& keys, bool withdraw = false) const;
   [[nodiscard]] result<std::vector<mv_addon_face_hint>> face_hints(const std::string& path) const;
+  // #833: a tile blurred past recognition, for the shared packs; an older host
+  // has none (has_jpeg_sensitive_blur() false: the asset's tiles are left out).
+  [[nodiscard]] bool has_jpeg_sensitive_blur() const noexcept;
+  [[nodiscard]] result<std::vector<std::uint8_t>> jpeg_sensitive_blur(std::span<const std::uint8_t> jpeg) const;
   [[nodiscard]] bool has_jpeg_face_crop() const noexcept;
   [[nodiscard]] result<std::vector<std::uint8_t>> jpeg_face_crop(std::span<const std::uint8_t> jpeg,
                                                                  const std::array<float, 4>& box, std::uint32_t max_edge,

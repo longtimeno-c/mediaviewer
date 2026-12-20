@@ -863,6 +863,25 @@ typedef struct mv_ai_api {
    *  "name","reason","items":[openable paths],"cover":index}]}. [worker-thread][no-block] */
   mv_status(MV_CALL* album_suggestions_json)(void* ctx, char* out, uint32_t cap, uint32_t* needed);
 
+
+  /* ---- sensitive content (#833) ----------------------------------------------------- */
+  /* The pictures to blur now (Settings "sensitive" on; the answering tower's
+   * scores under "sensitive_level"; a person's marks over both): each index
+   * path once, sorted, then MV_OK. Nothing while the setting is off. Copies
+   * a set the pack keeps in memory: no file, no SQL, no lock held while
+   * `visit` runs. `visit` returning 0 stops it: MV_ERR_CANCELLED.
+   * `*out_generation` (optional) is the set's generation, which
+   * sensitive_generation also gives: it moves whenever the set may have
+   * changed, and the pack posts MV_ADDON_EVENT_AI_SENSITIVE then. It is 0
+   * while the setting is off (the app offers no sensitive commands then). The set
+   * never leaves the machine and is never counted on screen. Marks go
+   * through set_setting: "sensitive_mark" {"path", "state": 1 blur, 0 not
+   * sensitive, -1 forget} and "sensitive_forget" (every mark). Appended after album_suggestions_json:
+   * read each only when `struct_size` covers it and it is non-NULL.
+   * [any-thread][no-block] */
+  mv_status(MV_CALL* each_sensitive)(void* ctx, mv_addon_path_fn visit, void* user, uint64_t* out_generation);
+  uint64_t(MV_CALL* sensitive_generation)(void* ctx);
+
   /* ---- Clear-out (#832, docs/design/17 "Clear-out") -------------------------------- */
   /* Likely junk in named piles, and the person's yes / no. One JSON request,
    * one JSON answer; nothing here moves, bins or writes a file (the bin is
@@ -887,7 +906,7 @@ typedef struct mv_ai_api {
    * call answered MV_ERR_INVALID_ARG for a short buffer, asked again at once
    * with the same request, gets the answer made for it (a decision is never
    * made twice). The read-only door answers reads only. Appended after
-   * album_suggestions_json: read it only when `struct_size` covers it and it is non-NULL. [worker-thread] */
+   * sensitive_generation (#833): read it only when `struct_size` covers it and it is non-NULL. [worker-thread] */
   mv_status(MV_CALL* clearout_json)(void* ctx, const char* request_json, char* out, uint32_t cap,
                                     uint32_t* needed);
 } mv_ai_api;

@@ -117,6 +117,11 @@ final class ManagementModel: ObservableObject {
   @Published private(set) var quality: Int = 0
   /// Settings "Precision": 0 broader … 2 as calibrated … 4 stricter.
   @Published private(set) var precision: Int = 2
+  /// #833 Settings "Sensitive content": off by default; 0 Low, 1 Standard, 2 High.
+  @Published private(set) var sensitiveOn = false
+  @Published private(set) var sensitiveLevel: Int = 1
+  /// The loaded model can tell (an older pack's model cannot).
+  @Published private(set) var sensitiveAvailable = false
   @Published private(set) var batteryPercent: Int = 30
   @Published private(set) var capBytes: Int64 = 0
   @Published private(set) var facesOn = false
@@ -318,6 +323,9 @@ final class ManagementModel: ObservableObject {
     compute = Int(int64(obj["compute"]))
     quality = Int(int64(obj["quality"]))
     precision = obj["precision"] == nil ? 2 : min(4, max(0, Int(int64(obj["precision"]))))
+    sensitiveOn = obj["sensitive"] as? Bool ?? false
+    sensitiveLevel = obj["sensitive_level"] == nil ? 1 : min(2, max(0, Int(int64(obj["sensitive_level"]))))
+    sensitiveAvailable = obj["sensitive_available"] as? Bool ?? false
     batteryPercent = Int(int64(obj["pause_on_battery_percent"]))
     capBytes = int64(obj["index_cap_bytes"])
     facesOn = obj["faces"] as? Bool ?? false
@@ -373,6 +381,13 @@ final class ManagementModel: ObservableObject {
     guard clamped != precision else { return }
     set("precision", Int64(clamped))
     chrome?.precisionChanged()
+  }
+
+  /// #833 "Forget my choices": every "This isn't sensitive" and "Blur this
+  /// one" goes; the model's own judgement stays.
+  func forgetSensitiveMarks() {
+    table.setSetting("sensitive_forget", "1")
+    reloadSettings()
   }
 
   /// Settings "Index videos for". Sound and Both need the Sound piece loaded:
@@ -1136,6 +1151,38 @@ struct ManagementView: View {
             detail: "How closely a result must match what you type. Stricter shows only close matches and says “nothing found” rather than a near miss (a plane for “helicopter”); Broader shows more, including looser matches.") {
           PrecisionControl(level: model.precision) { model.setPrecision($0) }
             .frame(width: 240)
+        }
+      }
+      // #833: off until turned on here; no offer or prompt anywhere else
+      // (owner call 2026-12-14). Wording counts nothing and names nothing.
+      section("Sensitive content") {
+        row("Blur sensitive pictures",
+            detail: model.sensitiveAvailable
+              ? "Blurs thumbnails of pictures that look like nudity or sexual content, and asks before showing one. Decided on this Mac from what Local search already knows; nothing leaves it. It can be wrong both ways: right-click a picture to change it. Finder previews are not blurred."
+              : "Needs the search model's latest version: update it above.") {
+          Toggle("Blur sensitive pictures",
+                 isOn: Binding(get: { model.sensitiveOn }, set: { model.set("sensitive", $0 ? 1 : 0) }))
+            .toggleStyle(.switch)
+            .labelsHidden()
+            .disabled(!model.sensitiveAvailable && !model.sensitiveOn)
+        }
+        if model.sensitiveOn {
+          row("Sensitivity",
+              detail: "High blurs more, including some swimwear and art; Low blurs only what is clearly explicit.") {
+            Picker("Sensitivity", selection: Binding(get: { model.sensitiveLevel },
+                                                     set: { model.set("sensitive_level", Int64($0)) })) {
+              Text("Low").tag(0)
+              Text("Standard").tag(1)
+              Text("High").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 240)
+          }
+          row("Your choices",
+              detail: "Pictures you marked “This isn't sensitive” or “Blur this one”.") {
+            Button("Forget my choices") { model.forgetSensitiveMarks() }
+          }
         }
       }
       section("Videos") {
