@@ -1103,6 +1103,65 @@ CC0 / public-domain files (B/32, CPU) and publishes under a fixed id and the sam
 - **Forget:** `mv_link_shut_down` stops reads and returns once core writers are done and refuse
   more; app writers run under `LinkConnection.whileLive`.
 
+## Sensitive content
+
+Issue #833. Owner calls of 2026-12-14 are in the issue.
+
+**Off by default.** It is turned on only in Settings → Local search → Sensitive content, and
+nothing offers it anywhere else. While it is off, `sensitive_generation()` is 0 and nothing is
+blurred.
+
+**Scoring.**
+- The score comes from LAION's safety head (MIT, pinned) on the CLIP vectors the index already
+  holds. No new model runs on the pictures.
+  - `tools/package/sensitive-export.py` converts each tower's head to `sensitive.bin`
+    (`MVSHEAD1`: norm, dense, relu, then sigmoid; H/14 ends with a clamp, as clip-retrieval does).
+  - Model.json names the head and three levels (Low, Standard, High). The levels are from
+    `tools/ai-eval/sensitive-eval.py` on LAION's labelled test set only; the results are in
+    `docs/perf/sensitive-eval.md`.
+- `score_sensitive` runs in the control loop after tags, in 2 s slices that yield to the viewer.
+  It writes table `sensitive(asset_id, spec, score, pts_ms, frames)`.
+- A clip takes `combine_moments`: with three or more moments, `min(best, second + 0.15)`, so one
+  odd frame does not flag a whole clip.
+
+**Marks and Show.**
+- Right-click "This isn't sensitive" and "Blur this one" are marks in table `sensitive_mark`,
+  keyed by (file name, mtime, size), so they survive moves and re-indexing. They are the only
+  thing remembered.
+- "Show" lasts until quit (`addon/sensitive_set`), or on the phone until it leaves the screen.
+- Neither table is in a `.mvindex` transfer. "Forget my choices" clears the marks.
+
+**Where it shows.**
+- Desktop:
+  - Tiles and filmstrip show the blurred copy (`image/sensitive_blur`: area average to 10 cells,
+    then smoothed). The copy is cached as thumb key `path + "\x1fsensitive"`.
+  - The viewer opens a blurred item as that copy, with a Show bar (Mac) or a hint card and Enter
+    (Windows).
+  - Slideshows skip flagged items. People covers skip them.
+  - Covers chosen by the app skip them too while there is anything else: the gallery's date
+    groups and Memories (On this day, trips: `timeline::kSensitivePreference` on the desktop and
+    the phone), suggested albums (`suggest::photo::sensitive`; never a Highlight), and an album's
+    cover unless the owner chose it (`album::cover_of` with an avoid test). A cover that is
+    flagged anyway (all of it is) is blurred and badged as its tile is.
+  - Tiles by path are blurred by the host's `thumbnail` (`addon_abi.cpp`, `addons_mac.mm`):
+    Local search's result tiles, Collections' covers and items, add-on screens' grids. Clips are
+    scored too (their frames), so a hit at a clip's moment is a flagged file's tile: the host's
+    `moment_thumbnail` (`addon_media.cpp`) gives that moment's blurred copy (key
+    `path + "\x1fsensitive@" + ms`).
+- Phone:
+  - The catalogue carries the set as asset ids only (score 1), and only while the setting is on
+    on the Mac. `tiny.pack` holds the blurred tile, and `thumbs.idx` leaves out the item's
+    JPEG-512, so the phone never has the real picture before Show, which fetches the original.
+  - `SensitiveImages` (MobileKit) blurs tiles, the timeline's and Memories' covers and
+    Collections' covers, and holds the viewer until Show. A search hit at a clip's moment shows
+    the clip's own tile, blurred the same way. An album's cover on the phone is blurred but not
+    yet skipped for another item as the desktop's is. Settings offers
+    "Require Face ID to show".
+- Explorer and Finder previews are not blurred: see [the spike](../plans/sensitive-shell-previews.md).
+
+**Privacy.** Nothing is counted or labelled anywhere a person looking over a shoulder could read
+it. Telemetry has no field for it.
+
 ## Photos library source (macOS)
 
 One more remembered root (`src/addons/ai/photos_source.h`; `photos_mac.mm`, `photos_none.cpp`). A

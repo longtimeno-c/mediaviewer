@@ -21,7 +21,7 @@ namespace mv::driftwire::serve {
 
 namespace {
 
-constexpr std::array<std::pair<op, const char*>, 14> kOps = {{{op::roots, "roots"},
+constexpr std::array<std::pair<op, const char*>, 15> kOps = {{{op::roots, "roots"},
                                                              {op::list, "list"},
                                                              {op::stat, "stat"},
                                                              {op::read_range, "read_range"},
@@ -34,7 +34,8 @@ constexpr std::array<std::pair<op, const char*>, 14> kOps = {{{op::roots, "roots
                                                              {op::remove, "delete"},
                                                              {op::writes_at_once, "writes_at_once"},
                                                              {op::claims, "claims"},
-                                                             {op::albums, "albums"}}};
+                                                             {op::albums, "albums"},
+                                                             {op::thumb, "thumb"}}};
 
 void write_refs(json::writer& w, const char* key, const std::vector<asset_ref>& refs) {
   if (refs.empty()) return;
@@ -254,6 +255,7 @@ std::vector<std::uint8_t> encode_open(const open_request& r) {
     write_refs(w, "drop", r.drops);
   }
   if (r.kind == op::convert) w.key("seg").integer(r.segment);
+  if (r.kind == op::thumb) w.key("edge").integer(r.edge);
   if (r.kind == op::move) w.key("to_root").string(r.to_root).key("to_rel").string(r.to_rel);
   if (r.kind == op::albums) {
     w.key("since").integer(r.since);
@@ -334,6 +336,11 @@ std::optional<open_request> parse_open(std::span<const std::uint8_t> body, bool&
     const auto seg = doc->integer("seg");
     if (!in_range(seg, -1, kMaxConvertSegments - 1) || r.rel.empty()) return std::nullopt;
     r.segment = *seg;
+  }
+  if (r.kind == op::thumb) {
+    const auto edge = doc->integer("edge");
+    if (!in_range(edge, kMinThumbEdge, kMaxThumbEdge) || r.rel.empty()) return std::nullopt;
+    r.edge = static_cast<std::uint32_t>(*edge);
   }
   if (r.kind == op::move) {
     const std::string* to_root = doc->str("to_root");
@@ -686,6 +693,11 @@ result<config> parse_config(std::string_view text, bool any_port, bool no_roots)
     if (l->k != json::kind::boolean) return err(status::invalid_arg);
     c.phone_lock = doc->boolean("phone_lock").value_or(false);
   }
+  if (doc->find("trash_days")) {
+    const auto d = doc->integer("trash_days");
+    if (!d || *d < 0 || *d > 3650) return err(status::invalid_arg);
+    c.trash_days = *d;
+  }
   return c;
 }
 
@@ -710,6 +722,7 @@ std::string config_json(const config& c) {
   if (!c.public_name.empty()) w.key("public").string(c.public_name);
   if (c.vpn_port != 0) w.key("vpn_port").integer(c.vpn_port);
   if (c.phone_lock) w.key("phone_lock").boolean(true);
+  if (c.trash_days != 0) w.key("trash_days").integer(c.trash_days);
   w.end_object();
   return w.take();
 }

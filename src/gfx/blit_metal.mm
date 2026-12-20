@@ -8,6 +8,7 @@
 
 #include "core/trace.h"
 #include "gfx/adjust_kernel.h"
+#include "gfx/view_aids.h"
 
 namespace mv::gfx {
 namespace {
@@ -30,7 +31,7 @@ struct Camera {
   float2 image_size;
   float2 origin;
   float2 texture_size;
-  float unused0;  // the retired background mode (issue #408)
+  float view_mode;  // issue #581 (gfx/view_aids.h); the retired background mode's slot (#408)
   float clipping;
   float time;
   float grid;
@@ -112,18 +113,44 @@ static float2 image_px_at(constant Camera& cam, float2 screen) {
   return cam.pan + (screen - (cam.origin + cam.window_size * 0.5)) / cam.zoom;
 }
 
+// Issue #581: focus peaking's nine samples, one screen pixel apart, at the
+// mip that matches the screen (blit.hlsl's src_at / peak_at).
+static float2 src_at(constant Camera& cam, float2 image_px) {
+  float3 h = float3(image_px / cam.image_size, 1.0);
+  return float2(dot(cam.map0.xyz, h), dot(cam.map1.xyz, h));
+}
+
+static float peak_at(constant Camera& cam, texture2d<float> tex, sampler samp, float2 image_px,
+                     float2 tex_size) {
+  float2 per = float2(length(float2(cam.map0.x, cam.map1.x)), length(float2(cam.map0.y, cam.map1.y)));
+  float texels = max(tex_size.x * per.x / cam.image_size.x, tex_size.y * per.y / cam.image_size.y) / cam.zoom;
+  float lod = max(0.0, log2(max(texels, 1e-6)));
+  float l[9];
+  for (int j = -1; j <= 1; ++j) {
+    for (int i = -1; i <= 1; ++i) {
+      float3 c = tex.sample(samp, src_at(cam, image_px + float2(i, j) / cam.zoom), level(lod)).rgb;
+      l[(j + 1) * 3 + (i + 1)] = mv_peak_luma(c);
+    }
+  }
+  return mv_peak_strength(l[0], l[1], l[2], l[3], l[5], l[6], l[7], l[8]);
+}
+
 static float4 finish(constant Camera& cam, constant float4* lut, float4 c, float2 screen,
-                     float2 image_px) {
+                     float2 image_px, float peak) {
   // PR 11: the edit's colour, in linear light, before anything is composited.
   // The vignette's place: offset from the output's centre, corner at 1.
   if (cam.adj1.w > 0.5) {
     float4 pos = float4((image_px - cam.image_size * 0.5) * (2.0 / length(cam.image_size)), 0.0, 0.0);
     c.rgb = mv_adjust(lut, c.rgb, pos, cam.adj0, cam.adj1, cam.adj2, cam.adj3, cam.adj4, cam.adj5);
   }
+  // Issue #581: R / G / B / luma isolation shows a channel as grey.
+  if (cam.view_mode > 1.5) c.rgb = mv_isolate(c.rgb, cam.view_mode);
   float3 bg = background_at(cam, screen);
   float3 rgb = mix(bg, c.rgb, saturate(c.a));
+  if (peak > 0.0) rgb = mv_peak_tint(rgb, peak);
 
-  if (cam.clipping > 0.5 && fract(cam.time * 2.0) < 0.5) {
+  // Issue #581: clipping 2 is steady (no flash, the canvas idles with it up).
+  if (cam.clipping > 0.5 && (cam.clipping > 1.5 || fract(cam.time * 2.0) < 0.5)) {
     float hi = max(c.r, max(c.g, c.b));
     if (hi >= 0.9911) rgb = float3(1.0, 0.0, 0.0);
     else if (hi <= 0.0003) rgb = float3(0.0, 0.25, 1.0);
@@ -153,8 +180,10 @@ fragment float4 ps_main(VSOut vin [[stage_in]],
   if (cam.map0.w > 0.5 && (any(src < 0.0) || any(src > 1.0))) {
     return float4(background_at(cam, vin.pos.xy), cam.opacity);
   }
+  float peak = (cam.view_mode > 0.5 && cam.view_mode < 1.5)
+                   ? peak_at(cam, img, samp_aniso, image_px, cam.texture_size) : 0.0;
   return finish(cam, lut, sample_filtered(cam, img, samp_aniso, samp_point, src, cam.texture_size),
-               vin.pos.xy, image_px);
+               vin.pos.xy, image_px, peak);
 }
 )";
 
@@ -166,7 +195,7 @@ struct alignas(16) camera_cb {
   float image_w, image_h;
   float origin_x, origin_y;
   float texture_w, texture_h;
-  float unused0, clipping, time, grid;  // unused0: the retired background mode (#408)
+  float view_mode, clipping, time, grid;  // view_mode: issue #581, the retired background mode's slot (#408)
   float map0[4];
   float map1[4];
   float adj[kAdjustVectors][4];  // adj0 .. adj5
@@ -186,7 +215,9 @@ expected blitter_mac::create(void* mtl_device, std::uint64_t pixel_format) noexc
   id<MTLDevice> device = (__bridge id<MTLDevice>)mtl_device;
 
   NSError* compile_error = nil;
-  const std::string source = std::string(kMslHead) + kernel::kAdjustKernelText + "\n" + kMsl;
+  // Issue #581: then the view aids, the same tokens blit.hlsl includes.
+  const std::string source = std::string(kMslHead) + kernel::kAdjustKernelText + "\n" +
+                             kernel::kViewAidsText + "\n" + kMsl;
   id<MTLLibrary> library = [device newLibraryWithSource:@(source.c_str())
                                                   options:nil
                                                     error:&compile_error];
@@ -287,7 +318,8 @@ void blitter_mac::draw(void* encoder_ptr, void* texture_ptr, const blit_params_m
   cb.origin_y = p.origin_y;
   cb.texture_w = p.texture_w > 0.0f ? p.texture_w : p.image_w;
   cb.texture_h = p.texture_h > 0.0f ? p.texture_h : p.image_h;
-  cb.clipping = p.clipping ? 1.0f : 0.0f;
+  cb.clipping = static_cast<float>(p.clipping);
+  cb.view_mode = static_cast<float>(p.view_mode);  // issue #581, the old unused0
   cb.time = p.time_seconds;
   cb.grid = p.pixel_grid ? 1.0f : 0.0f;
   for (int i = 0; i < 3; ++i) cb.theme_background[i] = p.theme_background[i];

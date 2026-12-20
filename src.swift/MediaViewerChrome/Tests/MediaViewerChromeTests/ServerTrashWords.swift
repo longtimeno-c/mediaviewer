@@ -1,0 +1,1 @@
+../../Sources/MediaViewerChrome/ServerTrashWords.swift

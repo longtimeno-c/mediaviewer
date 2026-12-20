@@ -223,6 +223,7 @@ gpu_image_mac gpu_image_mac::share() const noexcept {
   out.format = format;
   out.icc_tagged = icc_tagged;
   out.mean_luma = mean_luma;
+  out.histogram = histogram;
   out.item_id = item_id;
   out.preview = preview;
   out.page_count = page_count;
@@ -239,6 +240,7 @@ gpu_image_mac::gpu_image_mac(gpu_image_mac&& other) noexcept
       format(other.format),
       icc_tagged(other.icc_tagged),
       mean_luma(other.mean_luma),
+      histogram(other.histogram),
       item_id(other.item_id),
       preview(other.preview),
       page_count(other.page_count) {
@@ -257,6 +259,7 @@ gpu_image_mac& gpu_image_mac::operator=(gpu_image_mac&& other) noexcept {
   format = other.format;
   icc_tagged = other.icc_tagged;
   mean_luma = other.mean_luma;
+  histogram = other.histogram;
   item_id = other.item_id;
   preview = other.preview;
   page_count = other.page_count;
@@ -327,6 +330,7 @@ result<gpu_image_mac> upload(void* mtl_device, const display_image& src,
   out.format = src.format;
   out.icc_tagged = src.icc_tagged;
   out.mean_luma = mean_luma(src);
+  out.histogram = sample_histogram(src);  // issue #582, on this worker
   out.page_count = src.page_count;
   return out;
 }

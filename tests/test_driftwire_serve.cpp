@@ -3532,6 +3532,185 @@ TEST_CASE("serve change: a device made view-only during a long copy stops it at 
   for (int i = 0; i < 4; ++i) CHECK(slurp(s.library / "Album" / ("p" + std::to_string(i) + ".jpg")) == marker(i, 40000));
 }
 
+// ---- thumb (issue #835) -----------------------------------------------------------------------
+
+namespace {
+
+namespace th = serve::thumbs;
+
+// A maker that stands in for the clip helper: a "JPEG" whose bytes say the file and the edge
+// (so the tests see what was made, and that the size bound reached it), counted; a name with
+// "clip" is not a picture; "broken" writes something that is no JPEG.
+struct fake_maker {
+  std::shared_ptr<std::atomic<int>> runs = std::make_shared<std::atomic<int>>(0);
+  th::maker make() const {
+    return [runs = runs](const std::string& src, std::uint32_t edge, const std::string& out) {
+      ++*runs;
+      if (src.find("clip") != std::string::npos) return th::made::not_a_picture;
+      std::string body = src.find("broken") != std::string::npos ? std::string("GIF89a") : std::string("\xFF\xD8");
+      body += "edge=" + std::to_string(edge) + ";" + fs::path(src).filename().string();
+      std::ofstream f(fs::path(out), std::ios::binary | std::ios::trunc);
+      f << body;
+      return f.good() ? th::made::ok : th::made::failed;
+    };
+  }
+};
+
+}  // namespace
+
+TEST_CASE("serve thumb: listed in the caps with a maker, made once, bounded, refused outside", "[driftwire-serve][serve-thumb]") {
+  service_fixture s;
+  write_file(s.library / "Trip" / "a.jpg", "pretend photo");
+  write_file(s.library / "Trip" / "clip.mov", "pretend clip");
+  write_file(s.library / "Trip" / "broken.jpg", "pretend photo");
+  write_file(s.library / "Trip" / ".hidden.jpg", "secret");
+  write_file(s.library / ".private" / "b.jpg", "secret");
+  write_file(s.outside / "secret.jpg", "nope");
+  fs::create_directories(s.library / "Trip" / "folder.jpg");
+
+  // No maker: not in the caps, and the client never asks.
+  {
+    auto opts = s.client_options();
+    opts.ops |= serve::kThumbOp;
+    auto c = serve::client::open(s.connect(), opts);
+    REQUIRE(c);
+    CHECK(((*c)->caps().ops & serve::kThumbOp) == 0);
+    CHECK((*c)->thumb(kRootA, "Trip/a.jpg").error() == mv::status::unsupported_format);
+  }
+
+  fake_maker fake;
+  scratch_dir cache{"serve_thumb_cache"};
+  th::service::options o;
+  o.cache_dir = utf8(cache.root());
+  o.make = fake.make();
+  std::shared_ptr<th::service> maker = th::service::start(o);
+  REQUIRE(maker);
+  s.srv->set_thumbs(maker);
+
+  // A client from before `thumb` does not list it, and is not given it.
+  CHECK((s.open_client()->caps().ops & serve::kThumbOp) == 0);
+
+  auto opts = s.client_options();
+  opts.ops |= serve::kThumbOp;
+  auto c = serve::client::open(s.connect(), opts);
+  REQUIRE(c);
+  REQUIRE(((*c)->caps().ops & serve::kThumbOp) != 0);
+  const auto thumb_of = [&](const std::string& rel, std::uint32_t edge) -> std::pair<serve::end_code, std::string> {
+    auto st = (*c)->thumb(kRootA, rel, edge);
+    REQUIRE(st);
+    std::string bytes = read_all(**st);
+    return {(*st)->code(), bytes};
+  };
+
+  // A JPEG out, made at the edge asked; the second ask is the cache's.
+  auto [code, bytes] = thumb_of("Trip/a.jpg", 512);
+  CHECK(code == serve::end_code::ok);
+  REQUIRE(bytes.size() > 2);
+  CHECK(static_cast<unsigned char>(bytes[0]) == 0xFF);
+  CHECK(static_cast<unsigned char>(bytes[1]) == 0xD8);
+  CHECK(bytes.find("edge=512;a.jpg") != std::string::npos);
+  CHECK(*fake.runs == 1);
+  CHECK(thumb_of("Trip/a.jpg", 512).second == bytes);
+  CHECK(*fake.runs == 1);
+  CHECK(maker->now().hits >= 1);
+  // The edge is bounded: the client clamps what it asks to kMaxThumbEdge, and so does the maker's
+  // side; a request past it on the wire is not a request.
+  CHECK(thumb_of("Trip/a.jpg", 100000).second.find("edge=" + std::to_string(serve::kMaxThumbEdge) + ";") != std::string::npos);
+  {
+    serve::open_request r;
+    r.id = 7;
+    r.kind = serve::op::thumb;
+    r.root = kRootA;
+    r.rel = "Trip/a.jpg";
+    r.edge = serve::kMaxThumbEdge + 1;
+    const auto wire = serve::encode_open(r);
+    bool unknown = false;
+    CHECK_FALSE(serve::parse_open(wire, unknown));
+    r.edge = serve::kDefaultThumbEdge;
+    auto back = serve::parse_open(serve::encode_open(r), unknown);
+    REQUIRE(back);
+    CHECK(back->kind == serve::op::thumb);
+    CHECK(back->edge == serve::kDefaultThumbEdge);
+  }
+
+  // A clip: not a picture, remembered (not made again).
+  const int before_clip = *fake.runs;
+  CHECK(thumb_of("Trip/clip.mov", 512).first == serve::end_code::unsupported);
+  CHECK(thumb_of("Trip/clip.mov", 512).first == serve::end_code::unsupported);
+  CHECK(*fake.runs == before_clip + 1);
+  // What a maker wrote that is no JPEG is never sent.
+  CHECK(thumb_of("Trip/broken.jpg", 512).first == serve::end_code::error);
+
+  // Hidden, escaping and folders are refused before the maker hears of them.
+  const int before_refused = *fake.runs;
+  CHECK(thumb_of("Trip/.hidden.jpg", 512).first == serve::end_code::refused);
+  CHECK(thumb_of(".private/b.jpg", 512).first == serve::end_code::refused);
+  CHECK(thumb_of("../outside/secret.jpg", 512).first == serve::end_code::refused);
+  CHECK(thumb_of("Trip/folder.jpg", 512).first == serve::end_code::refused);
+  CHECK(thumb_of("Trip/missing.jpg", 512).first == serve::end_code::not_found);
+#if !defined(_WIN32)
+  fs::create_symlink(s.outside / "secret.jpg", s.library / "Trip" / "link.jpg");
+  CHECK(thumb_of("Trip/link.jpg", 512).first != serve::end_code::ok);
+#endif
+  CHECK(*fake.runs == before_refused);
+
+  // The maker gone since the caps: said so.
+  s.srv->set_thumbs(nullptr);
+  CHECK(thumb_of("Trip/a.jpg", 512).first == serve::end_code::unsupported);
+}
+
+TEST_CASE("serve thumb: the newest ask first, one making per key, the cache kept to its bound", "[driftwire-serve][serve-thumb]") {
+  scratch_dir cache{"serve_thumb_order"};
+  std::mutex m;
+  std::condition_variable cv;
+  bool open_gate = false;
+  std::vector<std::string> order;
+  th::service::options o;
+  o.cache_dir = utf8(cache.root());
+  o.workers = 1;
+  o.max_bytes = 64;  // a few files' worth
+  o.make = [&](const std::string& src, std::uint32_t, const std::string& out) {
+    {
+      std::unique_lock lock(m);
+      order.push_back(src);
+      cv.wait(lock, [&] { return open_gate || order.size() > 1; });
+    }
+    std::ofstream f(fs::path(out), std::ios::binary | std::ios::trunc);
+    f << std::string("\xFF\xD8") + std::string(30, 'x');
+    return th::made::ok;
+  };
+  auto svc = th::service::start(o);
+  REQUIRE(svc);
+  std::atomic<int> done{0};
+  std::atomic<int> ok{0};
+  const auto ask = [&](const std::string& name) {
+    th::source src{"/lib/" + name, "a1a1a1a1a1a1a1a1", name, 10, 1};
+    svc->thumb(src, 512, [&](th::outcome out, const std::string& file) {
+      if (out == th::outcome::ok && fs::exists(fs::path(file))) ++ok;
+      ++done;
+    });
+  };
+  ask("first.jpg");  // holds the one worker
+  for (int i = 0; i < 100 && [&] { std::lock_guard l(m); return order.empty(); }(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ask("b.jpg");
+  ask("c.jpg");
+  ask("b.jpg");  // asked again: moved to the front, still made once
+  ask("d.jpg");
+  {
+    std::lock_guard lock(m);
+    open_gate = true;
+  }
+  cv.notify_all();
+  for (int i = 0; i < 400 && done.load() < 5; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  REQUIRE(done.load() == 5);
+  CHECK(ok.load() == 5);
+  std::lock_guard lock(m);
+  CHECK(order == std::vector<std::string>{"/lib/first.jpg", "/lib/d.jpg", "/lib/b.jpg", "/lib/c.jpg"});
+  CHECK(svc->now().made == 4);
+  CHECK(svc->now().cached_bytes <= 64);
+}
 
 // ---- albums on the server (docs/plans/albums.md §3–§5, issue #819 slice 2) ---------------------
 
