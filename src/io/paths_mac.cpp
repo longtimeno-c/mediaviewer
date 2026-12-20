@@ -24,6 +24,7 @@ std::string g_addons_override;
 std::string g_open_addons_override;
 std::string g_addon_settings_override;
 std::string g_phone_override;
+std::string g_albums_override;
 std::string g_snapshot_override;
 std::string g_clipboard_override;
 
@@ -144,6 +145,21 @@ result<std::string> phone_dir() {
   const std::string home = home_dir();
   if (home.empty()) return err(status::io);
   return home + "/Library/Application Support/MediaViewer/Phone Access";
+}
+
+void set_albums_dir_override(std::string_view utf8_dir) {
+  std::lock_guard lock(g_mu);
+  g_albums_override.assign(utf8_dir);
+}
+
+result<std::string> albums_dir() {
+  {
+    std::lock_guard lock(g_mu);
+    if (!g_albums_override.empty()) return g_albums_override;
+  }
+  const std::string home = home_dir();
+  if (home.empty()) return err(status::io);
+  return home + "/Library/Application Support/MediaViewer/Albums";
 }
 
 void set_clipboard_dir_override(std::string_view utf8_dir) {

@@ -17,12 +17,14 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -71,6 +73,10 @@ struct server_info {
   // The server's LAN "host:port" as last kept (servers.json), "" without one: where its SMB
   // shares are at home (remote/lan_share.h), also when it has not answered this run.
   std::string local;
+  // Administering it from here (remote-admin.md): "offered", or why not: "not-computer" (it knows
+  // this computer as a phone: paired before it kept its computers), "limited" (an end or only some
+  // folders), "guest", "older" (a service that gives no reason); "" until it has answered this run.
+  std::string admin;
 };
 
 struct folder {
@@ -84,6 +90,15 @@ struct file {
   std::string name;
   std::uint64_t size = 0;
   std::int64_t mtime = 0;
+};
+
+// A remote folder's tile (docs/design/16 "Folder covers"): its counts and up to
+// io::kFolderCovers files to show, those whose tiles are already made first.
+struct folder_cover {
+  bool listed = false;  // a listing was found (kept here, or listed now)
+  std::uint32_t media = 0;
+  std::uint32_t folders = 0;
+  std::vector<struct file> covers;
 };
 
 struct listing {
@@ -130,6 +145,10 @@ struct config {
   // the worker that connected, never under the library's locks; the host hands it on (the
   // Mac mounts the server's LAN share, remote/lan_share.h). Null: nothing.
   std::function<void(const std::string& server_id)> on_online;
+  // Tiles that use the network at once, at most (issue #835): each is a round trip or a whole
+  // original sharing the link with the viewer's own fetch. A tile waiting for its turn whose
+  // cell has gone (its ctx cancelled, or `cancel` set) ends without a byte.
+  int tile_fetches = 2;
 };
 
 // How the last connect reached a server (mobile::route_report, without the failures).
@@ -222,6 +241,12 @@ class library {
   // `cancel` (the viewer moved on) stops it as `ctx`'s cancel does, network waits included.
   [[nodiscard]] result<std::vector<std::uint8_t>> tile(std::string_view file_key, const job_context* ctx = nullptr,
                                                        const mobile::cancel_flag* cancel = nullptr);
+  // A subfolder's cover (folder_cover above). From the listing kept on disk and the tiles
+  // already made, no network; with `live`, a server that offers `thumb` lists a folder never
+  // listed here once (kept like any listing) and its covers may be tiles still to make (from
+  // `thumb`, a small JPEG each). Without `thumb`, covers are only tiles already made. BLOCKS.
+  [[nodiscard]] result<folder_cover> cover(std::string_view folder_key, bool live = true,
+                                           const mobile::cancel_flag* cancel = nullptr);
   // The tile's file when one was made (no network). For the viewer's first picture.
   [[nodiscard]] std::optional<std::string> cached_tile(std::string_view file_key);
   // The original, fetched whole into the cache if it is not there: its local
@@ -258,7 +283,15 @@ class library {
   [[nodiscard]] result<std::string> add_file(std::string_view folder_key, const std::string& local_path,
                                              const std::string& name, const mobile::cancel_flag* cancel = nullptr,
                                              const std::function<void(std::uint64_t sent)>& progress = {},
-                                             change_refused* why = nullptr);
+                                             change_refused* why = nullptr,
+                                             std::int64_t taken = driftwire::serve::kNoTime,
+                                             const std::string& asset = {}, bool* stamped = nullptr);
+  // A Photos backup into `folder_key`, before it fetches: what another device (a phone backing up
+  // the same library) has delivered there or is delivering now (serve::kClaimsOp; issue #818).
+  // status::unsupported_format: an older service, or a folder that is not a backup folder.
+  [[nodiscard]] result<driftwire::serve::claims_reply> claims(std::string_view folder_key,
+                                                              const std::vector<driftwire::serve::asset_ref>& asks,
+                                                              const std::vector<driftwire::serve::asset_ref>& drops);
   [[nodiscard]] result<std::string> make_folder(std::string_view parent_key, const std::string& name,
                                                 change_refused* why = nullptr);
   // A file or folder to `name` in `to_folder_key` (the same server): a rename when the folder
@@ -269,6 +302,10 @@ class library {
   [[nodiscard]] result<std::string> remove(std::string_view key, change_refused* why = nullptr);
   // BLOCKS: one stat. Whether something is at `key` now.
   [[nodiscard]] result<bool> exists(std::string_view key);
+  // The server's albums (docs/plans/albums.md §3.2): merges `put` there and returns what changed
+  // after `since`. Connects when there is no link. [worker-thread]
+  [[nodiscard]] result<driftwire::serve::client::albums_answer> albums(std::string_view server_id, std::int64_t since,
+                                                                       const std::string& put);
 
   [[nodiscard]] disk_cache& cache() noexcept { return cache_; }
 
@@ -281,6 +318,9 @@ class library {
     std::atomic<std::uint64_t> whole_fetches{0};  // originals fetched whole and kept
     std::atomic<std::uint64_t> head_reads{0};
     std::atomic<std::uint64_t> listings{0};
+    std::atomic<std::uint64_t> thumb_fetches{0};  // tiles the server made (`thumb`)
+    std::atomic<int> tiles_running{0};            // tiles using the network now
+    std::atomic<int> tiles_peak{0};               // the most at once
   };
   [[nodiscard]] const counters& stats() const noexcept { return stats_; }
 
@@ -333,6 +373,13 @@ class library {
   std::map<std::string, std::shared_ptr<fetch_state>, std::less<>> fetching_;  // by file key
   std::atomic<std::uint64_t> gen_{1};
   counters stats_;
+  // The tile fetches' turns (config::tile_fetches).
+  std::mutex tile_m_;
+  std::condition_variable tile_cv_;
+  int tile_slots_used_ = 0;  // under tile_m_
+  // Folders listed for their covers this run (cover(), live): once each.
+  std::mutex covered_m_;
+  std::set<std::string, std::less<>> covered_;
 };
 
 }  // namespace mv::remote

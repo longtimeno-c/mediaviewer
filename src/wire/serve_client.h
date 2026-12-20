@@ -95,11 +95,28 @@ class client {
   [[nodiscard]] result<std::unique_ptr<read_stream>> convert_segment(const std::string& root, const std::string& rel,
                                                                      std::uint32_t k, std::uint32_t window = 1024 * 1024);
 
+  // A picture's small JPEG made on the service (issue #835; kThumbOp in caps), as a read_range
+  // of it: its first chunk comes once the service has made it. status::unsupported_format when
+  // the service lists no `thumb`; a stream that ends unsupported is a file it makes none of.
+  [[nodiscard]] result<std::unique_ptr<read_stream>> thumb(const std::string& root, const std::string& rel,
+                                                           std::uint32_t edge = kDefaultThumbEdge,
+                                                           std::uint32_t window = 1024 * 1024);
+
   [[nodiscard]] result<std::vector<root_info>> roots(end_code* code = nullptr);
   // `meta`: under a backup folder's kBackupMetaFolder (serve_wire.h, "writes").
   // `truncated`, when given, says the service cut the listing short (kMaxListBytes).
   [[nodiscard]] result<std::vector<list_entry>> list(const std::string& root, const std::string& rel,
                                                      end_code* code = nullptr, bool meta = false, bool* truncated = nullptr);
+  // The library's albums (docs/plans/albums.md §3.2): merges `put` (an mv::album state's JSON,
+  // "" none) and returns {the service's revision, the albums changed after `since`}. Needs
+  // kAlbumsOp in options::ops and in the caps: status::unsupported_format from a service without
+  // it; permission_denied for a put this device may not make.
+  struct albums_answer {
+    std::int64_t rev = 0;
+    std::string state;  // an mv::album state's JSON
+  };
+  [[nodiscard]] result<albums_answer> albums(std::int64_t since, const std::string& put, end_code* code = nullptr);
+  [[nodiscard]] bool has_albums() const noexcept;
   [[nodiscard]] result<stat_info> stat(const std::string& root, const std::string& rel, end_code* code = nullptr,
                                        bool meta = false);
 
@@ -113,6 +130,9 @@ class client {
   struct write_done {
     std::string name;       // where it is now, relative to the folder
     bool existing = false;  // it was there already: nothing was sent
+    // Its time is when the photo was taken (or none was asked for). False: the server could not
+    // set it, and tries again later (kClaimsOp's "unstamped"; issue #817).
+    bool stamped = true;
   };
   struct write_refused {
     std::string why;
@@ -123,7 +143,7 @@ class client {
                                          const std::string& hash_hex, std::uint64_t at, const read_fn& read,
                                          const std::function<void(std::uint64_t)>& progress,
                                          const std::atomic<bool>* cancel, write_refused* why, bool meta = false,
-                                         std::int64_t taken = kNoTime);
+                                         std::int64_t taken = kNoTime, const std::string& asset = {});
 
   // ---- changing the shared folders (serve_wire.h "changing"; docs/design/28 "Changing files") ----
   // For a device whose role (caps().role) is "change". Ask for kWriteOp | kChangeOps in
@@ -171,6 +191,7 @@ class client {
     // "YYYY-MM-DD/<rel>" (remove).
     std::string rel;
     bool existing = false;  // make_folder: it was there; add: an identical file was there
+    bool stamped = true;    // add: as write_done::stamped
   };
   // (caps().ops & kChangeOps) == kChangeOps: the service has make_folder, move and remove, and
   // takes add in every writable folder. False from a service older than them.
@@ -183,7 +204,14 @@ class client {
   [[nodiscard]] result<change_done> add(const std::string& root, const std::string& rel, std::uint64_t size,
                                         const std::string& hash_hex, std::uint64_t at, const read_fn& read,
                                         const std::function<void(std::uint64_t)>& progress,
-                                        const std::atomic<bool>* cancel, change_refused* why = nullptr);
+                                        const std::atomic<bool>* cancel, change_refused* why = nullptr,
+                                        std::int64_t taken = kNoTime, const std::string& asset = {});
+  // kClaimsOp (serve_wire.h): before fetching these files, what another device has done or is
+  // doing with them; at most kMaxClaimsAtOnce. status::unsupported_format: a service without it,
+  // or a folder that is not a backup folder (back up alone, as before).
+  [[nodiscard]] bool claims_offered() const noexcept;
+  [[nodiscard]] result<claims_reply> claims(const std::string& root, const std::vector<asset_ref>& asks,
+                                            const std::vector<asset_ref>& drops);
   // Makes the folder `rel` and any missing above it. A folder already there is ok, `existing`.
   [[nodiscard]] result<change_done> make_folder(const std::string& root, const std::string& rel,
                                                 change_refused* why = nullptr);
@@ -193,7 +221,7 @@ class client {
   [[nodiscard]] result<change_done> move(const std::string& root, const std::string& rel, const std::string& to_root,
                                          const std::string& to_rel, change_refused* why = nullptr);
   // Deletes a file or folder: it goes to the folder's hidden trash on the server, from which
-  // only its owner removes it (on the host). No listing shows it after.
+  // only its owner restores or empties it (serve_trash.h). No listing shows it after.
   [[nodiscard]] result<change_done> remove(const std::string& root, const std::string& rel,
                                            change_refused* why = nullptr);
 

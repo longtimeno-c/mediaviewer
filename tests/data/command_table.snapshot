@@ -129,6 +129,11 @@ Ctrl+[	Go back	228	1
 Ctrl+]	Go forward	229	1
 Ctrl+Shift+N	New folder	230	1
 Ctrl+V	Paste files here	231	1
+Ctrl+L	Collections	233	1
+Ctrl+Shift+L	Add to album…	234	1
+	Album from folder…	235	1
+P	Pin compare reference	236	1
+Shift+P	View aids	237	1
 
 [video]
 Left	Previous	9	1
@@ -251,6 +256,10 @@ Ctrl+[	Go back	228	1
 Ctrl+]	Go forward	229	1
 Ctrl+Shift+N	New folder	230	1
 Ctrl+V	Paste files here	231	1
+Ctrl+L	Collections	233	1
+Ctrl+Shift+L	Add to album…	234	1
+	Album from folder…	235	1
+Shift+P	View aids	237	1
 
 [slideshow]
 Left	Previous	9	1
@@ -282,6 +291,7 @@ R	Shuffle	74	1
 ?	Keyboard shortcuts	75	1
 Ctrl+,	Settings	84	1
 Ctrl+Shift+E	Folder tree	78	1
+Ctrl+L	Collections	233	1
 
 [island]
 A	Previous	9	1
@@ -362,6 +372,10 @@ Ctrl+[	Go back	228	1
 Ctrl+]	Go forward	229	1
 Ctrl+Shift+N	New folder	230	1
 Ctrl+V	Paste files here	231	1
+Ctrl+L	Collections	233	1
+Ctrl+Shift+L	Add to album…	234	1
+	Album from folder…	235	1
+Shift+P	View aids	237	1
 
 [loupe]
 A	Previous	9	1
@@ -386,6 +400,7 @@ Ctrl+Shift+A	Always on top	51	1
 ?	Keyboard shortcuts	75	1
 Ctrl+,	Settings	84	1
 Ctrl+Shift+E	Folder tree	78	1
+Ctrl+L	Collections	233	1
 
 [gallery]
 A	Previous	9	1
@@ -471,6 +486,10 @@ Ctrl+[	Go back	228	1
 Ctrl+]	Go forward	229	1
 Ctrl+Shift+N	New folder	230	1
 Ctrl+V	Paste files here	231	1
+Ctrl+L	Collections	233	1
+Ctrl+Shift+L	Add to album…	234	1
+	Album from folder…	235	1
+Shift+P	View aids	237	1
 
 [runner]
 A	Previous	9	1
@@ -491,6 +510,7 @@ Ctrl+,	Settings	84	1
 Ctrl+Shift+E	Folder tree	78	1
 Space	Next	10	1
 3	Runner: toggle 3D view	91	1
+Ctrl+L	Collections	233	1
 
 [crop]
 F	Fullscreen	41	1
@@ -553,6 +573,7 @@ Ctrl+J	Jobs	143	1
 Ctrl+S	Clip tools…	144	1
 Ctrl+B	Split clip at playhead	145	1
 Ctrl+X	Trim: remove in–out	146	1
+Ctrl+L	Collections	233	1
 
 [skim]
 A	Previous	9	1
@@ -575,6 +596,7 @@ Left	Skip back 2 s	34	1
 hold Left	Skip back 2 s	34	1
 Right	Skip forward 2 s	35	1
 hold Right	Skip forward 2 s	35	1
+Ctrl+L	Collections	233	1
 
 [tool]
 A	Previous	9	1
@@ -603,3 +625,4 @@ Enter	Apply tool	221	1
 X	Crop: portrait / landscape	152	1
 hold Space	Pan while brushing	222	0
 B	Remove brush	224	1
+Ctrl+L	Collections	233	1

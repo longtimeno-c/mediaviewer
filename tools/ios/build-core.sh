@@ -25,6 +25,6 @@ if [ ! -f "$build/build.ninja" ]; then
     -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_TOOLCHAIN_FILE="$vcpkg/scripts/buildsystems/vcpkg.cmake"
 fi
 if [ "$system" = tvOS ]; then
-  exec ninja -C "$build" mv_mobile_vpn_code mv_mobile_link mv_mobile_search mv_infer mv_model_fetch mv_driftwire_engine mv_wire mv_catalogue mv_sha256
+  exec ninja -C "$build" mv_mobile_vpn_code mv_mobile_link mv_mobile_albums mv_mobile_search mv_infer mv_model_fetch mv_driftwire_engine mv_wire mv_catalogue mv_sha256
 fi
-exec ninja -C "$build" mv_mobile_vpn mv_mobile_vpn_code mv_vpn_engine mv_mobile_link mv_mobile_search mv_infer mv_model_fetch mv_driftwire_engine mv_wire mv_catalogue mv_sha256
+exec ninja -C "$build" mv_mobile_vpn mv_mobile_vpn_code mv_vpn_engine mv_mobile_link mv_mobile_albums mv_mobile_search mv_infer mv_model_fetch mv_driftwire_engine mv_wire mv_catalogue mv_sha256

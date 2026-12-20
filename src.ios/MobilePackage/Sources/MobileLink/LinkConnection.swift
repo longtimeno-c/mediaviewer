@@ -900,6 +900,8 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     try? FileManager.default.removeItem(at: LinkFolders.originals)
     try? FileManager.default.removeItem(at: LinkFolders.clips)
     try? FileManager.default.removeItem(at: LinkFolders.files)
+    // Its albums (docs/plans/albums.md §7): the phone's copy; a server's own are kept there.
+    LinkCollections.forgetAll()
   }
 
   private func catalogueNow(link: LinkHandle) async -> CatalogueInfo? {

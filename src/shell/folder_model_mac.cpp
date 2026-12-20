@@ -13,6 +13,7 @@
 #include "io/file_port.h"
 #include "io/paths.h"
 #include "player/poster.h"
+#include "remote/key.h"
 #include "shell/media_kind.h"
 
 namespace mv::shell {
@@ -36,6 +37,7 @@ expected folder_model::open(std::string_view dir_utf8, job_system& jobs) noexcep
     state_->list_title.clear();
     state_->moments.clear();
     state_->generation.fetch_add(1, std::memory_order_acq_rel);
+    state_->drop_wanted_locked();
   }
 
   // The cache lives in ~/Library/Caches, not in dir_utf8: the browsed folder
@@ -68,6 +70,7 @@ expected folder_model::open_list(std::string title_utf8, std::vector<list_entry>
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->dir.clear();  // a queued relist of the old folder now drops itself
     mine = state_->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    state_->drop_wanted_locked();
   }
   auto cache = io::thumb_cache_dir();
   if (!cache) return err(cache.error());
@@ -109,6 +112,7 @@ expected folder_model::open_list(std::string title_utf8, std::vector<list_entry>
     state_->items = std::move(items);
     state_->moments = std::move(moments);
     state_->subdirs = std::move(subfolders);
+    state_->files.clear();
   }
   state_->changed.store(true, std::memory_order_release);
   if (state_->notify) state_->notify(state_->notify_user);
@@ -146,6 +150,7 @@ folder_model::listing folder_model::snapshot() const {
   listing out;
   out.items = state_->items;
   out.subdirs = state_->subdirs;
+  out.files = state_->files;
   out.is_list = state_->is_list;
   if (state_->is_list) {
     out.moments = state_->moments;
@@ -184,7 +189,8 @@ bool folder_model::is_virtual_path(std::string_view path_utf8) const noexcept {
 }
 
 status folder_model::relist_now(shared_state& state, const std::string& dir) {
-  auto listed = io::list_still_files(dir);
+  std::vector<io::dir_entry> files;
+  auto listed = io::list_still_files(dir, &files);
   if (!listed) return listed.error();
   // A folder whose subfolders cannot be read still shows its files: the
   // tiles are additive.
@@ -196,10 +202,24 @@ status folder_model::relist_now(shared_state& state, const std::string& dir) {
     if (state.dir != dir) return status::cancelled;
     state.items = std::move(listed).value();
     state.subdirs = std::move(subdirs);
+    state.files = std::move(files);
   }
   state.changed.store(true, std::memory_order_release);
   if (state.notify) state.notify(state.notify_user);
   return status::ok;
+}
+
+void folder_model::shared_state::drop_wanted_locked() noexcept {
+  for (auto& [path, token] : wanted) token->store(kWanted + 1, std::memory_order_release);
+  wanted.clear();
+}
+
+void folder_model::thumb_gone(std::string_view path_utf8) {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  auto it = state_->wanted.find(path_utf8);
+  if (it == state_->wanted.end()) return;
+  it->second->store(shared_state::kWanted + 1, std::memory_order_release);
+  state_->wanted.erase(it);
 }
 
 void folder_model::close() noexcept {
@@ -212,10 +232,12 @@ void folder_model::close() noexcept {
     state_->dir.clear();
     state_->items.clear();
     state_->subdirs.clear();
+    state_->files.clear();
     state_->moments.clear();
     state_->list_title.clear();
     state_->is_list = false;
     state_->generation.fetch_add(1, std::memory_order_acq_rel);
+    state_->drop_wanted_locked();
   }
   // Jobs already submitted to `jobs_` (relist/thumb) keep their own
   // std::shared_ptr<shared_state> and finish safely against it; this object
@@ -368,14 +390,36 @@ void folder_model::request_thumb(std::string path_utf8, std::int64_t mtime_unix,
   // its path with whatever directory's cache happens to be open by the time
   // the job actually runs.
   const std::uint64_t requested_generation = state_->generation.load(std::memory_order_acquire);
+  // Issue #835: a virtual item's tile can be called off (thumb_gone, another folder) while it
+  // waits or fetches; its provider sees that through the ctx it is given.
+  std::shared_ptr<std::atomic<std::uint32_t>> wanted;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->provider_of(path_utf8) && state_->generation.load(std::memory_order_acquire) == requested_generation) {
+      wanted = std::make_shared<std::atomic<std::uint32_t>>(shared_state::kWanted);
+      auto& slot = state_->wanted[path_utf8];
+      if (slot) slot->store(shared_state::kWanted + 1, std::memory_order_release);  // the older ask is replaced
+      slot = wanted;
+    }
+  }
 
   // Captures `state_` (shared_ptr), never `this` — see the shared_state note
   // in folder_model_mac.h. The job outlives this folder_model if close()/the
   // destructor runs before it starts or finishes.
-  jobs_->submit_at(background_generation,
-                   [state = state_, path = std::move(path_utf8), mtime_unix, size,
+  // Another computer's file (a `remote:` key): its tile is a fetch over the network, the most
+  // recent ask (the cells on screen now, the filmstrip around the photo) first, as Windows does
+  // for visible tiles. A local file's or a Photos asset's keeps the lane's order.
+  const bool newest_first = remote::is_key(path_utf8);
+  const auto submit = [&](auto&& fn) {
+    if (newest_first) {
+      jobs_->submit_front(background_generation, std::forward<decltype(fn)>(fn));
+    } else {
+      jobs_->submit_at(background_generation, std::forward<decltype(fn)>(fn));
+    }
+  };
+  submit([state = state_, path = std::move(path_utf8), mtime_unix, size,
                     on_ready = std::move(on_ready), requested_generation,
-                    moment_ms](const job_context& ctx) -> status {
+                    moment_ms, wanted](const job_context& ctx) -> status {
                      const auto stale = [&] {
                        return state->generation.load(std::memory_order_acquire) !=
                               requested_generation;
@@ -410,11 +454,31 @@ void folder_model::request_thumb(std::string path_utf8, std::int64_t mtime_unix,
                          if (on_ready) on_ready(path, hit.value());
                          return status::ok;
                        }
+                       // Done with this ask, however it ends: no longer one to call off.
+                       struct unlist {
+                         shared_state& st;
+                         const std::string& p;
+                         const std::shared_ptr<std::atomic<std::uint32_t>>& token;
+                         ~unlist() {
+                           if (!token) return;
+                           std::lock_guard<std::mutex> lock(st.mutex);
+                           auto it = st.wanted.find(p);
+                           if (it != st.wanted.end() && it->second == token) st.wanted.erase(it);
+                         }
+                       } unlisted{*state, path, wanted};
                        if (!virtual_thumb) {
                          if (on_ready) on_ready(path, {});
                          return status::unsupported_format;
                        }
-                       auto jpeg = virtual_thumb(path);
+                       // Cancelled once `wanted` moves off kWanted (generation 0 is never
+                       // cancelled, so the token starts at 1).
+                       const job_context tile_ctx =
+                           wanted ? job_context(ctx.id(), shared_state::kWanted, wanted.get(), ctx.worker_index()) : ctx;
+                       if (tile_ctx.cancelled()) {
+                         if (on_ready) on_ready(path, {});
+                         return status::cancelled;
+                       }
+                       auto jpeg = virtual_thumb(path, &tile_ctx);
                        if (!jpeg || stale()) {
                          if (on_ready) on_ready(path, {});
                          return jpeg ? status::cancelled : jpeg.error();

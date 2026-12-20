@@ -67,6 +67,29 @@ TEST_CASE("list_still_files (mac): media only, size and mtime from the listing",
   CHECK(listed.value()[1].size == 5);
 }
 
+TEST_CASE("list_still_files (mac): the other files come from the same pass", "[dir]") {
+  temp_dir t;
+  t.file("a.png", 3);
+  t.file("Setup.pkg", 7);
+  t.file("notes.txt", 1);
+  t.file("a.xmp", 1);
+  t.file(".DS_Store", 1);
+  t.file("Thumbs.db", 1);
+  t.file("flagged.zip", 1);
+  REQUIRE(::chflags(t.path("flagged.zip").c_str(), UF_HIDDEN) == 0);
+  fs::create_directories(t.root / "folder.txt");
+
+  std::vector<mv::io::dir_entry> other;
+  auto listed = mv::io::list_still_files(t.root.string(), &other);
+  REQUIRE(listed);
+  REQUIRE(listed->size() == 1);
+  REQUIRE(other.size() == 2);
+  CHECK(other[0].name_utf8 == "notes.txt");
+  CHECK(other[1].name_utf8 == "Setup.pkg");
+  CHECK(other[1].path_utf8 == t.path("Setup.pkg"));
+  CHECK(other[1].size == 7);
+}
+
 TEST_CASE("list_still_files (mac): a symlink lists its target's size and mtime", "[dir]") {
   temp_dir t;
   t.file("target.bin", 7);

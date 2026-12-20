@@ -25,3 +25,6 @@ target_include_directories(mv_mobile_link PUBLIC "${MV_SOURCE_ROOT}/src")
 target_compile_features(mv_mobile_link PUBLIC cxx_std_20)
 target_link_libraries(mv_mobile_link PUBLIC mv_project_options mv_driftwire_engine mv_ai_engine
                       PRIVATE ${MV_SQLITE_TARGET} ${MV_SODIUM_TARGET})
+
+# The phone's collections, beside the link (cmake/mobile-albums.cmake).
+include("${CMAKE_CURRENT_LIST_DIR}/mobile-albums.cmake")

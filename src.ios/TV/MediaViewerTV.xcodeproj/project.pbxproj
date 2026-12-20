@@ -239,6 +239,7 @@
 				"OTHER_LDFLAGS[sdk=appletvsimulator*]" = (
 					"$(inherited)",
 					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_link.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_albums.a",
 					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_vpn_code.a",
 					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_search.a",
 					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_ai_engine.a",
@@ -269,6 +270,7 @@
 				"OTHER_LDFLAGS[sdk=appletvos*]" = (
 					"$(inherited)",
 					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_link.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_albums.a",
 					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_vpn_code.a",
 					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_search.a",
 					"$(SRCROOT)/../../build-ios-appletvos/libmv_ai_engine.a",
@@ -317,6 +319,7 @@
 				"OTHER_LDFLAGS[sdk=appletvsimulator*]" = (
 					"$(inherited)",
 					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_link.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_albums.a",
 					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_vpn_code.a",
 					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_search.a",
 					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_ai_engine.a",
@@ -347,6 +350,7 @@
 				"OTHER_LDFLAGS[sdk=appletvos*]" = (
 					"$(inherited)",
 					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_link.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_albums.a",
 					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_vpn_code.a",
 					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_search.a",
 					"$(SRCROOT)/../../build-ios-appletvos/libmv_ai_engine.a",

@@ -500,7 +500,10 @@ bool read_clip(std::string_view utf8_path, metadata& out, parse::evidence* ev, t
                               tag(c.metadata, "title")});
     }
 
-    for (const char* key : {"creation_time", "com.apple.quicktime.creationdate", "date"}) {
+    // QuickTime's creationdate first: it is the camera's own wall clock with its zone
+    // ("2022-10-20T11:55:06+0100"), where the same clip's creation_time is that moment in UTC
+    // (10:55:06Z), which read as a wall clock is hours out and, near midnight, a day out.
+    for (const char* key : {"com.apple.quicktime.creationdate", "creation_time", "date"}) {
       const std::string v = tag(ctx->metadata, key);
       if (const auto k = parse_date_key(v)) {
         s.date_taken_key = *k;
@@ -556,7 +559,10 @@ std::optional<std::int64_t> clip_date_key(std::string_view utf8_path) noexcept {
   try {
     format_ptr ctx = open(utf8_path, false);  // header only: no stream probing
     if (!ctx) return std::nullopt;
-    for (const char* key : {"creation_time", "com.apple.quicktime.creationdate", "date"}) {
+    // QuickTime's creationdate first: it is the camera's own wall clock with its zone
+    // ("2022-10-20T11:55:06+0100"), where the same clip's creation_time is that moment in UTC
+    // (10:55:06Z), which read as a wall clock is hours out and, near midnight, a day out.
+    for (const char* key : {"com.apple.quicktime.creationdate", "creation_time", "date"}) {
       if (const auto k = parse_date_key(tag(ctx->metadata, key))) return k;
     }
     return std::nullopt;

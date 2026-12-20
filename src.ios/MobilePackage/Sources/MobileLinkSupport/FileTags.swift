@@ -98,10 +98,55 @@ public enum FileTags {
   /// nil when ImageIO cannot read it.
   public static func readDated(head: Data, timeZone: TimeZone = .current) -> (values: FileTagValues, takenAt: Date?)? {
     guard let source = CGImageSourceCreateWithData(head as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-          CGImageSourceGetCount(source) > 0 else { return nil }
+          CGImageSourceGetCount(source) > 0 else {
+      // A RAW cut off at the head: ImageIO will not open it, but its date is in the first few KB.
+      return tiffTakenAt(head: head, timeZone: timeZone).map { (FileTagValues(), $0) }
+    }
     let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
     let metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil)
-    return (values(properties: properties, metadata: metadata), takenAt(properties: properties, timeZone: timeZone))
+    return (values(properties: properties, metadata: metadata),
+            takenAt(properties: properties, timeZone: timeZone) ?? tiffTakenAt(head: head, timeZone: timeZone))
+  }
+
+  /// A TIFF-based file's own capture date (a DNG, and the camera RAWs built on TIFF: ARW, NEF, CR2),
+  /// read from the directories at its start: EXIF DateTimeOriginal, else DateTimeDigitized. ImageIO
+  /// gives no date for a RAW it has only the head of (most of a library's DNGs, measured), though
+  /// the date is within the first few KB. nil when `head` is not a TIFF or holds no such date.
+  public static func tiffTakenAt(head: Data, timeZone: TimeZone = .current) -> Date? {
+    let bytes = [UInt8](head.prefix(headBytes))
+    guard bytes.count >= 8 else { return nil }
+    let little: Bool
+    switch (bytes[0], bytes[1]) {
+    case (0x49, 0x49): little = true
+    case (0x4D, 0x4D): little = false
+    default: return nil
+    }
+    func u16(_ at: Int) -> Int? {
+      guard at >= 0, at + 2 <= bytes.count else { return nil }
+      return little ? Int(bytes[at]) | Int(bytes[at + 1]) << 8 : Int(bytes[at]) << 8 | Int(bytes[at + 1])
+    }
+    func u32(_ at: Int) -> Int? {
+      guard let a = u16(at), let b = u16(at + 2) else { return nil }
+      return little ? a | b << 16 : a << 16 | b
+    }
+    guard u16(2) == 42, let first = u32(4) else { return nil }
+    /// The value field's offset of `tag` in the directory at `at`, and its count.
+    func entry(_ tag: Int, in at: Int) -> (value: Int, count: Int)? {
+      guard let n = u16(at), n <= 512 else { return nil }
+      for i in 0..<n {
+        let e = at + 2 + i * 12
+        guard let t = u16(e) else { return nil }
+        if t == tag, let count = u32(e + 4) { return (e + 8, count) }
+      }
+      return nil
+    }
+    guard let pointer = entry(0x8769, in: first), let exif = u32(pointer.value) else { return nil }
+    for tag in [0x9003, 0x9004] {  // DateTimeOriginal, DateTimeDigitized
+      guard let e = entry(tag, in: exif), e.count >= 19, e.count <= 64, let at = u32(e.value),
+            at + 19 <= bytes.count else { continue }
+      if let date = exifDate(String(decoding: bytes[at..<(at + 19)], as: UTF8.self), timeZone: timeZone) { return date }
+    }
+    return nil
   }
 
   /// EXIF DateTimeOriginal, else DateTimeDigitized, as that wall clock in `timeZone`.
