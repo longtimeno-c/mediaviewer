@@ -76,7 +76,9 @@ ID to lock with. Allowing it anyway is the owner's decision to make.
 
 A newer catalogue lists again behind what is on screen; it never closes a slideshow or a clip.
 Access that ended, a removed device, an old service or a server out of reach is said in a line
-above the library, with "Try again" where that helps. A library with no catalogue yet (folders
+above the library, with "Try again" where that helps. When a guest's access ends, the core deletes
+the copy and whatever was showing from it closes. The code `GUEST`, pasted or typed at pairing,
+shows this with no server: the sample library for 10 minutes. A library with no catalogue yet (folders
 only) has no Library tab.
 
 ## 2. Left out, and why
