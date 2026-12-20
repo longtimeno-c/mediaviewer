@@ -425,6 +425,9 @@ result<std::unique_ptr<index_db>> index_db::open(const std::string& path) {
   if (v != std::to_string(kSchemaVersion)) {
     return err(status::unsupported_format);  // a newer add-on's index
   }
+  // Not a schema step either (#814): the Timeline's index on the capture time. A reader
+  // without it still answers (dated_assets sorts instead), so nothing needs to know.
+  if (!d->exec("CREATE INDEX IF NOT EXISTS assets_taken ON assets(taken_at, kind);")) return err(status::corrupt);
   // Once per index, not a schema step (a phone reads schema 12 as it is): the
   // tag read took a HEIC / AVIF longer than its 512 KB prefix for corrupt and
   // stored it with nothing, so an iPhone photo had no date, camera or place
@@ -1858,6 +1861,65 @@ result<std::vector<index_db::located>> index_db::located_assets(std::int64_t aft
     l.lon = s.real(3);
     if (!s.is_null(4)) l.track = decode_track(s.blob(4));
     out.push_back(std::move(l));
+  }
+  return out;
+}
+
+result<std::vector<index_db::dated>> index_db::dated_assets() {
+  std::vector<dated> out;
+  std::lock_guard lock(m_);
+  // ORDER BY taken_at lets SQLite walk assets_taken (open() makes it) rather than sort; an
+  // older reader's copy without it still answers, by a sort.
+  stmt s(db_, "SELECT id, taken_at, kind, rating, lat, lon FROM assets WHERE kind IN (1, 2)"
+              " ORDER BY taken_at DESC, id DESC");
+  if (!s.ok()) return err(status::io);
+  while (s.step_row()) {
+    dated d;
+    d.id = s.i64(0);
+    if (!s.is_null(1)) d.taken_at = s.i64(1);
+    d.kind = static_cast<std::uint8_t>(s.i64(2));
+    d.rating = s.is_null(3) ? 0 : static_cast<std::int32_t>(s.i64(3));
+    if (!s.is_null(4) && !s.is_null(5)) {
+      d.lat = s.real(4);
+      d.lon = s.real(5);
+    }
+    out.push_back(d);
+  }
+  return out;
+}
+
+result<std::vector<index_db::sized>> index_db::assets_of_size(std::uint64_t size, std::size_t limit) {
+  std::vector<sized> out;
+  std::lock_guard lock(m_);
+  // A scan of `assets` (no index on size): ~2 ms at 20k rows, run only for an album item that is
+  // not where it was added.
+  stmt s(db_, "SELECT path, COALESCE(taken_at, 0) FROM assets WHERE size = ?1 LIMIT ?2");
+  if (!s.ok()) return err(status::io);
+  s.bind(1, static_cast<std::int64_t>(size)).bind(2, static_cast<std::int64_t>(limit));
+  while (s.step_row()) out.push_back({s.text(0), s.i64(1)});
+  return out;
+}
+
+result<std::vector<index_db::album_row>> index_db::album_rows() {
+  std::vector<album_row> out;
+  std::lock_guard lock(m_);
+  stmt s(db_,
+         "SELECT id, path, kind, COALESCE(taken_at, mtime), lat, lon, COALESCE(place, ''), COALESCE(rating, 0)"
+         " FROM assets WHERE kind IN (1, 2)");
+  if (!s.ok()) return err(status::io);
+  while (s.step_row()) {
+    album_row r;
+    r.id = s.i64(0);
+    r.path = s.text(1);
+    r.kind = static_cast<asset_kind>(s.i64(2));
+    r.when = s.i64(3);
+    if (!s.is_null(4) && !s.is_null(5)) {
+      r.lat = s.real(4);
+      r.lon = s.real(5);
+    }
+    r.place = s.text(6);
+    r.rating = static_cast<int>(s.i64(7));
+    out.push_back(std::move(r));
   }
   return out;
 }

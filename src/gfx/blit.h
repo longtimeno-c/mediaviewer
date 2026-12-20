@@ -37,8 +37,11 @@ struct blit_params {
   // no canvas background of its own). Then the docs/design/16 view overlays,
   // all in the same draw (no extra pass).
   float theme_background[3] = {0.016f, 0.018f, 0.024f};
-  // Display-referred clipping blinkies; they animate on `time_seconds`.
-  bool clipping = false;
+  // Display-referred clipping warnings (gfx::clipping_mode): 1 blinks on
+  // `time_seconds`, 2 is steady (issue #581).
+  std::uint8_t clipping = 0;
+  // Issue #581 (gfx::view_mode): 0 normal, 1 focus peaking, 2..4 R / G / B, 5 luma.
+  std::uint8_t view_mode = 0;
   float time_seconds = 0.0f;
   // One-pixel grid, drawn only at >= 400 % whatever this says.
   bool pixel_grid = true;

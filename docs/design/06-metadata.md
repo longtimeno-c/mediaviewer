@@ -60,7 +60,10 @@ Views:
    **The date row** (#415, `summary_date`) is one row whose label says which date it is.
    **Date taken** is the capture stamp (EXIF `DateTimeOriginal`, `DateTimeDigitized`,
    `DateTime`, then XMP `exif:DateTimeOriginal`, `photoshop:DateCreated`, `xmp:CreateDate`;
-   the XMP sidecar's wins, as its rating does) and always wins. Without one, the row falls back
+   the XMP sidecar's wins, as its rating does) and always wins. A clip's is QuickTime's
+   `com.apple.quicktime.creationdate` (the camera's wall clock with its zone), then the
+   container's `creation_time`, then `date`: an iPhone writes `creation_time` in UTC, which read
+   as a wall clock is hours out abroad or in summer and a day out near midnight. Without one, the row falls back
    to **Created** (the active C2PA manifest's `c2pa.created` action `when`, shown in UTC like
    Signed at, and listed in All tags beside it), else **Signed at** (`C2PA.signature.time`),
    else **File created** (Windows creation time / macOS birth time, local, taken from the

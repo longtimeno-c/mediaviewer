@@ -41,6 +41,8 @@ inline constexpr std::int64_t kMaxSeconds = 365 * 24 * 3600;
 inline constexpr std::size_t kMaxGrants = 64;  // incl. expired ones still listed
 inline constexpr std::size_t kMaxGuestCodes = 16;
 inline constexpr std::size_t kMaxRootIds = 32;
+// Albums a grant may see (docs/plans/albums.md §5): ids as mv::album writes them, 16 to 32 hex.
+inline constexpr std::size_t kMaxAlbumIds = 16;
 
 using key32 = std::array<std::uint8_t, 32>;
 
@@ -51,7 +53,12 @@ struct limit {
   std::optional<std::vector<std::string>> roots;
   // May create files in the backup folders (phone backup, 1.1). Off is a limit.
   bool backup = true;
-  [[nodiscard]] bool any() const noexcept { return for_s != 0 || roots.has_value() || !backup; }
+  // Albums it may see (docs/plans/albums.md §5); nullopt: every album (read-only for a limited
+  // device), or none when `roots` is set. An album grant is always made with `roots` set (an empty
+  // list when no folder is given), so a service from before albums, which reads only `roots`,
+  // gives it no folders rather than all of them.
+  std::optional<std::vector<std::string>> albums;
+  [[nodiscard]] bool any() const noexcept { return for_s != 0 || roots.has_value() || !backup || albums.has_value(); }
 };
 
 struct grant {
@@ -62,6 +69,9 @@ struct grant {
   bool guest = false;        // paired by a guest code
   std::int64_t created = 0;
   bool backup = true;        // may create files in the backup folders (B2); a guest code gives it off
+  std::optional<std::vector<std::string>> albums;  // as limit::albums
+  // Whether this device may see the album `id` (docs/plans/albums.md §5).
+  [[nodiscard]] bool sees_album(std::string_view id) const;
   [[nodiscard]] bool expired(std::int64_t now) const noexcept { return expires != 0 && now >= expires; }
   // Whether a named folder may be read; `catalogue` true for the Catalogue root.
   [[nodiscard]] bool allows(std::string_view root_id, bool catalogue) const;

@@ -37,6 +37,7 @@
 #include "mobile/files.h"
 #include "mobile/link.h"
 #include "mobile/link_generation.h"
+#include "emulated_path.h"
 #include "mobile/link_payload.h"
 #include "mobile/link_thumbs.h"
 #include "mobile/mv_mobile_link.h"
@@ -576,6 +577,66 @@ TEST_CASE("link race: a dead local address loses to the named public route", "[m
   CHECK_FALSE(nothing.failures.empty());
 }
 
+TEST_CASE("link race: at home the LAN address wins over a public name that answers as fast or faster",
+          "[mobile-link]") {
+  // The owner's report (2026-12-14): a router that loops its own public address back answers as
+  // fast as the server's LAN address, and a public winner sent every byte through the router.
+  rig r;
+  r.pair_now();
+
+  SECTION("a LAN address that answered wins, even when its handshake outlasts the public delay") {
+    // The LAN path is the slower of the two here (100 ms round trips against none): its
+    // handshake's few round trips take longer than public_delay_ms (400 ms), as on a busy device
+    // or a CI runner. It answered (TCP), so it is home: the public name waits for it. Before it
+    // did, the public name won every time here (and with 25 ms round trips on a busy runner).
+    // The rig's service listens on the IPv6 loopback (its public name is "localhost").
+    mv::test::path_proxy lan({.address = "::1", .port = r.port}, 100, 0);
+    REQUIRE(lan.ok());
+    for (int i = 0; i < 3; ++i) {
+      mob::service_config c = r.config();
+      c.local = "127.0.0.1:" + std::to_string(lan.port());
+      c.public_name = "localhost:" + std::to_string(r.port);
+      mob::link_session s(c);
+      mob::route_report report;
+      REQUIRE(s.connect(report));
+      CHECK_FALSE(report.over_internet);
+      CHECK(report.address == c.local);
+    }
+  }
+
+  SECTION("a LAN address that refuses does not hold the public name back") {
+    mob::service_config c = r.config();
+    c.local = "127.0.0.1:1";  // refused at once
+    c.public_name = "localhost:" + std::to_string(r.port);
+    c.public_delay_ms = 4000;
+    mob::link_session s(c);
+    mob::route_report report;
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(s.connect(report, nullptr, 8000));
+    CHECK(report.over_internet);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(3000));
+  }
+
+  SECTION("a LAN address that answers and then says nothing holds the public name back only a while") {
+    // Another device at the LAN address: its port takes the connection (the OS's backlog; nobody
+    // accepts) and never speaks. The public name starts 400 ms + 2 s in, not at the LAN's
+    // handshake deadline (8 s).
+    auto silent = dw::net::listen(true);
+    REQUIRE(silent);
+    mob::service_config c = r.config();
+    c.local = "127.0.0.1:" + std::to_string((*silent)->port());
+    c.public_name = "localhost:" + std::to_string(r.port);
+    mob::link_session s(c);
+    mob::route_report report;
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(s.connect(report, nullptr, 8000));
+    const auto took = std::chrono::steady_clock::now() - t0;
+    CHECK(report.over_internet);
+    CHECK(took >= std::chrono::milliseconds(2000));
+    CHECK(took < std::chrono::milliseconds(6000));
+  }
+}
+
 TEST_CASE("sync: copy, hash check, install, resume, signatures and generations", "[mobile-link]") {
   rig r(16 * 1024 * 1024);  // bigger than a whole-file pull's 8 MB window, so a drop can land mid-file
   r.pair_now();
@@ -757,6 +818,22 @@ TEST_CASE("the C ABI reads an original, and says when no service folder matches 
     CHECK(mv_asset_folder_check(l, 1) == MV_LINK_OK);
     CHECK(mv_file_read(l, 1, 0, UINT64_MAX, 0, nullptr, collect, &got) == MV_LINK_OK);
     CHECK(got == std::string(70000, 'p'));
+    // An album's item names it by the service folder and path, and finds it again.
+    char root[64], rel[256];
+    REQUIRE(mv_asset_place(l, 1, root, sizeof root, rel, sizeof rel) == MV_LINK_OK);
+    int64_t asset = 0;
+    REQUIRE(mv_asset_find(l, root, rel, &asset) == MV_LINK_OK);
+    CHECK(asset == 1);
+    // The server's id in remote: names is the desktop's: 8 bytes of BLAKE2b over the service key.
+    char server[17];
+    REQUIRE(mv_link_server_id(l, server, sizeof server) == MV_LINK_OK);
+    unsigned char h[8];
+    const auto key = r.config().identity;
+    crypto_generichash(h, sizeof h, key.data(), key.size(), nullptr, 0);
+    char want[17];
+    for (int i = 0; i < 8; ++i) std::snprintf(want + 2 * i, 3, "%02x", h[i]);
+    CHECK(std::string(server) == want);
+    CHECK(mv_link_server_id(l, server, 16) == MV_LINK_INVALID);
     mv_link_close(l);
   }
   SECTION("two copies at once: one copies, the other finds it done") {
@@ -813,6 +890,13 @@ TEST_CASE("the C ABI reads an original, and says when no service folder matches 
     CHECK(mv_asset_place(l, 999, root, sizeof root, rel, sizeof rel) == MV_LINK_NOT_FOUND);
     CHECK(mv_asset_place(l, 1, root, 4, rel, sizeof rel) == MV_LINK_INVALID);
     CHECK(mv_asset_place(l, 1, root, sizeof root, rel, 4) == MV_LINK_INVALID);
+    // The reverse, for an album's item (mv_mobile_albums.h): the same place names the same asset.
+    int64_t asset = 0;
+    REQUIRE(mv_asset_find(l, "a1a1a1a1a1a1a1a1", "2024/pic.bin", &asset) == MV_LINK_OK);
+    CHECK(asset == 1);
+    CHECK(mv_asset_find(l, "a1a1a1a1a1a1a1a1", "2024/gone.bin", &asset) == MV_LINK_NOT_FOUND);
+    CHECK(mv_asset_find(l, "b2b2b2b2b2b2b2b2", "2024/pic.bin", &asset) == MV_LINK_NOT_FOUND);
+    CHECK(mv_asset_find(l, "a1a1a1a1a1a1a1a1", "", &asset) == MV_LINK_INVALID);
     mv_link_close(l);
   }
   SECTION("a folder labelled something else that holds the file is found by its path") {

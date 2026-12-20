@@ -35,6 +35,8 @@
 #include <mediaviewer/mediaviewer_ai.h>
 
 #include "addons/ai/catalog.h"
+#include "addons/ai/suggest.h"
+#include "addons/ai/timeline.h"
 #include "addons/ai/faces.h"
 #include "addons/ai/fetch.h"
 #include "addons/ai/host.h"
@@ -458,6 +460,27 @@ class engine {
   // [{"id":1,"name":"Tristan","completion":"Tristan "}]  [worker-thread]
   [[nodiscard]] std::string suggest_json(const std::string& query);
 
+  // ---- timeline, on this day, trips (#814, #815; docs/design/17 "Timeline") -------
+  // Photos and clips in scope (as a search's; `kinds` 0: both) by the day they were taken:
+  // {"total":N,"undated":{"count":N,"cover":id},"days":[[20240614,12,1234],...]} newest first,
+  // each [day, count, cover asset]. Months and years are the chrome's sums. [worker-thread]
+  [[nodiscard]] result<std::string> timeline_json(const std::string& scope_dir, std::uint32_t scope,
+                                                  std::uint32_t kinds);
+  // The items of `ranges` (timeline::parse_ranges: "20240601-20240630,20230614", "none"), newest
+  // first, undated ones last by id: {"paths":[...],"ids":[...]}, every one (no result-list cap).
+  // invalid_arg for ranges that do not parse. [worker-thread]
+  [[nodiscard]] result<std::string> timeline_items_json(const std::string& ranges, const std::string& scope_dir,
+                                                        std::uint32_t scope, std::uint32_t kinds);
+  // On this day for `today` (yyyymmdd, the caller's local calendar) and trips:
+  // {"today":..,"places":true,"on_this_day":[{"day":..,"count":..,"cover":..}],
+  //  "trips":[{"first":..,"last":..,"days":..,"count":..,"cover":..,"name":"Lisbon"}]}
+  // "places" false: no add-on names places (trips are then named by their dates alone).
+  // Nothing leaves the machine: labels come from the Places add-on's own database. [worker-thread]
+  [[nodiscard]] result<std::string> moments_json(std::int32_t today, const std::string& scope_dir,
+                                                 std::uint32_t scope, std::uint32_t kinds);
+  // An asset's tile by id, as result_thumb's (a still's JPEG-512, a clip's poster). [worker-thread]
+  [[nodiscard]] result<std::string> asset_thumb(std::int64_t asset) const;
+
   // ---- people ------------------------------------------------------------------
   [[nodiscard]] expected faces_enable(bool enable);
   // People, or with `scope` (mv_ai_scope over scope_dir, as a search) the
@@ -465,6 +488,12 @@ class engine {
   [[nodiscard]] std::string people_json(const std::string& scope_dir = std::string(),
                                         std::uint32_t scope = MV_AI_SCOPE_ALL);
   [[nodiscard]] std::string person_faces_json(std::int64_t person); // [worker-thread]
+  // Albums: the indexed files of exactly `size` bytes, {"files":[{"path","taken"}]}. [worker-thread]
+  [[nodiscard]] result<std::string> assets_of_size_json(std::uint64_t size);
+  // Suggested albums (docs/plans/albums.md §8): the last pass's suggestions, starting a pass in
+  // the background when there is none or it is over 15 minutes old ("computing" until the first
+  // is done). Never computes on the caller's thread. [no-block]
+  [[nodiscard]] result<std::string> album_suggestions_json();
   [[nodiscard]] expected person_rename(std::int64_t person, const std::string& name, std::int64_t cover = 0);
   [[nodiscard]] expected person_merge(std::int64_t into, std::int64_t from);
   [[nodiscard]] expected face_reject(std::int64_t face);
@@ -980,6 +1009,31 @@ class engine {
   // second by path. A filter-only query, and a description the engine cannot
   // answer, list this rather than a score ranking or an empty page.
   void newest_first(search_state& st, const std::set<std::int64_t>& allowed);
+  // #814: the photos and clips in scope with their capture day (timeline::capture_day over
+  // taken_at, or a Photos item's creationDate while its tags are unread), from index_db's
+  // dated_assets. `paths` false leaves path empty.
+  struct dated_item {
+    std::int64_t id = 0;
+    std::optional<std::int32_t> day;
+    std::int64_t wall = 0;
+    std::int32_t preference = 0;
+    std::optional<double> lat, lon;
+    std::string path;
+  };
+  [[nodiscard]] result<std::vector<dated_item>> dated_in_scope(const std::string& scope_dir, std::uint32_t scope,
+                                                               std::uint32_t kinds, bool paths);
+  // On this day and trips (timeline::suggest) over the items in scope, which come back too (with
+  // paths when asked); `places`: the Places add-on named the trips. moments_json and the
+  // suggested albums (compute_suggestions) both read them from here.
+  struct moments {
+    std::vector<timeline::suggested> all;
+    bool places = false;
+    std::vector<dated_item> items;
+  };
+  [[nodiscard]] result<moments> find_moments(std::int32_t today, const std::string& scope_dir, std::uint32_t scope,
+                                             std::uint32_t kinds, bool paths);
+  // The suggested albums' trips and On this day, with their items (docs/plans/albums.md §8).
+  [[nodiscard]] std::vector<suggest::suggestion> moment_suggestions();
   std::vector<float> query_vector(const loaded_clip& answer, const std::string& text);
   // sharing an index
   struct transfer_job {
@@ -1389,6 +1443,13 @@ class engine {
   phone_view phone_;
   std::atomic<bool> phone_cancel_{false};
   std::thread phone_thread_;
+  // Suggested albums: one pass at a time on its own thread, joined in stop().
+  std::mutex suggest_m_;
+  std::thread suggest_thread_;     // under suggest_m_
+  bool suggest_running_ = false;   // under suggest_m_
+  std::string suggest_json_;       // under suggest_m_: the last pass's answer, "" before one
+  std::chrono::steady_clock::time_point suggest_at_{};  // under suggest_m_
+  [[nodiscard]] std::string compute_suggestions();
   // The control thread's alone (phone_tick).
   bool phone_check_ = true;      // compare the index with the published stamp, once
   bool phone_was_busy_ = false;

@@ -48,18 +48,27 @@ std::int64_t unix_from_filetime(FILETIME ft) noexcept {
 
 // The D5 listing set, shared with dir_mac.cpp (io/media_extensions.h). Every
 // listed extension is short ASCII, so anything else is not one of ours.
-bool still_extension(std::wstring_view name) noexcept {
+// The extension as ASCII, dot included; empty when it is not short ASCII.
+std::string ascii_extension(std::wstring_view name) {
   const auto dot = name.find_last_of(L'.');
-  if (dot == std::wstring_view::npos || dot + 1 >= name.size()) return false;
-  char ext[8]{};
+  if (dot == std::wstring_view::npos || dot + 1 >= name.size()) return {};
   const std::size_t n = name.size() - dot;
-  if (n >= sizeof(ext)) return false;
+  if (n >= 8) return {};
+  std::string ext(n, '\0');
   for (std::size_t i = 0; i < n; ++i) {
     const wchar_t c = name[dot + i];
-    if (c >= 0x80) return false;
+    if (c >= 0x80) return {};
     ext[i] = static_cast<char>(c);
   }
-  return is_listed_extension(std::string_view(ext, n));
+  return ext;
+}
+
+bool still_extension(std::wstring_view name) {
+  return is_listed_extension(ascii_extension(name));
+}
+
+bool sidecar_extension(std::wstring_view name) {
+  return is_sidecar_extension(ascii_extension(name));
 }
 
 std::string join_utf8(std::string_view dir, std::string_view name) {
@@ -80,62 +89,8 @@ std::string join_utf8(std::string_view dir, std::string_view name) {
   return out;
 }
 
-}  // namespace
-
-result<std::vector<dir_entry>> list_still_files(std::string_view utf8_dir) {
-  if (utf8_dir.empty()) return err(status::invalid_arg);
-  const std::wstring wide = wide_from_utf8(utf8_dir);
-  if (wide.empty()) return err(status::invalid_arg);
-
-  std::wstring glob = wide;
-  if (glob.back() != L'\\' && glob.back() != L'/') glob.push_back(L'\\');
-  glob.push_back(L'*');
-
-  WIN32_FIND_DATAW fd{};
-  HANDLE find = ::FindFirstFileExW(glob.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch,
-                                   nullptr, FIND_FIRST_EX_LARGE_FETCH);
-  if (find == INVALID_HANDLE_VALUE) return err(status::io);
-
-  std::vector<dir_entry> out;
-  // Sort keys stay UTF-16. CompareStringA reads its arguments in the process
-  // ANSI codepage, not UTF-8, so sorting the encoded names put every non-ASCII
-  // filename in mojibake order.
-  std::vector<std::wstring> keys;
-  try {
-    do {
-      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-      if (fd.cFileName[0] == L'.' &&
-          (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) {
-        continue;
-      }
-      // Companion hiding (docs/design/04, slipped to PR 7): hidden/system, AppleDouble,
-      // Explorer junk. .xmp/.thm/.aae/.wav never match still_extension.
-      if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
-      if (fd.cFileName[0] == L'.' && fd.cFileName[1] == L'_') continue;
-      if (_wcsicmp(fd.cFileName, L"Thumbs.db") == 0 ||
-          _wcsicmp(fd.cFileName, L"desktop.ini") == 0 ||
-          _wcsicmp(fd.cFileName, L".DS_Store") == 0) {
-        continue;
-      }
-      if (!still_extension(fd.cFileName)) continue;
-
-      dir_entry e;
-      e.name_utf8 = utf8_from_wide(fd.cFileName);
-      e.path_utf8 = join_utf8(utf8_dir, e.name_utf8);
-      LARGE_INTEGER sz{};
-      sz.LowPart = fd.nFileSizeLow;
-      sz.HighPart = static_cast<LONG>(fd.nFileSizeHigh);
-      e.size = static_cast<std::uint64_t>(sz.QuadPart);
-      e.mtime_unix = unix_from_filetime(fd.ftLastWriteTime);
-      out.push_back(std::move(e));
-      keys.emplace_back(fd.cFileName);
-    } while (::FindNextFileW(find, &fd));
-  } catch (const std::bad_alloc&) {
-    ::FindClose(find);
-    return err(status::out_of_memory);
-  }
-  ::FindClose(find);
-
+// Sorts `out` by `keys` (parallel, UTF-16), case-insensitive ordinal.
+bool sort_by_keys(std::vector<dir_entry>& out, const std::vector<std::wstring>& keys) noexcept {
   try {
     std::vector<std::uint32_t> order(out.size());
     for (std::uint32_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -152,7 +107,75 @@ result<std::vector<dir_entry>> list_still_files(std::string_view utf8_dir) {
     for (std::uint32_t i : order) sorted.push_back(std::move(out[i]));
     out = std::move(sorted);
   } catch (const std::bad_alloc&) {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+result<std::vector<dir_entry>> list_still_files(std::string_view utf8_dir,
+                                                std::vector<dir_entry>* other) {
+  if (utf8_dir.empty()) return err(status::invalid_arg);
+  const std::wstring wide = wide_from_utf8(utf8_dir);
+  if (wide.empty()) return err(status::invalid_arg);
+
+  std::wstring glob = wide;
+  if (glob.back() != L'\\' && glob.back() != L'/') glob.push_back(L'\\');
+  glob.push_back(L'*');
+
+  WIN32_FIND_DATAW fd{};
+  HANDLE find = ::FindFirstFileExW(glob.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch,
+                                   nullptr, FIND_FIRST_EX_LARGE_FETCH);
+  if (find == INVALID_HANDLE_VALUE) return err(status::io);
+
+  std::vector<dir_entry> out;
+  std::vector<dir_entry> rest;
+  // Sort keys stay UTF-16. CompareStringA reads its arguments in the process
+  // ANSI codepage, not UTF-8, so sorting the encoded names put every non-ASCII
+  // filename in mojibake order.
+  std::vector<std::wstring> keys;
+  std::vector<std::wstring> rest_keys;
+  try {
+    do {
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+      if (fd.cFileName[0] == L'.' &&
+          (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) {
+        continue;
+      }
+      // Companion hiding (docs/design/04, slipped to PR 7): hidden/system, AppleDouble,
+      // Explorer junk. .xmp/.thm/.aae/.wav never match still_extension.
+      if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+      if (fd.cFileName[0] == L'.' && fd.cFileName[1] == L'_') continue;
+      if (_wcsicmp(fd.cFileName, L"Thumbs.db") == 0 ||
+          _wcsicmp(fd.cFileName, L"desktop.ini") == 0 ||
+          _wcsicmp(fd.cFileName, L".DS_Store") == 0) {
+        continue;
+      }
+      const bool media = still_extension(fd.cFileName);
+      if (!media && (!other || sidecar_extension(fd.cFileName))) continue;
+
+      dir_entry e;
+      e.name_utf8 = utf8_from_wide(fd.cFileName);
+      e.path_utf8 = join_utf8(utf8_dir, e.name_utf8);
+      LARGE_INTEGER sz{};
+      sz.LowPart = fd.nFileSizeLow;
+      sz.HighPart = static_cast<LONG>(fd.nFileSizeHigh);
+      e.size = static_cast<std::uint64_t>(sz.QuadPart);
+      e.mtime_unix = unix_from_filetime(fd.ftLastWriteTime);
+      (media ? out : rest).push_back(std::move(e));
+      (media ? keys : rest_keys).emplace_back(fd.cFileName);
+    } while (::FindNextFileW(find, &fd));
+  } catch (const std::bad_alloc&) {
+    ::FindClose(find);
     return err(status::out_of_memory);
+  }
+  ::FindClose(find);
+
+  if (!sort_by_keys(out, keys)) return err(status::out_of_memory);
+  if (other) {
+    if (!sort_by_keys(rest, rest_keys)) return err(status::out_of_memory);
+    *other = std::move(rest);
   }
   return out;
 }

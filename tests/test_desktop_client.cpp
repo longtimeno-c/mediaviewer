@@ -15,11 +15,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -38,6 +40,8 @@
 #include "import_fixture.h"
 #include "image/pipeline.h"
 #include "image/thumb.h"
+#include "codec/decode.h"
+#include "core/job_system.h"
 #include "io/file.h"
 #include "player/poster.h"
 #include "remote/key.h"
@@ -48,6 +52,8 @@
 #include "wire/owner_pass.h"
 #include "wire/secrets.h"
 #include "wire/serve.h"
+#include "addons/driftwire/serve_albums.h"
+#include "album/album.h"
 
 namespace fs = std::filesystem;
 namespace rm = mv::remote;
@@ -105,6 +111,8 @@ struct host {
   key32 publisher{};
   // Where the service says it is (serve.json "local"/"public"), sent in every session's caps.
   std::string said_local, said_public;
+  // Issue #835: the server's small JPEGs (`thumb`), or none (a server from before).
+  std::shared_ptr<serve::thumbs::service> thumbs;
 
   host() {
     REQUIRE(sodium_init() >= 0);
@@ -136,6 +144,8 @@ struct host {
     o.cfg.public_name = said_public;
     o.cfg.roots.push_back({"a1a1a1a1a1a1a1a1", "Photos", photos.string()});
     o.cfg.roots.push_back({"c2c2c2c2c2c2c2c2", serve::kCatalogueLabel, catalogue.string()});
+    o.thumbs = thumbs;
+    o.albums = serve::album_hooks_for(std::make_shared<serve::album_book>(data.string()));
     o.make_listener = [want_port] {
       auto l = dw::net::listen_internet(want_port, true, 64);
       REQUIRE(l);
@@ -196,10 +206,37 @@ rm::config desktop_config(const fs::path& root, dw::secrets::store* keys) {
   return c;
 }
 
+// Issue #835: the server's tile maker as the clip helper's --thumb does it, in process.
+std::shared_ptr<serve::thumbs::service> image_thumbs(const fs::path& cache, std::atomic<int>* runs = nullptr) {
+  serve::thumbs::service::options o;
+  o.cache_dir = utf8(cache);
+  o.make = [runs](const std::string& src, std::uint32_t edge, const std::string& out) {
+    if (runs) ++*runs;
+    auto bytes = mv::io::read_all(src);
+    if (!bytes) return serve::thumbs::made::not_a_picture;
+    auto px = mv::image::make_thumb_rgba(bytes.value(), edge);
+    if (!px) return serve::thumbs::made::not_a_picture;
+    mv::image::composite_thumb_matte(*px);
+    auto jpeg = mv::codec::encode_jpeg_rgba(px->rgba, px->width, px->height, mv::image::kThumbJpegQuality);
+    if (!jpeg) return serve::thumbs::made::failed;
+    std::ofstream f(fs::path(out), std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(jpeg->data()), static_cast<std::streamsize>(jpeg->size()));
+    return f.good() ? serve::thumbs::made::ok : serve::thumbs::made::failed;
+  };
+  return std::shared_ptr<serve::thumbs::service>(serve::thumbs::service::start(std::move(o)));
+}
+
 struct desktop {
   scratch_dir dir{"desktop_side"};
   std::unique_ptr<dw::secrets::store> keys;
   std::unique_ptr<rm::library> lib;
+  std::function<void(rm::config&)> tweak;  // the tests' own tile makers
+  explicit desktop(std::function<void(rm::config&)> t) : tweak(std::move(t)) {
+    REQUIRE(dw::secrets::owner_only_folder(utf8(dir / "keys")));
+    keys = dw::secrets::file_store(utf8(dir / "keys"));
+    REQUIRE(keys);
+    relaunch();
+  }
   desktop() {
     REQUIRE(dw::secrets::owner_only_folder(utf8(dir / "keys")));
     keys = dw::secrets::file_store(utf8(dir / "keys"));
@@ -209,7 +246,9 @@ struct desktop {
   // A new run of the app: everything from disk again.
   void relaunch() {
     lib.reset();
-    lib = std::make_unique<rm::library>(desktop_config(dir.root(), keys.get()));
+    rm::config c = desktop_config(dir.root(), keys.get());
+    if (tweak) tweak(c);
+    lib = std::make_unique<rm::library>(std::move(c));
     REQUIRE(lib->load());
   }
 };
@@ -1240,22 +1279,22 @@ TEST_CASE("a Photos backup's server folder: refused for a view desktop, made, fi
   put_file(local / "two.jpg", photo(32, 24, 8));
   std::uint64_t sent = 0;
   const auto count = [&](std::uint64_t delta) { sent += delta; };
-  auto name = far->put(utf8(local / "one.jpg"), "2024/2024-05-17", "IMG_1.jpg", nullptr, count);
+  auto name = far->put(utf8(local / "one.jpg"), "2024/2024-05-17", "IMG_1.jpg", {}, nullptr, count);
   REQUIRE(name);
-  CHECK(*name == "IMG_1.jpg");
+  CHECK(name->name == "IMG_1.jpg");
   CHECK(sent == fs::file_size(local / "one.jpg"));
   CHECK(fs::file_size(h.photos / "2024" / "2024-05-17" / "IMG_1.jpg") == fs::file_size(local / "one.jpg"));
   // The same day again (its folders are there already), the same name: both kept.
-  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_1.jpg", nullptr, {});
+  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_1.jpg", {}, nullptr, {});
   REQUIRE(name);
-  CHECK(*name == "IMG_1 (2).jpg");
+  CHECK(name->name == "IMG_1 (2).jpg");
   // A new run of the app meets the folders already there.
   d.relaunch();
   far = bk::make_server_folder(*d.lib, photos);
-  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_2.jpg", nullptr, {});
+  name = far->put(utf8(local / "two.jpg"), "2024/2024-05-17", "IMG_2.jpg", {}, nullptr, {});
   REQUIRE(name);
   // The folder itself (the flat layout).
-  name = far->put(utf8(local / "one.jpg"), "", "flat.jpg", nullptr, {});
+  name = far->put(utf8(local / "one.jpg"), "", "flat.jpg", {}, nullptr, {});
   REQUIRE(name);
   CHECK(fs::exists(h.photos / "flat.jpg"));
 
@@ -1268,7 +1307,7 @@ TEST_CASE("a Photos backup's server folder: refused for a view desktop, made, fi
 
   // A stop asked before the send: nothing goes.
   std::atomic<bool> stop{true};
-  CHECK_FALSE(far->put(utf8(local / "one.jpg"), "", "stopped.jpg", &stop, {}));
+  CHECK_FALSE(far->put(utf8(local / "one.jpg"), "", "stopped.jpg", {}, &stop, {}));
   CHECK_FALSE(fs::exists(h.photos / "stopped.jpg"));
 
   // The host stops answering: it cannot say, which is not "gone".
@@ -1483,4 +1522,295 @@ TEST_CASE("a desktop says when a server answers, and by which route", "[desktop-
   h.start(port);
   REQUIRE(lib->list(rm::server_key(*id)));
   CHECK(online.load() == 3);
+}
+
+// ---- issue #835: the server's small JPEGs, two tiles at a time, folder covers --------------------
+
+TEST_CASE("tiles: the server's thumb when it offers one, the original read whole when it does not",
+          "[desktop-client][remote-thumb]") {
+  // A 12 MP camera JPEG: what a gallery cell cost before `thumb`, and what it costs now.
+  const std::vector<std::uint8_t> big = photo(4000, 3000, 21);
+  std::uint64_t old_bytes = 0, new_bytes = 0;
+
+  SECTION("a server from before `thumb`: the original, whole, as before") {
+    host h;
+    put_file(h.photos / "IMG_1.JPG", big);
+    desktop d;
+    auto id = d.lib->pair(h.code(), std::time(nullptr));
+    REQUIRE(id);
+    auto top = d.lib->list(rm::server_key(*id));
+    REQUIRE(top);
+    auto listing = d.lib->list(top->folders.at(0).key);
+    REQUIRE(listing);
+    const auto before = d.lib->stats().bytes_read.load();
+    auto t = d.lib->tile(find_file(*listing, "IMG_1.JPG")->key);
+    REQUIRE(t);
+    old_bytes = d.lib->stats().bytes_read - before;
+    CHECK(d.lib->stats().thumb_fetches == 0);
+    CHECK(d.lib->stats().whole_fetches == 1);
+    CHECK(old_bytes == big.size());
+    std::printf("[remote-thumb] tile without thumb: %llu bytes over the link\n", static_cast<unsigned long long>(old_bytes));
+  }
+
+  SECTION("a server with `thumb`: one small JPEG, no original, made once on the server") {
+    host h;
+    std::atomic<int> runs{0};
+    scratch_dir cache{"desktop_thumb_cache"};
+    h.thumbs = image_thumbs(cache.root(), &runs);
+    REQUIRE(h.thumbs);
+    h.srv->set_thumbs(h.thumbs);
+    put_file(h.photos / "IMG_1.JPG", big);
+    put_file(h.photos / "notes.pdf", {'%', 'P', 'D', 'F'});
+    namespace fx = mv::test::clipfx;
+    fx::spec clip;
+    clip.audio = false;
+    clip.frames = 30;
+    REQUIRE(fx::make(utf8(h.photos / "clip.mp4"), clip));
+    desktop d;
+    auto id = d.lib->pair(h.code(), std::time(nullptr));
+    REQUIRE(id);
+    auto top = d.lib->list(rm::server_key(*id));
+    REQUIRE(top);
+    auto listing = d.lib->list(top->folders.at(0).key);
+    REQUIRE(listing);
+    const auto before = d.lib->stats().bytes_read.load();
+    auto t = d.lib->tile(find_file(*listing, "IMG_1.JPG")->key);
+    REQUIRE(t);
+    new_bytes = d.lib->stats().bytes_read - before;
+    CHECK(d.lib->stats().thumb_fetches == 1);
+    CHECK(d.lib->stats().whole_fetches == 0);
+    CHECK_FALSE(d.lib->cached(find_file(*listing, "IMG_1.JPG")->key));
+    CHECK(runs.load() == 1);
+    // A JPEG no bigger than the edge asked, made from the photo.
+    REQUIRE(t->size() > 2);
+    CHECK((*t)[0] == 0xFF);
+    CHECK((*t)[1] == 0xD8);
+    auto px = mv::image::make_thumb_rgba(*t, 4096);
+    REQUIRE(px);
+    CHECK(std::max(px->width, px->height) <= serve::kDefaultThumbEdge);
+    CHECK(std::max(px->width, px->height) >= serve::kDefaultThumbEdge - 1);
+    CHECK(new_bytes == t->size());
+    CHECK(new_bytes * 20 < big.size());
+    std::printf("[remote-thumb] tile with thumb: %llu bytes over the link (the original is %llu)\n",
+                static_cast<unsigned long long>(new_bytes), static_cast<unsigned long long>(big.size()));
+    // Kept here: the next ask reads nothing; another desktop's ask is the server's cache.
+    const auto kept = d.lib->stats().bytes_read.load();
+    REQUIRE(d.lib->tile(find_file(*listing, "IMG_1.JPG")->key));
+    CHECK(d.lib->stats().bytes_read == kept);
+    // A clip is not the server's to make: its poster by range reads, as before.
+    REQUIRE(d.lib->tile(find_file(*listing, "clip.mp4")->key));
+    CHECK(d.lib->stats().thumb_fetches == 1);
+    CHECK(d.lib->stats().whole_fetches == 0);
+  }
+}
+
+TEST_CASE("tiles: a still the server makes no thumb of falls back to its bytes", "[desktop-client][remote-thumb]") {
+  host h;
+  // A maker that can make nothing (a helper without the image pipeline answers so).
+  serve::thumbs::service::options o;
+  scratch_dir cache{"desktop_thumb_none"};
+  o.cache_dir = utf8(cache.root());
+  o.make = [](const std::string&, std::uint32_t, const std::string&) { return serve::thumbs::made::not_a_picture; };
+  h.srv->set_thumbs(std::shared_ptr<serve::thumbs::service>(serve::thumbs::service::start(o)));
+  put_file(h.photos / "a.jpg", photo(640, 480, 3));
+  desktop d;
+  auto id = d.lib->pair(h.code(), std::time(nullptr));
+  REQUIRE(id);
+  auto top = d.lib->list(rm::server_key(*id));
+  REQUIRE(top);
+  auto listing = d.lib->list(top->folders.at(0).key);
+  REQUIRE(listing);
+  auto t = d.lib->tile(find_file(*listing, "a.jpg")->key);
+  REQUIRE(t);
+  CHECK(d.lib->stats().thumb_fetches == 0);
+  CHECK(d.lib->stats().whole_fetches == 1);
+}
+
+TEST_CASE("tiles: never more than two on the network at once, and one whose cell went ends unread",
+          "[desktop-client][remote-thumb]") {
+  host h;
+  constexpr int kFiles = 6;
+  for (int i = 0; i < kFiles; ++i) put_file(h.photos / ("p" + std::to_string(i) + ".jpg"), photo(320, 240, 40 + i));
+  put_file(h.photos / "late.jpg", photo(320, 240, 99));
+  // A gated tile maker: holds each tile inside its turn until let go, counting how many are in.
+  std::mutex m;
+  std::condition_variable cv;
+  bool open_gate = false;
+  int inside = 0, most = 0;
+  desktop d([&](rm::config& c) {
+    c.still_tile = [&](std::span<const std::uint8_t> bytes, const mv::job_context* ctx) {
+      {
+        std::unique_lock lock(m);
+        ++inside;
+        most = std::max(most, inside);
+        cv.notify_all();
+        cv.wait(lock, [&] { return open_gate; });
+        --inside;
+      }
+      return mv::image::make_thumb_jpeg(bytes, ctx);
+    };
+  });
+  auto id = d.lib->pair(h.code(), std::time(nullptr));
+  REQUIRE(id);
+  auto top = d.lib->list(rm::server_key(*id));
+  REQUIRE(top);
+  auto listing = d.lib->list(top->folders.at(0).key);
+  REQUIRE(listing);
+  std::vector<std::thread> tiles;
+  std::atomic<int> made{0};
+  for (int i = 0; i < kFiles; ++i) {
+    const std::string key = find_file(*listing, "p" + std::to_string(i) + ".jpg")->key;
+    tiles.emplace_back([&, key] {
+      if (d.lib->tile(key)) ++made;
+    });
+  }
+  {
+    std::unique_lock lock(m);
+    REQUIRE(cv.wait_for(lock, std::chrono::seconds(20), [&] { return inside == 2; }));
+  }
+  // Two hold their turns; the rest wait. A tile whose cell goes while it waits: called off,
+  // not a byte read for it.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const auto read_before = d.lib->stats().bytes_read.load();
+  std::atomic<mv::generation> wanted{1};
+  const mv::job_context cell(1, 1, &wanted, 0);
+  std::atomic<bool> late_done{false};
+  mv::result<std::vector<std::uint8_t>> late = mv::err(mv::status::internal);
+  std::thread late_tile([&] {
+    late = d.lib->tile(find_file(*listing, "late.jpg")->key, &cell);
+    late_done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  CHECK_FALSE(late_done.load());
+  wanted.store(2);  // the cell left the screen
+  late_tile.join();
+  REQUIRE_FALSE(late);
+  CHECK(late.error() == mv::status::cancelled);
+  CHECK(d.lib->stats().bytes_read == read_before);
+  {
+    std::lock_guard lock(m);
+    open_gate = true;
+  }
+  cv.notify_all();
+  for (auto& t : tiles) t.join();
+  CHECK(made.load() == kFiles);
+  CHECK(most <= 2);
+  CHECK(d.lib->stats().tiles_peak.load() <= 2);
+  CHECK(d.lib->stats().tiles_running.load() == 0);
+}
+
+TEST_CASE("folder covers on a share: from the kept listing and tiles made, then live with thumb",
+          "[desktop-client][remote-thumb][folder][remote]") {
+  host h;
+  put_file(h.photos / "2024" / "a.jpg", photo(320, 240, 61));
+  put_file(h.photos / "2024" / "b.jpg", photo(320, 240, 62));
+  put_file(h.photos / "2024" / "c.jpg", photo(320, 240, 63));
+  put_file(h.photos / "2024" / "readme.pdf", {'%', 'P', 'D', 'F'});
+  fs::create_directories(h.photos / "2024" / "Trip");
+  put_file(h.photos / "2025" / "d.jpg", photo(320, 240, 64));
+  desktop d;
+  auto id = d.lib->pair(h.code(), std::time(nullptr));
+  REQUIRE(id);
+  auto top = d.lib->list(rm::server_key(*id));
+  REQUIRE(top);
+  auto photos = d.lib->list(top->folders.at(0).key);
+  REQUIRE(photos);
+  REQUIRE(photos->folders.size() == 2);
+  const std::string y2024 = photos->folders[0].key;
+  const std::string y2025 = photos->folders[1].key;
+
+  // Never listed here, and the server makes no small JPEGs: nothing to show, nothing asked.
+  const auto listings0 = d.lib->stats().listings.load();
+  auto none = d.lib->cover(y2024);
+  REQUIRE(none);
+  CHECK_FALSE(none->listed);
+  CHECK(d.lib->stats().listings == listings0);
+
+  // Opened once, one tile made: after a relaunch with the server gone, the cover is that tile
+  // and the counts are the kept listing's, with no network at all.
+  auto year = d.lib->list(y2024);
+  REQUIRE(year);
+  REQUIRE(d.lib->tile(find_file(*year, "b.jpg")->key));
+  h.stop();
+  d.relaunch();
+  const auto read0 = d.lib->stats().bytes_read.load();
+  auto kept = d.lib->cover(y2024);
+  REQUIRE(kept);
+  CHECK(kept->listed);
+  CHECK(kept->media == 4);  // a.jpg, b.jpg, c.jpg and the PDF
+  CHECK(kept->folders == 1);
+  REQUIRE(kept->covers.size() == 1);
+  CHECK(kept->covers[0].name == "b.jpg");
+  CHECK(d.lib->cached_tile(kept->covers[0].key));
+  CHECK(d.lib->stats().bytes_read == read0);
+  CHECK(d.lib->stats().listings == 0);
+
+  // A server with `thumb`: a folder never listed here is listed once (and kept), its covers
+  // are pictures the server makes small, and asking again lists nothing more.
+  std::atomic<int> runs{0};
+  scratch_dir cache{"desktop_cover_thumbs"};
+  h.thumbs = image_thumbs(cache.root(), &runs);
+  h.start(h.port);
+  REQUIRE(d.lib->list(rm::server_key(*id)));  // the server answers again
+  const auto listings1 = d.lib->stats().listings.load();
+  auto live = d.lib->cover(y2025);
+  REQUIRE(live);
+  CHECK(live->listed);
+  CHECK(live->media == 1);
+  REQUIRE(live->covers.size() == 1);
+  CHECK(live->covers[0].name == "d.jpg");
+  CHECK(d.lib->stats().listings == listings1 + 1);
+  auto tile = d.lib->tile(live->covers[0].key);
+  REQUIRE(tile);
+  CHECK(d.lib->stats().thumb_fetches == 1);
+  CHECK(d.lib->stats().whole_fetches == 0);
+  REQUIRE(d.lib->cover(y2025));
+  CHECK(d.lib->stats().listings == listings1 + 1);
+  // The kept folder: made tiles first, then the server's for the rest, up to the tile's three.
+  auto mixed = d.lib->cover(y2024);
+  REQUIRE(mixed);
+  REQUIRE(mixed->covers.size() == 3);
+  CHECK(mixed->covers[0].name == "b.jpg");
+  CHECK(mixed->covers[1].name == "a.jpg");
+  CHECK(mixed->covers[2].name == "c.jpg");
+}
+
+TEST_CASE("a desktop puts its server's albums there and reads them back after a restart", "[desktop-client][album]") {
+  host h;
+  desktop d;
+  auto id = d.lib->pair(h.code(), std::time(nullptr));
+  REQUIRE(id);
+  mv::album::state mine;
+  mv::album::clock c("desk");
+  int n = 0;
+  mv::album::editor ed{mine, c, 5000, [&](std::size_t digits) {
+                         std::string out = std::to_string(++n);
+                         out.resize(digits, '0');
+                         return out;
+                       }};
+  const std::string trip = ed.create("Trip");
+  mv::album::item_ref r;
+  r.src = mv::album::source::server;
+  r.library = *id;
+  r.path = mv::album::server_path("a1a1a1a1a1a1a1a1", "2024/a.jpg");
+  REQUIRE_FALSE(ed.add(trip, {r}).empty());
+  // A desktop paired with a plain code views (owner call 1): it reads the albums, edits none.
+  auto viewed = d.lib->albums(*id, 0, mv::album::encode(mine));
+  REQUIRE_FALSE(viewed);
+  CHECK(viewed.error() == mv::status::permission_denied);
+  CHECK(d.lib->albums(*id, 0, "")->rev == 0);
+  allow_changes(h, true);
+  d.relaunch();
+  auto put = d.lib->albums(*id, 0, mv::album::encode(mine));
+  REQUIRE(put);
+  CHECK(put->rev == 1);
+  h.stop();
+  h.start(h.port);
+  auto got = d.lib->albums(*id, 0, "");
+  REQUIRE(got);
+  CHECK(got->rev == 1);
+  auto st = mv::album::decode(got->state);
+  REQUIRE(st);
+  REQUIRE(mv::album::find(*st, trip));
+  CHECK(mv::album::find(*st, trip)->name.v == "Trip");
 }

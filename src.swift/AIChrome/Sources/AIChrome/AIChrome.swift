@@ -24,6 +24,8 @@ public final class MVAIChrome: NSObject {
   private var search: SearchModel?
   private var manage: ManagementModel?
   private var panel: SearchPanelController?
+  /// #814: the All photos read in flight (⌘⇧T again while it reads starts no second one).
+  private var allPhotosSeq = 0
   private var settingsHost: NSView?
   private var folder = ""
   private var showAudio = false  // #355: File types "Show audio files"
@@ -181,6 +183,13 @@ public final class MVAIChrome: NSObject {
                          positionMs: int64(v["position_ms"]))
         p.show(over: viewerWindow())
         return true
+      case "timeline_open":
+        // #814: ⌘⇧T, All photos in the Gallery, grouped by date, its Memories above
+        // (AllPhotos.swift). Search steps aside.
+        guard let table, table.a.timeline_items_json != nil else { return false }  // an older pack
+        panel?.hide()
+        openAllPhotos(table)
+        return true
       case "search_next_match", "search_prev_match":
         let v = viewerState()
         guard v["video"] as? Bool == true, let m = lister ?? searchModel() else { return false }
@@ -284,6 +293,7 @@ public final class MVAIChrome: NSObject {
     return MainActor.assumeIsolated {
       panel?.close()
       panel = nil
+      allPhotosSeq += 1  // a read still in flight opens nothing
       tierPicker?.close()
       tierPicker = nil
       search?.disappeared()
@@ -335,6 +345,45 @@ public final class MVAIChrome: NSObject {
     panel?.hide()
     lister = model
     return true
+  }
+
+  /// #814: All photos, read off the main thread, then opened as a dated list in the
+  /// gallery. No search owns it: no markers.
+  @MainActor private func openAllPhotos(_ table: AITable) {
+    allPhotosSeq += 1
+    let seq = allPhotosSeq
+    let today = AllPhotos.todayKey()
+    let owner = WeakChrome(self)
+    Task.detached(priority: .userInitiated) {
+      let request = AllPhotos.read(table, today: today)
+      await MainActor.run {
+        guard let self = owner.chrome, self.allPhotosSeq == seq else { return }
+        guard let request else {
+          NSSound.beep()
+          return
+        }
+        self.hostOpenAllPhotos(request)
+      }
+    }
+  }
+
+  @MainActor private func hostOpenAllPhotos(_ r: AllPhotosRequest) {
+    let request: NSDictionary = [
+      "title": AllPhotos.title,
+      "paths": r.paths,
+      "select": NSNumber(value: 0),
+      "gallery": NSNumber(value: true),
+      "dated": NSNumber(value: !r.days.isEmpty),
+      "days": r.days.map { NSNumber(value: $0) },
+      "group": NSNumber(value: AllPhotos.group),
+      "memories": r.memories,
+    ]
+    let sel = NSSelectorFromString("openList:")
+    guard let host, host.responds(to: sel),
+          let ok = host.perform(sel, with: request)?.takeUnretainedValue() as? NSNumber,
+          ok.boolValue else { return }
+    lister = nil
+    hostSetMarkers(path: "", ms: [], current: -1)
   }
 
   func hostSetMarkers(path: String, ms: [Int64], current: Int) {

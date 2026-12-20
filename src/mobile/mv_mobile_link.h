@@ -293,6 +293,16 @@ int32_t mv_asset_folder_check(mv_mobile_link* link, int64_t asset);
 int32_t mv_asset_place(mv_mobile_link* link, int64_t asset, char* root_out, size_t root_size, char* rel_out,
                        size_t rel_size);
 
+/* BLOCKS (only to list the service's folders once per connection). The reverse of mv_asset_place:
+ * the catalogue item at (root id, path under it), for an album's item (mv_mobile_albums.h).
+ * MV_LINK_NOT_FOUND when the catalogue open on the link has none there (the item is missing),
+ * MV_LINK_UNREACHABLE when the folders could not be listed. */
+int32_t mv_asset_find(mv_mobile_link* link, const char* root, const char* rel, int64_t* asset);
+
+/* This library's server as the desktop names it in remote:<server>/... (16 hex digits and a NUL,
+ * so out_size >= 17): from the pinned service key, or the sample's publisher key. [no-block] */
+int32_t mv_link_server_id(mv_mobile_link* link, char* out, size_t out_size);
+
 int32_t mv_moments_get(mv_mobile_link* link, int64_t asset, mv_moment_fn fn, void* ctx);
 
 /* Until the search session's library store lands: every photo and clip, newest first. */
@@ -404,6 +414,15 @@ typedef struct mv_convert_plan {
 } mv_convert_plan;
 /* BLOCKS. `out` 1 when the service converts, 0 when not (an older one, turned off, the sample). */
 int32_t mv_link_can_convert(mv_mobile_link* link, int32_t* out);
+
+/* BLOCKS. The library's albums on the server (docs/plans/albums.md §3.2): merges `put` (an album
+ * state's JSON from mv_mobile_albums_call "outbox", "" or NULL for none) and sets *rev to the
+ * server's revision and *state_json to the albums changed after `since`, which the caller frees
+ * with mv_link_free_text (on MV_LINK_OK only; NULL otherwise). MV_LINK_UNSUPPORTED: a service
+ * without albums, or the sample. MV_LINK_DENIED: a put this phone may not make (a limited
+ * pairing reads only). */
+int32_t mv_link_albums(mv_mobile_link* link, int64_t since, const char* put, int64_t* rev, char** state_json);
+void mv_link_free_text(char* text);
 /* BLOCKS. A clip's plan: MV_LINK_UNSUPPORTED when not offered or not a clip. */
 int32_t mv_files_convert_plan(mv_mobile_link* link, const char* root, const char* rel, mv_convert_plan* out);
 int32_t mv_asset_convert_plan(mv_mobile_link* link, int64_t asset, mv_convert_plan* out);
@@ -537,6 +556,13 @@ typedef struct mv_backup_status {
   uint64_t trashed;         /* files moved into the folder's trash this run (photos deleted from Photos) */
   uint64_t retrying;        /* the end-of-run pass: failed photos tried once more (0 until it begins) */
   uint64_t retried;         /* of those, started so far */
+  /* Another device backing up to the same folder (issue #818): photos it had delivered (recorded,
+   * nothing copied), photos it was sending as this run ended (left to it), and those devices'
+   * names, '\n'-separated (truncated whole names only). */
+  uint64_t by_other;
+  uint64_t elsewhere;
+  char others[128];
+  uint64_t unstamped;       /* copies on the server not dated when the photo was taken yet (issue #817) */
 } mv_backup_status;
 typedef void (*mv_backup_status_fn)(void* ctx, const mv_backup_status* status);
 

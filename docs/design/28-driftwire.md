@@ -251,6 +251,10 @@ add-on asks the host to keep its process (`keep_alive`).
   builds only. A login launch (`keyAELaunchedAsLogInItem`) or `--background` never shows the window;
   a Windows `--background` never forwards to a running viewer. If nothing keeps the process within
   60 s it removes its login item and quits.
+- **A kept window whose renderer ended** (Windows, `close_policy.h`): the render thread's own close
+  never hides the window, which would come back see-through and open nothing. Past the first minute
+  of uptime MediaViewer quits and starts again (`--background` if it was hidden), so the add-on
+  comes back; sooner, it just quits.
 
 ## The wire
 
@@ -720,11 +724,31 @@ holds up that session's reads.
   between folders on one disk, `during_copy` runs before each file.
 - **`delete`**: renames into `<root>/.mediaviewer-trash/<YYYY-MM-DD UTC>/<rel>` (" (2)" … " (99)",
   then `exists`) on the folder's own volume; one that would need a copy is `error`, never copied
-  away. Nothing empties the trash; the owner does, on the host. No restore op yet: the trash path
-  keeps the original `rel`.
+  away. The trash path keeps the original `rel`; its owner sees, restores and empties it (below).
+- **A shared folder's trash** (#834, `wire/serve_trash.h`): `serve_admin` verbs, so only a session
+  where admin is open: the owner's own, or a computer's unlocked behind the passphrase
+  (remote-admin.md); a `change` device or a phone is never offered `kAdminOp`. `trash_list`
+  `{root, offset?, limit?}` reads (no unlock for the owner's own session): every file below the
+  folder's valid day folders, never through a link, at most 100 000 entries walked (`capped`);
+  `{count, bytes, listed, capped, days:[{day,count,bytes}] newest first, entries:[{day,rel,size,
+  mtime}], next?}`, a page at most 1 000 entries and 128 KB. Only a file whose `rel` passes
+  `safe_relative` is listed. `trash_restore {root, day, rel}` (unlock once a passphrase is set):
+  `day` must be a real `YYYY-MM-DD` and `rel` pass `safe_relative`; the file (never a folder) is
+  reached by `stat_beneath`, its folders made again by `make_directories_beneath` (a link on the
+  way is `path`), then `rename_no_replace` to the name or " (2)" … " (99)", never replacing
+  (`exists` after that); both names are claimed as a change claims them (`busy`); the trash's
+  emptied folders go. `{rel}` says where it went. `trash_empty {root, older_than_days?}` (unlock):
+  every day folder that old or more (all without it) goes for good by `remove_tree`, except one a
+  write is claimed inside (`left`); `{count, bytes, days, left}`, and a backup folder's count drops
+  by what went. Other names in the trash are never touched. `roots` gives each folder's
+  `trash:{bytes,files}` when there is one, and `trash_days`. Feature word `trash`.
+- **Emptying itself** (owner call 2026-12-14): `config::trash_days` in serve.json, 0 (off, the
+  default), 30, 90 or 365, set by `set_trash_days {days}` (unlock, as `set_backup`). The service's
+  `trash_loop` thread runs `trash_empty` with it on every folder that is there at start, then at
+  most once a UTC day by `now_unix` (it looks hourly, `options::trash_check_ms`), and at once after
+  the setting changes. Tests `"[serve-trash]"` in `tests/test_phone_pairing.cpp`.
 - **A backup folder's count** (`book`): what is in its trash still counts against its limit (it is
-  on that disk, in that folder) until the owner empties it and the service starts again, so a
-  delete changes nothing. A move out takes off only the bytes actually removed; a move in counts
+  on that disk, in that folder) until it is emptied, so a delete changes nothing. A move out takes off only the bytes actually removed; a move in counts
   what was copied or renamed in. Only a counted folder's `used` is kept: one made a backup folder
   later is walked fresh.
 - **Busy**: each request claims its source and destination names in the service-wide book; a
@@ -756,6 +780,27 @@ lowers its own priority and encodes on the hardware encoder only. `driftwire hos
 [--helper PATH]|off` (host.json `convert`, `convert_helper`; on by default, the Phone access add-on
 names the helper); state.json `"convert":{"on","available","encoder","busy"}`; `driftwire serve
 --convert-helper PATH` for a bare service. Tests `"[convert]"`; timings `"[.convert-bench]"`.
+
+### A desktop's tiles: `thumb` (2026-12-14, #835)
+
+`src/wire/serve_thumb.*`, `cli/convert_run.*` (`start_thumbs`). Op 14 `thumb` (bit `1u << 14`,
+`kThumbOp`, not in `kAllOps`): listed in `serve_caps` only while the server has a tile maker
+(`server::options::thumbs`, `set_thumbs`); afterwards a request is `unsupported {"why":"off"}`.
+`{"op":"thumb","root","rel","edge":512}` (`edge` 32..1024) streams a JPEG whose longest edge is
+at most `edge`, as a `read_range` once made, then `stream_end ok {"sent"}`; a file it makes none
+of (a clip, a document, unreadable) is `unsupported {"why":"not-a-picture"}`. The path walks
+`stat_beneath` first; hidden and escaping names are refused before the maker hears of them.
+
+`thumbs::service`: two workers for all sessions, newest ask first (the cells on screen), one making
+per key, at most 512 waiting (older ones `too_many`). Cache `serve/thumb-cache/<xx>/<BLAKE2b(folder
+id, rel, size, mtime, edge, format)>.jpg`, 1 GiB, oldest-used out; a file that is not a picture is
+remembered as `.none`. Each making is one run of the app's clip helper (`MediaViewerClipJob --thumb
+SRC EDGE OUT`, exit 0/1/2 not a picture; `--thumb-check` exit 0 where the helper is built with the
+image pipeline, `MV_CLIPJOB_THUMBS`), the viewer's own still path (embedded preview, DCT scaling,
+ICC, matte). `driftwire host` uses the helper the host knows (host.json `convert_helper`) whether
+or not clips are converted; `driftwire serve --convert-helper PATH` likewise. The desktop's
+`remote::library::tile` uses it when listed and falls back to reading the file when not. Tests
+`"[serve-thumb]"`, `"[remote-thumb]"`.
 
 ### Through the person's own relay
 

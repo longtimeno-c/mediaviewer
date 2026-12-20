@@ -81,6 +81,61 @@ TEST_CASE("list_still_files returns sorted jpeg/png/bmp names") {
   REQUIRE(parent);
 }
 
+TEST_CASE("list_still_files hands back the folder's other files from the same pass", "[io][dir]") {
+  const auto dir = temp_dir();
+  write_bmp(dir, L"photo.bmp");
+  for (const wchar_t* name : {L"Setup.exe", L"b notes.txt", L"README", L"photo.xmp", L"clip.THM",
+                              L"IMG_0002.AAE", L"Thumbs.db", L"desktop.ini", L"._photo.bmp"}) {
+    std::ofstream f(dir + L"\\" + name, std::ios::binary);
+    f << "12345";
+  }
+  {
+    std::ofstream f(dir + L"\\hidden.zip", std::ios::binary);
+    f << "x";
+  }
+  REQUIRE(::SetFileAttributesW((dir + L"\\hidden.zip").c_str(), FILE_ATTRIBUTE_HIDDEN));
+  REQUIRE(::CreateDirectoryW((dir + L"\\folder.txt").c_str(), nullptr));
+
+  std::vector<mv::io::dir_entry> other;
+  auto listed = mv::io::list_still_files(utf8(dir), &other);
+  REQUIRE(listed);
+  REQUIRE(listed->size() == 1);
+  CHECK(listed.value()[0].name_utf8 == "photo.bmp");
+  // Not media, not folders, not junk, not a photo's sidecar; sorted by name.
+  REQUIRE(other.size() == 3);
+  CHECK(other[0].name_utf8 == "b notes.txt");
+  CHECK(other[1].name_utf8 == "README");
+  CHECK(other[2].name_utf8 == "Setup.exe");
+  CHECK(other[2].path_utf8 == utf8(dir + L"\\Setup.exe"));
+  CHECK(other[2].size == 5);
+  CHECK(other[2].mtime_unix > 0);
+
+  // Without the out-parameter the listing is the media alone, as before.
+  auto media_only = mv::io::list_still_files(utf8(dir));
+  REQUIRE(media_only);
+  CHECK(media_only->size() == 1);
+}
+
+TEST_CASE("a folder tile says it holds other files", "[io][dir]") {
+  const auto dir = temp_dir();
+  REQUIRE(::CreateDirectoryW((dir + L"\\Setup").c_str(), nullptr));
+  {
+    std::ofstream f(dir + L"\\Setup\\installer.exe", std::ios::binary);
+    f << "x";
+  }
+  REQUIRE(::CreateDirectoryW((dir + L"\\Empty").c_str(), nullptr));
+
+  auto setup = mv::io::summarize_dir(utf8(dir + L"\\Setup"));
+  REQUIRE(setup);
+  CHECK(setup->has_other_files);
+  CHECK(setup->media_count == 0);
+  CHECK_FALSE(setup->has_cover);
+
+  auto empty = mv::io::summarize_dir(utf8(dir + L"\\Empty"));
+  REQUIRE(empty);
+  CHECK_FALSE(empty->has_other_files);
+}
+
 TEST_CASE("companion files are never listed (docs/design/04)", "[io][dir][pairing]") {
   const auto dir = temp_dir();
   write_bmp(dir, L"DSC_0001.JPG");

@@ -71,7 +71,8 @@ bool may_be_dir(const dirent* ent) noexcept {
 
 }  // namespace
 
-result<std::vector<dir_entry>> list_still_files(std::string_view utf8_dir) {
+result<std::vector<dir_entry>> list_still_files(std::string_view utf8_dir,
+                                                std::vector<dir_entry>* other) {
   if (utf8_dir.empty()) return err(status::invalid_arg);
 
   // getattrlistbulk, not readdir + a stat per file: name, type, flags, mtime and
@@ -98,6 +99,7 @@ result<std::vector<dir_entry>> list_still_files(std::string_view utf8_dir) {
   }
 
   std::vector<dir_entry> out;
+  std::vector<dir_entry> rest;
   bool read_any = false;
   for (;;) {
     const int count = ::getattrlistbulk(fd, &req, buf.get(), kBufBytes, 0);
@@ -163,7 +165,8 @@ result<std::vector<dir_entry>> list_still_files(std::string_view utf8_dir) {
       // "._foo", and ordinary Unix hidden files in one check.
       if (name.front() == '.') continue;
       if (iequals_ascii(name, "Thumbs.db") || iequals_ascii(name, "desktop.ini")) continue;
-      if (!still_extension(name)) continue;
+      const bool media = still_extension(name);
+      if (!media && (!other || is_sidecar_extension(extension_of(name)))) continue;
       if (flags & UF_HIDDEN) continue;
       if (type != VREG && type != VLNK) continue;
 
@@ -183,14 +186,19 @@ result<std::vector<dir_entry>> list_still_files(std::string_view utf8_dir) {
       e.path_utf8 = std::move(full);
       e.size = static_cast<std::uint64_t>(size);
       e.mtime_unix = static_cast<std::int64_t>(mtime.tv_sec);
-      out.push_back(std::move(e));
+      (media ? out : rest).push_back(std::move(e));
     }
   }
   ::close(fd);
 
-  std::sort(out.begin(), out.end(), [](const dir_entry& a, const dir_entry& b) {
+  const auto by_name = [](const dir_entry& a, const dir_entry& b) {
     return less_casefold(a.name_utf8, b.name_utf8);
-  });
+  };
+  std::sort(out.begin(), out.end(), by_name);
+  if (other) {
+    std::sort(rest.begin(), rest.end(), by_name);
+    *other = std::move(rest);
+  }
   return out;
 }
 
