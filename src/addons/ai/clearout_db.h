@@ -39,6 +39,9 @@ struct clearout_row {
   std::string pile;     // the pile it was reviewed in ("old_screenshots")
   std::string session;  // the review it was decided in
   std::int64_t at = 0;  // unix seconds
+  // S8: the pile this decision counts toward in pile_rates ("": none): the
+  // item's own pile, also when it was reviewed in Likely junk.
+  std::string tally;
 };
 
 class clearout_db {

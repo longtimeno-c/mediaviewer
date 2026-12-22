@@ -10247,7 +10247,8 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     return w.take();
   };
   const bool writes = op == "decide" || op == "undo" || op == "keep_pile" || op == "keep_like" || op == "forget" ||
-                      op == "commit" || op == "photos_binned" || op == "put_back" || op == "photos_journal";
+                      op == "commit" || op == "photos_binned" || op == "put_back" || op == "photos_journal" ||
+                      op == "rates_reset";
   if (writes && options_.read_only) return error("read_only");
   clearout_db* cdb = clearout_db_locked();
   if (writes && !cdb) return error("unavailable");
@@ -10285,6 +10286,14 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     row.pile = req.str("pile") ? *req.str("pile") : std::string();
     row.session = session;
     row.at = now;
+    // S8: counted under the item's own pile, never Likely junk (a review of
+    // Likely junk names the pile it came from as "tally_pile").
+    {
+      const std::string* t = req.str("tally_pile");
+      const std::string own = t ? *t : row.pile;
+      const auto p = clearout::pile_from_id(own);
+      if (p && *p != clearout::pile::likely_junk) row.tally = own;
+    }
     if (!cdb->decide(row)) return error("io");
     return R"({"ok":true})";
   }
@@ -10816,6 +10825,9 @@ std::string engine::clearout_answer_locked(const json::value& req) {
 
   // S8's dry run: how many in each pile, and nothing about any one item (no
   // key, name or picture), for a session measuring on a real library.
+  // "judged": every photo and clip in scope looked at (camera photos and
+  // protected ones too), less those already staged; "staged": the bins
+  // waiting for Move to the Trash, as the summary says.
   if (op == "counts") {
     std::array<std::pair<std::uint64_t, std::int64_t>, clearout::kPiles> n{};
     const auto judged = static_cast<std::uint64_t>(all.size());
@@ -10839,7 +10851,9 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     for (unsigned b = 0; b < 32; ++b) {
       if (protected_by[b]) w.key(clearout::protect_id(1u << b)).integer(static_cast<std::int64_t>(protected_by[b]));
     }
-    w.end_object().key("looks").boolean(can_look).end_object();
+    w.end_object();
+    w.key("staged").integer(static_cast<std::int64_t>(staged_count)).key("staged_bytes").integer(staged_bytes);
+    w.key("looks").boolean(can_look).end_object();
     return w.take();
   }
 

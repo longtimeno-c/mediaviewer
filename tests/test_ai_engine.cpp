@@ -10765,6 +10765,7 @@ TEST_CASE("clear-out piles, protections and decisions through clearout_json", "[
     }
     CHECK(counts->find("piles")->a.size() == mv::ai::clearout::kPiles);  // every pile, empty ones too
     CHECK(*counts->integer("protected") == *sum.integer("protected"));
+    CHECK(*counts->integer("staged") == *sum.integer("staged"));
   }
   // The rig's pictures are flat colours, which the rules call blank: the
   // rejected one is blank and rejected, which is "Likely junk" too.

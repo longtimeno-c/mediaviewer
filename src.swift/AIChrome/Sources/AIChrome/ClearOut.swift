@@ -58,6 +58,12 @@ struct ClearOutItem: Identifiable, Equatable {
   let when: Int64
   let screen: String
   let reasons: [String]
+  var piles: [String] = []
+
+  /// S8: the pile a decision on it counts toward: its own, never Likely junk.
+  func tallyPile(in pile: String) -> String {
+    pile != "likely_junk" ? pile : (piles.first { $0 != "likely_junk" } ?? "")
+  }
 }
 
 struct ClearOutStaged: Identifiable, Equatable {
@@ -81,7 +87,11 @@ struct ClearOutRules: Equatable {
 /// The names the review shows: one place, so the Mac and the words in
 /// docs/design/17 agree. Unknown ids show as they are (a newer pack).
 enum ClearOutText {
-  static let demoted = "You keep most of these, so this pile comes last and never makes Likely junk."
+  static let demoted = "You keep most of these, so this pile is hidden unless asked for and never makes Likely junk."
+
+  static func showDemoted(_ n: Int) -> String {
+    n == 1 ? "Show 1 pile you keep most of" : "Show \(n) piles you keep most of"
+  }
 
   static func rate(_ r: ClearOutRate) -> String {
     let base = "\(pile(r.id)): binned \(r.binPercent)% of \(r.decided)"
@@ -233,6 +243,7 @@ final class ClearOutModel: ObservableObject {
   @Published private(set) var rules = ClearOutRules()
   /// Piles skipped in this window ("Skip this pile"): hidden until it reopens.
   @Published private(set) var skippedPiles: Set<String> = []
+  @Published var showDemoted = false  // S8: the piles kept most of, hidden until asked for
 
   // The review in progress (the panel over the canvas observes these).
   @Published private(set) var reviewing = false
@@ -351,11 +362,14 @@ final class ClearOutModel: ObservableObject {
   }
 
   /// The piles not skipped, the ones the person keeps most of last (S8).
-  var shownPiles: [ClearOutPile] { Self.shown(summary.piles, skipped: skippedPiles) }
+  var shownPiles: [ClearOutPile] { Self.shown(summary.piles, skipped: skippedPiles, demoted: showDemoted) }
+  var hiddenDemoted: Int { summary.piles.filter { $0.demoted && !skippedPiles.contains($0.id) }.count }
 
-  nonisolated static func shown(_ piles: [ClearOutPile], skipped: Set<String>) -> [ClearOutPile] {
+  /// The piles not skipped; those the person keeps most of (S8, #832 §4 "not
+  /// shown by default") only when asked for, and then last.
+  nonisolated static func shown(_ piles: [ClearOutPile], skipped: Set<String>, demoted: Bool) -> [ClearOutPile] {
     let shown = piles.filter { !skipped.contains($0.id) }
-    return shown.filter { !$0.demoted } + shown.filter { $0.demoted }
+    return shown.filter { !$0.demoted } + (demoted ? shown.filter { $0.demoted } : [])
   }
 
   func resetRates() {
@@ -416,7 +430,7 @@ final class ClearOutModel: ObservableObject {
       ClearOutItem(id: int64($0["id"]), key: $0["key"] as? String ?? "", kind: $0["kind"] as? String ?? "",
                    bytes: int64($0["bytes"]), width: int64($0["w"]), height: int64($0["h"]),
                    ms: int64($0["ms"]), when: int64($0["when"]), screen: $0["screen"] as? String ?? "",
-                   reasons: $0["reasons"] as? [String] ?? [])
+                   reasons: $0["reasons"] as? [String] ?? [], piles: $0["piles"] as? [String] ?? [])
     }
   }
 
@@ -456,7 +470,8 @@ final class ClearOutModel: ObservableObject {
     let gen = reviewGen
     busy = true
     Task {
-      let ok = await call("decide", ["key": item.key, "decision": decision, "pile": pile]) != nil
+      let ok = await call("decide", ["key": item.key, "decision": decision, "pile": pile,
+                                         "tally_pile": item.tallyPile(in: pile)]) != nil
       busy = false
       guard live(gen) else { return }
       guard ok else {
@@ -545,7 +560,8 @@ final class ClearOutModel: ObservableObject {
       let rule = byPile ? await call("keep_pile", ["key": item.key, "pile": pile])
                         : await call("keep_like", ["key": item.key])
       // The keep only with its rule: a refused rule leaves the item undecided.
-      let kept = rule == nil ? nil : await call("decide", ["key": item.key, "decision": "keep", "pile": pile])
+      let kept = rule == nil ? nil : await call("decide", ["key": item.key, "decision": "keep", "pile": pile,
+                                                                "tally_pile": item.tallyPile(in: pile)])
       guard rule != nil, kept != nil else {
         busy = false
         NSSound.beep()
@@ -806,6 +822,10 @@ struct ClearOutSummaryView: View {
             note("Nothing to clear out here. Protected items are never suggested.")
           }
           ForEach(model.shownPiles) { pile in PileRow(model: model, pile: pile) }
+          if model.hiddenDemoted > 0 {
+            Toggle(ClearOutText.showDemoted(model.hiddenDemoted), isOn: $model.showDemoted)
+              .toggleStyle(.checkbox).font(.callout)
+          }
           if model.summary.protectedCount > 0 {
             Text("\(countText(UInt64(model.summary.protectedCount))) more are protected and never shown: "
                  + "favourites, albums, edits, ratings, labels, people you named, IDs and recent documents.")

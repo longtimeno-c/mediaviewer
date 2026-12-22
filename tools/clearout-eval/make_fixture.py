@@ -28,6 +28,9 @@ from PIL import Image, ImageDraw, ImageFilter
 
 # Exact screen sizes (src/addons/ai/clearout.cpp kScreens): a phone's, a tablet's, a Mac's.
 SCREENS = [(1179, 2556), (1170, 2532), (1290, 2796), (750, 1334), (2048, 2732), (2880, 1800), (1920, 1080)]
+# Sizes that are a screen on their own (not "weak" in kScreens): a PNG at one,
+# with no camera, is a screenshot by its size alone.
+PHONE_SCREENS = [(1179, 2556), (1170, 2532), (1290, 2796), (750, 1334)]
 CAMERA = (4032, 3024)
 
 
@@ -76,12 +79,27 @@ def ui(rng, size, chat=False):
     return img
 
 
-def save_camera_jpeg(img, path):
+def save_camera_jpeg(img, path, rating=0):
     exif = Image.Exif()
     exif[0x010F] = "Canon"  # Make
     exif[0x0110] = "Canon EOS R6"  # Model
-    exif[0x9003] = "2025:06:01 12:00:00"  # DateTimeOriginal (in the Exif IFD for strict readers)
+    exif.get_ifd(0x8769)[0x9003] = "2025:06:01 12:00:00"  # DateTimeOriginal, in the Exif IFD
+    if rating:
+        exif[0x4746] = rating  # Rating (Exif.Image.Rating): protected
     img.save(path, "JPEG", quality=88, exif=exif)
+
+
+def save_rated_screen(img, path, rating):
+    exif = Image.Exif()
+    exif[0x4746] = rating
+    img.save(path, "JPEG", quality=92, exif=exif)
+
+
+# A phone camera's clip: Apple's make and model kept (the mov muxer drops them
+# without use_metadata_tags), and no "Lavf" encoder tag (bitexact), which the
+# rules read as re-encoded by an app.
+CAMERA_TAGS = ["-fflags", "+bitexact", "-movflags", "use_metadata_tags", "-metadata", "com.apple.quicktime.make=Apple",
+               "-metadata", "com.apple.quicktime.model=iPhone 15"]
 
 
 def ffmpeg(binary, args, out):
@@ -106,7 +124,18 @@ def main():
     for i in range(a.per):
         w, h = rng.choice(SCREENS)
         ui(rng, (w, h), chat=i % 2 == 0).save(add(f"Screenshot 2025-01-{i + 1:02d} at 10.00.00.png", "old_screenshots", "junk"))
-        ui(rng, (w, h)).save(add(f"IMG_{9000 + i}.PNG", "old_screenshots", "junk"))  # screen size, PNG, no camera
+        pw, ph = rng.choice(PHONE_SCREENS)
+        ui(rng, (pw, ph)).save(add(f"IMG_{9000 + i}.PNG", "old_screenshots", "junk"))  # screen size, PNG, no camera
+        # Protected plants (#832 §4's hard gate): a screenshot rated 5, a
+        # screenshot of a passport page. Never in any pile.
+        save_rated_screen(ui(rng, (pw, ph)), add(f"Screenshot 2025-02-{i + 1:02d} at 09.00.00.jpg", "keep", "protected"), 5)
+        pas = ui(rng, (pw, ph))
+        dp = ImageDraw.Draw(pas)
+        dp.rectangle([pw // 10, ph // 3, pw * 9 // 10, ph * 2 // 3], fill=(235, 225, 200))
+        for n, line in enumerate(["PASSPORT", "PASSEPORT", "United Kingdom of Great Britain", "Surname / Nom",
+                                  "Date of birth", "P<GBRSPECIMEN<<ANNA<<<<<<<<<<<<<<<<<<<<<<<<<"]):
+            dp.text((pw // 8, ph // 3 + 40 + n * 60), line, fill=(20, 20, 60))
+        pas.save(add(f"Screenshot 2025-03-{i + 1:02d} at 08.00.00.png", "keep", "protected"))
         save_camera_jpeg(scene(rng, CAMERA), add(f"IMG_{1000 + i}.JPG", "keep", "camera"))
         scene(rng, (1600, 1200)).save(add(f"IMG-2025010{i % 9 + 1}-WA{i:04d}.jpg", "saved_from_apps", "junk"), "JPEG")
         Image.new("RGB", CAMERA, (2, 2, 2)).save(add(f"IMG_{2000 + i}.JPG", "black_shots", "junk"), "JPEG")
@@ -120,18 +149,18 @@ def main():
         # Moving with sound: a camera clip, kept.
         ffmpeg(f, ["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=8", "-f", "lavfi", "-i",
                    "sine=frequency=440:duration=8", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
-                   "-metadata", "com.apple.quicktime.make=Apple", "-shortest"], add(f"IMG_{5000 + i}.MOV", "keep", "clip"))
+                   *CAMERA_TAGS, "-shortest"], add(f"IMG_{5000 + i}.MOV", "keep", "clip"))
         # Still and silent: one grey frame for 8 s, a track of digital silence.
         ffmpeg(f, ["-f", "lavfi", "-i", "color=c=gray:size=1920x1080:rate=30:duration=8", "-f", "lavfi", "-i",
                    "anullsrc=r=48000:cl=stereo", "-t", "8", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
-                   "-shortest"], add(f"IMG_{5100 + i}.MOV", "still_silent_clips", "junk"))
+                   *CAMERA_TAGS, "-shortest"], add(f"IMG_{5100 + i}.MOV", "still_silent_clips", "junk"))
         # Still with sound (filmed for its sound): kept.
         ffmpeg(f, ["-f", "lavfi", "-i", "color=c=gray:size=1920x1080:rate=30:duration=8", "-f", "lavfi", "-i",
                    "sine=frequency=220:duration=8", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
-                   "-shortest"], add(f"IMG_{5200 + i}.MOV", "keep", "clip"))
+                   *CAMERA_TAGS, "-shortest"], add(f"IMG_{5200 + i}.MOV", "keep", "clip"))
         # Half a second, started by accident.
         ffmpeg(f, ["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=0.5", "-c:v", "libx264",
-                   "-pix_fmt", "yuv420p"], add(f"IMG_{5300 + i}.MOV", "short_clips", "junk"))
+                   "-pix_fmt", "yuv420p", *CAMERA_TAGS], add(f"IMG_{5300 + i}.MOV", "short_clips", "junk"))
         # A screen recording by its name, at a phone screen's recording size.
         ffmpeg(f, ["-f", "lavfi", "-i", "testsrc2=size=886x1920:rate=30:duration=6", "-c:v", "libx264",
                    "-pix_fmt", "yuv420p"], add(f"RPReplay_Final16900000{i:02d}.MP4", "screen_recordings", "junk"))

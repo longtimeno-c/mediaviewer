@@ -11,7 +11,8 @@ python3 tools/clearout-eval/make_fixture.py --out <scratch>/clearout-fixture --p
 ```
 
 Pillow draws the pictures (screens at exact device sizes, chats, camera-like photos with a camera
-in EXIF, black and flat frames, blurred camera photos, WhatsApp-style forwards) and FFmpeg makes
+in EXIF, black and flat frames, blurred camera photos, WhatsApp-style forwards, and protected
+plants that must never be shown: a screenshot rated 5 and a screenshot of a passport page) and FFmpeg makes
 the clips (moving with sound, still and silent, still with sound, half a second, a screen
 recording by name, a vertical download written by Lavf). Every file is dated 400 days back, and
 `labels.csv` says which pile each belongs in, or `keep`.
@@ -38,8 +39,9 @@ recording by name, a vertical download written by Lavf). Every file is dated 400
 
    It prints every pile's precision and recall, what was shown but should be kept and what was
    missed, then each bar: Likely junk >= 95 %, every named pile >= 85 %, black and pocket
-   >= 97 %, screenshot recall >= 90 %, and no blurred photo in Likely junk. It exits 1 when a bar
-   is missed.
+   >= 97 %, screenshot recall >= 90 %, no blurred photo in Likely junk, nothing protected in any
+   pile, and every pile the set expects finding at least half its items. It exits 1 when a bar is
+   missed.
 
 ## Public sets
 
@@ -59,7 +61,8 @@ it outside the repository:
 - **Dry run:** `{"do":"counts"}` through `clearout_json` (or `ai-bench --clearout` on a copy of
   an index) gives each pile's count and bytes, the protected count and why: no key, name or
   picture. A session may see these numbers; nothing else.
-- **Bin rate:** every bin and keep is tallied per pile in `clearout.db` on the device and shown
-  under "Your answers" in Clear-out. A pile with at least 20 answers and under 85 % bins is
-  demoted: listed last, and never enough on its own for Likely junk. "Start again" clears the
-  tallies. Nothing is sent anywhere.
+- **Bin rate:** every bin and keep is tallied per pile in `clearout.db` on the device (under the
+  item's own pile, also when reviewed in Likely junk) and shown under "Your answers" in
+  Clear-out. A pile with at least 20 answers and under 85 % bins is demoted: hidden until asked
+  for, and never enough on its own for Likely junk. "Start again" clears the tallies. Nothing is
+  sent anywhere.

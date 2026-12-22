@@ -92,11 +92,19 @@ final class ClearOutTests: XCTestCase {
               {"id":"black_shots","count":2,"bytes":1,"sample":[]}],
      "protected":0,"staged":0,"staged_bytes":0,"looks":true}
     """) as? [String: Any])
-    let shown = ClearOutModel.shown(ClearOutModel.summary(summary).piles, skipped: [])
+    let piles = ClearOutModel.summary(summary).piles
+    XCTAssertEqual(ClearOutModel.shown(piles, skipped: [], demoted: false).map(\.id), ["black_shots"])  // hidden
+    let shown = ClearOutModel.shown(piles, skipped: [], demoted: true)
     XCTAssertEqual(shown.map(\.id), ["black_shots", "saved_from_apps"])
     XCTAssertTrue(shown[1].demoted)
-    XCTAssertEqual(ClearOutModel.shown(ClearOutModel.summary(summary).piles, skipped: ["black_shots"]).map(\.id),
-                   ["saved_from_apps"])
+    XCTAssertEqual(ClearOutModel.shown(piles, skipped: ["black_shots"], demoted: true).map(\.id), ["saved_from_apps"])
+    XCTAssertEqual(ClearOutText.showDemoted(1), "Show 1 pile you keep most of")
+
+    // A decision in Likely junk counts toward the item's own pile.
+    let item = ClearOutItem(id: 1, key: "k", kind: "photo", bytes: 1, width: 1, height: 1, ms: 0, when: 0, screen: "",
+                            reasons: [], piles: ["likely_junk", "black_shots"])
+    XCTAssertEqual(item.tallyPile(in: "likely_junk"), "black_shots")
+    XCTAssertEqual(item.tallyPile(in: "black_shots"), "black_shots")
     XCTAssertFalse(ClearOutText.demoted.isEmpty)
 
     let rates = ClearOutModel.rates(try XCTUnwrap(parseJSON("""

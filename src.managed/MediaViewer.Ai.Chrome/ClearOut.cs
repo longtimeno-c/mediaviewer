@@ -38,7 +38,13 @@ internal sealed class ClearOutModel
         internal long Decided => Bins + Keeps;
         internal int BinPercent => Decided > 0 ? (int)Math.Round(Bins * 100.0 / Decided) : 0;
     }
-    internal sealed record Item(string Key, string Kind, long Bytes, long When, string Screen, IReadOnlyList<string> Reasons);
+    internal sealed record Item(string Key, string Kind, long Bytes, long When, string Screen, IReadOnlyList<string> Reasons,
+                                IReadOnlyList<string>? Piles = null)
+    {
+        // S8: the pile a decision on it counts toward: its own, never Likely junk.
+        internal string TallyPile(string pile) =>
+            pile != "likely_junk" ? pile : (Piles ?? Array.Empty<string>()).FirstOrDefault(p => p != "likely_junk") ?? "";
+    }
     internal sealed record Staged(string Key, string Pile, string Place, long Bytes, bool Gone, bool Changed,
                                   IReadOnlyList<string> ProtectedBy);
     internal sealed record PileRule(string Place, string Pile);
@@ -83,9 +89,12 @@ internal sealed class ClearOutModel
     internal int Decided { get; private set; }
     internal long BinnedBytes { get; private set; }
     internal Item? Current => Index >= 0 && Index < Items.Count ? Items[Index] : null;
-    // The piles not skipped, the ones the person keeps most of last (S8).
+    // The piles not skipped; those the person keeps most of (S8, #832 §4 "not shown by
+    // default") only when asked for, and then last.
+    internal bool ShowDemoted { get; set; }
     internal IEnumerable<Pile> ShownPiles =>
-        Piles.Where(p => !SkippedPiles.Contains(p.Id)).OrderBy(p => p.Demoted ? 1 : 0);
+        Piles.Where(p => !SkippedPiles.Contains(p.Id) && (ShowDemoted || !p.Demoted)).OrderBy(p => p.Demoted ? 1 : 0);
+    internal int HiddenDemoted => ShowDemoted ? 0 : Piles.Count(p => p.Demoted && !SkippedPiles.Contains(p.Id));
     internal IEnumerable<Staged> Movable => StagedItems.Where(s => !s.Gone && !s.Changed && s.ProtectedBy.Count == 0);
 
     // The final summary's move, and the last move's Put back (S3).
@@ -223,7 +232,7 @@ internal sealed class ClearOutModel
     private static List<Item> ItemsOf(JsonObject? j) =>
         j?["items"] is JsonArray a
             ? a.Select(i => new Item(S(i?["key"]), S(i?["kind"]), L(i?["bytes"]), L(i?["when"]), S(i?["screen"]),
-                                     Strings(i?["reasons"]))).Where(i => i.Key.Length > 0).ToList()
+                                     Strings(i?["reasons"]), Strings(i?["piles"]))).Where(i => i.Key.Length > 0).ToList()
             : new List<Item>();
 
     private bool Live(int gen) => Reviewing && gen == _reviewGen;
@@ -307,7 +316,8 @@ internal sealed class ClearOutModel
         int gen = _reviewGen;
         Busy = true;
         Changed?.Invoke();
-        Ask("decide", new JsonObject { ["key"] = item.Key, ["decision"] = decision, ["pile"] = PileId }, ok =>
+        Ask("decide", new JsonObject { ["key"] = item.Key, ["decision"] = decision, ["pile"] = PileId,
+                                       ["tally_pile"] = item.TallyPile(PileId) }, ok =>
         {
             Busy = false;
             if (!Live(gen)) return;
@@ -405,7 +415,8 @@ internal sealed class ClearOutModel
                 Changed?.Invoke();
                 return;
             }
-            Ask("decide", new JsonObject { ["key"] = item.Key, ["decision"] = "keep", ["pile"] = PileId }, kept =>
+            Ask("decide", new JsonObject { ["key"] = item.Key, ["decision"] = "keep", ["pile"] = PileId,
+                                           ["tally_pile"] = item.TallyPile(PileId) }, kept =>
             {
                 if (kept is null)
                 {
@@ -602,7 +613,10 @@ internal sealed class ClearOutModel
 /// <summary>The words the review shows (the Mac's ClearOutText).</summary>
 internal static class ClearOutText
 {
-    internal const string Demoted = "You keep most of these, so this pile comes last and never makes Likely junk.";
+    internal const string Demoted = "You keep most of these, so this pile is hidden unless asked for and never makes Likely junk.";
+
+    internal static string ShowDemoted(int n) =>
+        n == 1 ? "Show 1 pile you keep most of" : $"Show {n} piles you keep most of";
 
     internal static string RateLine(ClearOutModel.Rate r)
     {
@@ -872,6 +886,15 @@ internal sealed class ClearOutWindow : Window
         else if (_model.Failed) body.Children.Add(_look.Text("Clear out could not read the index. Try again when indexing is done.", 13));
         else if (!_model.ShownPiles.Any()) body.Children.Add(_look.Text("Nothing to clear out here. Protected items are never suggested.", 13));
         foreach (ClearOutModel.Pile pile in _model.ShownPiles) body.Children.Add(PileCard(pile));
+        if (_model.HiddenDemoted > 0)
+        {
+            int n = _model.HiddenDemoted;
+            body.Children.Add(_look.Button(ClearOutText.ShowDemoted(n), () =>
+            {
+                _model.ShowDemoted = true;
+                Render();
+            }));
+        }
         if (_model.ProtectedCount > 0)
         {
             body.Children.Add(_look.Text(

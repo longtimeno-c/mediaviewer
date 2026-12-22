@@ -427,8 +427,22 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "this pack has no Clear-out\n");
       return 1;
     }
+    // A page of 500 is past json()'s first 64 KB, so the buffer grows once and
+    // is kept: one judging a page. An empty answer stops the run, never a
+    // silently short pile.
+    std::vector<char> buf(4 << 20);
     const auto ask = [&](const std::string& req) {
-      return json([&](char* o, uint32_t c, uint32_t* n) { return ai->clearout_json(ai->ctx, req.c_str(), o, c, n); });
+      uint32_t needed = 0;
+      mv_status st = ai->clearout_json(ai->ctx, req.c_str(), buf.data(), static_cast<uint32_t>(buf.size()), &needed);
+      if (st != MV_OK && needed >= buf.size()) {
+        buf.resize(needed + 1);
+        st = ai->clearout_json(ai->ctx, req.c_str(), buf.data(), static_cast<uint32_t>(buf.size()), &needed);
+      }
+      if (st != MV_OK || buf[0] == '\0') {
+        std::fprintf(stderr, "clearout_json failed: %d\n", static_cast<int>(st));
+        std::exit(1);
+      }
+      return std::string(buf.data());
     };
     std::FILE* f = std::fopen(clearout_out.c_str(), "wb");
     if (!f) return 1;
