@@ -673,6 +673,12 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     /// prompt). Only these become deliberate keys: one journalled then deleted some other way (the
     /// app killed at the prompt, then the photo removed elsewhere) stays under the bulk guard.
     var confirmed: [String]?
+    /// The ledger key of each journal entry, from the first listing that named it: a later run's
+    /// listing no longer does once Photos has deleted it.
+    var journalKeys: [String: String]?
+    /// Gone from Photos but not yet confirmed at the last run: the confirm may land just after a
+    /// run reads the journal, so an entry gets one more run before it is dropped.
+    var unconfirmedGone: [String]?
     /// The ledger keys of those, once a run has read them: what the core is told is deliberate.
     var deliberateKeys: [String]?
   }
@@ -760,16 +766,26 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     var waiting: [String] = []
     let journal = d.deliberate ?? []
     let confirmed = Set(d.confirmed ?? [])
+    let seenUnconfirmed = Set(d.unconfirmedGone ?? [])
+    var unconfirmedGone: [String] = []
+    var journalKeys = d.journalKeys ?? [:]
     let journalStill = full ? Self.inPhotos(journal) : Set(journal)
     for local in journal {
+      if let key = keys[local] ?? d.keys[local], journalKeys[local] == nil { journalKeys[local] = key }
       if journalStill.contains(local) {
         waiting.append(local)
-      } else if confirmed.contains(local), let key = keys[local] ?? d.keys[local] {
-        deliberateKeys.insert(key)
+      } else if confirmed.contains(local) {
+        if let key = journalKeys[local] { deliberateKeys.insert(key) }  // never backed up: no copy to follow
+      } else if !seenUnconfirmed.contains(local) {
+        waiting.append(local)
+        unconfirmedGone.append(local)
       }
-      // Gone and never confirmed, or never backed up: not Clear out's to vouch for.
+      // Gone and still not confirmed a run later: not Clear out's to vouch for.
     }
     d.deliberate = waiting.isEmpty ? nil : waiting
+    d.unconfirmedGone = unconfirmedGone.isEmpty ? nil : unconfirmedGone
+    journalKeys = journalKeys.filter { waiting.contains($0.key) }
+    d.journalKeys = journalKeys.isEmpty ? nil : journalKeys
     let stillConfirmed = confirmed.intersection(waiting)
     d.confirmed = stillConfirmed.isEmpty ? nil : stillConfirmed.sorted()
     d.deliberateKeys = deliberateKeys.isEmpty ? nil : deliberateKeys.sorted()

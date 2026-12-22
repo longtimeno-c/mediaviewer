@@ -241,12 +241,16 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
       for i in items {
         guard out.candidates.count < Self.serverAtMost else { break }
         // The server's own Photos library is changed only on the computer it is on.
-        guard let key = i["key"] as? String, !key.hasPrefix("photos:"), !kept.server.contains(key),
+        // Kept piles out of the item's own, as the core does for Photos: a card is never reviewed
+        // (or its keeps saved) under a pile kept before.
+        let itemPiles = (i["piles"] as? [String] ?? [id]).filter { !kept.piles.contains(Kept.pile(.server, $0)) }
+        guard itemPiles.contains(where: { $0 != ClearOutPiles.likelyJunk }),
+              let key = i["key"] as? String, !key.hasPrefix("photos:"), !kept.server.contains(key),
               seen.insert(key).inserted, let asset = (i["id"] as? NSNumber)?.int64Value,
               let item = await catalogueItem(asset), await folders.canDelete(item) else { continue }
         let when = (i["when"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
         out.candidates.append(ClearOutCandidate(
-          id: key, place: .server, piles: i["piles"] as? [String] ?? [id], reasons: i["reasons"] as? [String] ?? [],
+          id: key, place: .server, piles: itemPiles, reasons: i["reasons"] as? [String] ?? [],
           screen: i["screen"] as? String ?? "", bytes: (i["bytes"] as? NSNumber)?.int64Value ?? 0,
           isClip: i["kind"] as? String == "video", takenAt: when, item: item))
       }
