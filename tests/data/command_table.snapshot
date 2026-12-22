@@ -134,6 +134,7 @@ Ctrl+Shift+L	Add to album…	234	1
 	Album from folder…	235	1
 P	Pin compare reference	236	1
 Shift+P	View aids	237	1
+Shift+G	Survey	245	1
 
 [video]
 Left	Previous	9	1
@@ -641,3 +642,28 @@ Ctrl+Shift+A	Always on top	51	1
 Ctrl+,	Settings	84	1
 Ctrl+Shift+E	Folder tree	78	1
 Ctrl+L	Collections	233	1
+
+[survey]
+A	Previous	9	1
+D	Next	10	1
+F	Fullscreen	41	1
+F11	Fullscreen	41	1
+Ctrl+O	Open media…	1	1
+Ctrl+Shift+O	Open folder…	11	1
+Ctrl+E	Show in Explorer	80	1
+Ctrl+W	Close window	38	1
+Ctrl+N	New window	171	1
+F3	Frame-time overlay	7	1
+G	Gallery	12	1
+T	Filmstrip	17	1
+Ctrl+Shift+A	Always on top	51	1
+?	Keyboard shortcuts	75	1
+Ctrl+,	Settings	84	1
+Ctrl+Shift+E	Folder tree	78	1
+Ctrl+L	Collections	233	1
+Shift+G	Survey	245	1
+Left	Survey: focus left	246	1
+Right	Survey: focus right	247	1
+Up	Gallery: previous row	81	1
+Down	Gallery: next row	82	1
+Enter	Survey: open focused	248	1

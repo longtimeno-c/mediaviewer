@@ -63,6 +63,7 @@ struct view_state {
   // #832 S2: a Clear-out review is on the canvas (the AI chrome's list). Review
   // mode layers over the item's own mode while nothing covers the canvas.
   bool review = false;
+  bool survey = false;  // issue #579: survey is up over a still
 };
 
 [[nodiscard]] mode resolve_mode(const view_state& s) noexcept;
@@ -95,6 +96,7 @@ enum class back_target : std::uint8_t {
   // #832 S2: leave the Clear-out review (its decisions are kept), before the
   // result list it is shown in. Appended.
   review,
+  survey,  // issue #579: leave survey (the focused still stays current)
 };
 
 // docs/plans/edit-refresh.md S3: what tool mode refuses of the browse rows it

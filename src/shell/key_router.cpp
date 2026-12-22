@@ -29,6 +29,8 @@ mode resolve_mode(const view_state& s) noexcept {
   if (s.crop && s.item == item_kind::still) return mode::crop;
   // docs/plans/edit-refresh.md S3: a canvas tool on a still; layers over browse.
   if (s.tool && s.item == item_kind::still && !s.slideshow) return mode::tool;
+  // Issue #579: survey layers over browse on a still (the focused cell is current).
+  if (s.survey && s.item == item_kind::still && !s.slideshow && !s.loupe_held) return mode::survey;
   // Trim is a clip mode (docs/design/08, docs/design/16): it layers over video.
   if (s.trim && s.item == item_kind::clip && !s.slideshow) return mode::trim;
   if (s.game && s.item == item_kind::none && !s.popup_open) return mode::runner;
@@ -68,6 +70,7 @@ back_target resolve_back(const view_state& s) noexcept {
   if (s.gallery_open) return back_target::gallery;
   // Issue #578: compare is a view of the still on the canvas, inside the
   // window states; with focus in a strip, Esc returns to the canvas first.
+  if (s.item == item_kind::still && s.survey && s.focus == focus_kind::canvas) return back_target::survey;
   if (s.item == item_kind::still && s.compare && s.focus == focus_kind::canvas) {
     return s.compare_pinned ? back_target::compare_unpin : back_target::compare;
   }
@@ -352,7 +355,20 @@ route key_router::on_key(const key_event& e, const view_state& s) noexcept {
   // #832 S2: whichever row answered, review mode refuses what would walk away
   // from the item under review or move it before the final summary.
   if (b && m == mode::review && blocked_in_review(b->command)) return {command_id::none, back_target::none, true};
+  if (!b && m == mode::survey) {
+    // Issue #579: survey layers over browse like a tool: ratings, labels, X
+    // and U act on the focused cell, which the host keeps current.
+    b = lookup(e.k, e.mods, mode::browse);
+  }
   if (!b) return {};
+  // Issue #579: walking the folder, turning or binning the photo would pull
+  // the current still out of the grid; survey refuses them as a tool with
+  // strokes does.
+  if (m == mode::survey && blocked_in_tool(b->command, true)) {
+    route r{command_id::none, back_target::none, true};
+    r.blocked = !e.repeat;
+    return r;
+  }
   // S3: whichever row answered (a kTool row, an all-modes row such as A / D, or
   // browse underneath), tool mode refuses what would wipe or walk away from
   // the strokes.

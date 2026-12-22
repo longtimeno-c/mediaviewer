@@ -120,6 +120,7 @@
 #include "meta/tables.h"
 #include "shell/cull_hud.h"
 #include "gfx/view_aids.h"  // issue #581
+#include "shell/survey.h"  // issue #579
 #include "shell/key_router.h"
 #include "shell/keymap.h"
 #include "shell/print_layout.h"
@@ -1060,6 +1061,13 @@ struct MvListMemory {
 - (std::string)metaComment;
 - (std::string)metaLabel;
 - (void)cullHudPublish:(BOOL)flash;
+// Issue #579: survey (Shift+G).
+- (void)surveyBegin;
+- (void)surveyEnd;
+- (BOOL)surveyMove:(mv::shell::survey_dir)d;
+- (void)surveyMarksRefresh;
+- (void)surveySelectionChanged;
+- (void)pokeSnapshot;
 - (BOOL)metaCanEdit;
 - (BOOL)metaCanRevert;
 - (void)metaSetRating:(int32_t)stars;
@@ -4384,6 +4392,10 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // means something if a mark identifies a specific file rather than a slot
   // that survives a relist meaning something else.
   std::set<std::string> _marks;
+  // Issue #579: survey's stops (indices when it began) and their paths, which
+  // stay the truth if a relist moves the indices.
+  std::vector<std::size_t> _surveyItems;
+  std::vector<std::string> _surveyPaths;
   NSURL* _lastDestination;
   // Issue #206: View > Show, for this run only. "Marked" keeps the marks as
   // they were when it was chosen (_kindKept). _kindFilterChanged makes the
@@ -10089,6 +10101,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   s.tool_pending = [self toolPending] == YES;
   s.compare = _snap.compare;  // issue #578: Esc unpins, then leaves compare
   s.compare_pinned = _snap.compare_pinned;
+  s.survey = _snap.survey;  // issue #579
   return s;
 }
 
@@ -10146,7 +10159,8 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   if (!up && (k == key::tab || is_transport_command(r.command))) [self transportActivity];
   // S3: tool mode refused the key (blocked_in_tool): say why, once.
   if (r.blocked) {
-    [self toolBlocked];
+    if (_snap.survey) [self noticeShow:"Leave survey first (Shift+G or Esc)"];  // issue #579
+    else [self toolBlocked];
     return YES;
   }
   if (r.command == command_id::none) return r.handled;
@@ -10241,6 +10255,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
           _clearoutReview = NO;
           (void)MvAddonsRunCommand("clearout_leave");
           break;
+        case mv::shell::back_target::survey: [self surveyEnd]; break;  // issue #579
         case mv::shell::back_target::pane:
           if (_ws.open) {
             [self editClose];
@@ -10271,8 +10286,14 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case pane_wider: [self paneStep:1]; return YES;
     case pane_narrower: [self paneStep:-1]; return YES;
     case auto_enhance: [self autoEnhance]; return YES;
-    case gallery_up: [self galleryMoveRows:-1]; return YES;
-    case gallery_down: [self galleryMoveRows:1]; return YES;
+    case gallery_up:
+    case gallery_down:
+      // Issue #579: survey's up / down move its focus ring a row.
+      if (_snap.survey && !_galleryVisible) {
+        return [self surveyMove:command == gallery_up ? mv::shell::survey_dir::up : mv::shell::survey_dir::down];
+      }
+      [self galleryMoveRows:command == gallery_up ? -1 : 1];
+      return YES;
     case gallery_open_selected:
       if (_galleryVisible && _folderCursor >= 0) {
         [self openSubfolderAtIndex:_folderCursor];
@@ -10350,6 +10371,20 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case loupe_nudge_down: ++_snap.loupe_steps_y; [self pokeSnapshot]; return YES;
     case hold_previous: case hold_previous_release:
       _snap.hold_previous = command == hold_previous;
+      [self pokeSnapshot];
+      return YES;
+    // Issue #579: survey.
+    case survey_toggle:
+      if (_snap.survey) [self surveyEnd];
+      else [self surveyBegin];
+      return YES;
+    case survey_left: return [self surveyMove:mv::shell::survey_dir::left];
+    case survey_right: return [self surveyMove:mv::shell::survey_dir::right];
+    case survey_open:
+      // The focused still is already current: leave the grid, at fit.
+      [self surveyEnd];
+      _zoomIntentAt = 0.0;
+      ++_snap.fit_seq;
       [self pokeSnapshot];
       return YES;
     case compare_two_up:
@@ -15894,6 +15929,7 @@ static double mv_wall_seconds() {
   ++_metaGeneration;
   _snap.meta = mv::shell::meta_overlay{};
   _snap.cull_flash_until_ms = 0;  // issue #582: a flash belongs to the item left
+  [self surveySelectionChanged];   // issue #579
   if (_items.empty() || ![self metadataWanted]) return;
   _metaDebounce = [NSTimer scheduledTimerWithTimeInterval:0.09
                                                    target:self
@@ -16291,12 +16327,188 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   _snap.meta.rating = static_cast<std::int8_t>([self metaRating]);
   _snap.meta.label = mv::shell::cull_label_of([self metaLabel]);
   _snap.meta.cull_known = true;
+  [self surveyMarksRefresh];  // issue #579: the focused cell's line follows
   const bool fullscreen = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
   if (flash && (fullscreen || _slideshowActive)) {
     _snap.cull_flash_until_ms = mv::shell::steady_ms() + mv::shell::kCullFlashMs;
   }
   ++_snap.meta_seq;
   [self pokeSnapshot];
+}
+
+// ---- Issue #579: survey (Shift+G, docs/design/16 "Survey") ----------------------
+// The marked stills, or the still on screen and its neighbours, side by side.
+// The focused cell is the current item (selectIndex:), so the cull keys, the
+// pane and the HUD act on it unchanged; the lab holds the grid's textures.
+
+- (BOOL)surveyIsStill:(std::size_t)i {
+  if (i >= _items.size()) return NO;
+  const mv::io::dir_entry& e = _items[i];
+  return !mv::shell::is_video_name(e.name_utf8) && !mv::io::is_document_name(e.path_utf8);
+}
+
+// Each cell's rating / label for the overlay: a write still queued wins, then
+// the focused cell's own (what the HUD shows), then the cull cache; a cell not
+// read yet is read on the pool and comes back here.
+- (void)surveyMarksRefresh {
+  if (!_snap.survey) return;
+  std::vector<mv::io::dir_entry> entries;
+  for (std::size_t i = 0; i < _surveyPaths.size(); ++i) {
+    const std::size_t at = _surveyItems[i];
+    if (at < _items.size() && _items[at].path_utf8 == _surveyPaths[i]) {
+      entries.push_back(_items[at]);
+    } else {
+      mv::io::dir_entry e;
+      e.path_utf8 = _surveyPaths[i];
+      entries.push_back(std::move(e));
+    }
+  }
+  const auto cached = _meta.cull_marks_of(entries);
+  std::vector<mv::io::dir_entry> missing;
+  for (std::size_t i = 0; i < entries.size() && i < _snap.survey_marks.size(); ++i) {
+    auto& m = _snap.survey_marks[i];
+    const std::string& path = entries[i].path_utf8;
+    if (i == _snap.survey_focus && _snap.meta.cull_known) {
+      m = {_snap.meta.rating, _snap.meta.label, true};
+      continue;
+    }
+    if (i < cached.size() && cached[i]) {
+      const auto label = static_cast<std::uint8_t>(cached[i]->label);
+      m = {cached[i]->rating, static_cast<std::uint8_t>(label <= 5 ? label : 0), true};
+    } else {
+      missing.push_back(entries[i]);
+    }
+    if (const auto r = _metaWriter.pending_rating(path)) {
+      m.rating = static_cast<std::int8_t>(*r);
+      m.known = true;
+    }
+    if (auto l = _metaWriter.pending_label(path)) {
+      m.label = mv::shell::cull_label_of(*l);
+      m.known = true;
+    }
+  }
+  if (!missing.empty()) {
+    _meta.resolve_cull_marks(std::move(missing), _jobs, [] {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_chrome_app) {
+          [g_chrome_app surveyMarksRefresh];
+          [g_chrome_app pokeSnapshot];
+        }
+      });
+    });
+  }
+}
+
+- (void)surveyEnd {
+  if (!_snap.survey) return;
+  _snap.survey = false;
+  _snap.survey_count = 0;
+  _snap.survey_focus = 0;
+  _snap.survey_marks = {};
+  _surveyItems.clear();
+  _surveyPaths.clear();
+  // Drops the cells' textures and stops their jobs.
+  _snap.survey_token = _lab.load_survey({}, 0);
+  [self pokeSnapshot];
+}
+
+- (void)surveyBegin {
+  if (_items.empty() || [self currentViewState].item != mv::shell::item_kind::still) {
+    [self noticeShow:"Survey lays out stills: open a photo first"];
+    return;
+  }
+  const std::size_t current = _index.current();
+  // The marked stills when anything is marked, else the stills around this one.
+  std::vector<std::uint32_t> candidates;
+  if (!_marks.empty()) {
+    for (std::size_t i = 0; i < _items.size(); ++i) {
+      if (_marks.count(_items[i].path_utf8) != 0 && [self surveyIsStill:i]) {
+        candidates.push_back(static_cast<std::uint32_t>(i));
+      }
+    }
+  }
+  const bool fromMarks = !candidates.empty();
+  if (!fromMarks) {
+    std::vector<std::uint32_t> before;
+    for (std::size_t i = current; i-- > 0 && before.size() < mv::shell::kSurveyMaxCells - 1;) {
+      if ([self surveyIsStill:i]) before.push_back(static_cast<std::uint32_t>(i));
+    }
+    candidates.assign(before.rbegin(), before.rend());
+    for (std::size_t i = current; i < _items.size() && candidates.size() < before.size() + mv::shell::kSurveyMaxCells;
+         ++i) {
+      if (i == current || [self surveyIsStill:i]) candidates.push_back(static_cast<std::uint32_t>(i));
+    }
+  }
+  const mv::shell::survey_pick_result pick =
+      mv::shell::survey_pick(candidates, static_cast<std::uint32_t>(current));
+  if (pick.items.size() < 2) {
+    [self noticeShow:"Survey needs two or more stills: mark them, or open a folder with more"];
+    return;
+  }
+  // Survey replaces compare's two-up; a pin would outlive what it compares.
+  if (_snap.compare_pinned) ++_snap.compare_pin_seq;
+  _snap.compare = false;
+  _snap.compare_pinned = false;
+  _surveyItems.assign(pick.items.begin(), pick.items.end());
+  _surveyPaths.clear();
+  for (std::uint32_t i : pick.items) _surveyPaths.push_back(_items[i].path_utf8);
+  _snap.survey = true;
+  _snap.survey_count = static_cast<std::uint8_t>(pick.items.size());
+  _snap.survey_focus = static_cast<std::uint8_t>(pick.focus);
+  _snap.survey_marks = {};
+  // A cell's texture edge: a 3x3 cell is about a third of the screen.
+  _snap.survey_token = _lab.load_survey(_surveyPaths, pick.items.size() <= 4 ? 2048u : 1600u);
+  const std::size_t focused = pick.items[static_cast<std::size_t>(pick.focus)];
+  if (focused != current) [self selectIndex:focused];
+  [self surveyMarksRefresh];
+  [self noticeShow:fromMarks ? "Survey of the marked stills: arrows move, Return opens, Esc leaves"
+                             : "Survey: arrows move, Return opens, Esc leaves"];
+  [self pokeSnapshot];
+}
+
+- (BOOL)surveyMove:(mv::shell::survey_dir)d {
+  if (!_snap.survey) return NO;
+  const int n = _snap.survey_count;
+  const int from = _snap.survey_focus;
+  const int to = mv::shell::survey_move(from, d, mv::shell::survey_cols(n), n);
+  if (to == from) return YES;
+  // The cell left keeps what the HUD last showed for it.
+  if (_snap.meta.cull_known && from < static_cast<int>(_snap.survey_marks.size())) {
+    _snap.survey_marks[static_cast<std::size_t>(from)] = {_snap.meta.rating, _snap.meta.label, true};
+  }
+  const std::string& path = _surveyPaths[static_cast<std::size_t>(to)];
+  std::size_t at = _surveyItems[static_cast<std::size_t>(to)];
+  if (at >= _items.size() || _items[at].path_utf8 != path) {
+    at = _items.size();
+    for (std::size_t i = 0; i < _items.size(); ++i) {
+      if (_items[i].path_utf8 == path) {
+        at = i;
+        break;
+      }
+    }
+    if (at == _items.size()) {
+      [self surveyEnd];  // the file left the folder
+      return YES;
+    }
+    _surveyItems[static_cast<std::size_t>(to)] = at;
+  }
+  _snap.survey_focus = static_cast<std::uint8_t>(to);
+  [self selectIndex:at];
+  [self surveyMarksRefresh];
+  [self pokeSnapshot];
+  return YES;
+}
+
+// A selection made some other way (the filmstrip, the gallery, a relist) that
+// is not the focused cell's file ends survey.
+- (void)surveySelectionChanged {
+  if (!_snap.survey) return;
+  const std::size_t f = _snap.survey_focus;
+  if (f < _surveyPaths.size() && !_items.empty() && _index.current() < _items.size() &&
+      _items[_index.current()].path_utf8 == _surveyPaths[f]) {
+    return;
+  }
+  [self surveyEnd];
 }
 
 - (std::string)metaComment {
