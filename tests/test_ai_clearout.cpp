@@ -563,6 +563,60 @@ TEST_CASE("clear-out: decisions are kept, staged, skipped and undone", "[ai][cle
   CHECK(!(*(*again)->undo("s1")).has_value());
 }
 
+TEST_CASE("clear-out: each pile's bin rate is kept on the device, and a pile kept too often is demoted", "[ai][clearout]") {
+  // #832 S8.
+  scratch_dir dir{"ai-clearout-rates"};
+  auto d = clearout_db::open(utf8(dir / "clearout.db"));
+  REQUIRE(d);
+  const auto rate_of = [&](const std::string& pile) {
+    const auto r = (*d)->rates();
+    const auto it = r.find(pile);
+    return it == r.end() ? clearout_db::rate{} : it->second;
+  };
+  clearout_row a{"/p/a.png", 1, 10, clearout_decision::bin, "old_screenshots", "s1", 100};
+  REQUIRE((*d)->decide(a));
+  CHECK(rate_of("old_screenshots").bins == 1);
+  clearout_row a2 = a;
+  a2.decision = clearout_decision::keep;  // changed its mind: one keep, no bin
+  REQUIRE((*d)->decide(a2));
+  CHECK(rate_of("old_screenshots").bins == 0);
+  CHECK(rate_of("old_screenshots").keeps == 1);
+  clearout_row a3 = a;
+  a3.decision = clearout_decision::skip;  // a skip counts for nothing
+  a3.pile = "likely_junk";
+  REQUIRE((*d)->decide(a3));
+  CHECK(rate_of("old_screenshots").keeps == 0);
+  CHECK(rate_of("likely_junk").bins + rate_of("likely_junk").keeps == 0);
+  // Undo walks the tally back with the decisions.
+  REQUIRE(*(*d)->undo("s1") == std::optional<std::string>("/p/a.png"));  // the keep again
+  CHECK(rate_of("old_screenshots").keeps == 1);
+  REQUIRE(*(*d)->undo("s1") == std::optional<std::string>("/p/a.png"));  // the bin again
+  CHECK(rate_of("old_screenshots").bins == 1);
+  CHECK(rate_of("old_screenshots").keeps == 0);
+  REQUIRE(*(*d)->undo("s1") == std::optional<std::string>("/p/a.png"));  // undecided
+  CHECK(rate_of("old_screenshots").bins == 0);
+  // Moved to the bin (forgotten) or "Clear decisions": the history stays.
+  REQUIRE((*d)->decide(a));
+  REQUIRE((*d)->forget({"/p/a.png"}));
+  CHECK(rate_of("old_screenshots").bins == 1);
+  REQUIRE((*d)->rates_reset());
+  CHECK((*d)->rates().empty());
+
+  // Demotion: at least 20 decisions, under 85 % bins.
+  CHECK_FALSE(demoted_by(10, 9));   // too few to say
+  CHECK_FALSE(demoted_by(17, 3));   // 85 %
+  CHECK(demoted_by(16, 4));         // 80 %
+  CHECK_FALSE(demoted_by(170, 30)); // 85 %
+  // A demoted pile is shown, but never enough alone for "Likely junk".
+  facts f = screenshot(800);
+  policy p = now_policy();
+  REQUIRE(judge(f, p).in(pile::likely_junk));
+  p.demoted = bit(pile::old_screenshots);
+  const verdict v = judge(f, p);
+  CHECK(v.in(pile::old_screenshots));
+  CHECK_FALSE(v.in(pile::likely_junk));
+}
+
 TEST_CASE("clear-out: 25,000 items are read and judged in under two seconds", "[ai][clearout]") {
   // #832 §4: scoring a 25 k library from the index on one worker, no decode.
   // The index read, the rules, and the looks (38 prompts at 512 dimensions).

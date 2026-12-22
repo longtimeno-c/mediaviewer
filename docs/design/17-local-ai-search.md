@@ -426,6 +426,24 @@ short clip that is also silent is marked *started by accident* and scores higher
 Downloaded clips (TikTok, Reels, Shorts) stay S1's pile, with its app handle read from the words
 read off the clip.
 
+### Clear-out: measurement (#832, S8)
+
+- **Dry run.** `{"do":"counts"}` answers each pile's count and bytes (every pile, empty ones too),
+  how many were judged, and the protected count by protection: nothing about any one item (no
+  key, name or picture). It is how a session measures on a real library.
+- **Bin rate per pile.** `clearout.db` keeps `pile_rates(pile, bins, keeps)`, moved by every
+  decision and its undo (a skip counts for nothing). Moving to the Trash and "Clear decisions"
+  forget decisions but keep the tallies; `rates_reset` ("Start again") clears them. `{"do":"rates"}`
+  lists them. Kept on the device, never sent.
+- **Demotion.** A pile with at least 20 answers and fewer than 85 % bins (#832 §4's bar for every
+  named pile) is demoted: the summary marks it `"demoted":true`, the chromes list it last with
+  "You keep most of these", and it never puts an item in Likely junk on its own.
+- **Harness.** `tools/clearout-eval`: `make_fixture.py` makes a labelled set of drawn pictures and
+  FFmpeg clips, `ai-bench --clearout` writes the piles after indexing it with the real pack, and
+  `score.py` checks the §4 bars. Silence was checked on the fixture: AAC digital silence peaks at
+  -91 dBFS and the clips with sound at -17 to -12 dBFS, either side of S6's -60 dBFS bar. The
+  stillness bar needs the real picture tower, so it is measured by the harness run.
+
 ## Cloud files in indexed folders
 
 `walk_files2` lists online-only files flagged (`FILE_ATTRIBUTE_RECALL_ON_*` / `SF_DATALESS`), never

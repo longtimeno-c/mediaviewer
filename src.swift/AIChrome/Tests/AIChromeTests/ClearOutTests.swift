@@ -85,6 +85,29 @@ final class ClearOutTests: XCTestCase {
     XCTAssertEqual(rules.like, ["/x.png"])
   }
 
+  func testRatesAndDemotedPilesLast() throws {
+    // S8: a demoted pile is listed after the others, with words that say why.
+    let summary = try XCTUnwrap(parseJSON("""
+    {"piles":[{"id":"saved_from_apps","count":4,"bytes":1,"sample":[],"demoted":true},
+              {"id":"black_shots","count":2,"bytes":1,"sample":[]}],
+     "protected":0,"staged":0,"staged_bytes":0,"looks":true}
+    """) as? [String: Any])
+    let shown = ClearOutModel.shown(ClearOutModel.summary(summary).piles, skipped: [])
+    XCTAssertEqual(shown.map(\.id), ["black_shots", "saved_from_apps"])
+    XCTAssertTrue(shown[1].demoted)
+    XCTAssertEqual(ClearOutModel.shown(ClearOutModel.summary(summary).piles, skipped: ["black_shots"]).map(\.id),
+                   ["saved_from_apps"])
+    XCTAssertFalse(ClearOutText.demoted.isEmpty)
+
+    let rates = ClearOutModel.rates(try XCTUnwrap(parseJSON("""
+    {"piles":[{"id":"saved_from_apps","bins":8,"keeps":12,"demoted":true},
+              {"id":"black_shots","bins":0,"keeps":0,"demoted":false}],"min_decided":20,"bar":0.85}
+    """) as? [String: Any]))
+    XCTAssertEqual(rates.map(\.id), ["saved_from_apps"])  // never answered: not listed
+    XCTAssertEqual(rates[0].binPercent, 40)
+    XCTAssertEqual(ClearOutText.rate(rates[0]), "Saved from messages and apps: binned 40% of 20 (shown last)")
+  }
+
   func testAgeWords() {
     let now = Date(timeIntervalSince1970: 2_000_000_000)
     XCTAssertNil(ClearOutText.age(0, now: now))

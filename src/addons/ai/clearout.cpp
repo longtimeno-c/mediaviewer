@@ -608,7 +608,8 @@ verdict judge(const facts& f, const policy& p) {
   }
   // "Likely junk": a high score with a strong sign, and never on a document
   // or on what messaging apps do to real photos alone.
-  const std::uint32_t junk_piles = piles & ~(bit(pile::old_documents) | bit(pile::saved_from_apps));
+  const std::uint32_t junk_piles =
+      piles & ~(bit(pile::old_documents) | bit(pile::saved_from_apps) | p.demoted | bit(pile::likely_junk));
   if (v.score >= p.likely && strong && junk_piles != 0 && !document) piles |= bit(pile::likely_junk);
   // "Keep all like this" for a pile in its place: out of that pile; out of
   // every pile when it was in no other (Likely junk goes with them).

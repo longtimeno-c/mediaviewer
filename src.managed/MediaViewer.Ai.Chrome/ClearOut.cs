@@ -31,7 +31,13 @@ namespace MediaViewer.Ai.Chrome;
 /// <summary>What the pack answers, parsed; the review's state. UI thread only.</summary>
 internal sealed class ClearOutModel
 {
-    internal sealed record Pile(string Id, long Count, long Bytes, IReadOnlyList<string> Sample);
+    internal sealed record Pile(string Id, long Count, long Bytes, IReadOnlyList<string> Sample, bool Demoted = false);
+    // S8: how often a pile was binned or kept on this PC (never sent).
+    internal sealed record Rate(string Id, long Bins, long Keeps, bool Demoted)
+    {
+        internal long Decided => Bins + Keeps;
+        internal int BinPercent => Decided > 0 ? (int)Math.Round(Bins * 100.0 / Decided) : 0;
+    }
     internal sealed record Item(string Key, string Kind, long Bytes, long When, string Screen, IReadOnlyList<string> Reasons);
     internal sealed record Staged(string Key, string Pile, string Place, long Bytes, bool Gone, bool Changed,
                                   IReadOnlyList<string> ProtectedBy);
@@ -67,6 +73,7 @@ internal sealed class ClearOutModel
     internal List<Staged> StagedItems { get; } = new();
     internal List<PileRule> Rules { get; } = new();
     internal List<string> LikeRules { get; } = new();
+    internal List<Rate> Rates { get; } = new();
 
     internal bool Reviewing { get; private set; }
     internal string PileId { get; private set; } = "";
@@ -76,7 +83,9 @@ internal sealed class ClearOutModel
     internal int Decided { get; private set; }
     internal long BinnedBytes { get; private set; }
     internal Item? Current => Index >= 0 && Index < Items.Count ? Items[Index] : null;
-    internal IEnumerable<Pile> ShownPiles => Piles.Where(p => !SkippedPiles.Contains(p.Id));
+    // The piles not skipped, the ones the person keeps most of last (S8).
+    internal IEnumerable<Pile> ShownPiles =>
+        Piles.Where(p => !SkippedPiles.Contains(p.Id)).OrderBy(p => p.Demoted ? 1 : 0);
     internal IEnumerable<Staged> Movable => StagedItems.Where(s => !s.Gone && !s.Changed && s.ProtectedBy.Count == 0);
 
     // The final summary's move, and the last move's Put back (S3).
@@ -153,7 +162,8 @@ internal sealed class ClearOutModel
                     foreach (JsonNode? p in piles)
                     {
                         if (L(p?["count"]) <= 0) continue;
-                        Piles.Add(new Pile(S(p?["id"]), L(p?["count"]), L(p?["bytes"]), Strings(p?["sample"])));
+                        Piles.Add(new Pile(S(p?["id"]), L(p?["count"]), L(p?["bytes"]), Strings(p?["sample"]),
+                                           B(p?["demoted"])));
                     }
                 }
                 ProtectedCount = L(s["protected"]);
@@ -175,7 +185,23 @@ internal sealed class ClearOutModel
             LikeRules.AddRange(Strings(r["like"]));
             Changed?.Invoke();
         });
+        Ask("rates", null, r =>
+        {
+            if (g != _generation || r is null) return;
+            Rates.Clear();
+            if (r["piles"] is JsonArray piles)
+            {
+                foreach (JsonNode? p in piles)
+                {
+                    var rate = new Rate(S(p?["id"]), L(p?["bins"]), L(p?["keeps"]), B(p?["demoted"]));
+                    if (rate.Decided > 0) Rates.Add(rate);
+                }
+            }
+            Changed?.Invoke();
+        });
     }
+
+    internal void ResetRates() => Ask("rates_reset", null, _ => Refresh());
 
     internal void SkipPile(string id)
     {
@@ -576,6 +602,14 @@ internal sealed class ClearOutModel
 /// <summary>The words the review shows (the Mac's ClearOutText).</summary>
 internal static class ClearOutText
 {
+    internal const string Demoted = "You keep most of these, so this pile comes last and never makes Likely junk.";
+
+    internal static string RateLine(ClearOutModel.Rate r)
+    {
+        string line = $"{Pile(r.Id)}: binned {r.BinPercent}% of {r.Decided}";
+        return r.Demoted ? line + " (shown last)" : line;
+    }
+
     internal static string Pile(string id) => id switch
     {
         "likely_junk" => "Likely junk",
@@ -844,6 +878,7 @@ internal sealed class ClearOutWindow : Window
                 $"{ClearOutText.Count(_model.ProtectedCount)} more are protected and never shown: ratings, labels, " +
                 "people you named, IDs and recent documents.", 12));
         }
+        if (_model.Rates.Count > 0) body.Children.Add(RatesCard());
         if (_model.Rules.Count > 0 || _model.LikeRules.Count > 0) body.Children.Add(RulesCard());
         Put(Scroll(body), 1);
 
@@ -885,12 +920,29 @@ internal sealed class ClearOutWindow : Window
         top.Children.Add(review);
         stack.Children.Add(top);
         stack.Children.Add(_look.Text(ClearOutText.Why(pile.Id), 12));
+        if (pile.Demoted) stack.Children.Add(_look.Text(ClearOutText.Demoted, 12));
         var strip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         foreach (string key in pile.Sample) strip.Children.Add(ClearOutThumb.Make(_look, key, 72));
         stack.Children.Add(strip);
         Border card = _look.Card(stack);
         AutomationProperties.SetName(card, $"{ClearOutText.Pile(pile.Id)}, {pile.Count} items");
         return card;
+    }
+
+    private Border RatesCard()
+    {
+        var stack = new StackPanel { Spacing = 6 };
+        var head = new Grid { ColumnSpacing = 8 };
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.Children.Add(_look.Text("Your answers", 14, AddonColour.Title));
+        Button reset = _look.Button("Start again", _model.ResetRates);
+        Grid.SetColumn(reset, 1);
+        head.Children.Add(reset);
+        stack.Children.Add(head);
+        foreach (ClearOutModel.Rate rate in _model.Rates) stack.Children.Add(_look.Text(ClearOutText.RateLine(rate), 12));
+        stack.Children.Add(_look.Text("Kept on this PC only, to put the piles you keep most of last.", 11));
+        return _look.Card(stack);
     }
 
     private Border RulesCard()

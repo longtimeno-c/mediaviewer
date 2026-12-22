@@ -10438,7 +10438,31 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     return w.take();
   }
 
-  if (op != "summary" && op != "pile" && op != "staged" && op != "commit") return error("unknown request");
+  // S8: how often each pile was binned or kept here; never sent anywhere.
+  if (op == "rates") {
+    const auto rates = cdb ? cdb->rates() : std::unordered_map<std::string, clearout_db::rate>{};
+    json::writer w;
+    w.begin_object().key("piles").begin_array();
+    for (std::size_t p = 0; p < clearout::kPiles; ++p) {
+      const std::string id(clearout::pile_id(static_cast<clearout::pile>(p)));
+      const auto r = rates.find(id);
+      const clearout_db::rate t = r == rates.end() ? clearout_db::rate{} : r->second;
+      w.begin_object().key("id").string(id).key("bins").integer(t.bins).key("keeps").integer(t.keeps);
+      w.key("demoted").boolean(clearout::demoted_by(t.bins, t.keeps)).end_object();
+    }
+    w.end_array().key("min_decided").integer(clearout::kRateMinDecided).key("bar").number(clearout::kRateBar);
+    w.end_object();
+    return w.take();
+  }
+  if (op == "rates_reset") {
+    if (!cdb) return error("unavailable");
+    if (!cdb->rates_reset()) return error("io");
+    return R"({"ok":true})";
+  }
+
+  if (op != "summary" && op != "pile" && op != "staged" && op != "commit" && op != "counts") {
+    return error("unknown request");
+  }
 
   // ---- the candidates ----------------------------------------------------------
   const std::vector<index_db::clearout_source> sources = db_->clearout_sources();
@@ -10489,6 +10513,14 @@ std::string engine::clearout_answer_locked(const json::value& req) {
   clearout::policy pol;
   pol.now = now;
   if (auto d = req.integer("min_age_days")) pol.min_age_days = *d;
+  std::uint32_t demoted = 0;
+  if (cdb) {
+    for (const auto& [id, r] : cdb->rates()) {
+      const auto p = clearout::pile_from_id(id);
+      if (p && clearout::demoted_by(r.bins, r.keeps)) demoted |= clearout::bit(*p);
+    }
+  }
+  pol.demoted = demoted;
 
   // First pass: the facts, and a verdict without the tower's look.
   struct item {
@@ -10782,6 +10814,35 @@ std::string engine::clearout_answer_locked(const json::value& req) {
     return w.take();
   }
 
+  // S8's dry run: how many in each pile, and nothing about any one item (no
+  // key, name or picture), for a session measuring on a real library.
+  if (op == "counts") {
+    std::array<std::pair<std::uint64_t, std::int64_t>, clearout::kPiles> n{};
+    const auto judged = static_cast<std::uint64_t>(all.size());
+    for (const item* it : items) {
+      for (std::size_t p = 0; p < clearout::kPiles; ++p) {
+        if (it->v.piles & (1u << p)) {
+          n[p].first++;
+          n[p].second += it->src->size;
+        }
+      }
+    }
+    json::writer w;
+    w.begin_object().key("judged").integer(static_cast<std::int64_t>(judged)).key("piles").begin_array();
+    for (std::size_t p = 0; p < clearout::kPiles; ++p) {
+      w.begin_object().key("id").string(clearout::pile_id(static_cast<clearout::pile>(p)));
+      w.key("count").integer(static_cast<std::int64_t>(n[p].first)).key("bytes").integer(n[p].second);
+      w.key("demoted").boolean((demoted & (1u << p)) != 0).end_object();
+    }
+    w.end_array();
+    w.key("protected").integer(static_cast<std::int64_t>(protected_count)).key("protected_by").begin_object();
+    for (unsigned b = 0; b < 32; ++b) {
+      if (protected_by[b]) w.key(clearout::protect_id(1u << b)).integer(static_cast<std::int64_t>(protected_by[b]));
+    }
+    w.end_object().key("looks").boolean(can_look).end_object();
+    return w.take();
+  }
+
   if (op == "summary") {
     struct tally {
       std::uint64_t count = 0;
@@ -10808,6 +10869,7 @@ std::string engine::clearout_answer_locked(const json::value& req) {
                         });
       w.begin_object().key("id").string(clearout::pile_id(static_cast<clearout::pile>(p)));
       w.key("count").integer(static_cast<std::int64_t>(t.count)).key("bytes").integer(t.bytes);
+      w.key("demoted").boolean((demoted & (1u << p)) != 0);  // S8: shown last, "you keep most of these"
       w.key("sample").begin_array();
       for (std::size_t i = 0; i < t.top.size() && i < 6; ++i) w.string(t.top[i]->src->path);
       w.end_array().end_object();

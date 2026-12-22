@@ -26,6 +26,17 @@ struct ClearOutPile: Identifiable, Equatable {
   let count: Int64
   let bytes: Int64
   let sample: [String]
+  var demoted = false  // S8: the person keeps most of this pile here
+}
+
+/// S8: how often each pile was binned or kept on this device (never sent).
+struct ClearOutRate: Identifiable, Equatable {
+  let id: String
+  let bins: Int64
+  let keeps: Int64
+  let demoted: Bool
+  var decided: Int64 { bins + keeps }
+  var binPercent: Int { decided > 0 ? Int((Double(bins) * 100 / Double(decided)).rounded()) : 0 }
 }
 
 struct ClearOutSummary: Equatable {
@@ -64,11 +75,19 @@ struct ClearOutRules: Equatable {
   struct PileRule: Hashable { let place: String; let pile: String }
   var piles: [PileRule] = []
   var like: [String] = []
+  var rates: [ClearOutRate] = []  // S8: the piles answered at least once
 }
 
 /// The names the review shows: one place, so the Mac and the words in
 /// docs/design/17 agree. Unknown ids show as they are (a newer pack).
 enum ClearOutText {
+  static let demoted = "You keep most of these, so this pile comes last and never makes Likely junk."
+
+  static func rate(_ r: ClearOutRate) -> String {
+    let base = "\(pile(r.id)): binned \(r.binPercent)% of \(r.decided)"
+    return r.demoted ? base + " (shown last)" : base
+  }
+
   static func pile(_ id: String) -> String {
     switch id {
     case "likely_junk": return "Likely junk"
@@ -292,11 +311,13 @@ final class ClearOutModel: ObservableObject {
     Task {
       let s = await call("summary")
       let r = await call("rules")
+      let rt = await call("rates")
       guard g == generation else { return }
       loading = false
       failed = s == nil
       if let s { summary = Self.summary(s) }
       if let r { rules = Self.rules(r) }
+      if let rt { rules.rates = Self.rates(rt) }
     }
   }
 
@@ -304,7 +325,7 @@ final class ClearOutModel: ObservableObject {
     var s = ClearOutSummary()
     s.piles = (j["piles"] as? [[String: Any]] ?? []).map {
       ClearOutPile(id: $0["id"] as? String ?? "", count: int64($0["count"]), bytes: int64($0["bytes"]),
-                   sample: $0["sample"] as? [String] ?? [])
+                   sample: $0["sample"] as? [String] ?? [], demoted: $0["demoted"] as? Bool ?? false)
     }.filter { $0.count > 0 }
     s.protectedCount = int64(j["protected"])
     s.staged = int64(j["staged"])
@@ -322,7 +343,27 @@ final class ClearOutModel: ObservableObject {
     return r
   }
 
-  var shownPiles: [ClearOutPile] { summary.piles.filter { !skippedPiles.contains($0.id) } }
+  nonisolated static func rates(_ j: [String: Any]) -> [ClearOutRate] {
+    (j["piles"] as? [[String: Any]] ?? []).map {
+      ClearOutRate(id: $0["id"] as? String ?? "", bins: int64($0["bins"]), keeps: int64($0["keeps"]),
+                   demoted: $0["demoted"] as? Bool ?? false)
+    }.filter { $0.decided > 0 }
+  }
+
+  /// The piles not skipped, the ones the person keeps most of last (S8).
+  var shownPiles: [ClearOutPile] { Self.shown(summary.piles, skipped: skippedPiles) }
+
+  nonisolated static func shown(_ piles: [ClearOutPile], skipped: Set<String>) -> [ClearOutPile] {
+    let shown = piles.filter { !skipped.contains($0.id) }
+    return shown.filter { !$0.demoted } + shown.filter { $0.demoted }
+  }
+
+  func resetRates() {
+    Task {
+      _ = await call("rates_reset")
+      refresh()
+    }
+  }
 
   func skipPile(_ id: String) { skippedPiles.insert(id) }
 
@@ -836,6 +877,9 @@ struct PileRow: View {
         Button("Review") { model.review(pile.id) }.disabled(model.busy)
       }
       Text(ClearOutText.why(pile.id)).font(.callout).foregroundStyle(AITheme.body)
+      if pile.demoted {
+        Text(ClearOutText.demoted).font(.callout).foregroundStyle(AITheme.body)
+      }
       HStack(spacing: 6) {
         ForEach(pile.sample, id: \.self) { key in
           ClearOutThumb(key: key, side: 72)
@@ -855,6 +899,21 @@ struct RulesList: View {
   @ObservedObject var model: ClearOutModel
 
   var body: some View {
+    if !model.rules.rates.isEmpty {
+      VStack(alignment: .leading, spacing: 6) {
+        HStack {
+          Text("Your answers").font(.headline).foregroundStyle(AITheme.title)
+          Spacer()
+          Button("Start again") { model.resetRates() }.buttonStyle(.borderless)
+        }
+        .padding(.top, 8)
+        ForEach(model.rules.rates) { rate in
+          Text(ClearOutText.rate(rate)).font(.callout).foregroundStyle(AITheme.body)
+        }
+        Text("Kept on this Mac only, to put the piles you keep most of last.")
+          .font(.caption).foregroundStyle(AITheme.body)
+      }
+    }
     if !model.rules.piles.isEmpty || !model.rules.like.isEmpty {
       VStack(alignment: .leading, spacing: 6) {
         Text("Kept by your rules").font(.headline).foregroundStyle(AITheme.title).padding(.top, 8)

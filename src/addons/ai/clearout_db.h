@@ -88,6 +88,14 @@ class clearout_db {
   [[nodiscard]] std::vector<binned_row> last_run();
   [[nodiscard]] expected put_back(std::int64_t run, const std::string& key);
 
+  // ---- S8: how often each pile was binned or kept, on this device only ----
+  struct rate {
+    std::int64_t bins = 0;
+    std::int64_t keeps = 0;
+  };
+  [[nodiscard]] std::unordered_map<std::string, rate> rates();  // by pile id
+  [[nodiscard]] expected rates_reset();
+
  private:
   clearout_db() = default;
   bool exec(const char* sql);

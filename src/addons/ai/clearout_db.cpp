@@ -57,6 +57,11 @@ constexpr const char* kSchema =
     "CREATE TABLE IF NOT EXISTS binned(run INTEGER NOT NULL, key TEXT NOT NULL, place TEXT NOT NULL,"
     " at TEXT NOT NULL, size INTEGER NOT NULL, pile TEXT NOT NULL, \"when\" INTEGER NOT NULL,"
     " put_back INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run, key));"
+    // S8: how often each pile's items were binned or kept, on this device only.
+    // Moved by decide and undo; never by forget (a move or "Clear decisions"
+    // keeps the history), only by rates_reset.
+    "CREATE TABLE IF NOT EXISTS pile_rates(pile TEXT PRIMARY KEY, bins INTEGER NOT NULL DEFAULT 0,"
+    " keeps INTEGER NOT NULL DEFAULT 0);"
     "INSERT OR IGNORE INTO meta(key, value) VALUES('schema', '1');";
 
 clearout_row row_of(const stmt& s) {
@@ -69,6 +74,18 @@ clearout_row row_of(const stmt& s) {
   r.session = s.text(5);
   r.at = s.i64(6);
   return r;
+}
+
+// S8: one decision more (delta 1) or less (-1) in its pile's tally. Skips count for nothing.
+bool tally(sqlite3* db, const std::string& pile, std::int64_t decision, int delta) {
+  const char* col = decision == static_cast<std::int64_t>(clearout_decision::bin)    ? "bins"
+                    : decision == static_cast<std::int64_t>(clearout_decision::keep) ? "keeps"
+                                                                                      : nullptr;
+  if (!col || pile.empty()) return true;
+  const std::string sql = std::string("INSERT INTO pile_rates(pile, ") + col + ") VALUES(?1, MAX(?2, 0))" +
+                          " ON CONFLICT(pile) DO UPDATE SET " + col + " = MAX(" + col + " + ?2, 0)";
+  stmt s(db, sql.c_str());
+  return s.bind(1, pile).bind(2, static_cast<std::int64_t>(delta)).run();
 }
 
 }  // namespace
@@ -101,6 +118,13 @@ expected clearout_db::decide(const clearout_row& row) {
            " SELECT ?1, ?2, d.mtime, d.size, d.decision, d.pile, d.session, d.at FROM (SELECT 1) LEFT JOIN"
            " decisions d ON d.key = ?2");
     ok = j.bind(1, row.session).bind(2, row.key).run();
+  }
+  if (ok) {
+    // The tally: the decision replaced out, this one in.
+    stmt o(db_, "SELECT decision, pile FROM decisions WHERE key = ?1");
+    o.bind(1, row.key);
+    if (o.step_row()) ok = tally(db_, o.text(1), o.i64(0), -1);
+    ok = ok && tally(db_, row.pile, static_cast<std::int64_t>(row.decision), 1);
   }
   if (ok) {
     stmt s(db_,
@@ -140,7 +164,15 @@ result<std::optional<std::string>> clearout_db::undo(const std::string& session)
     const std::int64_t seq = q.i64(0);
     const std::string k = q.text(1);
     if (q.i64(8) != 0) {
-      if (q.null(4)) {
+      {
+        stmt o(db_, "SELECT decision, pile FROM decisions WHERE key = ?1");
+        o.bind(1, k);
+        if (o.step_row()) ok = tally(db_, o.text(1), o.i64(0), -1);
+        if (ok && !q.null(4)) ok = tally(db_, q.text(5), q.i64(4), 1);
+      }
+      if (!ok) {
+        // rolled back below
+      } else if (q.null(4)) {
         stmt d(db_, "DELETE FROM decisions WHERE key = ?1");
         ok = d.bind(1, k).run();
       } else {
@@ -286,6 +318,24 @@ expected clearout_db::put_back(std::int64_t run, const std::string& key) {
   std::lock_guard lock(m_);
   stmt s(db_, "UPDATE binned SET put_back = 1 WHERE run = ?1 AND key = ?2");
   if (!s.bind(1, run).bind(2, key).run()) return err(status::io);
+  return {};
+}
+
+}  // namespace mv::ai
+
+namespace mv::ai {
+
+std::unordered_map<std::string, clearout_db::rate> clearout_db::rates() {
+  std::lock_guard lock(m_);
+  std::unordered_map<std::string, rate> out;
+  stmt s(db_, "SELECT pile, bins, keeps FROM pile_rates");
+  while (s.step_row()) out[s.text(0)] = rate{s.i64(1), s.i64(2)};
+  return out;
+}
+
+expected clearout_db::rates_reset() {
+  std::lock_guard lock(m_);
+  if (!exec("DELETE FROM pile_rates")) return err(status::io);
   return {};
 }
 
