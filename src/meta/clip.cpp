@@ -487,6 +487,15 @@ bool read_clip(std::string_view utf8_path, metadata& out, parse::evidence* ev, t
         s.width = static_cast<std::uint32_t>(std::max(0, st.codecpar->width));
         s.height = static_cast<std::uint32_t>(std::max(0, st.codecpar->height));
         s.codec = cd && cd->name ? cd->name : "";
+        if (const AVPacketSideData* sd = av_packet_side_data_get(
+                st.codecpar->coded_side_data, st.codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+            sd && sd->size >= 9 * sizeof(int32_t)) {
+          const double rot = av_display_rotation_get(reinterpret_cast<const int32_t*>(sd->data));
+          if (!std::isnan(rot)) {
+            const long quarter = std::lround(std::fabs(rot) / 90.0);
+            s.quarter_turned = (quarter % 2) == 1;
+          }
+        }
       }
       add_tags(out, ("Stream #" + std::to_string(i)).c_str(), st.metadata);
       out.streams.push_back(std::move(info));

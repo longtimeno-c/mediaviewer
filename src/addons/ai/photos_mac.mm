@@ -59,6 +59,83 @@ PHFetchOptions* library_options() {
   return o;
 }
 
+// #832: the file name as shot, from PHAsset's private `originalFilename`
+// (fetched with the walk through with_names: the shell's listing measured
+// 23 k assets at ~0.5 s against 15 minutes asking each asset's resources,
+// #420). Empty when this system lacks the key: Clear-out then goes without
+// the name, never a resource lookup per asset.
+std::string kvc_original_filename(PHAsset* a) {
+  @try {
+    id v = [a valueForKey:@"originalFilename"];
+    if ([v isKindOfClass:[NSString class]] && [v length]) {
+      if (const char* u = [(NSString*)v UTF8String]) return u;
+    }
+  } @catch (NSException*) {
+  }
+  return {};
+}
+
+// The property set that holds originalFilename, fetched with the assets in
+// one query (private; without it the names are read lazily, one at a time).
+PHFetchOptions* with_names(PHFetchOptions* o) {
+  if ([o respondsToSelector:@selector(setFetchPropertySets:)]) {
+    @try {
+      [o setValue:@[ @"PHAssetPropertySetOriginalMetadata" ] forKey:@"fetchPropertySets"];
+    } @catch (NSException*) {
+    }
+  }
+  return o;
+}
+
+// #832: every asset in an album the person made (folders included), as
+// local identifiers: one fetch per album, not one per asset. Smart albums
+// (Screenshots, Favourites, Recents) are not "in an album".
+NSSet<NSString*>* assets_in_albums() {
+  NSMutableSet<NSString*>* out = [NSMutableSet set];
+  PHFetchResult<PHAssetCollection*>* albums =
+      [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeAlbum
+                                               subtype:PHAssetCollectionSubtypeAny
+                                               options:nil];
+  [albums enumerateObjectsUsingBlock:^(PHAssetCollection* c, NSUInteger, BOOL*) {
+    @autoreleasepool {
+      // Someone else's shared album is not the person's own filing.
+      if (c.assetCollectionSubtype == PHAssetCollectionSubtypeAlbumCloudShared) return;
+      PHFetchOptions* o = [[PHFetchOptions alloc] init];
+      o.includeHiddenAssets = NO;
+      PHFetchResult<PHAsset*>* in = [PHAsset fetchAssetsInAssetCollection:c options:o];
+      [in enumerateObjectsUsingBlock:^(PHAsset* a, NSUInteger, BOOL*) {
+        if (NSString* id = a.localIdentifier) [out addObject:id];
+      }];
+    }
+  }];
+  return out;
+}
+
+// PHAssetMediaSubtypeVideoScreenRecording is bit 19 on every macOS since
+// 10.15 (API_AVAILABLE(macos(10.15))), but only the macOS 26 SDK and later
+// name it: an older SDK (Xcode 16's, CI's) builds with the value itself, and
+// both read the same bit at run time.
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+constexpr PHAssetMediaSubtype kScreenRecordingSubtype = PHAssetMediaSubtypeVideoScreenRecording;
+static_assert(kScreenRecordingSubtype == (1UL << 19), "the SDK's value is the one older SDKs use");
+#else
+constexpr PHAssetMediaSubtype kScreenRecordingSubtype = static_cast<PHAssetMediaSubtype>(1UL << 19);
+#endif
+
+std::uint32_t flags_of(PHAsset* a, NSSet<NSString*>* in_albums) {
+  std::uint32_t f = 0;
+  const PHAssetMediaSubtype sub = a.mediaSubtypes;
+  if (sub & PHAssetMediaSubtypePhotoScreenshot) f |= kPhotosScreenshot;
+  if (sub & kScreenRecordingSubtype) f |= kPhotosScreenRecording;
+  if (sub & PHAssetMediaSubtypePhotoLive) f |= kPhotosLive;
+  if (a.favorite) f |= kPhotosFavorite;
+  if (a.burstIdentifier.length) f |= kPhotosBurst;
+  // hasAdjustments: the asset has an edit in Photos (macOS 10.15+).
+  if (a.hasAdjustments) f |= kPhotosEdited;
+  if (in_albums && a.localIdentifier && [in_albums containsObject:a.localIdentifier]) f |= kPhotosInAlbum;
+  return f;
+}
+
 PHAsset* asset_for(std::string_view id) {
   NSString* s = [[NSString alloc] initWithBytes:id.data() length:id.size() encoding:NSUTF8StringEncoding];
   if (!s) return nil;
@@ -192,7 +269,8 @@ class photokit_source final : public photos_source {
   expected enumerate(const std::function<bool(const photos_item&)>& visit) override {
     if (!readable(access())) return err(status::permission_denied);
     @autoreleasepool {
-      PHFetchResult<PHAsset*>* all = [PHAsset fetchAssetsWithOptions:library_options()];
+      NSSet<NSString*>* in_albums = assets_in_albums();
+      PHFetchResult<PHAsset*>* all = [PHAsset fetchAssetsWithOptions:with_names(library_options())];
       __block bool stopped = false;
       [all enumerateObjectsUsingBlock:^(PHAsset* a, NSUInteger, BOOL* stop) {
         @autoreleasepool {
@@ -217,6 +295,11 @@ class photokit_source final : public photos_source {
             }
           }
           if (NSDate* c = a.creationDate) it.created = static_cast<std::int64_t>(c.timeIntervalSince1970);
+          // #832 (Clear-out): the size, the name as shot and what Photos says of it.
+          it.width = static_cast<std::uint32_t>(a.pixelWidth);
+          it.height = static_cast<std::uint32_t>(a.pixelHeight);
+          it.name = kvc_original_filename(a);
+          it.flags = flags_of(a, in_albums);
           if (!visit(it)) {
             stopped = true;
             *stop = YES;

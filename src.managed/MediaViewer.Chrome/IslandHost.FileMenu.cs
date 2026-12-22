@@ -12,7 +12,7 @@ namespace MediaViewer.Chrome;
 /// </summary>
 public static partial class IslandHost
 {
-    /// <summary>Open: Mark / Unmark, Copy / Move Marked To…, Recycle Bin, Share, Copy Path, Copy Edited Image, Print….</summary>
+    /// <summary>Open: Mark / Unmark, Copy / Move Marked To…, Recycle Bin, Clear Out…, Share, Copy Path, Copy Edited Image, Print….</summary>
     private static void AddFileCommandItems(MenuFlyout flyout)
     {
         bool any = _selectedIndex >= 0 && _selectedIndex < Items.Count;
@@ -21,6 +21,8 @@ public static partial class IslandHost
         flyout.Items.Add(FileItem("Copy Marked To…", Command.CopyToPick, any));
         flyout.Items.Add(FileItem("Move Marked To…", Command.MoveToPick, any));
         flyout.Items.Add(FileItem("Move to Recycle Bin", Command.DeleteToRecycleBin, any));
+        // #832 S2: the review of likely junk, while Local search is loaded (the Mac's File > Clear Out…).
+        flyout.Items.Add(FileItem("Clear Out…", Command.ClearoutOpen, AiSlot.Chrome is MediaViewer.Interop.ISearchChrome));
         flyout.Items.Add(Sep());
         flyout.Items.Add(FileItem("Share…", Command.Share, ShareAvailable));
         flyout.Items.Add(FileItem("Copy Path", Command.CopyPath, any));

@@ -21,10 +21,18 @@ namespace {
 // 2 (#405): rating, label and the exposure numbers.
 // 3 (2026-11-15): duration_ms, added in place (kSchema3Step) so a library's
 // rows are kept: -1 on a row from before it, which a clip reads again.
-constexpr const char* kSchema = "3";
+// 4 (#832, Clear-out): width, height, audio and software, added in place the
+// same way: width -1 on a row from before it, which tag_facts reads again.
+constexpr const char* kSchema = "4";
 constexpr const char* kSchema3Step =
     "BEGIN; ALTER TABLE files ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT -1;"
     "UPDATE meta SET value = '3' WHERE key = 'schema'; COMMIT;";
+constexpr const char* kSchema4Step =
+    "BEGIN; ALTER TABLE files ADD COLUMN width INTEGER NOT NULL DEFAULT -1;"
+    "ALTER TABLE files ADD COLUMN height INTEGER NOT NULL DEFAULT -1;"
+    "ALTER TABLE files ADD COLUMN audio INTEGER NOT NULL DEFAULT -1;"
+    "ALTER TABLE files ADD COLUMN software TEXT NOT NULL DEFAULT '';"
+    "UPDATE meta SET value = '4' WHERE key = 'schema'; COMMIT;";
 
 constexpr const char* kCreate =
     "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
@@ -35,12 +43,14 @@ constexpr const char* kCreate =
     " has_where INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,"
     " has_alt INTEGER NOT NULL, alt REAL NOT NULL, rating INTEGER NOT NULL, label TEXT NOT NULL,"
     " iso INTEGER NOT NULL, aperture INTEGER NOT NULL, focal INTEGER NOT NULL,"
-    " shutter_den INTEGER NOT NULL, shutter_us INTEGER NOT NULL, duration_ms INTEGER NOT NULL DEFAULT -1);"
+    " shutter_den INTEGER NOT NULL, shutter_us INTEGER NOT NULL, duration_ms INTEGER NOT NULL DEFAULT -1,"
+    " width INTEGER NOT NULL DEFAULT -1, height INTEGER NOT NULL DEFAULT -1, audio INTEGER NOT NULL DEFAULT -1,"
+    " software TEXT NOT NULL DEFAULT '');"
     "CREATE INDEX IF NOT EXISTS files_dir ON files(dir);";
 
 constexpr const char* kCols =
     "path, size, mtime, fields, folded, camera, lens, made_with, ai, taken, has_where, lat, lon, has_alt, alt,"
-    " rating, label, iso, aperture, focal, shutter_den, shutter_us, duration_ms";
+    " rating, label, iso, aperture, focal, shutter_den, shutter_us, duration_ms, width, height, audio, software";
 
 class stmt {
  public:
@@ -127,6 +137,12 @@ cached_facts row_of(const stmt& s) {
   const std::int64_t duration = s.col_i64(22);
   r.facts.duration_ms = std::max<std::int64_t>(duration, 0);
   r.duration_unread = duration < 0;
+  const std::int64_t width = s.col_i64(23);
+  r.facts.width = static_cast<std::uint32_t>(std::max<std::int64_t>(width, 0));
+  r.facts.height = static_cast<std::uint32_t>(std::max<std::int64_t>(s.col_i64(24), 0));
+  r.facts.audio = static_cast<int>(std::clamp<std::int64_t>(s.col_i64(25), -1, 1));
+  r.facts.software = s.col_text(26);
+  r.shape_unread = width < 0;
   return r;
 }
 
@@ -171,8 +187,11 @@ meta_cache::open_result meta_cache::open_locked(const std::string& db_path) {
       if (q.row()) was = q.col_text(0);
     }  // finalised before the step changes the table's shape
     if (was) {
-      if (*was == "2") {
-        if (sqlite3_exec(db, kSchema3Step, nullptr, nullptr, nullptr) != SQLITE_OK) out = open_result::damaged;
+      if (*was == "2" || *was == "3") {
+        if ((*was == "2" && sqlite3_exec(db, kSchema3Step, nullptr, nullptr, nullptr) != SQLITE_OK) ||
+            sqlite3_exec(db, kSchema4Step, nullptr, nullptr, nullptr) != SQLITE_OK) {
+          out = open_result::damaged;
+        }
       } else if (*was != kSchema) {
         out = open_result::damaged;  // another shape: a cache, so make it again
       }
@@ -264,9 +283,9 @@ expected meta_cache::store(std::span<const cached_facts> rows) {
     stmt s(db_,
            "INSERT OR REPLACE INTO files(path, dir, size, mtime, version, fields, folded, camera, lens,"
            " made_with, ai, taken, has_where, lat, lon, has_alt, alt, rating, label, iso, aperture, focal,"
-           " shutter_den, shutter_us, duration_ms)"
+           " shutter_den, shutter_us, duration_ms, width, height, audio, software)"
            " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,"
-           " ?21, ?22, ?23, ?24, ?25)");
+           " ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)");
     ok = s.ok();
     for (const cached_facts& r : rows) {
       if (!ok) break;
@@ -296,6 +315,10 @@ expected meta_cache::store(std::span<const cached_facts> rows) {
       s.i64(23, f.shutter_den);
       s.i64(24, f.shutter_us);
       s.i64(25, std::max<std::int64_t>(f.duration_ms, 0));
+      s.i64(26, f.width);
+      s.i64(27, f.height);
+      s.i64(28, std::clamp(f.audio, -1, 1));
+      s.text(29, f.software);
       ok = s.run();
     }
   }
@@ -375,8 +398,9 @@ result<cached_facts> cached_or_read(meta_cache& cache, std::string_view path) {
   MV_TRY(io::file_stat st, io::stat_path(path));
   if (auto hit = cache.lookup(path, st.size, st.mtime_unix)) {
     // A clip's row from before schema 3 has no length: read once more. A
-    // still's has nothing to add, so the library's photos are not read again.
-    if (!hit->duration_unread || !io::is_video_name(path)) return std::move(*hit);
+    // still's has nothing to add for that. A row from before schema 4 has no
+    // size, sound or software (#832): read once more, still or clip.
+    if ((!hit->duration_unread || !io::is_video_name(path)) && !hit->shape_unread) return std::move(*hit);
   }
   MV_TRY(search_facts facts, read_search_facts(path));
   cached_facts row;

@@ -30,6 +30,7 @@
 #include <sstream>
 
 #include "addons/ai/passages.h"
+#include "addons/ai/pixel_stats.h"
 #include "addons/ai/platform.h"
 #include "addons/ai/query.h"
 #include "addons/ai/suggest.h"
@@ -120,46 +121,6 @@ constexpr std::size_t kPhotoBatch = 4;
 // the clip's own size by the host).
 constexpr std::uint32_t kTextEdge = 2048;
 
-// Box filter fitting the long edge (never enlarging): the host's decode_still
-// fit, on pixels already decoded. The picture pass decodes a photo owed its
-// text once at kTextEdge and shrinks it to its own edge with this.
-void fit_long_edge(rgb_frame& img, std::uint32_t edge) {
-  const std::uint32_t w = img.width, h = img.height;
-  const std::uint32_t long_edge = std::max(w, h);
-  if (edge == 0 || long_edge <= edge || w == 0 || h == 0) return;
-  const std::uint32_t dw = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::uint64_t{w} * edge / long_edge));
-  const std::uint32_t dh = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::uint64_t{h} * edge / long_edge));
-  std::vector<std::uint8_t> out(static_cast<std::size_t>(dw) * dh * 3);
-  const std::uint8_t* src = img.rgb.data();
-  for (std::uint32_t y = 0; y < dh; ++y) {
-    const std::uint32_t y0 = static_cast<std::uint32_t>(std::uint64_t{y} * h / dh);
-    std::uint32_t y1 = static_cast<std::uint32_t>((std::uint64_t{y + 1} * h + dh - 1) / dh);
-    if (y1 <= y0) y1 = y0 + 1;
-    for (std::uint32_t x = 0; x < dw; ++x) {
-      const std::uint32_t x0 = static_cast<std::uint32_t>(std::uint64_t{x} * w / dw);
-      std::uint32_t x1 = static_cast<std::uint32_t>((std::uint64_t{x + 1} * w + dw - 1) / dw);
-      if (x1 <= x0) x1 = x0 + 1;
-      std::uint32_t r = 0, g = 0, b = 0, n = 0;
-      for (std::uint32_t sy = y0; sy < y1 && sy < h; ++sy) {
-        const std::uint8_t* row = src + static_cast<std::size_t>(sy) * w * 3;
-        for (std::uint32_t sx = x0; sx < x1 && sx < w; ++sx) {
-          r += row[sx * 3];
-          g += row[sx * 3 + 1];
-          b += row[sx * 3 + 2];
-          ++n;
-        }
-      }
-      if (n == 0) n = 1;
-      std::uint8_t* p = out.data() + (static_cast<std::size_t>(y) * dw + x) * 3;
-      p[0] = static_cast<std::uint8_t>(r / n);
-      p[1] = static_cast<std::uint8_t>(g / n);
-      p[2] = static_cast<std::uint8_t>(b / n);
-    }
-  }
-  img.width = dw;
-  img.height = dh;
-  img.rgb = std::move(out);
-}
 // #354 D3: passages embedded per run of the text model, between wait_turns.
 constexpr std::size_t kMeaningBatch = 16;
 constexpr std::size_t kFrameBatch = 8;
@@ -564,6 +525,86 @@ void engine::adopt_tags(const asset_tags& t) {
   m.folded = folded_fields(m.fields);
 }
 
+// #832 review: the roots whose files cannot be read now, which the backfills
+// leave for later: held ones, the Photos library without access, and those
+// whose last walk failed (a drive unplugged, a share offline).
+std::vector<std::int64_t> engine::unreadable_roots() const {
+  std::vector<std::int64_t> out = held_list();
+  out.push_back(skip_root());
+  std::lock_guard lock(status_m_);
+  out.insert(out.end(), root_errors_.begin(), root_errors_.end());
+  return out;
+}
+
+// #832 (Clear-out): one measurement as an index row.
+pixel_stats_row engine::stats_row(const asset_row& a, const pixel_measure& m) {
+  pixel_stats_row r;
+  r.asset = a.id;
+  r.mtime = a.mtime;
+  r.size = a.size;
+  r.edge = m.edge;
+  r.mean = m.mean;
+  r.spread = m.spread;
+  r.sharp = m.sharp;
+  r.dark = m.dark;
+  r.bright = m.bright;
+  return r;
+}
+
+// #832 (Clear-out): photos indexed before the statistics existed are measured
+// here, once each, on a kStatsEdge decode. Only when the picture pass itself
+// would run (not paused, not full, not clearing or transferring, no reason to
+// yield such as the battery) and has nothing to do (it measures what it
+// decodes itself), never in a held root; about a second per control-loop turn. A still that cannot be read here
+// (only in iCloud, damaged) is stored as measured with nothing (edge 0), so
+// it is not asked again until it changes.
+bool engine::backfill_pixel_stats() {
+  if (!pixel_stats_pending_.load()) return false;
+  if (paused_ || index_full_ || clearing_ || transferring_ || yield_reason() != MV_AI_YIELD_NONE) return false;
+  {
+    std::lock_guard wl(work_m_);
+    if (!queue_exhausted_ || busy_workers_ != 0) return false;
+  }
+  const std::vector<std::int64_t> skip = unreadable_roots();
+  const auto started = std::chrono::steady_clock::now();
+  while (!stopping_ && std::chrono::steady_clock::now() - started < std::chrono::seconds(1)) {
+    // Assets that could not be read this run (control thread only) are passed
+    // over, so the same few never hold back the rest.
+    std::vector<asset_row> todo;
+    for (asset_row& a : db_->assets_needing_pixel_stats(16 + stats_skipped_.size(), skip)) {
+      if (!stats_skipped_.count(a.id)) todo.push_back(std::move(a));
+      if (todo.size() >= 16) break;
+    }
+    if (todo.empty()) {
+      pixel_stats_pending_ = false;
+      return false;
+    }
+    std::vector<pixel_stats_row> rows;
+    bool denied = false;
+    for (const asset_row& a : todo) {
+      if (stopping_ || host_.should_yield()) break;
+      auto img = still_of(a.path, kStatsEdge);
+      if (img) {
+        rows.push_back(stats_row(a, measure_pixels(*img)));
+      } else if (img.error() == status::corrupt || img.error() == status::unsupported_format) {
+        // It will not decode as it is: measured with nothing, until it changes.
+        rows.push_back(stats_row(a, pixel_measure{}));
+      } else if (img.error() == status::permission_denied && is_photos_key(a.path)) {
+        photos_readable_ = false;  // as the picture pass: the library waits for access
+        denied = true;
+        break;
+      } else {
+        // Unplugged, gone, only in iCloud: not now, and not stored, so it is
+        // measured when it can be read.
+        stats_skipped_.insert(a.id);
+      }
+    }
+    if (!rows.empty() && !db_->commit_pixel_stats(rows)) return false;
+    if (denied || host_.should_yield()) return false;
+  }
+  return false;
+}
+
 bool engine::backfill_tags() {
   if (!tags_pending_.load()) return false;
   const bool facts = host_.has_tag_facts();
@@ -578,11 +619,15 @@ bool engine::backfill_tags() {
   // so the first host that has it reads the clips' routes.
   if (!host_.has_route_of() && tags_level_.load() > 2) tags_level_ = 2;
   const auto started = std::chrono::steady_clock::now();
+  // #832 review: roots whose files cannot be read now (held, the Photos library
+  // without access, a walk that failed: a drive unplugged) wait. Read now, a
+  // row already at a lower level would be overwritten with nothing.
+  const std::vector<std::int64_t> skip = unreadable_roots();
   // A few seconds at most per control-loop turn: a scan or a model load waits
   // no longer than that behind it.
   while (!stopping_ && std::chrono::steady_clock::now() - started < std::chrono::seconds(2)) {
     const int level = tags_level_.load();
-    std::vector<asset_row> todo = db_->assets_needing_tags(128, level);
+    std::vector<asset_row> todo = db_->assets_needing_tags(128, level, skip);
     if (todo.empty()) {
       tags_pending_ = false;
       return false;
@@ -590,6 +635,7 @@ bool engine::backfill_tags() {
     std::vector<asset_tags> rows;
     rows.reserve(todo.size());
     bool yielded = false;
+    bool unlisted = false;  // a Photos asset the library's walk has not listed yet
     for (const asset_row& a : todo) {
       if (stopping_) return true;
       // The viewer is presenting (panning, playing, loading): it goes first.
@@ -607,11 +653,25 @@ bool engine::backfill_tags() {
       t.level = level;
       if (is_photos_key(a.path)) {
         std::lock_guard lock(photos_tags_m_);
+        // Not listed this session yet: wait for the walk, rather than write a
+        // row with nothing (#832 review: a re-read for a new level would erase
+        // the date and place it has).
+        if (!photos_tags_.count(a.path)) {
+          unlisted = true;
+          continue;
+        }
         if (auto p = photos_tags_.find(a.path); p != photos_tags_.end()) {
           t.has_where = p->second.has_location;
           t.lat = p->second.lat;
           t.lon = p->second.lon;
           if (p->second.created != 0) t.taken_at = p->second.created;
+          // #832 (level 5): PhotoKit's size, the name as shot and its flags.
+          if (level >= 5) {
+            t.width = p->second.width;
+            t.height = p->second.height;
+            t.name = p->second.name;
+            t.photos_flags = p->second.flags;
+          }
         }
       } else {
         if (auto f = host_.tag_facts(a.path)) {
@@ -646,6 +706,18 @@ bool engine::backfill_tags() {
             // phone's catalogue has it before the content pass opens the clip.
             if (f->struct_size >= MV_ADDON_TAG_FACTS_V3_SIZE) {
               t.duration_ms = f->duration_ms;
+              // #832 (level 5): the size as shown, the sound track and the
+              // writing software, from the same read.
+              if (f->struct_size >= MV_ADDON_TAG_FACTS_V4_SIZE) {
+                t.width = f->width;
+                t.height = f->height;
+                t.audio = f->audio;
+                t.software.assign(f->software_utf8, strnlen(f->software_utf8, sizeof(f->software_utf8)));
+              } else if (level > 4) {
+                // A host from before them: level 4, and no more asked of it this run.
+                t.level = 4;
+                tags_level_ = 4;
+              }
             } else if (level > 3) {
               // A host from before it: level 3, and no more asked of it this run.
               t.level = 3;
@@ -670,7 +742,8 @@ bool engine::backfill_tags() {
       for (const asset_tags& t : rows) adopt_tags(t);
     }
     // The usual wait, not "more": that would spin this thread while the viewer is busy.
-    if (yielded) return false;
+    // Unlisted Photos assets wait for the library's walk the same way.
+    if (yielded || unlisted) return false;
   }
   return true;
 }
@@ -1179,6 +1252,7 @@ bool engine::unhold(std::int64_t root) {
     }
   }
   if (freed.empty()) return false;
+  pixel_stats_pending_ = true;  // #832: its photos may be measured now
   {
     // Its startup walk was skipped: files added meanwhile are found first.
     std::lock_guard lock(control_m_);
@@ -2848,11 +2922,20 @@ void engine::control_loop() {
     refresh_counts();
     scanning_ = false;
     // The walk is over even when it found nothing new: the rows stop saying so.
-    if (walked) post(MV_ADDON_EVENT_AI_ROOTS);
+    if (walked) {
+      post(MV_ADDON_EVENT_AI_ROOTS);
+      // #832 review: a root that could not be read (held, unplugged, no
+      // access) may be readable after this walk; the backfills look again.
+      tags_pending_ = true;
+      pixel_stats_pending_ = true;
+      stats_skipped_.clear();
+    }
     // #291: what the walk found (and an index migrated from schema 3) gets
     // its tags, a few seconds' worth per turn; the wait below is skipped
     // while more remain.
     const bool more_tags = backfill_tags();
+    // #832: photos indexed before the pixel statistics, while nothing else runs.
+    (void)backfill_pixel_stats();
     const bool more_sensitive = score_sensitive();
     if (walked || t - last_resume_write >= kResumeWriteSeconds) {
       // What a quit or a kill now would leave unfinished (issue #299): kept
@@ -3281,6 +3364,7 @@ bool engine::see_batch(const root_row& root, std::vector<index_db::seen_file>& b
       m.taken_at.reset();  // dated by mtime until then (#404)
       m.exposure = query::exposure_facts{};  // #405: no values until read again
       tags_pending_ = true;
+      pixel_stats_pending_ = true;  // #832: measured again (or first) once the picture pass is idle
     }
     m.path = batch[i].path;
     std::string key = path_key(m.path);
@@ -3542,6 +3626,7 @@ void engine::scan_photos(const root_row& root) {
   photos_root_ = root.id;
   const photos_access access = photos_ ? photos_->access() : photos_access::unsupported;
   const bool was_readable = photos_readable_.exchange(readable(access));
+  if (!was_readable && readable(access)) pixel_stats_pending_ = true;  // #832: the library's photos may be measured again
   if (!readable(access)) {
     // Access off (or never granted): keep the rows, like an unreachable
     // drive, and leave the root out of the work until it comes back.
@@ -3598,14 +3683,19 @@ void engine::scan_photos(const root_row& root) {
   // The library's first walk adds everything; only later walks add news.
   photos_note_new_ = db_->assets_in_root(root.id) > 0;
   std::uint64_t listed = 0;  // what the enumeration saw
+  // #832: what Photos says of each asset now (a favourite, an album), written
+  // after the walk where it changed; the tag backfill writes new assets'.
+  std::vector<std::pair<std::string, std::uint32_t>> flags_seen;
   const expected walked = photos_->enumerate([&](const photos_item& it) {
     if (stopping_ || failed) return false;
     ++listed;
     batch.push_back(index_db::seen_file{photos_key(it.id), it.mtime, it.size, it.kind});
     {
       std::lock_guard lock(photos_tags_m_);
-      photos_tags_[batch.back().path] = photos_tag{it.has_location, it.lat, it.lon, it.created};
+      photos_tags_[batch.back().path] =
+          photos_tag{it.has_location, it.lat, it.lon, it.created, it.width, it.height, it.name, it.flags};
     }
+    flags_seen.emplace_back(batch.back().path, it.flags);
     if (batch.size() >= 512 && !see_batch(root, batch, gen, changed)) failed = true;
     return !failed;
   });
@@ -3638,6 +3728,10 @@ void engine::scan_photos(const root_row& root) {
     std::lock_guard lock(status_m_);
     if (root_errors_.erase(root.id) != 0) post(MV_ADDON_EVENT_AI_ROOTS, static_cast<std::uint64_t>(root.id));
   }
+  // #832: a favourite or an album added in Photos changes no modification
+  // date the walk would see; the flags are written where they moved. A
+  // failure leaves the old flags until the next walk.
+  (void)db_->update_photos_flags(flags_seen);
   end_root_scan(root, gen, changed);
 }
 
@@ -4667,6 +4761,22 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
   }
   bool eof = false;
   std::int64_t done_ms = item.resume_ms;
+  // #832 S6: the clip's loudness, from the samples read anyway; kept only for
+  // a read from the start to its real end (a resumed read saw part of it, and
+  // a read error is no end: a quiet start would pass for a silent clip).
+  double sum_sq = 0;
+  float peak = 0;
+  std::uint64_t samples = 0;
+  bool read_failed = false;
+  std::int64_t last_ms = -1;  // the last chunk's start on the timeline
+  const auto record_loudness = [&] {
+    if (item.resume_ms != 0 || samples == 0 || read_failed) return;
+    // Up to the end the clip says it has, give or take the last chunk (2 s at most).
+    if (duration > 0 && last_ms + 3000 < duration) return;
+    const auto db = [](double v) { return v > 1e-6 ? static_cast<float>(20.0 * std::log10(v)) : -120.0f; };
+    (void)db_->commit_clip_sound(item.asset.id, item.asset.mtime, static_cast<std::int64_t>(item.asset.size),
+                                 db(peak), db(std::sqrt(sum_sq / static_cast<double>(samples))));
+  };
   std::string active_sound = sound.spec_key;
   while (true) {
     // Fill four windows' worth (one batch), then embed.
@@ -4678,6 +4788,7 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
         int64_t t0 = 0;
         if (api->audio_read(api->host, handle, chunk.data(), static_cast<uint32_t>(chunk.size()), &got, &t0) != MV_OK) {
           eof = true;
+          read_failed = true;  // what was read is indexed; its loudness is not kept
           break;
         }
         if (got == 0) {
@@ -4685,6 +4796,12 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
           break;
         }
         if (buf_start < 0) buf_start = t0;
+        last_ms = t0;
+        for (uint32_t i = 0; i < got; ++i) {
+          sum_sq += static_cast<double>(chunk[i]) * chunk[i];
+          peak = std::max(peak, std::fabs(chunk[i]));
+        }
+        samples += got;
         buf.insert(buf.end(), chunk.begin(), chunk.begin() + got);
       }
       if (buf.empty() || (eof && buf.size() < window / 10 && !windows.empty())) break;
@@ -4734,8 +4851,12 @@ void engine::process_sound(const work_item& item, const loaded_sound& sound) {
       std::lock_guard lock(status_m_);
       units_done_ += static_cast<double>(windows.size()) * sound.hop_ms / 1000.0;
     }
-    if (finished) return;
+    if (finished) {
+      record_loudness();
+      return;
+    }
   }
+  record_loudness();
   (void)db_->commit_frames(item.asset.id, sound.spec_key, {}, work_state::done, done_ms, sound.dim);
 }
 
@@ -5063,6 +5184,16 @@ void engine::process_photos(std::vector<work_item>& items, const loaded_clip& cl
   }
   if (!text_owed.empty()) text_counts_due_ = true;  // read, failed or not: the text counts moved
   if (imgs.empty()) return;
+  // #832 (Clear-out): a still's pixel statistics from the decode already in
+  // hand (at least kStatsEdge here), so no photo is read twice for them.
+  if (!faces_only) {
+    std::vector<pixel_stats_row> stats;
+    for (std::size_t i = 0; i < ok.size(); ++i) {
+      if (ok[i]->asset.kind != asset_kind::photo || imgs[i].width == 0) continue;
+      stats.push_back(stats_row(ok[i]->asset, measure_pixels(imgs[i])));
+    }
+    (void)db_->commit_pixel_stats(stats);
+  }
   if (!faces_only) {
     // A still whose movie alone is owed (#407: partial) is in the index already.
     std::vector<infer::rgb_view> views;
@@ -10063,6 +10194,671 @@ result<std::int64_t> engine::face_split(const std::vector<std::int64_t>& faces) 
   MV_TRY(std::int64_t id, faces_->split(faces));
   post(MV_ADDON_EVENT_AI_PEOPLE);
   return id;
+}
+
+// ---- #832 Clear-out (S1) --------------------------------------------------------
+
+clearout_db* engine::clearout_db_locked() {
+  if (!clearout_ && !options_.read_only) {
+    if (auto d = clearout_db::open(join(data_dir_, "clearout.db"))) clearout_ = std::move(*d);
+  }
+  return clearout_.get();
+}
+
+namespace {
+
+std::string base_name(const std::string& path) {
+  const std::size_t slash = path.find_last_of("/\\");
+  return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+const char* kind_name(asset_kind k) { return k == asset_kind::video ? "video" : "photo"; }
+
+float dot_n(const float* a, const float* b, std::size_t n) {
+  float s[8] = {};
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    for (std::size_t k = 0; k < 8; ++k) s[k] += a[i + k] * b[i + k];
+  }
+  for (; i < n; ++i) s[0] += a[i] * b[i];
+  return ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+}
+
+// "Ones like this": a candidate this close to an example kept is kept too.
+constexpr float kLikeKeptCosine = 0.92f;
+// The most items one "pile" answer lists.
+constexpr std::int64_t kPileLimit = 500;
+
+}  // namespace
+
+std::string engine::clearout_json(const std::string& request) {
+  std::lock_guard lock(clearout_m_);
+  const auto req = json::parse(request);
+  if (!req || req->k != json::kind::object) return R"({"error":"not a JSON object"})";
+  return clearout_answer_locked(*req);
+}
+
+std::string engine::clearout_answer_locked(const json::value& req) {
+  const std::string op = req.str("do") ? *req.str("do") : std::string();
+  const std::string session = req.str("session") ? *req.str("session") : std::string();
+  const auto error = [](const char* why) {
+    json::writer w;
+    w.begin_object().key("error").string(why).end_object();
+    return w.take();
+  };
+  const bool writes = op == "decide" || op == "undo" || op == "keep_pile" || op == "keep_like" || op == "forget" ||
+                      op == "commit" || op == "photos_binned" || op == "put_back" || op == "photos_journal";
+  if (writes && options_.read_only) return error("read_only");
+  clearout_db* cdb = clearout_db_locked();
+  if (writes && !cdb) return error("unavailable");
+  const std::int64_t now = req.integer("now").value_or(static_cast<std::int64_t>(std::time(nullptr)));
+
+  // The asset a request names by its key, with its stamp and its root's path.
+  struct named {
+    std::int64_t id = 0, mtime = 0, size = 0;
+    std::string place;
+  };
+  const auto find_key = [&](const std::string& key) -> std::optional<named> {
+    auto a = db_->asset_by_path(key);
+    if (!a) return std::nullopt;
+    named n{a->id, a->mtime, static_cast<std::int64_t>(a->size), {}};
+    for (const root_row& r : db_->roots()) {
+      if (r.id == a->root_id) n.place = r.path;
+    }
+    return n;
+  };
+
+  if (op == "decide") {
+    const std::string* key = req.str("key");
+    const std::string* what = req.str("decision");
+    if (!key || !what) return error("key and decision");
+    clearout_row row;
+    row.key = *key;
+    if (*what == "keep") row.decision = clearout_decision::keep;
+    else if (*what == "bin") row.decision = clearout_decision::bin;
+    else if (*what == "skip") row.decision = clearout_decision::skip;
+    else return error("decision");
+    const auto a = find_key(*key);
+    if (!a) return error("not_found");
+    row.mtime = a->mtime;
+    row.size = a->size;
+    row.pile = req.str("pile") ? *req.str("pile") : std::string();
+    row.session = session;
+    row.at = now;
+    if (!cdb->decide(row)) return error("io");
+    return R"({"ok":true})";
+  }
+  if (op == "undo") {
+    auto r = cdb->undo(session);
+    if (!r) return error("io");
+    json::writer w;
+    w.begin_object().key("key");
+    if (*r) w.string(**r);
+    else w.null();
+    w.end_object();
+    return w.take();
+  }
+  if (op == "keep_pile") {
+    const std::string* key = req.str("key");
+    const std::string* pile_name = req.str("pile");
+    if (!pile_name || !clearout::pile_from_id(*pile_name)) return error("pile");
+    std::string place = req.str("place") ? *req.str("place") : std::string();
+    if (place.empty() && key) {
+      // The place is the item's root: its folder as indexed, or the library.
+      if (auto a = find_key(*key)) place = a->place;
+    }
+    if (place.empty()) return error("place");
+    // A place is a root as the index has it, or the rule would never match.
+    bool known = false;
+    for (const root_row& r : db_->roots()) known = known || r.path == place;
+    if (!known) return error("place");
+    if (!cdb->keep_pile(place, *pile_name, req.boolean("keep").value_or(true))) return error("io");
+    json::writer w;
+    w.begin_object().key("place").string(place).key("pile").string(*pile_name).end_object();
+    return w.take();
+  }
+  if (op == "keep_like") {
+    const std::string* key = req.str("key");
+    if (!key) return error("key");
+    if (!cdb->keep_like(*key, req.boolean("keep").value_or(true))) return error("io");
+    return R"({"ok":true})";
+  }
+  if (op == "forget") {
+    const json::value* keys = req.find("keys");
+    if (!keys || keys->k != json::kind::array) return error("keys");
+    std::vector<std::string> ks;
+    for (const json::value& k : keys->a) {
+      if (k.k == json::kind::string) ks.push_back(k.s);
+    }
+    if (!cdb->forget(ks)) return error("io");
+    return R"({"ok":true})";
+  }
+  if (op == "rules") {
+    json::writer w;
+    w.begin_object().key("piles").begin_array();
+    if (cdb) {
+      for (const auto& [place, pile_name] : cdb->pile_keeps()) {
+        w.begin_object().key("place").string(place).key("pile").string(pile_name).end_object();
+      }
+    }
+    w.end_array().key("like").begin_array();
+    if (cdb) {
+      for (const std::string& k : cdb->like_keeps()) w.string(k);
+    }
+    w.end_array().end_object();
+    return w.take();
+  }
+  // ---- S3: the bins happen, and are put back --------------------------------
+  const auto keys_of = [&](const char* name) {
+    std::vector<std::string> ks;
+    if (const json::value* v = req.find(name); v && v->k == json::kind::array) {
+      for (const json::value& k : v->a) {
+        if (k.k == json::kind::string && !k.s.empty()) ks.push_back(k.s);
+      }
+    }
+    return ks;
+  };
+  if (op == "photos_journal") {
+    // #832 S4: before the chrome asks PhotoKit, the staged Photos bins it is
+    // about to delete go into the host's clear-out journal, so the backup
+    // moves their copies however many there are. Only bins still staged.
+    // "withdraw": the ones the person then declined in the system's prompt.
+    const bool withdraw = req.boolean("withdraw").value_or(false);
+    const auto staged_rows = cdb->decisions();
+    std::vector<std::string> ks;
+    for (const std::string& k : keys_of("keys")) {
+      const auto d = staged_rows.find(k);
+      if (is_photos_key(k) && (withdraw || (d != staged_rows.end() && d->second.decision == clearout_decision::bin))) {
+        ks.push_back(k);
+      }
+    }
+    if (ks.empty()) return R"({"noted":0})";
+    if (auto noted = host_.note_deleted_photos(ks, withdraw); !noted) {
+      return error(noted.error() == status::unsupported_format ? "unsupported" : "io");
+    }
+    json::writer w;
+    w.begin_object().key("noted").integer(static_cast<std::int64_t>(ks.size())).end_object();
+    return w.take();
+  }
+  if (op == "photos_binned") {
+    // The chrome's PhotoKit delete went through (the system asked): recorded,
+    // for the backups (S4), and the decisions forgotten.
+    const std::int64_t run = req.integer("run").value_or(0);
+    if (run <= 0) return error("run");
+    const auto staged_rows = cdb->decisions();
+    for (const std::string& k : keys_of("keys")) {
+      const auto d = staged_rows.find(k);
+      if (!is_photos_key(k) || d == staged_rows.end() || d->second.decision != clearout_decision::bin) continue;
+      clearout_db::binned_row row{run, k, "photos", {}, d->second.size, d->second.pile, now, false};
+      if (!cdb->binned(row)) return error("io");
+    }
+    return R"({"ok":true})";
+  }
+  if (op == "last_run") {
+    json::writer w;
+    w.begin_object().key("items").begin_array();
+    std::int64_t run = 0;
+    if (cdb) {
+      for (const clearout_db::binned_row& r : cdb->last_run()) {
+        run = r.run;
+        w.begin_object().key("key").string(r.key).key("place").string(r.place).key("bytes").integer(r.size);
+        w.key("pile").string(r.pile).key("when").integer(r.when).key("put_back").boolean(r.put_back);
+        w.end_object();
+      }
+    }
+    w.end_array().key("run").integer(run).end_object();
+    return w.take();
+  }
+  if (op == "put_back") {
+    if (!host_.has_trash()) return error("unsupported");
+    const std::vector<std::string> only = keys_of("keys");
+    const std::set<std::string> wanted(only.begin(), only.end());
+    json::writer w;
+    w.begin_object().key("items").begin_array();
+    for (const clearout_db::binned_row& r : cdb->last_run()) {
+      if (r.put_back || r.place == "photos" || (!wanted.empty() && !wanted.count(r.key))) continue;
+      const char* why = nullptr;
+      if (r.at.empty()) {
+        why = "unknown";  // binned, but the host never said where
+      } else if (auto back = host_.put_back_item(r.key, r.at); !back) {
+        why = back.error() == status::not_found ? "gone" : "failed";
+      } else if (!*back) {
+        why = "taken";
+      }
+      // Put back, no longer in the bin, or never known where: this run has no
+      // more of it. "taken" and "failed" stay, to be tried again.
+      if (!why || std::string_view(why) == "gone" || std::string_view(why) == "unknown") {
+        (void)cdb->put_back(r.run, r.key);
+      }
+      w.begin_object().key("key").string(r.key).key("ok").boolean(!why);
+      if (why) w.key("why").string(why);
+      w.end_object();
+    }
+    w.end_array().end_object();
+    return w.take();
+  }
+
+  if (op != "summary" && op != "pile" && op != "staged" && op != "commit") return error("unknown request");
+
+  // ---- the candidates ----------------------------------------------------------
+  const std::vector<index_db::clearout_source> sources = db_->clearout_sources();
+  std::unordered_map<std::string, clearout_row> decided;
+  std::set<std::pair<std::string, std::string>> kept_piles;
+  std::vector<std::string> like_keys;
+  if (cdb) {
+    decided = cdb->decisions();
+    for (auto& pk : cdb->pile_keeps()) kept_piles.insert(std::move(pk));
+    like_keys = cdb->like_keeps();
+  }
+  const bool staged_op = op == "staged" || op == "commit";
+  const std::string dir = req.str("dir") ? *req.str("dir") : std::string();
+  const auto scope =
+      static_cast<std::uint32_t>(req.integer("scope").value_or(dir.empty() ? MV_AI_SCOPE_ALL : MV_AI_SCOPE_TREE));
+  const auto allow = staged_op ? std::function<bool(std::int64_t)>([](std::int64_t) { return true; })
+                               : scope_filter(dir, scope, MV_AI_KIND_PHOTOS | MV_AI_KIND_VIDEOS);
+
+  // People the person has named, and where they are (one query).
+  std::unordered_set<std::int64_t> named_assets;
+  std::shared_ptr<infer::embedder> tower;
+  std::string tower_spec;
+  {
+    std::lock_guard lock(models_m_);
+    if (faces_) {
+      for (std::int64_t id : faces_->named_assets()) named_assets.insert(id);
+    }
+    tower = answer_.model;
+    tower_spec = answer_.meta.spec_key;
+  }
+  // The looks prompts, embedded once per tower.
+  if (tower && tower_spec != looks_spec_) {
+    looks_text_.clear();
+    bool every = true;
+    for (const clearout::looks_prompt& lp : clearout::looks_prompts()) {
+      auto v = tower->embed_text(lp.text);
+      if (!v) {
+        every = false;
+        break;
+      }
+      looks_text_.push_back(std::move(*v));
+    }
+    if (!every) looks_text_.clear();
+    looks_spec_ = every ? tower_spec : std::string();
+  }
+  const bool can_look = !looks_text_.empty() && store_.dim() == looks_text_.front().size();
+
+  clearout::policy pol;
+  pol.now = now;
+  if (auto d = req.integer("min_age_days")) pol.min_age_days = *d;
+
+  // First pass: the facts, and a verdict without the tower's look.
+  struct item {
+    const index_db::clearout_source* src = nullptr;
+    std::string name;
+    clearout::facts f;
+    clearout::verdict v;
+    bool staged = false;
+  };
+  std::vector<item> all;
+  all.reserve(sources.size());
+  for (const index_db::clearout_source& c : sources) {
+    if (!allow(c.id)) continue;
+    const auto d = decided.find(c.path);
+    const bool staged = d != decided.end() && d->second.decision == clearout_decision::bin;
+    if (staged_op != staged) continue;  // "staged" judges the bins only; the piles leave them out
+    if (d != decided.end() && d->second.decision == clearout_decision::skip && d->second.session == session &&
+        !session.empty()) {
+      continue;
+    }
+    item it;
+    it.src = &c;
+    it.staged = staged;
+    it.name = c.name.empty() ? base_name(c.path) : c.name;
+    clearout::facts& f = it.f;
+    if (d != decided.end() && d->second.decision == clearout_decision::keep) f.decided |= clearout::kKept;
+    f.kind = c.kind;
+    f.bytes = c.size;
+    f.width = c.width;
+    f.height = c.height;
+    f.audio = c.audio;
+    f.peak_db = c.peak_db;  // S6: when the sound pass read it whole
+    f.software = c.software;
+    const bool photos = is_photos_key(c.path);
+    // A file's tags say whether a camera made it, once read; the Photos
+    // library's listing never says, so it is left unknown there.
+    if (!photos && c.tags > 0) f.camera = c.camera;
+    // Fail closed (#832 review): what protects an item must have been read.
+    // A file's rating and label come with tags level 2, a Photos item's
+    // favourite, album and edit with its flags (level 5).
+    if ((!photos && c.tags < 2) || (photos && !c.photos_flags)) f.decided |= clearout::kNotRead;
+    f.taken_at = c.taken_at;
+    f.mtime = c.mtime;
+    f.rating = c.rating;
+    f.labelled = c.labelled;
+    f.photos_flags = c.photos_flags;
+    f.duration_ms = c.duration_ms;
+    f.live = c.live;
+    if (c.pixels) {
+      pixel_measure m;
+      m.edge = c.pixels->edge;
+      m.mean = c.pixels->mean;
+      m.spread = c.pixels->spread;
+      m.sharp = c.pixels->sharp;
+      m.dark = c.pixels->dark;
+      m.bright = c.pixels->bright;
+      f.pixels = m;
+    }
+    f.text = c.text;
+    f.named_person = named_assets.count(c.id) != 0;
+    for (std::size_t p = 0; p < clearout::kPiles; ++p) {
+      if (kept_piles.count({c.root_path, std::string(clearout::pile_id(static_cast<clearout::pile>(p)))})) {
+        f.kept_piles |= 1u << p;
+      }
+    }
+    all.push_back(std::move(it));
+  }
+  // The names are in `all` now, which no longer moves: the facts point there.
+  std::unordered_set<std::int64_t> want;  // assets whose vector the second pass reads
+  for (item& it : all) {
+    it.f.name = it.name;
+    it.v = clearout::judge(it.f, pol);
+    // The tower's look can change the answer for anything in a pile (a
+    // document or an identity card protects it), anything with no camera (a
+    // meme), anything dark (a pocket); the examples kept, for anything in a pile.
+    const bool dark = it.src->pixels && it.src->pixels->mean < 0.25f;
+    const bool in_pile = it.v.piles != 0 || it.staged;
+    if ((can_look && (in_pile || it.f.camera != true || dark)) || (!like_keys.empty() && in_pile)) {
+      want.insert(it.src->id);
+    }
+  }
+  std::vector<std::vector<float>> like_vecs;
+  if (!like_keys.empty()) {
+    std::unordered_set<std::int64_t> like_ids;
+    {
+      std::lock_guard lock(assets_m_);
+      for (const std::string& k : like_keys) {
+        if (auto it = asset_by_key_.find(path_key(k)); it != asset_by_key_.end()) like_ids.insert(it->second);
+      }
+    }
+    for (auto& [id, v] : store_.first_vectors(like_ids)) like_vecs.push_back(std::move(v));
+  }
+  // One pass over the store for every vector wanted (#832 review: not one scan per item).
+  const auto vecs = store_.first_vectors(want);
+  // S6: every clip's moments at a glance (a clip's stillness puts it in a
+  // pile on its own, so not only those already in one), in one more pass.
+  std::unordered_set<std::int64_t> clip_ids;
+  for (const item& it : all) {
+    if (it.f.kind == asset_kind::video && !it.f.live) clip_ids.insert(it.src->id);
+  }
+  const auto moments = store_.moment_summaries(clip_ids);
+  const std::unordered_set<std::int64_t> read_whole = tower_spec.empty() ? std::unordered_set<std::int64_t>{} : db_->clips_read(tower_spec);
+  std::vector<float> scores(clearout::looks_prompts().size());
+  const auto look_of = [&](const std::vector<float>& v) {
+    for (std::size_t i = 0; i < looks_text_.size(); ++i) scores[i] = dot_n(v.data(), looks_text_[i].data(), v.size());
+    return clearout::looks_of(scores);
+  };
+  for (item& it : all) {
+    const auto m = moments.find(it.src->id);
+    if (m != moments.end()) {
+      if (read_whole.count(it.src->id)) {
+        it.f.moments = m->second.count;
+        it.f.moments_alike = m->second.least_alike;
+      }
+      // What a clip looks like over its length, not its first moment.
+      if (can_look && m->second.mean.size() == looks_text_.front().size()) it.f.look = look_of(m->second.mean);
+    }
+    if (!want.count(it.src->id)) continue;
+    const auto v = vecs.find(it.src->id);
+    const bool has_vec = v != vecs.end() && !v->second.empty();
+    if (can_look && has_vec && v->second.size() == looks_text_.front().size() && m == moments.end()) {
+      it.f.look = look_of(v->second);
+    }
+    if (!like_keys.empty()) {
+      if (!has_vec) {
+        it.f.decided |= clearout::kNotRead;  // nothing to compare with what was kept: not yet
+      } else {
+        for (const std::vector<float>& lv : like_vecs) {
+          if (lv.size() == v->second.size() && dot_n(lv.data(), v->second.data(), lv.size()) >= kLikeKeptCosine) {
+            it.f.decided |= clearout::kLikeKept;
+            break;
+          }
+        }
+      }
+    }
+  }
+  std::vector<const item*> items;
+  std::array<std::uint64_t, 32> protected_by{};
+  std::uint64_t protected_count = 0;
+  for (item& it : all) {
+    clearout::facts& f = it.f;
+    // A still the tower could not look at cannot be cleared of being an
+    // identity document unless words were read off it (fail closed).
+    if (f.kind == asset_kind::photo && !f.look && f.text.empty()) f.decided |= clearout::kNotRead;
+    it.v = clearout::judge(f, pol);
+    if (it.staged) continue;
+    if (it.v.protects != 0) {
+      // Counted only for what it would otherwise have been: a camera photo is
+      // not "protected", it was never a candidate.
+      clearout::facts bare = f;
+      bare.decided = 0;
+      bare.kept_piles = 0;
+      if (bare.photos_flags) *bare.photos_flags &= ~(kPhotosFavorite | kPhotosInAlbum | kPhotosEdited);
+      if (bare.rating > 0) bare.rating = 0;
+      bare.labelled = false;
+      bare.named_person = false;
+      bare.text = {};
+      if (bare.look) {
+        for (clearout::look k : {clearout::look::receipt, clearout::look::identity, clearout::look::ticket,
+                                 clearout::look::document}) {
+          (*bare.look)[static_cast<std::size_t>(k)] = 0;
+        }
+      }
+      clearout::policy any = pol;
+      any.min_age_days = 0;
+      if (clearout::judge(bare, any).piles != 0) {
+        ++protected_count;
+        for (unsigned b = 0; b < 32; ++b) {
+          if (it.v.protects & (1u << b)) ++protected_by[b];
+        }
+      }
+      continue;
+    }
+    if (it.v.piles != 0) items.push_back(&it);
+  }
+  std::uint64_t staged_count = 0;
+  std::int64_t staged_bytes = 0;
+  for (const index_db::clearout_source& c : sources) {
+    const auto d = decided.find(c.path);
+    if (d != decided.end() && d->second.decision == clearout_decision::bin && allow(c.id)) {
+      ++staged_count;
+      staged_bytes += c.size;
+    }
+  }
+
+  if (op == "commit") {
+    // "Move to the Trash" on the final summary, for the ticked items: each
+    // judged again as the summary showed it, and only a bin still staged,
+    // there, unchanged and not protected now goes. Files and a server's go
+    // through the host, one at a time; a Photos item is the chrome's (PhotoKit
+    // asks the person), so it is only answered back.
+    if (!host_.has_trash()) return error("unsupported");
+    std::int64_t run = req.integer("run").value_or(0);
+    if (run <= 0) {
+      auto r = cdb->begin_run();
+      if (!r) return error("io");
+      run = *r;
+    }
+    std::unordered_map<std::string, const item*> judged;
+    for (const item& it : all) judged.emplace(it.src->path, &it);
+    std::unordered_map<std::string, const index_db::clearout_source*> by_key;
+    for (const auto& c : sources) by_key.emplace(c.path, &c);
+    std::unordered_map<std::string, clearout_row> bins;
+    for (clearout_row& r : cdb->staged()) bins.emplace(r.key, std::move(r));
+    json::writer w;
+    w.begin_object().key("run").integer(run).key("items").begin_array();
+    for (const std::string& key : keys_of("keys")) {
+      const char* why = nullptr;
+      bool photos_item = false;
+      const auto b = bins.find(key);
+      const auto src = by_key.find(key);
+      const auto j = judged.find(key);
+      if (b == bins.end()) {
+        why = "not_staged";
+      } else if (src == by_key.end()) {
+        why = "gone";
+      } else if (src->second->mtime != b->second.mtime || src->second->size != b->second.size) {
+        why = "changed";
+      } else if (j == judged.end() || j->second->v.protects != 0) {
+        why = "protected";
+      } else if (is_photos_key(key)) {
+        photos_item = true;
+      } else if (auto now_on_disk = key.starts_with("remote:") ? result<host::stat_result>(host::stat_result{
+                                                                     static_cast<std::uint64_t>(b->second.size),
+                                                                     b->second.mtime, false})
+                                                               : host_.stat(key);
+                 !now_on_disk) {
+        // The file as it is now, not as last indexed: an edit the index has not
+        // seen yet is not binned. (A server's file is as its listing says.)
+        why = now_on_disk.error() == status::not_found ? "gone" : "failed";
+      } else if (static_cast<std::int64_t>(now_on_disk->size) != b->second.size ||
+                 now_on_disk->mtime != b->second.mtime) {
+        why = "changed";
+      } else {
+        auto t = host_.trash_item(key);
+        if (!t) {
+          why = t.error() == status::not_found ? "gone" : "failed";
+        } else if (t->refused) {
+          why = "no_trash";
+        } else {
+          const bool server = key.starts_with("remote:");
+          clearout_db::binned_row row{run, key, server ? "server" : "disk", t->at, b->second.size, b->second.pile,
+                                      now, false};
+          // Binned already: a record that fails leaves it without a Put back, never binned twice.
+          if (!cdb->binned(row)) why = "unrecorded";
+        }
+      }
+      w.begin_object().key("key").string(key);
+      if (photos_item) {
+        w.key("photos").boolean(true);
+      } else {
+        w.key("ok").boolean(!why || std::string_view(why) == "unrecorded");
+        if (why) w.key("why").string(why);
+      }
+      w.end_object();
+    }
+    w.end_array().end_object();
+    return w.take();
+  }
+
+  if (staged_op) {
+    // The final summary's list: every bin, whether the item changed since,
+    // and whether it is protected now (favourited meanwhile: S3 will not bin it).
+    std::unordered_map<std::string, const item*> judged;
+    for (const item& it : all) judged.emplace(it.src->path, &it);
+    std::unordered_map<std::string, const index_db::clearout_source*> by_key;
+    for (const auto& c : sources) by_key.emplace(c.path, &c);
+    json::writer w;
+    w.begin_object().key("items").begin_array();
+    std::int64_t bytes = 0;
+    if (cdb) {
+      for (const clearout_row& r : cdb->staged()) {
+        const auto it = by_key.find(r.key);
+        const bool gone = it == by_key.end();
+        const bool changed = !gone && (it->second->mtime != r.mtime || it->second->size != r.size);
+        const auto j = judged.find(r.key);
+        const std::uint32_t protects = j == judged.end() ? 0 : j->second->v.protects;
+        w.begin_object().key("key").string(r.key).key("pile").string(r.pile);
+        w.key("place").string(gone ? std::string() : it->second->root_path);
+        w.key("bytes").integer(gone ? 0 : it->second->size);
+        w.key("gone").boolean(gone).key("changed").boolean(changed);
+        w.key("protected").begin_array();
+        for (unsigned b = 0; b < 32; ++b) {
+          if (protects & (1u << b)) w.string(clearout::protect_id(1u << b));
+        }
+        w.end_array().end_object();
+        if (!gone) bytes += it->second->size;
+      }
+    }
+    w.end_array().key("bytes").integer(bytes).end_object();
+    return w.take();
+  }
+
+  if (op == "summary") {
+    struct tally {
+      std::uint64_t count = 0;
+      std::int64_t bytes = 0;
+      std::vector<const item*> top;
+    };
+    std::array<tally, clearout::kPiles> piles{};
+    for (const item* it : items) {
+      for (std::size_t p = 0; p < clearout::kPiles; ++p) {
+        if (!(it->v.piles & (1u << p))) continue;
+        piles[p].count++;
+        piles[p].bytes += it->src->size;
+        piles[p].top.push_back(it);
+      }
+    }
+    json::writer w;
+    w.begin_object().key("piles").begin_array();
+    for (std::size_t p = 0; p < clearout::kPiles; ++p) {
+      tally& t = piles[p];
+      if (t.count == 0) continue;
+      std::partial_sort(t.top.begin(), t.top.begin() + std::min<std::size_t>(6, t.top.size()), t.top.end(),
+                        [](const item* a, const item* b) {
+                          return a->v.score != b->v.score ? a->v.score > b->v.score : a->src->id < b->src->id;
+                        });
+      w.begin_object().key("id").string(clearout::pile_id(static_cast<clearout::pile>(p)));
+      w.key("count").integer(static_cast<std::int64_t>(t.count)).key("bytes").integer(t.bytes);
+      w.key("sample").begin_array();
+      for (std::size_t i = 0; i < t.top.size() && i < 6; ++i) w.string(t.top[i]->src->path);
+      w.end_array().end_object();
+    }
+    w.end_array();
+    w.key("protected").integer(static_cast<std::int64_t>(protected_count)).key("protected_by").begin_object();
+    for (unsigned b = 0; b < 32; ++b) {
+      if (protected_by[b]) w.key(clearout::protect_id(1u << b)).integer(static_cast<std::int64_t>(protected_by[b]));
+    }
+    w.end_object();
+    w.key("staged").integer(static_cast<std::int64_t>(staged_count)).key("staged_bytes").integer(staged_bytes);
+    w.key("looks").boolean(can_look);
+    w.end_object();
+    return w.take();
+  }
+
+  // op == "pile"
+  const std::string* pile_name = req.str("pile");
+  const auto which = pile_name ? clearout::pile_from_id(*pile_name) : std::nullopt;
+  if (!which) return error("pile");
+  std::vector<const item*> in;
+  for (const item* it : items) {
+    if (it->v.in(*which)) in.push_back(it);
+  }
+  std::sort(in.begin(), in.end(), [](const item* a, const item* b) {
+    return a->v.score != b->v.score ? a->v.score > b->v.score : a->src->id < b->src->id;
+  });
+  const std::int64_t offset = std::max<std::int64_t>(0, req.integer("offset").value_or(0));
+  const std::int64_t limit = std::clamp<std::int64_t>(req.integer("limit").value_or(100), 1, kPileLimit);
+  json::writer w;
+  w.begin_object().key("pile").string(*pile_name).key("total").integer(static_cast<std::int64_t>(in.size()));
+  w.key("items").begin_array();
+  for (std::int64_t i = offset; i < static_cast<std::int64_t>(in.size()) && i < offset + limit; ++i) {
+    const item& it = *in[static_cast<std::size_t>(i)];
+    const index_db::clearout_source& c = *it.src;
+    w.begin_object().key("id").integer(c.id).key("key").string(c.path).key("kind").string(kind_name(c.kind));
+    w.key("bytes").integer(c.size).key("w").integer(c.width).key("h").integer(c.height);
+    w.key("ms").integer(c.duration_ms).key("when").integer(c.taken_at ? *c.taken_at : c.mtime);
+    w.key("score").number(it.v.score).key("screen").string(it.v.screen);
+    w.key("reasons").begin_array();
+    for (unsigned b = 0; b < 64; ++b) {
+      if (it.v.reasons & (1ull << b)) w.string(clearout::reason_id(1ull << b));
+    }
+    w.end_array().key("piles").begin_array();
+    for (std::size_t p = 0; p < clearout::kPiles; ++p) {
+      if (it.v.piles & (1u << p)) w.string(clearout::pile_id(static_cast<clearout::pile>(p)));
+    }
+    w.end_array().end_object();
+  }
+  w.end_array().end_object();
+  return w.take();
 }
 
 }  // namespace mv::ai

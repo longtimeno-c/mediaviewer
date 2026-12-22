@@ -607,7 +607,8 @@ public static partial class IslandHost
     }
 
     /// <summary>The base chrome's services for an add-on (docs/design/18 IAddonHost; Milestone H IAddonHost2).</summary>
-    private sealed class AddonHost(AddonSlot slot) : IAddonHost3, IAddonThemeShape, IAddonPieces, IAddonDatedList
+    private sealed class AddonHost(AddonSlot slot) : IAddonHost3, IAddonThemeShape, IAddonPieces, IAddonDatedList,
+                                                     IClearOutHost
     {
         public void Post(Action action) => DispatcherQueueControllerTryEnqueue(action);
 
@@ -683,6 +684,11 @@ public static partial class IslandHost
             int[] d = days.ToArray();
             OnUi(() => HostOpenDatedList(title, p, d, group, memoriesJson));
         }
+
+        // ---- IClearOutHost (#832 S2): mode::review while the pile is on the canvas ----
+        public void StartClearoutReview() => OnUi(() => Send(Command.ClearoutReview, 1));
+        public void EndClearoutReview(bool leaveList) => OnUi(() => Send(Command.ClearoutReview, leaveList ? 2 : 0));
+        public void SelectListItem(int index) => OnUi(() => { if (_listOpen) Send(Command.SelectItem, index); });
 
         // ---- IAddonPieces (#482): the model picker's Download ----
         public void InstallPieces(IReadOnlyList<string> pieceIds)
