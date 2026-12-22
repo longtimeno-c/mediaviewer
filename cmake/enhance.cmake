@@ -94,6 +94,7 @@ if(OpenCV_FOUND)
     ${_E}/merge_cv.cpp
     ${_E}/merge_cv.h
     ${_E}/merge_hdr.cpp
+    ${_E}/merge_pano.cpp
     ${_E}/merge_later.cpp)
   target_link_libraries(mv_enhance_engine PRIVATE
     opencv_core opencv_imgproc opencv_features2d opencv_flann opencv_calib3d opencv_photo opencv_video opencv_stitching)

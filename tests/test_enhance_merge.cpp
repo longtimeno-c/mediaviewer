@@ -486,3 +486,48 @@ TEST_CASE("merge: a drawn bracket keeps both ends of its range", "[enhance][merg
     CHECK(std::log2(mg::srgb_to_linear(static_cast<float>(hi)) / mg::srgb_to_linear(static_cast<float>(lo))) > 0.7);
   }
 }
+
+TEST_CASE("merge: a drawn panorama joins, crops full, and a cancel stops it", "[enhance][merge]") {
+  if (!mg::available()) SKIP("built without OpenCV");
+  // Views turned about one point: a plane texture seen through a pinhole.
+  constexpr int w = 480, h = 360;
+  const double focal = 420;
+  std::vector<mg::frame> f;
+  for (const double yaw : {-0.45, 0.0, 0.45}) {
+    mg::frame a;
+    a.width = w;
+    a.height = h;
+    a.facts = shot_at("x", 0, 0.01);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const double X = (x - w / 2) / focal, Y = (y - h / 2) / focal;
+        const double c = std::cos(yaw), s = std::sin(yaw);
+        const double dx = c * X + s, dz = -s * X + c;
+        const double lon = std::atan2(dx, dz), lat = Y / std::sqrt(dx * dx + dz * dz);
+        const auto b = static_cast<std::uint8_t>(std::lround(scene(2000 + lon * focal, 2000 + lat * focal) * 255));
+        a.srgb.insert(a.srgb.end(), {b, b, b});
+      }
+    }
+    f.push_back(std::move(a));
+  }
+  std::vector<mg::frame> again = f;
+  const mg::merged m = mg::stitch(f, {}, [](double) { return true; }, 4);
+  INFO(m.error);
+  REQUIRE(m.ok());
+  CHECK(m.channels == 3);
+  CHECK(m.left_out.empty());
+  CHECK(m.width > 700u);
+  CHECK(m.height > 250u);
+  mg::pano_options keep;
+  keep.keep_canvas = true;
+  std::vector<mg::frame> third = again;
+  const mg::merged full = mg::stitch(again, keep, [](double) { return true; }, 4);
+  REQUIRE(full.ok());
+  CHECK(full.channels == 4);
+  CHECK(full.width >= m.width);
+  CHECK(full.height >= m.height);
+
+  const mg::merged stopped = mg::stitch(third, {}, [](double v) { return v < 0.2; }, 4);
+  CHECK_FALSE(stopped.ok());
+  CHECK(stopped.error.empty());  // a cancel, not a failure
+}

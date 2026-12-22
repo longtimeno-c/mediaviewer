@@ -13,9 +13,7 @@ merged later() {
 }
 }  // namespace
 
-merged stitch(std::vector<frame>&, const pano_options&, const progress_fn&, int) { return later(); }
-pair_overlap measure_overlap(frame&, frame&) { return {}; }
 merged stack_focus(std::vector<frame>&, const progress_fn&, int) { return later(); }
-bool built(kind k) noexcept { return k == kind::hdr; }
+bool built(kind k) noexcept { return k != kind::focus; }
 
 }  // namespace mv::enhance::merge
