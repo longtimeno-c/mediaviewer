@@ -239,6 +239,10 @@ public static partial class IslandHost
         // Issue #813: the geotag sheet wrote or undid locations; the files it
         // changed are parked, one per line (IslandHost.Geotag.cs).
         public const int GeotagChanged = 1113;
+        // #604 What this file reveals (IslandHost.Privacy.cs): Remove one kind in
+        // place (arg: meta::privacy_kind), and Save a copy without these.
+        public const int PrivacyRemove = 1140;
+        public const int PrivacyCopy = 1141;
         // PR 12: the pane's stars post the rating keys' ids (commands.h
         // set_rating_0..5); 0 clears.
         public const int SetRating0 = 127;

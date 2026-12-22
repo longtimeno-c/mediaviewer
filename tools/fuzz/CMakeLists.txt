@@ -141,6 +141,8 @@ set(MV_FUZZ_HARNESSES
   jpeg png bmp gif webp tiff ico heic avif raw raw_preview decode animation thumbnail pdf docx pptx
   # #290: the metadata readers beyond Exiv2 (meta/parse.h), linked alone.
   meta_c2pa meta_jpeg meta_png meta_webp meta_bmff meta_xmp meta_icc
+  # #604: the in-place stripper behind "Save a copy without these" (meta/strip.h).
+  meta_strip
   # #352: the Location editor's parser (pure; built from its one source file).
   meta_location
   # #606: a clip's telemetry packets (GoPro GPMF, DJI subtitle text); pure.

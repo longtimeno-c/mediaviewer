@@ -185,6 +185,7 @@ struct MetadataView: View {
         Text(store.loading ? "Reading…" : "Nothing selected")
           .font(MVTheme.font(14)).foregroundStyle(MVTheme.body).padding(MVTheme.space(14))
       } else {
+        PrivacyStripView(labelWidth: labelWidth)  // #604: what the file gives away, first
         VStack(alignment: .leading, spacing: MVTheme.space(8)) {
           ForEach(store.summary) { row in
             if Self.dateLabels.contains(row.label) {

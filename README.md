@@ -193,6 +193,11 @@ for clips. `O` overlays camera, exposure and date on the image, `Shift+O` draws 
 one-pixel colour eyedropper (`Ctrl+C` copies the value). A file that says it was made by an AI tool gets a small
 **AI** badge in the corner (hover to see which tool and why); switch it off in **Settings → Viewer**.
 
+Before you share a photo, the summary card lists **what the file reveals**: where it was taken, camera and lens serial
+numbers, owner and creator names, edit history and file paths, AI prompts, Content Credentials signer, and a hidden
+thumbnail that still shows what you cropped out. Remove a row from the file itself, or **Save a copy without these**:
+a new file beside the original, which is left untouched.
+
 ## Colour done right
 
 Images are converted from their embedded ICC profile through a linear working space to sRGB. A tagged image is

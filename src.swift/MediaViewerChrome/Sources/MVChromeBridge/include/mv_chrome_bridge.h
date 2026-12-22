@@ -568,6 +568,20 @@ void mv_chrome_meta_set_tag(const char* key, const char* value);
 // removes them all.
 void mv_chrome_meta_set_date(const char* value);
 
+// #604 "What this file reveals" (meta/privacy.h). The findings for the record
+// on screen, once the pane's second pass is in (empty until then), one per line:
+//   kind \t title \t value \t source \t flags
+// kind is meta::privacy_kind's number; flags holds 'r' (Remove can take it out
+// of this file) and/or 'c' (a copy leaves it out). [main-thread]
+int32_t mv_chrome_meta_privacy(char* buf, int32_t size);
+// Remove one kind from this file through the tag writer (as set_tag does), or
+// every removable kind with -1. A kind only a copy can drop beeps and says so.
+void mv_chrome_meta_privacy_remove(int32_t kind);
+// Save a copy without every finding a copy can drop: a new file beside the
+// original, " (shareable)" before the extension. The result is a notice.
+void mv_chrome_meta_privacy_copy(void);
+bool mv_chrome_meta_privacy_copy_busy(void);
+
 // #352 (owner, 2026-10-12): the Summary's Location editor. parse_location reads
 // what was typed exactly as the write will (meta::parse_location: decimal, N/S/E/W,
 // degrees-minutes-seconds); pure and cheap, for the field's live preview. False

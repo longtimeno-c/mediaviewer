@@ -256,7 +256,13 @@ enum chrome_command : int {
   // files it changed, with their stamps before and after, with take_parked_text
   // and refreshes what it cached for them.
   chrome_cmd_geotag_changed = 1113,
+  // #604 "What this file reveals" (IslandHost.Privacy.cs): Remove one kind in
+  // place (arg: meta::privacy_kind, -1 every removable one), and Save a copy
+  // without these (meta::save_private_copy). Ids kept clear of 1113+ for other work.
+  chrome_cmd_privacy_remove = 1140,
+  chrome_cmd_privacy_copy = 1141,
 };
+static_assert(chrome_cmd_privacy_remove >= kCommandCount && chrome_cmd_privacy_copy >= kCommandCount);
 
 // chrome_cmd_video_loop's argument. The C# side mirrors it.
 enum class chrome_loop_action : std::int32_t {
@@ -1198,6 +1204,9 @@ class chrome_host {
   [[nodiscard]] bool page_sidebar_visible() const noexcept {
     return panels_attached_ && page_sidebar_visible_;
   }
+  // #604: meta::privacy_table for the pane's record ("" while the pass runs or
+  // when nothing is found); `copy_busy` greys Save a copy. Optional entry.
+  void set_meta_privacy(const std::string& table, bool copy_busy) noexcept;
   // The record's tables, formatted once by the host; the pane re-renders from them.
   // #290: `facts` (null while loading) supplies made_with, ai_generated and where.
   void set_meta_data(bool loading, const std::string& summary, const std::string& properties,
@@ -1500,6 +1509,7 @@ class chrome_host {
   bool page_sidebar_visible_ = false;
   chrome_page_sidebar_args page_sidebar_sent_{-1, -1, -1};
   chrome_entry_fn set_meta_data_ = nullptr;
+  chrome_entry_fn set_meta_privacy_ = nullptr;  // #604, optional
   chrome_entry_fn set_tree_root_ = nullptr;
   chrome_entry_fn take_tree_path_ = nullptr;
   chrome_entry_fn show_adjust_pane_ = nullptr;
