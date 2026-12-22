@@ -33,6 +33,31 @@ public struct CollectionSummary: Identifiable, Hashable, Sendable {
   }
 }
 
+/// #833: which item stands for a collection while some pictures are flagged as sensitive content, by
+/// the desktop's rule (src/album/album.h `cover_of` with an avoid test): the cover the album stores
+/// stays, flagged or not; otherwise the first item that is not flagged, and the flagged first item
+/// only when there is no other. Flagged is the desktop's set: Show does not make a picture a cover.
+public enum CollectionCover {
+  /// `cover` is the core's choice, `chosen` whether the album stores it. `names` (the collection's
+  /// items in order) and `find` run only when that cover is flagged: with the blur off the cover is
+  /// the core's, and nothing more is read. An item `find` has no answer for (missing) is passed over.
+  public static func item(_ cover: MediaItem?, chosen: Bool, flagged: (MediaItem) -> Bool,
+                          names: () async -> [String], find: (String) async -> MediaItem?) async -> MediaItem? {
+    guard let cover, !chosen, flagged(cover) else { return cover }
+    for name in await names() {
+      if Task.isCancelled { break }
+      if let item = await find(name), !flagged(item) { return item }
+    }
+    return cover
+  }
+
+  /// A suggestion's cover: its own unless that is flagged and another item is not. Keep stores it.
+  public static func index(_ cover: Int, in items: [MediaItem], flagged: (MediaItem) -> Bool) -> Int {
+    guard items.indices.contains(cover), flagged(items[cover]) else { return cover }
+    return items.firstIndex { !flagged($0) } ?? cover
+  }
+}
+
 /// A deleted collection, kept 30 days in Recently deleted.
 public struct DeletedCollection: Identifiable, Hashable, Sendable {
   public let id: String
@@ -116,7 +141,7 @@ public struct CollectionSuggestion: Identifiable, Hashable, Sendable {
   public let reason: String
   public let items: [MediaItem]
   /// Index into `items`.
-  public let cover: Int
+  public var cover: Int
 
   public init(id: String = "", kind: CollectionSummary.Kind, first: Int, last: Int, place: String = "",
               people: [String] = [], name: String, reason: String, items: [MediaItem], cover: Int = 0) {

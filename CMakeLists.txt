@@ -630,6 +630,8 @@ add_library(mv_meta_parse STATIC
   src/meta/generators.cpp
   src/meta/probe.cpp
   src/meta/gpmf.cpp
+  src/meta/strip.cpp
+  src/meta/strip.h
   src/meta/telemetry.h
   src/meta/probe.h
   src/meta/parse.h
@@ -668,6 +670,8 @@ add_library(mv_meta STATIC
   src/meta/search.cpp
   src/meta/meta_cache.cpp
   src/meta/tag_index.cpp
+  src/meta/privacy.cpp
+  src/meta/privacy.h
   src/meta/write.h
   src/meta/search.h
   src/meta/meta_cache.h
@@ -965,6 +969,8 @@ add_executable(mediaviewer_lab WIN32
   src/shell/meta_store.cpp
   src/shell/meta_store.h
   src/shell/meta_writer.cpp
+  src/shell/meta_trust.cpp
+  src/shell/meta_trust.h
   src/shell/meta_writer.h
   src/shell/edit_session.cpp
   src/shell/edit_session.h
@@ -1272,6 +1278,8 @@ if(MV_BUILD_TESTS)
     # PR 9 (docs/design/12 2026-09-24)
     tests/test_meta.cpp
     tests/test_meta_provenance.cpp
+    # #604: What this file reveals (findings, Remove, the shareable copy).
+    tests/test_meta_privacy.cpp
     tests/test_meta_bench.cpp
     tests/test_meta_location.cpp
     # #606: GoPro GPMF and DJI subtitle telemetry, a clip's route.
@@ -1292,6 +1300,7 @@ if(MV_BUILD_TESTS)
     tests/test_meta_writer_queue.cpp
     src/shell/meta_store.cpp
     src/shell/meta_writer.cpp
+    src/shell/meta_trust.cpp
     # PR 10: edit stack, lossless JPEG, export, and the hosts' edit session.
     tests/test_edit.cpp
     # #288: Adjust Size — the size and unit maths, the stated resolution in

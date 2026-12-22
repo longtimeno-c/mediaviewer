@@ -1236,9 +1236,12 @@ blurred.
     JPEG-512, so the phone never has the real picture before Show, which fetches the original.
   - `SensitiveImages` (MobileKit) blurs tiles, the timeline's and Memories' covers and
     Collections' covers, and holds the viewer until Show. A search hit at a clip's moment shows
-    the clip's own tile, blurred the same way. An album's cover on the phone is blurred but not
-    yet skipped for another item as the desktop's is. Settings offers
-    "Require Face ID to show".
+    the clip's own tile, blurred the same way. Settings offers "Require Face ID to show".
+  - An album's cover skips a blurred picture as the desktop's does (`CollectionCover`, MobileKit):
+    the first item that is not blurred stands in, a cover the album stores stays, and an album with
+    nothing else shows its blurred one. A suggestion's cover moves the same way before it is
+    offered. A picture shown with Show is still skipped, as on the desktop. The server sends nothing new for this: the phone has the whole album and the
+    catalogue's set.
 - Explorer and Finder (#833 S6, [option A](../plans/sensitive-shell-previews.md)):
   - While the setting is on, the app writes `sensitive.keys` (`io/sensitive_keys.h`) for the
     thumbnail handlers: salted BLAKE3-256 keys and nothing else, beside a per-install 32-byte
