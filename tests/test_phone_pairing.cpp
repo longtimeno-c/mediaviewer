@@ -1839,9 +1839,17 @@ TEST_CASE("serve trash: the owner's automatic emptying deletes old days at start
   trash_owner o;
   constexpr std::int64_t kDay = 86400;
   o.n.fake_now = 1797249600;  // 2026-12-14 12:00 UTC on the service's clock
+  // The service deletes on its own thread while this looks. On Windows a folder being removed
+  // is "delete pending" until the last handle on it closes, and asking about it then fails with
+  // access denied: the throwing fs::exists turned that into a failed CHECK (msvc Release,
+  // 2026-12-18). Any answer but "not there" means not gone yet.
   const auto gone_soon = [](const fs::path& p) {
-    for (int i = 0; i < 500 && fs::exists(p); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    return !fs::exists(p);
+    const auto absent = [&] {
+      std::error_code ec;
+      return !fs::exists(p, ec) && !ec;
+    };
+    for (int i = 0; i < 500 && !absent(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    return absent();
   };
   put_file(o.trash() / "2026-12-14" / "today.jpg", "t");
   put_file(o.trash() / "2026-11-20" / "recent.jpg", "r");  // 24 days
