@@ -451,6 +451,44 @@ listing catches up (Windows `shell/listing_stamp.h`; the Mac patches its own lis
 rebuilt as a TIFF block and XMP as a packet from what Exiv2 read — structural IFD0 tags left
 out, orientation written as 1, maker notes kept only while the block fits one APP1 segment.
 
+### What this file reveals (#604)
+
+The Summary opens with **What this file reveals** when the file gives anything away: one row per
+kind, in plain words, with the value. Kinds (`meta::privacy_kind`): where it was taken, a GPS
+route in the clip's telemetry, place names, owner, creator, copyright, camera and lens serials
+(all-zero serials are not listed), maker-note identifiers (a maker-note tag named for a serial
+or owner), file paths in any tag (Photoshop/Lightroom history, ingredients), edit history, AI
+prompts and generation parameters (PNG text, the AUTOMATIC1111 `parameters` block), the Content
+Credentials signer, and an EXIF thumbnail that shows another picture or another shape (a
+crop the editor did not carry into the preview). The rows come from the read model already in
+the pane (`privacy_findings`, pure), plus one decode for the thumbnail, so they cost one pass
+on the pool after the record is in (`shell/meta_trust.h`, both hosts), only while the pane is
+open; the pane's open time and the read are unchanged (`[.perf-meta]`).
+
+Two ways out, both offered only when they can finish the job:
+
+- **Remove** on a row goes through the writer like any tag (one `write_fields`, the checked
+  in-place rewrite, Revert all). It shows only when every tag of the row is editable in the
+  file itself: a plain JPEG. A row's GPS uses the Location row's confirmation (#352) and its
+  rights: an MPF JPEG's position is copy-only, as above.
+- **Save a copy without these** writes `NAME (shareable).ext` beside the file (then `(2)`…,
+  never over anything) and never opens the original for writing. The copy is the same bytes
+  with surgery in place: IFD entries removed and their values zeroed, the GPS IFD blanked, XMP
+  re-serialised by Exiv2 and padded to its old length, C2PA stores zeroed (JPEG APP11) or
+  retyped `free` (BMFF), PNG text chunks dropped with their CRCs. Containers by magic, never by
+  extension: JPEG (with MPF secondary images and a motion-photo trailer), PNG, TIFF and
+  TIFF-shaped RAW (IFD0 and the Exif IFD; IFD1 and the maker note are never moved), HEIF/AVIF
+  (Exif and XMP items, `iloc` construction 0 and 1), CR3 (CMT1/2/4), MP4/MOV (`©xyz`, `©aut`,
+  QuickTime `keys`/`ilst` location and author). A sidecar is written beside the copy without
+  the same keys. The copy is read back and scanned; if anything it set out to drop remains it
+  is deleted and the notice says so. Rows a copy cannot drop either (a clip's telemetry route,
+  a maker-note serial in a RAW) show no button; a footnote says they stay in a copy too.
+  The parsers are `meta/strip.h` (`mv_meta_parse`, no Exiv2) and fuzzed by `fuzz_meta_strip`.
+
+Tested in `mv_tests "[privacy]"` (a camera JPEG with every kind, Remove in place, the JPEG and
+SD PNG copies, HEIF, clip and CR3 surgery, damaged input) and on real iPhone, Sony and
+Lightroom JPEGs.
+
 ## Overlays that fall out of the read model
 
 These read the already-parsed `metadata` — no file I/O on toggle
@@ -487,7 +525,7 @@ These read the already-parsed `metadata` — no file I/O on toggle
   auxiliary items (depth maps) in the read model.
 - Writing back to the Windows Property System.
 - Batch metadata: date/time shift across a selection, copy metadata to many, filename
-  templating, strip-on-share copies.
+  templating. (A one-file shareable copy is built: "What this file reveals" above.)
 - Writing coordinates from a map. (The GPS map pin itself is built, read-only, by the Places
   add-on: place label, coordinates and an offline map at the foot of the pane,
   [27-places.md](27-places.md); decision log 2026-10-11.)

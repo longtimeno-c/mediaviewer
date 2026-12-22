@@ -127,6 +127,9 @@ Suites are registered with CTest and run by `ctest` on both platforms; see
    `_bmff`, `_xmp`, `_icc`; [06-metadata.md](06-metadata.md#beyond-exiv2-290)), which link only
    `mv_meta_parse` and abort on a row past the cap or a string that is not valid UTF-8. Their
    seeds are `tests/data/seeds/{c2pa,xmp,icc}` plus the image families.
+   #604 adds `fuzz_meta_strip` (the shareable copy's surgery, `meta/strip.h`, every remover on):
+   a JPEG stays the same size, a PNG never grows, BMFF patches stay inside the file and never
+   overlap. Seeds: the image families plus `c2pa` and `video`.
    #352 adds `fuzz_meta_location` for the Location editor's parser (`meta::parse_location`,
    built from `src/meta/location_edit.cpp` alone): an accepted point is finite, in range and
    never `-0`, a refusal is one UTF-8 line that fits the ABI's 128 bytes, and the editor's
