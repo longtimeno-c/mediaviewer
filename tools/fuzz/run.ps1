@@ -65,6 +65,8 @@ $table = [ordered]@{
     meta_bmff   = @{ Seeds = @('heic', 'avif', 'c2pa');                 MaxLen = 131072 }
     meta_xmp    = @{ Seeds = @('xmp');                                  MaxLen = 65536 }
     meta_icc    = @{ Seeds = @('icc');                                  MaxLen = 65536 }
+    # #604: the stripper takes any still or clip header; JPEG, PNG, TIFF and BMFF walks.
+    meta_strip  = @{ Seeds = @('jpeg', 'png', 'tiff', 'heic', 'avif', 'c2pa', 'video'); MaxLen = 131072 }
     # #352: the Location editor's parser; the text is capped at 256 bytes.
     meta_location = @{ Seeds = @('location');                           MaxLen = 512 }
     # #606: one telemetry packet (GoPro GPMF) and one DJI subtitle cue.

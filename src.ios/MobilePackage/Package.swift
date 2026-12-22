@@ -30,7 +30,7 @@ let coreLink: [String] = [
 
 let package = Package(
   name: "MobilePackage",
-  platforms: [.iOS(.v18)],
+  platforms: [.iOS(.v18), .tvOS(.v18)],
   products: [
     .library(name: "MobileKit", targets: ["MobileKit"]),
     .library(name: "MobileUI", targets: ["MobileUI"]),

@@ -426,6 +426,49 @@ short clip that is also silent is marked *started by accident* and scores higher
 Downloaded clips (TikTok, Reels, Shorts) stay S1's pile, with its app handle read from the words
 read off the clip.
 
+### Clear-out on the iPhone and iPad (#832, S7)
+
+The phone reviews two places with the desktop's rules, in one swipe review (Settings → Clear out):
+
+- **This phone's Photos.** PhotoKit's facts go to `mv_clearout_judge` (`src/mobile/clearout.cpp`,
+  the phone core): the screenshot and screen-recording subtypes, pixel size, length, favourite,
+  edited, burst, Live Photo, in an album the person made, and the file's name and size. A first
+  pass (every still taken as read) finds what could be a candidate at all; only those get their
+  name and size read, and their words read by Vision on the phone (at most 200 a look, the rest
+  wait for the next). A still that was not read is never suggested (`kNotRead`, as on the desktop):
+  a degraded or iCloud-only picture, or one under 1000 px for a larger original, counts as unread.
+  There is no camera make in PhotoKit, so `camera` is left unknown. Full Photos access only: a
+  limited selection hides the person's albums, so "in an album" could not be told.
+- **The server's folders.** The catalogue's engine answers `{"do":"summary"}` and `{"do":"pile"}`
+  read only (`mv_mobile_clearout`; any other op is `read_only`). Items in the server's own Photos
+  library are left out (changed only on that computer), as is Old receipts and documents. Each item is offered only if this phone may delete it
+  (`FolderChanges.canDelete`), at most 300 a look.
+
+The review is pure state (`ClearOutReview`, MobileKit): left bins, right keeps, up skips; Undo; a
+long press keeps every card ahead from the same pile and remembers the pile. Nothing moves until the
+summary's Move to the trash:
+
+- Photos: protections are checked again first (favourited, edited or put in an album since the
+  look: kept). The ids are written to the backup's journal (`LinkBackup.journalDeliberate`, in
+  `deletions.json`), then `PHAssetChangeRequest.deleteAssets` asks with Photos' own prompt and they
+  go to Recently Deleted. Whatever is still in Photos afterwards (declined, failed) is taken out of
+  the journal, and each look starts by withdrawing any id Photos still has. A backup run turns a
+  journal entry into its ledger key only once Photos itself no longer has the photo, and hands it
+  to the core with `mv_backup_add_deliberate`, so their copies on the server follow however many
+  there are. A deletion whose photo the run's own listing (taken before it) still names is held for
+  the next run, so the core never takes it for "in Photos again".
+- Server: `FolderChanges.delete`, to the server's trash, where its owner can put it back
+  (`mv_files_restore` is the phone's door to the wire's restore op).
+
+Keeps and kept piles are remembered in `clear-out.json` on the phone and never sent. They are saved
+as the review goes, each save replacing what the same review saved before, so an undone keep is
+forgotten and a review cut short keeps what was answered. A kept pile is kept in its place only
+(Photos or the server), binning one of its cards in the summary takes the pile back, and the
+sample's demo keeps its own. Journal entries become deliberate only once the delete is seen
+through (`confirmDeliberate`); a deliberate key lasts only while its deletion is pending. The sample
+library shows a demo pile drawn in the app (`SampleClearOut`): the signed sample has no junk, and
+binning the demo only hides it on the phone, so a demo never touches the person's Photos.
+
 ### Clear-out: measurement (#832, S8)
 
 - **Dry run.** `{"do":"counts"}` answers each pile's count and bytes (every pile, empty ones too),
@@ -1260,9 +1303,12 @@ blurred.
     JPEG-512, so the phone never has the real picture before Show, which fetches the original.
   - `SensitiveImages` (MobileKit) blurs tiles, the timeline's and Memories' covers and
     Collections' covers, and holds the viewer until Show. A search hit at a clip's moment shows
-    the clip's own tile, blurred the same way. An album's cover on the phone is blurred but not
-    yet skipped for another item as the desktop's is. Settings offers
-    "Require Face ID to show".
+    the clip's own tile, blurred the same way. Settings offers "Require Face ID to show".
+  - An album's cover skips a blurred picture as the desktop's does (`CollectionCover`, MobileKit):
+    the first item that is not blurred stands in, a cover the album stores stays, and an album with
+    nothing else shows its blurred one. A suggestion's cover moves the same way before it is
+    offered. A picture shown with Show is still skipped, as on the desktop. The server sends nothing new for this: the phone has the whole album and the
+    catalogue's set.
 - Explorer and Finder previews are not blurred: see [the spike](../plans/sensitive-shell-previews.md).
 
 **Privacy.** Nothing is counted or labelled anywhere a person looking over a shoulder could read

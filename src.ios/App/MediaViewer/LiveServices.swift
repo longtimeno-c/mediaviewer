@@ -39,8 +39,15 @@ enum LiveServices {
     // and On this day) plug in as further sources.
     services.collections = LinkCollections(
       connection: link.connection, files: link.files, catalogueItem: { await catalogue.item(asset: $0) },
-      sources: { [SampleCollections.Suggestions(collections: $0)] }, seed: SampleCollections.seed)
+      sources: { [SampleCollections.Suggestions(collections: $0)] },
+      flagged: { [catalogue] in catalogue.isSensitive($0.id) }, seed: SampleCollections.seed)
     services.sensitive = images
+    // Clear out (#832 S7): this phone's Photos by the desktop's rules, and the catalogue's piles of
+    // the server's folders; the sample shows a demo pile of its own.
+    let changes = services.changes
+    services.clearOut = LinkClearOut(
+      connection: link.connection, changes: { changes }, images: images,
+      catalogue: { await catalogue.clearOut($0) }, catalogueItem: { await catalogue.item(asset: $0) })
     // The sample library (a static copy, no server): its folders changeable on this phone, as a demo.
     return SampleChanges.wrap(services, isSample: { connection.current.isSample },
                               stamp: { connection.current.catalogue.map { "\($0.epoch)" } ?? "" })
@@ -75,7 +82,9 @@ final class OpenedConnection: ConnectionService, @unchecked Sendable {
       for await snapshot in link.updates() {
         // Forgotten, or another library paired over this one: the open catalogue goes too, or
         // its generation (numbered higher than the new library's first) would stay in force.
-        if library.changed(to: snapshot.libraryID) || !snapshot.hasLibrary {
+        // So does one whose copy was deleted because a guest's access ended: it would go on listing.
+        let dropped = last != nil && snapshot.catalogue == nil
+        if library.changed(to: snapshot.libraryID) || !snapshot.hasLibrary || dropped {
           catalogue.forgetInForce()
           gone.clear()
           last = nil

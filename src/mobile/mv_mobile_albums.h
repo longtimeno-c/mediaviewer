@@ -16,9 +16,12 @@
  * The phone has no files of its own to refer to, so a plain path is refused.
  *
  * Request: {"do":"<verb>", ...}. Verbs and their answers:
- *   list                                  {"albums":[{id,name,count,cover,cover_entry,kind,origin,first,last,
- *                                          place,pinned}],"deleted":[{id,name,count}],"read_only":b}
- *                                          live collections pinned first, then the owner's order, then by name
+ *   list                                  {"albums":[{id,name,count,cover,cover_entry,cover_chosen,kind,origin,
+ *                                          first,last,place,pinned}],"deleted":[{id,name,count}],"read_only":b}
+ *                                          live collections pinned first, then the owner's order, then by name.
+ *                                          cover_chosen: the cover is the one the album stores (Make Cover, or a
+ *                                          kept suggestion's), not its first item standing in: the phone puts
+ *                                          another in place of a first item blurred for sensitive content (#833)
  *   items     id                          {"id","name","cover":entry,"items":[{entry,path,name,state}],"missing":0}
  *                                          state is "remote": the phone resolves each item against its catalogue
  *   containing path                       {"albums":[ids]}

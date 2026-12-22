@@ -281,6 +281,12 @@ mv_mobile_status mv_mobile_search_run(mv_mobile_library* library, const char* qu
 /* Overtakes the run in progress. [no-block] */
 void mv_mobile_search_cancel(mv_mobile_library* library);
 
+/* #832 S7: Clear-out over the catalogue, read only. request_json is the desktop engine's
+ * {"do":"summary"} or {"do":"pile","pile":id,"offset":n,"limit":n}; the answer (or
+ * {"error":..}) goes to visit once. Needs mv_mobile_search_start. */
+mv_mobile_status mv_mobile_clearout(mv_mobile_library* library, const char* request_json, mv_mobile_string_fn visit,
+                                    void* user);
+
 void mv_mobile_results_close(mv_mobile_results* results);
 /* [no-block] */
 uint32_t mv_mobile_results_count(const mv_mobile_results* results);

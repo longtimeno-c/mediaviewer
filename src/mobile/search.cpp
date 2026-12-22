@@ -349,6 +349,13 @@ search_engine::state search_engine::current() const {
 
 void search_engine::cancel() noexcept { impl_->newest.fetch_add(1); }
 
+std::string search_engine::clearout(const std::string& request) {
+  const auto req = json::parse(request);
+  const std::string* op = req ? req->str("do") : nullptr;
+  if (!op || (*op != "summary" && *op != "pile")) return R"({"error":"read_only"})";
+  return impl_->eng->clearout_json(request);
+}
+
 result<std::vector<hit>> search_engine::run(const std::string& query, std::uint32_t kinds, std::uint32_t timeout_ms) {
   impl& i = *impl_;
   const std::uint64_t ticket = i.newest.fetch_add(1) + 1;
