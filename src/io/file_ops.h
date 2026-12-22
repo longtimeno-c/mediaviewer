@@ -50,6 +50,16 @@ enum class recycle_outcome : std::uint8_t {
 // Sends the file to the Recycle Bin, never a permanent delete. The caller has
 // already asked the user; this shows no UI of its own.
 [[nodiscard]] result<recycle_outcome> recycle_file(std::string_view utf8_path) noexcept;
+// The same, and where in the Recycle Bin it went (its `$R…` file), when the
+// shell says (#832 S3, Clear-out's Put back); empty when it does not.
+[[nodiscard]] result<recycle_outcome> recycle_file(std::string_view utf8_path,
+                                                   std::string* recycled_at) noexcept;
+// Puts a recycled file back at `original_utf8` (its folders made again): the
+// `$R…` file renamed back on its volume, never replacing (false: the name is
+// taken now, both kept), and its `$I…` record removed so the bin no longer
+// lists it. not_found when the bin no longer has it (emptied, restored).
+[[nodiscard]] result<bool> put_back_recycled(std::string_view recycled_at_utf8,
+                                             std::string_view original_utf8) noexcept;
 
 namespace detail {
 // The rule recycle_file enforces, on the shell's per-item transfer flags (the

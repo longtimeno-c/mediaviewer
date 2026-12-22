@@ -84,6 +84,8 @@ public static partial class IslandHost
         public const int AddToAlbum = 234;       // command_id::add_to_album
         public const int AlbumFromFolder = 235;  // command_id::album_from_folder
         public const int ViewModeCycle = 237;  // command_id::view_mode_cycle (#581)
+        public const int ClearoutOpen = 238;   // command_id::clearout_open (#832)
+        public const int ClearoutReview = 244; // command_id::clearout_review: arg 1 on, 0 off, 2 off + leave the list
         // Milestone G: arg 1/0 = the Import add-on is loaded / absent (its
         // commands exist only while it is). OpenPath: native pulls the path
         // with TakeTreePath and opens it in the viewer.

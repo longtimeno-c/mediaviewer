@@ -686,6 +686,48 @@ mv_status MV_CALL t_settings_get(void* host, const char* key, char* out, uint32_
   });
 }
 
+mv_status MV_CALL t_trash_item(void* host, const char* key, uint32_t* out_refused, char* out, uint32_t cap,
+                               uint32_t* out_size) {
+  return guarded([&] {
+    if (!key || !*key || !out_refused || !out_size) return MV_ERR_INVALID_ARG;
+    if (std::string_view(key).starts_with("photos:")) return MV_ERR_UNSUPPORTED_FORMAT;
+    const auto& fn = self(host).services().trash_item;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto r = fn(key);
+    if (!r) return to_mv(r.error());
+    *out_refused = r->refused ? 1u : 0u;
+    *out_size = static_cast<uint32_t>(r->at.size() + 1);
+    if (!out || cap < r->at.size() + 1) return MV_ERR_INVALID_ARG;
+    std::memcpy(out, r->at.c_str(), r->at.size() + 1);
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_put_back_item(void* host, const char* key, const char* at, uint32_t* out_taken) {
+  return guarded([&] {
+    if (!key || !*key || !at || !*at || !out_taken) return MV_ERR_INVALID_ARG;
+    const auto& fn = self(host).services().put_back_item;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto r = fn(key, at);
+    if (!r) return to_mv(r.error());
+    *out_taken = *r ? 0u : 1u;
+    return MV_OK;
+  });
+}
+
+mv_status MV_CALL t_note_deleted_photos(void* host, const char* const* keys, uint32_t count, uint32_t withdraw) {
+  return guarded([&] {
+    if (!keys && count > 0) return MV_ERR_INVALID_ARG;
+    const auto& fn = self(host).services().note_deleted_photos;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    std::vector<std::string> ks;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (keys[i] && std::string_view(keys[i]).starts_with("photos:")) ks.emplace_back(keys[i]);
+    }
+    return fn(ks, withdraw != 0) ? MV_OK : MV_ERR_IO;
+  });
+}
+
 // ---- v3: screens and slots (docs/design/25 PRs 58-59) ------------------------------
 
 std::string str_of(const char* s) { return s ? std::string(s) : std::string(); }
@@ -1803,6 +1845,9 @@ host_table::host_table(host_services services) : svc_(std::move(services)) {
   if (svc_.jpeg_face_crop) api_.jpeg_face_crop = &t_jpeg_face_crop;  // the phone's People covers
   if (svc_.face_hints) api_.face_hints = &t_face_hints;  // People: faces the camera marked
   if (svc_.jpeg_sensitive_blur) api_.jpeg_sensitive_blur = &t_jpeg_sensitive_blur;  // #833: shared packs
+  if (svc_.trash_item) api_.trash_item = &t_trash_item;              // #832 S3: Clear-out
+  if (svc_.put_back_item) api_.put_back_item = &t_put_back_item;
+  if (svc_.note_deleted_photos) api_.note_deleted_photos = &t_note_deleted_photos;  // #832 S4
   if (svc_.still_as_shot || svc_.still_scene_linear) {  // Enhance's merge tools
     api_.still_open_as_shot = &t_still_open_as_shot;
     api_.still_pixels16 = &t_still_pixels16;

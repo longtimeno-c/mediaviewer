@@ -30,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <mediaviewer/mediaviewer_ai.h>
@@ -41,7 +42,10 @@
 #include "addons/ai/fetch.h"
 #include "addons/ai/host.h"
 #include "addons/ai/index_db.h"
+#include "addons/ai/pixel_stats.h"
 #include "addons/ai/cloud_files.h"
+#include "addons/ai/clearout.h"
+#include "addons/ai/clearout_db.h"
 #include "wire/secrets.h"
 #include "addons/ai/pdf_reader.h"
 #include "addons/ai/photos_source.h"
@@ -51,6 +55,7 @@
 #include "addons/ai/text_reader.h"
 #include "addons/ai/transfer.h"
 #include "addons/ai/vectors.h"
+#include "core/json.h"
 #include "core/result.h"
 #include "infer/audio_models.h"
 #include "infer/models.h"
@@ -508,6 +513,11 @@ class engine {
   [[nodiscard]] expected faces_enable(bool enable);
   // People, or with `scope` (mv_ai_scope over scope_dir, as a search) the
   // people with a face there: docs/design/17 "People in the open folder". [worker-thread]
+  // #832 Clear-out (S1): one request, one answer (docs/design/17 "Clear-out").
+  // {"do":"summary"|"pile"|"decide"|"undo"|"keep_pile"|"keep_like"|"staged"|"rules"|"forget", ...}
+  // MV_ERR_INVALID_ARG as {"error":"..."} for a request it does not understand;
+  // the read-only door answers reads only. [worker-thread]
+  [[nodiscard]] std::string clearout_json(const std::string& request);
   [[nodiscard]] std::string people_json(const std::string& scope_dir = std::string(),
                                         std::uint32_t scope = MV_AI_SCOPE_ALL);
   [[nodiscard]] std::string person_faces_json(std::int64_t person); // [worker-thread]
@@ -879,6 +889,26 @@ class engine {
   // bookmark. True while more remain.
   bool backfill_tags();
   void adopt_tags(const asset_tags& t);
+  // #832 (Clear-out): photos indexed before their pixel statistics, measured
+  // while the picture pass is idle. Returns false (never skips the wait).
+  bool backfill_pixel_stats();
+  [[nodiscard]] std::vector<std::int64_t> unreadable_roots() const;
+  static pixel_stats_row stats_row(const asset_row& a, const pixel_measure& m);
+  // Set at start and whenever a walk adds or changes a still; cleared when
+  // the backfill finds nothing left.
+  std::atomic<bool> pixel_stats_pending_{true};
+  // Stills the backfill could not read since the last walk (control thread).
+  std::unordered_set<std::int64_t> stats_skipped_;
+  // #832 Clear-out (S1): the person's decisions (clearout.db, opened on first
+  // use) and the looks prompts embedded by the answering tower. Under
+  // clearout_m_, taken before
+  // models_m_ / assets_m_ and never inside them.
+  std::mutex clearout_m_;
+  std::unique_ptr<clearout_db> clearout_;
+  std::string looks_spec_;
+  std::vector<std::vector<float>> looks_text_;
+  clearout_db* clearout_db_locked();
+  std::string clearout_answer_locked(const json::value& req);
   // #833: scores the pictures whose rows changed since they were scored, from
   // their stored vectors (no decode), a few seconds per turn, yielding to the
   // viewer. True while more remain. Only while the setting is on.
@@ -972,6 +1002,10 @@ class engine {
     bool has_location = false;
     double lat = 0, lon = 0;
     std::int64_t created = 0;
+    // #832: PhotoKit's size, the name as shot and photos_flag bits.
+    std::uint32_t width = 0, height = 0;
+    std::string name;
+    std::uint32_t flags = 0;
   };
   std::mutex photos_tags_m_;
   std::unordered_map<std::string, photos_tag> photos_tags_;
