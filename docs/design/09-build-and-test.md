@@ -289,7 +289,9 @@ Velopack keeps one full package for rollback. `build-release.ps1` fails above 25
   does it while it waits, and never after it answers. (Marshalling the stream to the decode thread
   routed every read back through that waiting apartment: each clip sat out the deadline, and the
   stuck decodes held the slots.) No state is shared with the app process and nothing process-wide is changed (the
-  surrogate may host other handlers). The entry point has its own fuzz harness, with stills and
+  surrogate may host other handlers), but with Sensitive content on (#833 S6) it reads the
+  app's `sensitive.keys` (salted keys, no names; `io/sensitive_keys.h`) and blurs a flagged
+  file's thumbnail with the app's own blur. The entry point has its own fuzz harness, with stills and
   clips (`tests/data/seeds/video`). No property handler: it needs an HKLM registration a per-user
   install cannot make (macOS has a Spotlight importer instead).
 - **Jump list** of pinned and recent folders (`ICustomDestinationList`, honouring user removals),

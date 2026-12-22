@@ -1,7 +1,9 @@
 # Sensitive content in Explorer, Finder and share previews (#833 S6 spike)
 
-Status: spike, written up 2026-12-14. Nothing here is built. It needs the owner's choice of
-option before any code.
+Status: built, 2026-12-22. The owner chose **A** (Windows and Mac). How it works now is in
+[design/17](../design/17-local-ai-search.md) ("Explorer and Finder"). Two changes from the
+recommendation below: the key is BLAKE3-256 (`io/content_hash`, already in both handlers) rather
+than SHA-256, and the Mac group is added at signing (`macpack.py`), since the team is CI's secret.
 
 ## The question
 
@@ -75,5 +77,5 @@ for it.
 - **B. Mac only.** Quick Look has the path and a clean sandbox. Explorer stays as today.
 - **C. Neither.** Settings says "Explorer and Finder previews are not blurred."
 
-Until the owner picks, the shipped behaviour is C. Settings → Local search → Sensitive content
-says so in its footnote.
+Chosen: A (owner, 2026-12-22). Settings → Local search → Sensitive content now carries the cache
+caveat in its footnote.

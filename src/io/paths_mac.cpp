@@ -27,6 +27,7 @@ std::string g_phone_override;
 std::string g_albums_override;
 std::string g_snapshot_override;
 std::string g_clipboard_override;
+std::string g_sensitive_keys_override;
 
 std::string home_dir() {
   if (const char* home = std::getenv("HOME"); home && home[0] == '/') return home;
@@ -160,6 +161,17 @@ result<std::string> albums_dir() {
   const std::string home = home_dir();
   if (home.empty()) return err(status::io);
   return home + "/Library/Application Support/MediaViewer/Albums";
+}
+
+void set_sensitive_keys_dir_override(std::string_view utf8_dir) {
+  std::lock_guard lock(g_mu);
+  g_sensitive_keys_override.assign(utf8_dir);
+}
+
+result<std::string> sensitive_keys_dir() {
+  std::lock_guard lock(g_mu);
+  if (!g_sensitive_keys_override.empty()) return g_sensitive_keys_override;
+  return err(status::not_found);  // the app group's container, which the shell names
 }
 
 void set_clipboard_dir_override(std::string_view utf8_dir) {

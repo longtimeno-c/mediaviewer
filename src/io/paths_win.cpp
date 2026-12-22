@@ -21,6 +21,7 @@ std::string g_phone_override;
 std::string g_albums_override;
 std::string g_snapshot_override;
 std::string g_clipboard_override;
+std::string g_sensitive_keys_override;
 
 std::string utf8_from_wide(const wchar_t* wide);
 
@@ -175,6 +176,24 @@ result<std::string> albums_dir() {
 void set_phone_dir_override(std::string_view utf8_dir) {
   std::lock_guard lock(g_mu);
   g_phone_override.assign(utf8_dir);
+}
+
+void set_sensitive_keys_dir_override(std::string_view utf8_dir) {
+  std::lock_guard lock(g_mu);
+  g_sensitive_keys_override.assign(utf8_dir);
+}
+
+result<std::string> sensitive_keys_dir() {
+  {
+    std::lock_guard lock(g_mu);
+    if (!g_sensitive_keys_override.empty()) return g_sensitive_keys_override;
+  }
+  wchar_t local[MAX_PATH]{};
+  if (FAILED(::SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local))) {
+    return err(status::io);
+  }
+  const std::wstring dir = std::wstring(local) + L"\\MediaViewer";
+  return utf8_from_wide(dir.c_str());
 }
 
 result<std::string> phone_dir() {

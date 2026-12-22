@@ -359,6 +359,34 @@ class CrashpadHandlerTests(unittest.TestCase):
             appex = app / "Contents" / "PlugIns" / f"{macpack.APPEX_NAME}.appex"
             self.assertEqual(calls[appex], Path("QuickLook.entitlements"))
 
+    def test_a_team_gives_the_appex_and_the_app_the_previews_group(self):
+        """#833 S6: the Quick Look extension reads sensitive.keys from the app
+        group it shares with the app; still sandboxed, nothing else added."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "MediaViewer.app"
+            (app / "Contents" / "Frameworks").mkdir(parents=True)
+            with open(app / "Contents" / "Info.plist", "wb") as f:
+                plistlib.dump({"CFBundleIdentifier": "com.example.MediaViewer"}, f)
+            appex = app / "Contents" / "PlugIns" / f"{macpack.APPEX_NAME}.appex"
+            seen = {}
+
+            def fake_codesign(path, *args, **kw):
+                ent = kw.get("entitlements")
+                if ent is not None and Path(ent).is_file():
+                    with open(ent, "rb") as f:
+                        seen[path] = plistlib.load(f)
+
+            ql = macpack.REPO_ROOT / "packaging" / "macos" / "QuickLook.entitlements"
+            with patch.object(macpack, "codesign", side_effect=fake_codesign), patch.object(macpack, "run"):
+                macpack.sign_app(app, "-", ql, hardened=True, team_id="ABCDE12345")
+            group = "ABCDE12345.com.example.MediaViewer.previews"
+            self.assertEqual(seen[appex][macpack.APP_GROUPS], [group])
+            self.assertIs(seen[appex]["com.apple.security.app-sandbox"], True)
+            self.assertEqual(set(seen[appex]), {"com.apple.security.app-sandbox", macpack.APP_GROUPS})
+            self.assertIn(group, seen[app][macpack.APP_GROUPS])
+            # Without a team, the file as it is: no group (an ad hoc build blurs nothing in Finder).
+            self.assertEqual(macpack.appex_entitlements_for(app, ql, None, Path(tmp) / "x"), ql)
+
     def test_a_team_adds_driftwires_app_group_from_the_bundle_id(self):
         """#501: "<team>.<bundle id>.driftwire", on top of the file's own."""
         import plistlib
@@ -371,7 +399,9 @@ class CrashpadHandlerTests(unittest.TestCase):
             out = macpack.app_entitlements(app, "ABCDE12345", Path(tmp) / "e.plist")
             with open(out, "rb") as f:
                 ent = plistlib.load(f)
-            self.assertEqual(ent[macpack.APP_GROUPS], ["ABCDE12345.io.github.longtimeno-c.mediaviewer.driftwire"])
+            # Driftwire's first (secrets_mac.cpp falls back to the first), then the previews group (#833 S6).
+            self.assertEqual(ent[macpack.APP_GROUPS], ["ABCDE12345.io.github.longtimeno-c.mediaviewer.driftwire",
+                                                       "ABCDE12345.io.github.longtimeno-c.mediaviewer.previews"])
             # A restricted entitlement: never without a profile (macOS would not run the app).
             self.assertNotIn(macpack.KEYCHAIN_GROUPS, ent)
             self.assertIs(ent.get("com.apple.security.personal-information.photos-library"), True)
@@ -636,7 +666,7 @@ class DriftwireTunnelPackTests(unittest.TestCase):
         calls = []
         with patch.object(macpack, "codesign", side_effect=lambda p, *a, **k: calls.append((p, k))), \
              patch.object(macpack, "run"):
-            macpack.sign_app(app, "-", Path("QuickLook.entitlements"), hardened=True, team_id=team_id)
+            macpack.sign_app(app, "-", macpack.REPO_ROOT / "packaging" / "macos" / "QuickLook.entitlements", hardened=True, team_id=team_id)
         return calls
 
     def test_signed_before_the_app_with_the_entitlement_only_for_a_team(self):
@@ -799,7 +829,7 @@ class ProvisioningProfileTests(unittest.TestCase):
                 self.assertTrue((path / "Contents" / macpack.PROVISION_NAME).is_file())
 
             with patch.object(macpack, "codesign", side_effect=fake_codesign), patch.object(macpack, "run"):
-                macpack.sign_app(app, "Developer ID Application: X", Path("QuickLook.entitlements"),
+                macpack.sign_app(app, "Developer ID Application: X", macpack.REPO_ROOT / "packaging" / "macos" / "QuickLook.entitlements",
                                  hardened=True, team_id=self.TEAM, app_profile=a, tunnel_profile=t)
             self.assertEqual((app / "Contents" / macpack.PROVISION_NAME).read_bytes(), b"app profile")
             self.assertEqual((sysext / "Contents" / macpack.PROVISION_NAME).read_bytes(), b"tunnel profile")
@@ -810,7 +840,7 @@ class ProvisioningProfileTests(unittest.TestCase):
             self.assertEqual(seen[app][macpack.TEAM_ID_KEY], self.TEAM)
             # Driftwire's group, as an app group and as the keychain's (-34018 without it).
             group = f"{self.TEAM}.com.example.MediaViewer.driftwire"
-            self.assertEqual(seen[app][macpack.APP_GROUPS], [group])
+            self.assertEqual(seen[app][macpack.APP_GROUPS], [group, f"{self.TEAM}.com.example.MediaViewer.previews"])
             self.assertEqual(seen[app][macpack.KEYCHAIN_GROUPS], [group])
 
 

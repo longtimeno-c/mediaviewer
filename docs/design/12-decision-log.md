@@ -2133,6 +2133,16 @@ assets marked done and no vectors; row loops now note any failed step and the tr
 back. Export checks its last writes, flushes each commit and passes `quick_check` before it takes
 its name.
 
+**Blurred thumbnails in Explorer and Finder (#833 S6, owner 2026-12-22: option A).** The handlers
+cannot ask the pack, so the app leaves them `sensitive.keys`: salted keys only, rewritten on each
+`MV_ADDON_EVENT_AI_SENSITIVE`, deleted when the setting goes off. The plan's SHA-256 became
+BLAKE3-256 because `io/content_hash` is already linked into the Explorer DLL and the Quick Look
+extension, and SHA-256 lives in `catalogue/`, which neither may include. The Mac's app group is
+added by `macpack.py` at signing, after Driftwire's (`secrets_mac.cpp` falls back to the first
+group), because the team is CI's secret. An ad hoc build therefore has no group and Finder blurs
+nothing there. Caches are left alone; Settings says Explorer and Finder may keep a picture they
+had already shown.
+
 ## Final Cut Pro search (Mac)
 
 **Mac-only, over a shared reader (2026-09-28).** FCP is Mac-only, so the extension and agent have

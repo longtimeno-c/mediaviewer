@@ -80,6 +80,9 @@ add_library(mv_addon STATIC
   # #833: which pictures the app blurs, from the AI pack.
   ${R}/src/addon/sensitive_set.cpp
   ${R}/src/addon/sensitive_set.h
+  # #833 S6: the Explorer / Quick Look handlers' keys (io/sensitive_keys).
+  ${R}/src/addon/sensitive_keys_writer.cpp
+  ${R}/src/addon/sensitive_keys_writer.h
   ${MV_ADDON_LOADER}
   ${R}/src/abi/include/mediaviewer/mediaviewer_addon.h
 )

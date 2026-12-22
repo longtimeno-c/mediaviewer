@@ -242,6 +242,7 @@ add_library(mv_io STATIC
   # Milestone G (docs/design/18): verified copy (also F8 across volumes) and the file
   # and volume ports Import reaches through the add-on host table.
   src/io/content_hash.cpp
+  src/io/sensitive_keys.cpp  # #833 S6: the thumbnail handlers' keys
   src/io/content_hash.h
   src/io/file_port.cpp
   src/io/rename_stop.cpp
@@ -755,6 +756,9 @@ set(MV_MAC_HOST_SOURCES
   # Milestone G: add-ons (Settings > Add-ons, the Import chrome's host side).
   src/shell/addons_mac.mm
   src/shell/addons_mac.h
+  # #833 S6: the app group the Quick Look extension shares, for sensitive.keys.
+  src/shell/sensitive_group_mac.mm
+  src/shell/sensitive_group_mac.h
   # docs/design/25 PRs 58-59: screens and slots, the registry behind the bridge.
   src/shell/slots_mac.mm
   # docs/plans/self-hosted.md "Tray": the host's rows in the menu-bar item.
@@ -1172,6 +1176,7 @@ if(MV_BUILD_TESTS)
     tests/test_verified_copy.cpp
     tests/test_addon_manifest.cpp
     tests/test_sensitive_set.cpp  # #833: mv_addon's set (as on Windows, where mv_tests has no mv_addon)
+    tests/test_sensitive_keys.cpp  # #833 S6: the Explorer / Quick Look handlers' keys
     tests/test_open_addons.cpp
     tests/test_addon_contributions.cpp
     tests/test_addon_screens.cpp

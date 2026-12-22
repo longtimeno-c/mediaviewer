@@ -15,6 +15,7 @@
 
 #include "core/keep_ranges.h"
 #include "addon/catalogue_port.h"
+#include "addon/sensitive_keys_writer.h"
 #include "addon/settings_values.h"
 #include "io/content_hash.h"
 #include "io/file_port.h"
@@ -426,6 +427,8 @@ void MV_CALL t_post(void* host, const mv_addon_event* e) {
   try {
     const auto& fn = self(host).services().post;
     if (fn && e) fn(*e);
+    // #833 S6: the thumbnail handlers' keys follow the set (inert until a host names their folder).
+    if (e && e->kind == MV_ADDON_EVENT_AI_SENSITIVE) note_sensitive_changed();
   } catch (...) {
   }
 }

@@ -111,6 +111,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/darwin-tunnel.cmake")
 # it pulls in, as for the app.
 add_executable(MediaViewerThumbnails
   src/shell/quicklook_mac.mm
+  # #833 S6: the app group it shares with the app, where sensitive.keys is.
+  src/shell/sensitive_group_mac.mm
   src/shellext/thumb_request.cpp
   src/shellext/thumb_poster.cpp)
 set_source_files_properties(src/shell/quicklook_mac.mm
@@ -124,7 +126,8 @@ target_link_libraries(MediaViewerThumbnails PRIVATE
   "-framework AppKit"
   "-framework CoreGraphics"
   "-framework ImageIO"
-  "-framework QuickLookThumbnailing")
+  "-framework QuickLookThumbnailing"
+  "-framework Security")
 
 # --- MediaViewerSpotlight: the Spotlight importer (PR 15) ---------------------
 # A CFPlugIn bundle mdworker loads for the clip containers macOS does not index

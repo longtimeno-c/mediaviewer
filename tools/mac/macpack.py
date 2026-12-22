@@ -526,6 +526,33 @@ def driftwire_group(team_id: str, bundle_id: str) -> str:
     return f"{team_id}.{bundle_id}{DRIFTWIRE_GROUP_SUFFIX}"
 
 
+# #833 S6 (docs/plans/sensitive-shell-previews.md): the app and its Quick Look
+# extension share "<team>.<bundle id>.previews", whose container holds
+# sensitive.keys for the extension (src/shell/sensitive_group_mac.h finds it by
+# this suffix). Team-prefixed, so a Developer ID build needs no profile for it.
+# After Driftwire's in the app's list: secrets_mac.cpp falls back to the first.
+PREVIEWS_GROUP_SUFFIX = ".previews"
+
+
+def previews_group(team_id: str, bundle_id: str) -> str:
+    return f"{team_id}.{bundle_id}{PREVIEWS_GROUP_SUFFIX}"
+
+
+def appex_entitlements_for(app: Path, appex_entitlements: Path, team_id: str | None, into: Path) -> Path:
+    """The Quick Look extension's entitlements to sign with: its file, plus the
+    previews group when the team is known (written to `into`)."""
+    if not team_id:
+        return appex_entitlements
+    with open(app / "Contents" / "Info.plist", "rb") as f:
+        bundle_id = plistlib.load(f)["CFBundleIdentifier"]
+    with open(appex_entitlements, "rb") as f:
+        ent = plistlib.load(f)
+    ent[APP_GROUPS] = [previews_group(team_id, bundle_id)]
+    with open(into, "wb") as f:
+        plistlib.dump(ent, f)
+    return into
+
+
 def keychain_group_problem(profile: dict, group: str) -> str | None:
     """Why `profile` does not let the app claim `group` as a keychain access
     group, or None. A profile's list may hold wildcards ("<team>.*"). Pure; tested."""
@@ -687,7 +714,7 @@ def app_entitlements(app: Path, team_id: str | None, into: Path, profiled: bool 
         bundle_id = plistlib.load(f)["CFBundleIdentifier"]
     with open(APP_ENTITLEMENTS, "rb") as f:
         ent = plistlib.load(f)
-    ent[APP_GROUPS] = [driftwire_group(team_id, bundle_id)]
+    ent[APP_GROUPS] = [driftwire_group(team_id, bundle_id), previews_group(team_id, bundle_id)]
     if tunnel_sysexts(app):
         ent[SYSEXT_INSTALL] = True
         ent[NETWORK_EXTENSION] = [PACKET_TUNNEL]
@@ -716,7 +743,8 @@ def sign_app(app: Path, identity: str, appex_entitlements: Path, hardened: bool,
     only), so the assemble signature and its entitlements survive to the
     release. The search agent is the app's own executable, signed with it.
     `team_id`: the app also gets Driftwire's app group (app_entitlements), and
-    with `app_profile` the same group as its keychain access group.
+    with `app_profile` the same group as its keychain access group; the app
+    and the Quick Look extension both get the previews group (#833 S6).
     `app_profile` / `tunnel_profile` (checked by check_profiles first): each is
     embedded in its bundle before that bundle is signed, with its App ID."""
     frameworks = app / "Contents" / "Frameworks"
@@ -742,7 +770,10 @@ def sign_app(app: Path, identity: str, appex_entitlements: Path, hardened: bool,
         codesign(fcp_appex, identity, hardened, entitlements=fcp_appex_entitlements,
                  preserve_entitlements=fcp_appex_entitlements is None)
     appex = app / "Contents" / "PlugIns" / f"{APPEX_NAME}.appex"
-    codesign(appex, identity, hardened, entitlements=appex_entitlements)
+    with tempfile.TemporaryDirectory() as tmp:
+        codesign(appex, identity, hardened,
+                 entitlements=appex_entitlements_for(app, appex_entitlements, team_id,
+                                                     Path(tmp) / "QuickLook.entitlements"))
     with tempfile.TemporaryDirectory() as tmp:
         for sysext in tunnel_sysexts(app):
             # The Network Extension entitlement only with the team that holds it.
