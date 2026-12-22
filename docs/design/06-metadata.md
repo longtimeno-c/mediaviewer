@@ -187,14 +187,20 @@ the file. Offline, always: no OCSP, no timestamp server, no remote manifest.
 |---|---|
 | Content matches its credentials · issuer known · signed by “X” | Everything below agrees and the certificate chains to the bundled list |
 | … · issuer unknown · signed as “X” | It agrees, but the chain does not end in the list |
-| … · issuer not checked · signed as “X” | It agrees, but there is no list, or the certificate is outside its dates today |
+| … · issuer not checked · signed as “X” | It agrees, but a certificate is outside its dates today, or of a kind the chain check cannot follow |
 | Changed since signing: … | The signature, an assertion's hash or the file's bytes do not agree |
 | Not checked: … | Something this does not support or cannot confirm, with the reason |
 
-**Today every match reads "issuer not checked"**: no trust list is bundled, which is the owner's
-choice to make ([12-decision-log.md](12-decision-log.md), 2026-12-20). The name is only what the
-certificate says; until a list is bundled anyone can write any name there. So it comes last, in
-quotes, on one line, cut at 64 characters, with control and text-direction characters removed.
+**The issuer** is judged against the C2PA's own trust list, compiled in
+([`c2pa_trust_list.inc`](../../src/meta/c2pa_trust_list.inc), CC BY 4.0, refreshed by
+`tools/c2pa/trust-list.py` with each release; owner, [12](12-decision-log.md) 2026-12-22). It
+is never fetched. The older interim list is not bundled, so its signers (Truepic, which signs
+ChatGPT's images) read "issuer unknown". "Known" means only that a listed authority issued the
+certificate; the name is still what the certificate says, and with an unknown issuer anyone can
+write any name there. So it comes last, in quotes, on one line, cut at 64 characters, with
+control and text-direction characters removed. The leaf must carry a claim-signing extended key
+usage and must not be an authority; each authority must allow certificate signing, its path
+length and dates hold, and a critical extension this does not know makes it "not checked".
 
 [`meta/c2pa_verify.h`](../../src/meta/c2pa_verify.h) checks the active manifest: the claim's
 COSE_Sign1 signature (ES256/384/512, PS256/384/512); every assertion against the hash in the

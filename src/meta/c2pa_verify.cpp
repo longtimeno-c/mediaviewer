@@ -781,6 +781,16 @@ verdict verify_credentials(std::span<const std::uint8_t> file, const verify_env&
   return v;
 }
 
+bool usable_anchor(std::span<const std::uint8_t> der) noexcept {
+  try {
+    const auto c = read_cert(der);
+    return c && c->ca && c->may_certify && !c->not_understood && c->algorithm &&
+           c->key.kind != io::key_kind::none;
+  } catch (...) {
+    return false;
+  }
+}
+
 namespace {
 
 // A certificate's name is whatever its maker typed: quoted, on one line, with
@@ -833,7 +843,5 @@ std::string describe(const verdict& v) {
     default: return out + "issuer not checked \xC2\xB7 signed as " + who;
   }
 }
-
-std::span<const std::span<const std::uint8_t>> trust_anchors() noexcept { return {}; }
 
 }  // namespace mv::meta::c2pa

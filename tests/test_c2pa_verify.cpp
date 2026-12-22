@@ -274,6 +274,21 @@ TEST_CASE("c2pa verify: issuers that may not issue are not known", "[c2pa-verify
   CHECK(check(load("no_digital_signature.png"), trusted).issuer == c2pa::issuer_state::unknown);
 }
 
+TEST_CASE("c2pa verify: the bundled trust list is the C2PA's, and every anchor can vouch", "[c2pa-verify]") {
+  const auto anchors = c2pa::trust_anchors();
+  CHECK(anchors.size() >= 30);
+  std::size_t google = 0;
+  for (const view a : anchors) {
+    INFO(a.size());
+    CHECK(c2pa::usable_anchor(a));  // a certificate authority with a key and algorithm this checks
+    const std::string_view text(reinterpret_cast<const char*>(a.data()), a.size());
+    if (text.find("Google C2PA") != std::string_view::npos) ++google;
+  }
+  CHECK(google >= 1);
+  CHECK_FALSE(c2pa::usable_anchor(load("not_a_ca.der")));
+  CHECK(c2pa::usable_anchor(load("root.der")));
+}
+
 TEST_CASE("c2pa verify: cut and garbled stores are walked safely", "[c2pa-verify]") {
   const bytes good = load("signed_ps256.png");
   for (std::size_t n = 0; n < good.size(); n += 3) {
@@ -302,7 +317,8 @@ TEST_CASE("meta_trust: the verdict reaches the pane's rows and the AI badge", "[
   CHECK(m->s.credentials.empty());  // the read itself checks nothing
   const auto t = mv::shell::run_meta_trust(path, *m);
   REQUIRE(t.checked);
-  const std::string want = "Content matches its credentials \xC2\xB7 issuer not checked \xC2\xB7 signed as \xE2\x80\x9C" "Example Signer\xE2\x80\x9D";
+  // The bundled list does not hold the fixtures' throwaway root.
+  const std::string want = "Content matches its credentials \xC2\xB7 issuer unknown \xC2\xB7 signed as \xE2\x80\x9C" "Example Signer\xE2\x80\x9D";
   CHECK(t.checked->s.credentials == want);
   const auto rows = mv::meta::summary_rows(*t.checked);
   CHECK(std::any_of(rows.begin(), rows.end(), [&](const auto& r) { return r.label == "Credentials" && r.value == want; }));

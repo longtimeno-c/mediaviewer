@@ -823,11 +823,16 @@ macOS against one real file (a ChatGPT PNG) besides our own fixtures; the Window
 exercised by the same tests in CI only. Reopen if HEIF and video credentials become common, or
 if a second real-world writer disagrees with us.
 
-**No C2PA trust list is bundled yet (open, owner).** The chain code is built and tested with test
-anchors, but `trust_anchors()` is empty and every issuer reads "issuer not checked". Open: which
-list to ship (the C2PA's own, the older Content Credentials interim list, or both), whether its
-terms allow bundling, and who refreshes it, since the app never fetches one and a stale list
-calls new signers unknown.
+**The C2PA's own trust list is bundled (owner, 2026-12-22).** Of the C2PA's list, the older
+Content Credentials interim list, or both, the owner chose the C2PA's: 38 certificate
+authorities (roots and issuing CAs) from `c2pa-org/conformance-public`, CC BY 4.0, compiled in as
+`meta/c2pa_trust_list.inc`. The interim list has been frozen since 2026-01-01 and is left out, so
+signers only it knows (Truepic, which signs ChatGPT's images, among them) read "issuer unknown"
+rather than "known". The app never fetches a list: it is refreshed by
+`tools/c2pa/trust-list.py` with the app, against a pinned SHA-256. Upstream changes it every week
+or few. Cost: a signer added after a release reads "issuer unknown" until the next one. Reopen
+if that proves common, or to add the interim list. The timestamp-authority list is not bundled,
+because timestamps are not verified.
 
 ---
 

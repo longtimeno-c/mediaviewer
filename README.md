@@ -199,8 +199,8 @@ thumbnail that still shows what you cropped out. Remove a row from the file itse
 a new file beside the original, which is left untouched.
 
 For a signed JPEG or PNG, the card also says whether the file still **matches its Content Credentials** or has
-changed since it was signed. The check runs on your computer and never goes online. It does not yet say whether the
-signer is one to trust.
+changed since it was signed, and whether the signer's certificate comes from an authority on the C2PA's own trust list.
+The check runs on your computer and never goes online.
 
 ## Colour done right
 

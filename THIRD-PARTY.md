@@ -85,6 +85,14 @@ system's display libraries; it ships no codec yet. Linux-only additions:
 | [libxkbcommon](https://xkbcommon.org) | the system's | MIT | Dynamic, system library | Keyboard maps for the lab's window. Not shipped. |
 | [libglvnd](https://gitlab.freedesktop.org/glvnd/libglvnd) (libEGL, libOpenGL) | the system's | MIT-style (libglvnd's own) | Dynamic, system library | Dispatches to the GPU driver's EGL and OpenGL (Mesa, NVIDIA), which are loaded at run time and never shipped. |
 
+## Data (the app)
+
+Compiled into the app ([docs/design/06](docs/design/06-metadata.md#checking-content-credentials-605)):
+
+| Data | Version | Licence | Use |
+|---|---|---|---|
+| [C2PA trust list](https://github.com/c2pa-org/conformance-public/tree/main/trust-list), Coalition for Content Provenance and Authenticity, `trust-list/C2PA-TRUST-LIST.pem` | Commit `0b7dcb2b5cfa` (2026-12-21), 38 certificates, SHA-256 pinned in `tools/c2pa/trust-list.py` | **CC BY 4.0** | The certificate authorities whose Content Credentials signers the Metadata pane calls "issuer known". **Attribution: C2PA trust list by the Coalition for Content Provenance and Authenticity, licensed under CC BY 4.0** (https://creativecommons.org/licenses/by/4.0/). The certificates are converted from PEM to DER, not edited (`src/meta/c2pa_trust_list.inc`). |
+
 ## Data (the Places add-on)
 
 Not linked into the app. The Places add-on ([docs/design/27](docs/design/27-places.md))

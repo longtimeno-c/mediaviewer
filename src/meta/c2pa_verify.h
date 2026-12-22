@@ -57,8 +57,12 @@ struct verify_env {
 // One line for the pane's Credentials row and the AI badge's tooltip; empty for none.
 [[nodiscard]] std::string describe(const verdict& v);
 
-// The bundled trust list: empty until the owner picks one (docs/design/12
-// 2026-12-20), so every issuer reads "not checked".
+// Whether `der` can serve as a trust anchor here: a certificate authority whose
+// key and signature algorithm this verifier handles. For the list's own test.
+[[nodiscard]] bool usable_anchor(std::span<const std::uint8_t> der) noexcept;
+
+// The bundled trust list: the C2PA's own (c2pa_trust_list.inc, CC BY 4.0;
+// docs/design/12 2026-12-22). Refreshed with the app, never fetched.
 [[nodiscard]] std::span<const std::span<const std::uint8_t>> trust_anchors() noexcept;
 
 }  // namespace mv::meta::c2pa
