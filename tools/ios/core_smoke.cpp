@@ -1,9 +1,10 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Proves the static iOS link at run time (docs/plans/mobile.md 8.1):
+// Proves the static iOS (and tvOS) link at run time (docs/plans/mobile.md 8.1):
 // tools/ios/run-simulator-smoke.sh runs this inside a Simulator.
 //
-//   - ONNX Runtime, reached without dlopen, runs a real two-node graph.
+//   - ONNX Runtime, reached without dlopen, runs a real two-node graph. On tvOS
+//     (MV_NO_ORT) there is none, and loading it fails cleanly.
 //   - The search engine indexes three files through a fake model and answers a
 //     text search.
 //   - The Driftwire engine opens over loopback, and its iOS ports answer.
@@ -47,6 +48,7 @@ void check(bool held, const char* what) {
   if (!held) ++g_failed;
 }
 
+#if !defined(MV_NO_ORT)
 // ---- a tiny ONNX file, written by hand: y = x + x, x a float[3] --------------
 
 void varint(std::string& out, std::uint64_t v) {
@@ -95,6 +97,15 @@ std::string add_model() {
   return model;
 }
 
+#endif  // !MV_NO_ORT
+
+#if defined(MV_NO_ORT)
+// The Apple TV links no ONNX Runtime (src/infer/ort_none.cpp, docs/plans/apple-tv.md): a load must
+// fail as a missing library would, not crash, so search reports its model unavailable.
+void check_runtime(const fs::path&) {
+  check(!mv::infer::runtime::load("").has_value(), "no ONNX Runtime here, and a load fails cleanly");
+}
+#else
 void check_runtime(const fs::path& dir) {
   auto rt = mv::infer::runtime::load("");
   check(rt.has_value(), "ONNX Runtime reached through the static seam");
@@ -118,6 +129,7 @@ void check_runtime(const fs::path& dir) {
   check(out.has_value() && out->size() == 1 && (*out)[0].data == std::vector<float>{2, 4, 7},
         "the graph runs and its answer is right");
 }
+#endif
 
 // ---- the search engine, through a fake model ---------------------------------
 

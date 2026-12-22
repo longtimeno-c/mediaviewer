@@ -4,7 +4,10 @@
 // catalog::build and catalog::deliver, real signature), without the indexer's models: for proving
 // the phone end to end against `driftwire serve`. Thumbnails come from `sips` and `ffmpeg`.
 //
-//   publish_test_library <folder> <nas destination> <work dir> <generation> [wrong-key] [library=<id>]
+//   publish_test_library <folder> <nas destination> <work dir> <generation> [wrong-key] [library=<id>] [sensitive=<text>]
+//
+// sensitive=<text>: files whose path holds <text> are in the catalogue's blurred set (#833), as when
+// Settings -> Local search -> Sensitive content is on and flags them.
 //
 // Not shipped; docs/plans/mobile.md M3/M4 verify. macOS (sips).
 #include <sodium.h>
@@ -74,7 +77,7 @@ static std::optional<std::vector<std::uint8_t>> shrink(const std::string& source
 
 int main(int argc, char** argv) {
   if (argc < 5 || sodium_init() < 0) {
-    std::cerr << "usage: publish_test_library <folder> <nas destination> <work dir> <generation> [wrong-key] [library=<id>]\n";
+    std::cerr << "usage: publish_test_library <folder> <nas destination> <work dir> <generation> [wrong-key] [library=<id>] [sensitive=<text>]\n";
     return 2;
   }
   const fs::path folder = fs::absolute(argv[1]);
@@ -83,10 +86,12 @@ int main(int argc, char** argv) {
   const std::uint64_t generation = std::stoull(argv[4]);
   bool wrong_key = false;
   std::string library_id = "e2e-library-1";  // library=<id>: another library, for pairing over one
+  std::string sensitive;
   for (int i = 5; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "wrong-key") wrong_key = true;
     else if (a.rfind("library=", 0) == 0 && a.size() > 8) library_id = a.substr(8);
+    else if (a.rfind("sensitive=", 0) == 0) sensitive = a.substr(10);
   }
   std::error_code ec;
   fs::create_directories(work, ec);
@@ -195,6 +200,20 @@ int main(int argc, char** argv) {
   b.settings_json = "{}";
   b.roots.push_back(rm);
   b.thumbs = thumbs->get();
+  if (!sensitive.empty()) {
+    for (const auto& f : seen) {
+      if (f.path.find(sensitive) != std::string::npos) b.sensitive_paths.push_back(f.path);
+    }
+    std::sort(b.sensitive_paths.begin(), b.sensitive_paths.end());
+    // Ten pixels on the long edge: as little to make out as the desktop's blurred tile.
+    b.blur_tile = [&](std::span<const std::uint8_t> jpeg) -> result<std::vector<std::uint8_t>> {
+      const fs::path in = work / "blur-in.jpg";
+      std::ofstream(in, std::ios::binary).write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+      auto small = shrink(in.string(), false, 10, work);
+      if (!small) return err(status::io);
+      return *small;
+    };
+  }
   // A large model file makes a copy long enough to interrupt on loopback.
   if (const char* model = std::getenv("MV_E2E_MODEL")) {
     b.model_spec = "ai-test";

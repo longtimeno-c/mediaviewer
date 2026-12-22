@@ -6,14 +6,18 @@
 # someone is using is never touched, and deletes it afterwards.
 #
 #   tools/ios/run-simulator-smoke.sh build-ios-sim/bin/mv_ios_core_smoke
+#   tools/ios/run-simulator-smoke.sh build-ios-appletvsimulator/bin/mv_ios_core_smoke tvOS
 set -euo pipefail
 
-binary="${1:?usage: run-simulator-smoke.sh <mv_ios_core_smoke built for the Simulator>}"
+binary="${1:?usage: run-simulator-smoke.sh <mv_ios_core_smoke built for the Simulator> [iOS|tvOS]}"
+platform="${2:-iOS}"
 read -r runtime devicetype <<<"$(xcrun simctl list runtimes -j | /usr/bin/python3 -I -c '
 import json, sys
-ios = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == "iOS" and r["isAvailable"]][-1]
-phones = [d for d in ios["supportedDeviceTypes"] if d["productFamily"] == "iPhone"]
-print(ios["identifier"], phones[-1]["identifier"])')"
+platform = sys.argv[1]
+family = {"iOS": "iPhone", "tvOS": "Apple TV"}[platform]
+runtime = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == platform and r["isAvailable"]][-1]
+devices = [d for d in runtime["supportedDeviceTypes"] if d["productFamily"] == family]
+print(runtime["identifier"], devices[-1]["identifier"])' "$platform")"
 
 udid="$(xcrun simctl create "mv-core-smoke-$$" "$devicetype" "$runtime")"
 trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; xcrun simctl delete "$udid" >/dev/null 2>&1 || true' EXIT

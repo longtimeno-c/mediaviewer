@@ -317,6 +317,16 @@ struct fake_merger final : runner {
 
 bool has(const std::string& tree, const char* text) { return tree.find(text) != std::string::npos; }
 
+// The host's command for `path` with these marks, as JSON: a Windows path's
+// backslashes escaped, as the hosts' own writer does.
+std::string marks_command(const std::string& path, const std::vector<std::string>& marked) {
+  mv::json::writer w;
+  w.begin_object().key("path").string(path).key("marked").begin_array();
+  for (const std::string& m : marked) w.string(m);
+  w.end_array().end_object();
+  return w.take();
+}
+
 }  // namespace
 
 TEST_CASE("merge card: offered for a found bracket, then the marks; its button runs it", "[enhance][merge]") {
@@ -368,7 +378,7 @@ TEST_CASE("merge card: offered for a found bracket, then the marks; its button r
   }
 
   // Two marked photos win over what was found, and start from their own guess.
-  eng.tool_command(R"({"path":")" + photo + R"(","marked":["/b/1.jpg","/b/2.jpg"]})");
+  eng.tool_command(marks_command(photo, {"/b/1.jpg", "/b/2.jpg"}));
   REQUIRE(host.wait([](const std::string& t) { return has(t, "Merge these 2 as HDR"); }));
 
   eng.event(kToolScreen, "go.merge", MV_SLOT_EVENT_CLICK, "");
@@ -398,7 +408,7 @@ TEST_CASE("merge card: offered for a found bracket, then the marks; its button r
     std::lock_guard lock(runner->m);
     runner->found.paths.clear();
   }
-  eng.tool_command(R"({"path":")" + photo + R"(","marked":[]})");
+  eng.tool_command(marks_command(photo, {}));
   CHECK(host.wait([](const std::string& t) { return !has(t, "card.merge"); }));
 }
 
