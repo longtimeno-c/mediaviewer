@@ -124,6 +124,7 @@ public static partial class IslandHost
                 0 => OpenFileSearch(),
                 1 => FileSearchEscape() ? FileSearchTook : FileSearchDeclined,
                 2 => FileSearchStep(value) ? FileSearchTook : FileSearchDeclined,
+                3 => OpenTimeline() ? FileSearchTook : FileSearchDeclined,
                 _ => FileSearchDeclined,
             };
         }
@@ -132,6 +133,21 @@ public static partial class IslandHost
             System.Diagnostics.Debug.WriteLine(ex);
             return unchecked((int)0x80004005);
         }
+    }
+
+    /// <summary>
+    /// Ctrl+Shift+T (#814) while the Local search command is not there: the pack
+    /// loads (or is loading) and All photos opens in the gallery once it attaches.
+    /// </summary>
+    private static bool OpenTimeline()
+    {
+        if (SearchChrome is ISearchChrome search) return search.RunCommand(SearchCommand.Timeline);
+        if (AiStarting() || StartAiOnDemand(open: false))
+        {
+            _timelineOpenPending = true;
+            return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -278,6 +294,7 @@ public static partial class IslandHost
             double top = _galleryRepeater.TransformToVisual(_galleryStack).TransformPoint(default).Y;
             double y = _galleryScroll.VerticalOffset - top;
             if (y <= 0) return 0;
+            if (GroupedFirstAt(y, out int grouped)) return grouped;  // #814: date groups' bands
             int row = (int)Math.Ceiling(y / GalleryRowStride);
             return Math.Min(row * GalleryColumns, Math.Max(0, GalleryItems.Count - 1));
         }

@@ -204,8 +204,42 @@ enum FixtureLibrary {
   }
 }
 
+/// The albums model's side of Memories for the fixtures: kept and dismissed in memory, so the
+/// shelf's Keep as album and Don't suggest can be tried. Not an album store.
+final class FixtureSuggestions: SuggestedCollections, @unchecked Sendable {
+  private let lock = NSLock()
+  private var state: [String: SuggestionState] = [:]
+
+  func states() async -> [String: SuggestionState] { lock.withLock { state } }
+  func keep(_ memory: Memory) async throws { lock.withLock { state[memory.id] = .kept } }
+  func dismiss(_ memory: Memory) async throws { lock.withLock { state[memory.id] = .dismissed } }
+}
+
 struct FixtureStore: LibraryStore {
   let world: FixtureWorld
+  private static let kept = FixtureSuggestions()
+  var suggestions: SuggestedCollections? { Self.kept }
+
+  /// On this day as a catalogue without places gives it, plus one trip (the fixtures have no
+  /// positions): the newest run of three days in a row at least half a year back, "Iceland".
+  func moments(today: Int) async throws -> [Memory] {
+    let days = try await timeline(days: nil).days.filter { $0.key != 0 }
+    let (y, md) = (today / 10000, today % 10000)
+    var out = days.filter { Memory.onThisDay($0.key, today: today) }.map {
+      Memory(kind: .onThisDay, first: $0.key, last: $0.key, count: $0.range.count, cover: $0.cover, name: "")
+    }
+    let before = (y * 10000 + md) - 5000  // about half a year
+    for i in 0..<max(0, days.count - 2) where days[i].key < before {
+      let run = days[i...(i + 2)].map(\.key)
+      guard run[1] == run[0] - 1, run[2] == run[1] - 1 else { continue }
+      let three = days[i...(i + 2)]
+      let busiest = three.max { $0.range.count < $1.range.count }
+      out.append(Memory(kind: .trip, first: run[2], last: run[0], count: three.reduce(0) { $0 + $1.range.count },
+                        cover: busiest?.cover, name: "Iceland"))
+      break
+    }
+    return out
+  }
 
   func list(in scope: LibraryScope) async throws -> any MediaList {
     if world.libraryFails { throw MediaFailure.synologyUnreachable }

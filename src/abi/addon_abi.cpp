@@ -27,9 +27,11 @@
 #include "addon/catalogue_port.h"
 #include "addon/host.h"
 #include "addon/index_locations.h"
+#include "addon/sensitive_set.h"
 #include "addon/manifest.h"
 #include "addon/open_json.h"
 #include "abi/addon_media.h"
+#include "image/sensitive_blur.h"
 #include "addon/store.h"
 #include "core/json.h"
 #include "image/thumb.h"
@@ -209,6 +211,9 @@ bool capture_info(const std::string& path, mv_addon_capture& out) {
 
 // The viewer's own JPEG-512 cache: a hit, or made now on the calling worker.
 // Stills only; a clip's poster needs the player and shows as a ▶ tile.
+// #833: a picture blurred now (addon/sensitive_set) gives its blurred copy, as
+// the folder's tiles do: Local search's result tiles, Collections' covers and
+// items, an add-on screen's grid. The Mac's twin is addons_mac.mm thumbnail().
 mv::result<std::string> thumbnail(const std::string& path) {
   auto& store = addon_thumbs();
   if (!store.is_open()) {
@@ -217,11 +222,15 @@ mv::result<std::string> thumbnail(const std::string& path) {
   }
   MV_TRY(mv::io::file_stat st, mv::io::stat_path(path));
   const mv::image::thumb_key key{path, st.mtime_unix, st.size};
-  MV_TRY(std::string hit, store.lookup(key));
-  if (!hit.empty()) return hit;
-  MV_TRY(auto bytes, mv::io::read_all(path));
-  MV_TRY(auto jpeg, mv::image::make_thumb_jpeg(bytes));
-  return store.store(key, jpeg);
+  MV_TRY(std::string tile, store.lookup(key));
+  if (tile.empty()) {
+    MV_TRY(auto bytes, mv::io::read_all(path));
+    MV_TRY(auto jpeg, mv::image::make_thumb_jpeg(bytes));
+    MV_TRY(std::string made, store.store(key, jpeg));
+    tile = std::move(made);
+  }
+  if (!mv::addon::is_sensitive(path)) return tile;
+  return mv::image::blurred_thumb_file(store, path, st.mtime_unix, st.size, -1, tile);
 }
 
 }  // namespace
@@ -746,6 +755,7 @@ MV_API mv_status MV_CALL mv_addon_unload(const char* id) {
     if (std::string_view(id) == "ai") {
       mv::addon::catalogue::set_provider({});  // nothing calls into the pack's phone entries from here
       mv::addon::retract_index_locations();
+      mv::addon::retract_sensitive();  // #833: returns once no call is inside the pack
       mv::addon::wait_index_locations_idle();
     }
     gone.addon.reset();  // shutdown, then unload; outside the lock
@@ -764,6 +774,7 @@ MV_API mv_status MV_CALL mv_addon_quit(void) {
     // #398: no index walk starts now; one in flight stops at its next row.
     // Not waited on: the pack is abandoned, never unmapped.
     mv::addon::retract_index_locations();
+    mv::addon::retract_sensitive();
     // Phone access's link no longer calls the pack (host table catalogue_*).
     mv::addon::catalogue::set_provider({});
     for (auto& [id, entry] : all) {
@@ -891,6 +902,7 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
     svc.jpeg_shrink = &mv::addon::media::jpeg_shrink;     // the phone's catalogue
     svc.jpeg_face_crop = &mv::addon::media::jpeg_face_crop;  // its People covers
     svc.face_hints = &mv::addon::media::face_hints;          // People: faces the camera marked
+    svc.jpeg_sensitive_blur = &mv::image::blur_thumb_jpeg;  // #833: blurred tiles in shared packs
     svc.thumbnail_make = &mv::addon::media::make_thumbnail_jpeg;
     if (std::string_view(id) == "ai" && door == load_door::host) {
       svc.ai_hold_models = g_ai_hold_models.exchange(0, std::memory_order_acq_rel) != 0;
@@ -919,9 +931,12 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
     if (std::string_view(id) == "ai") {
       const auto* ai = static_cast<const mv_ai_api*>(it->second.addon->query(MV_AI_INTERFACE));
       mv::addon::publish_index_locations(mv::addon::ai_index_locations(ai));
+      mv::addon::publish_sensitive(mv::addon::ai_sensitive(ai));  // #833: what the tiles blur
       mv::addon::publish_ai_eyes(mv::addon::ai_eyes(ai));  // edit-adjust slice 6
       mv::addon::publish_ai_faces(mv::addon::ai_faces(ai));  // edit-refresh S10: Restore faces
       mv::addon::publish_ai_person_faces(mv::addon::ai_person_faces(ai));  // Faces donors (2026-11-07)
+      mv::addon::publish_ai_same_size(mv::addon::ai_same_size(ai));  // albums: a moved file
+      mv::addon::publish_ai_suggestions(mv::addon::ai_suggestions(ai));  // suggested albums
       // The phone's catalogue for the Phone access add-on (host table catalogue_*,
       // docs/plans/phone-access-addon.md §2): the writer only.
       if (!reader) mv::addon::catalogue::set_provider(mv::addon::catalogue::from_ai(ai));

@@ -40,6 +40,12 @@ struct ViewerScreen: View {
   @State private var confirmingDelete = false
   @State private var deleting = false
   @State private var deleteFailure: String?
+  /// Add to Album (docs/plans/albums.md §7): the item on screen, while its sheet shows.
+  @State private var addingTo: [MediaItem]?
+  @State private var hasCollections = false
+  /// #833: bumped when something is shown or blurred again, so the Show bar reads again.
+  @State private var sensitiveTurn = 0
+  @AppStorage(Preferences.sensitiveCheck) private var showNeedsCheck = false
 
   private struct ScreenEdges: Equatable {
     var bottom: CGFloat = 0
@@ -74,7 +80,12 @@ struct ViewerScreen: View {
       if chromeShown && !pulling {
         chrome.transition(.opacity)
       }
+      if currentBlurred && !pulling {
+        SensitiveBar { showCurrent() }
+          .transition(.opacity)
+      }
     }
+    .onReceive(NotificationCenter.default.publisher(for: SensitiveImages.changed)) { _ in sensitiveTurn += 1 }
     .onGeometryChange(for: ScreenEdges.self) { proxy in
       ScreenEdges(bottom: proxy.frame(in: .global).maxY + proxy.safeAreaInsets.bottom, safe: proxy.safeAreaInsets)
     } action: { screen = $0 }
@@ -101,6 +112,10 @@ struct ViewerScreen: View {
     .navigationTransition(.zoom(sourceID: "\(request.context)/\(index)", in: namespace))
     .interactiveDismissDisabled(zoomed)
     .sharesOriginals(transfer)
+    .sheet(isPresented: Binding(get: { addingTo != nil }, set: { if !$0 { addingTo = nil } })) {
+      AddToCollectionSheet(items: addingTo ?? []).environment(model).preferredColorScheme(.dark)
+    }
+    .task { hasCollections = await model.services.collections.isAvailable() }
     .presentationBackground(.black)
   }
 
@@ -114,8 +129,28 @@ struct ViewerScreen: View {
     if watching, request.entries[new].item.kind == .clip { openClip(at: new) }
   }
 
+  /// #833: the item on screen is blurred (the desktop's set) and not shown yet.
+  private var currentBlurred: Bool {
+    _ = sensitiveTurn
+    return model.services.sensitive?.isBlurred(current.item) ?? false
+  }
+
+  /// Show: Face ID first when Settings asks for it, then the picture (or the clip's Play) until
+  /// the app leaves the screen.
+  private func showCurrent() {
+    let item = current.item
+    Task {
+      if showNeedsCheck, DeviceOwnerCheck().kind() != nil {
+        guard await DeviceOwnerCheck().check(reason: SensitiveCopy.checkReason) else { return }
+      }
+      model.services.sensitive?.reveal(item)
+    }
+  }
+
   private func openClip(at position: Int) {
     guard request.entries.indices.contains(position), request.entries[position].item.kind == .clip else { return }
+    // A blurred clip plays only once shown.
+    if model.services.sensitive?.isBlurred(request.entries[position].item) == true { return }
     live.open(request.entries[position], at: position, clips: model.services.clips)
   }
 
@@ -196,6 +231,12 @@ struct ViewerScreen: View {
             .accessibilityLabel("Close")
             .accessibilityIdentifier(zoomed ? "viewer-close-zoomed" : "viewer-close")
           ShareOriginalButton(item: current.item, transfer: transfer)
+          if hasCollections {
+            Button { addingTo = [current.item] } label: { Image(systemName: "rectangle.stack.badge.plus") }
+              .buttonStyle(ChromeIconStyle())
+              .accessibilityLabel("Add to Album")
+              .accessibilityIdentifier("viewer-add-to-album")
+          }
           Spacer(minLength: 0)
           // There for every photo once this library has let one be deleted, so it does not come
           // and go (pushing Save under a finger) as photos are swiped; one this phone may not
@@ -235,7 +276,7 @@ struct ViewerScreen: View {
           .dynamicTypeSize(...DynamicTypeSize.xxLarge)
           .padding(.top, 7)
           // Clear of the buttons at each end: a third on the right when Delete is there.
-          .padding(.leading, 96)
+          .padding(.leading, hasCollections ? 148 : 96)
           .padding(.trailing, showsDelete ? 148 : 96)
       }
       .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { headerBottom = $0 }
@@ -594,4 +635,33 @@ struct LocationCard: View {
     String(format: "%.5f° %@, %.5f° %@", abs(point.latitude), point.latitude < 0 ? "S" : "N",
            abs(point.longitude), point.longitude < 0 ? "W" : "E")
   }
+}
+
+/// #833: over a blurred picture, what it is and the one way to see it. Says nothing of what the
+/// picture is: someone looking over a shoulder learns only that it is covered.
+private struct SensitiveBar: View {
+  let show: () -> Void
+
+  var body: some View {
+    VStack(spacing: 12) {
+      Image(systemName: "eye.slash.fill").font(.title2).accessibilityHidden(true)
+      Text(SensitiveCopy.covered).font(.callout.weight(.medium)).multilineTextAlignment(.center)
+      Button(SensitiveCopy.show, action: show)
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("sensitive-show")
+    }
+    .foregroundStyle(.white)
+    .padding(20)
+    .background(RoundedRectangle(cornerRadius: 16).fill(.black.opacity(0.55)))
+    .accessibilityElement(children: .contain)
+  }
+}
+
+enum SensitiveCopy {
+  static let covered = "This picture may be sensitive."
+  static let show = "Show"
+  static let checkReason = "Show this picture"
+  static let settingsTitle = "Sensitive content"
+  static let checkToggle = "Require Face ID to show"
+  static let footer = "Pictures your Mac or PC blurs (Settings → Local search → Sensitive content there) are blurred here too. Show lasts until you leave the app."
 }

@@ -538,6 +538,7 @@ add_library(mv_image STATIC
   src/image/upload.cpp
   src/image/tiles.cpp
   src/image/thumb.cpp
+  src/image/sensitive_blur.cpp
   src/image/thumb_store.cpp
   src/image/page_thumbs.cpp
   src/image/page_thumbs.h
@@ -805,7 +806,9 @@ file(GENERATE
 # (docs/design/08 "Execution & UX"; docs/design/12 2026-09-25). Beside MediaViewer.exe; no
 # mv_ prefix, so tools/package/build-release.ps1 ships it in the payload.
 add_executable(MediaViewerClipJob tools/clipjob/main.cpp)
-target_link_libraries(MediaViewerClipJob PRIVATE mv_clip mv_project_options shell32)  # shell32: CommandLineToArgvW (the phone's conversion)
+target_link_libraries(MediaViewerClipJob PRIVATE mv_clip mv_image mv_project_options shell32)  # shell32: CommandLineToArgvW (the phone's conversion)
+# Issue #835: the server's small JPEGs (--thumb), through the viewer's own still pipeline.
+target_compile_definitions(MediaViewerClipJob PRIVATE MV_CLIPJOB_THUMBS=1)
 target_include_directories(MediaViewerClipJob PRIVATE src)
 mv_asan_runtime_beside(MediaViewerClipJob)
 
@@ -831,13 +834,15 @@ include("${CMAKE_SOURCE_DIR}/cmake/driftwire.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/phone.cmake")
 # Another desktop opens the host's drives (docs/plans/desktop-client.md): part of the app.
 include("${CMAKE_SOURCE_DIR}/cmake/remote.cmake")
+# Albums (docs/plans/albums.md): part of the app.
+include("${CMAKE_SOURCE_DIR}/cmake/album.cmake")
 
 # Milestone H: host table v2's pixels (src/abi/addon_media.h) over the viewer's
 # still pipeline, the clip sampler and the JPEG-512 cache. In the base app;
 # it knows no add-on. The AI pack itself is cmake/ai.cmake.
 add_library(mv_addon_media STATIC src/abi/addon_media.cpp src/abi/addon_media.h src/addon/media.h)
 target_include_directories(mv_addon_media PUBLIC src src/abi/include)
-target_link_libraries(mv_addon_media PUBLIC mv_core mv_io PRIVATE mv_image mv_clip mv_edit mv_meta)
+target_link_libraries(mv_addon_media PUBLIC mv_core mv_io PRIVATE mv_addon mv_image mv_clip mv_edit mv_meta)  # mv_addon: #833 blurred moment tiles
 
 # Milestone H: the AI pack (mv_ai, packed separately; never installed with the
 # app) and its WinUI chrome. cmake/ai.cmake.
@@ -897,6 +902,8 @@ add_library(mediaviewer_core SHARED
   src/abi/host_tray_glue.h
   src/abi/remote_abi.cpp
   src/abi/remote_source.h
+  # Albums (docs/plans/albums.md): mv_albums_*.
+  src/abi/album_abi.cpp
   src/abi/include/mediaviewer/mediaviewer_crash.h
   src/abi/video_session.h
   src/abi/guard.h
@@ -916,7 +923,7 @@ target_link_libraries(mediaviewer_core PRIVATE mv_core mv_image mv_canvas mv_io 
   # Only the server menu's objects (host_tray, self_host) are pulled from mv_phone: the
   # desk, the link and the card are the Phone access add-on's. mv_remote: another
   # computer's folders (docs/plans/desktop-client.md).
-  mv_phone mv_remote)
+  mv_phone mv_remote mv_album_store)
 set_target_properties(mediaviewer_core PROPERTIES OUTPUT_NAME "mediaviewer_core")
 add_library(mv::abi ALIAS mediaviewer_core)
 
@@ -1208,6 +1215,9 @@ if(MV_BUILD_TESTS)
   add_executable(mv_tests
     tests/crt_no_dialogs.cpp
     tests/test_result.cpp
+    # docs/plans/albums.md: the album model, its merge and conflict rule, the store.
+    tests/test_album.cpp
+    tests/test_album_abi.cpp
     # docs/plans/desktop-client.md: another desktop opens the host's drives (loopback).
     tests/test_desktop_client.cpp
     # §6a: a paired server's LAN share in the Finder: when and what to mount.
@@ -1217,6 +1227,7 @@ if(MV_BUILD_TESTS)
     tests/test_spsc_ring.cpp
     tests/test_job_system.cpp
     tests/test_boot_timeline.cpp
+    tests/test_gallery_groups.cpp  # #814: the gallery's date groups, capture_day
     tests/test_abi_roundtrip.cpp
     tests/test_pacer.cpp
     tests/test_input_state.cpp
@@ -1375,6 +1386,7 @@ if(MV_BUILD_TESTS)
     tests/test_os_integration.cpp
     tests/test_thumb_pixels.cpp
     tests/test_thumb_store.cpp
+    tests/test_sensitive_blur.cpp
     # #612: Settings -> Storage.
     tests/test_storage.cpp
     tests/test_thumb_request.cpp
@@ -1430,7 +1442,7 @@ if(MV_BUILD_TESTS)
               -c Release)
     set_tests_properties(updater_manifest_verification PROPERTIES TIMEOUT 300 LABELS updater)
   endif()
-  target_link_libraries(mv_tests PRIVATE
+  target_link_libraries(mv_tests PRIVATE mv_album_store mv_serve_albums
     ${MV_SQLITE_TARGET}  # docs/design/26: the Photos backup engine's manifest
     mv_remote
     mv_wire
@@ -1529,6 +1541,7 @@ if(MV_BUILD_TESTS)
     tests/test_content_hash.cpp
     tests/test_verified_copy.cpp
     tests/test_addon_manifest.cpp
+    tests/test_sensitive_set.cpp  # #833: mv_addon's set (mv_tests has no mv_addon on Windows)
     tests/test_open_addons.cpp
     tests/test_addon_contributions.cpp
     tests/test_addon_screens.cpp
@@ -1598,9 +1611,12 @@ if(MV_BUILD_TESTS)
     tests/test_phone_chain.cpp
     tests/test_catalogue_packed.cpp
     tests/test_ai_face_refine.cpp
+    tests/test_ai_suggest.cpp  # suggested albums (docs/plans/albums.md §8)
     tests/test_ai_infer.cpp
     tests/test_ai_audio.cpp
     tests/test_ai_query.cpp
+    tests/test_ai_timeline.cpp  # #814, #815: date buckets, on this day, trips
+    tests/test_ai_sensitive.cpp
     tests/test_ai_documents.cpp
     tests/test_ai_docs.cpp
     tests/test_ai_tiers.cpp

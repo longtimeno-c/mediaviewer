@@ -37,6 +37,9 @@
 #include "wire/owner_pass.h"
 #include "wire/secrets.h"
 #include "wire/serve.h"
+#if defined(MV_SERVE_ALBUMS)
+#include "addons/driftwire/serve_albums.h"
+#endif
 #include "addons/driftwire/transfer.h"
 #include "core/json.h"
 
@@ -280,6 +283,10 @@ int run_service(const args& a, bool test_hooks, const std::string& data, secrets
   o.vpn = true;  // the NAS as a VPN host, when its owner turns it on (a host runs its own relay)
   o.devices_lock = data + "/serve-devices.lock";
   o.save_config = [path = data + "/" + kConfigFile](const serve::config& c) { return write_config(path, c); };
+#if defined(MV_SERVE_ALBUMS)
+  // The library's albums, beside serve.json (docs/plans/albums.md §3).
+  o.albums = serve::album_hooks_for(std::make_shared<serve::album_book>(data));
+#endif
   // Clips the phone can't play (docs/plans/phone-clip-convert.md): with the app's clip helper.
   if (!a.convert_helper.empty()) {
     convert_check found;
@@ -287,6 +294,8 @@ int run_service(const args& a, bool test_hooks, const std::string& data, secrets
     print(o.converter ? "driftwire serve: converting clips for phones with " + found.family + "\n"
                       : std::string("driftwire serve: no hardware video encoder found; phones keep the download\n"));
   }
+  // Small JPEGs of the pictures for a desktop's tiles (issue #835), from the same helper.
+  if (!a.convert_helper.empty()) o.thumbs = start_thumbs(a.convert_helper, data + "/thumb-cache");
   auto srv = serve::server::start(o);
   if (!srv) {
     if (srv.error() == status::not_found) return fail("no access key yet: run `driftwire serve init` first.", 1);

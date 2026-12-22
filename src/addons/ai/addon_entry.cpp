@@ -261,6 +261,20 @@ mv_status MV_CALL t_person_faces_json(void* ctx, uint64_t person, char* out, uin
     return write_out(eng(ctx).person_faces_json(static_cast<std::int64_t>(person)), out, cap, needed);
   });
 }
+mv_status MV_CALL t_assets_of_size_json(void* ctx, uint64_t size, char* out, uint32_t cap, uint32_t* needed) {
+  return guard([&]() -> mv_status {
+    auto r = eng(ctx).assets_of_size_json(size);
+    if (!r) return static_cast<mv_status>(r.error());
+    return write_out(*r, out, cap, needed);
+  });
+}
+mv_status MV_CALL t_album_suggestions_json(void* ctx, char* out, uint32_t cap, uint32_t* needed) {
+  return guard([&]() -> mv_status {
+    auto r = eng(ctx).album_suggestions_json();
+    if (!r) return static_cast<mv_status>(r.error());
+    return write_out(*r, out, cap, needed);
+  });
+}
 mv_status MV_CALL t_person_rename(void* ctx, uint64_t person, const char* name) {
   return guard([&] {
     if (!name) return MV_ERR_INVALID_ARG;
@@ -430,6 +444,19 @@ mv_status MV_CALL t_people_reanalyse(void* ctx) {
     return r ? MV_OK : to_mv(r.error());
   });
 }
+mv_status MV_CALL t_each_sensitive(void* ctx, mv_addon_path_fn visit, void* user, uint64_t* out_generation) {
+  return guard([&] {
+    if (!visit) return MV_ERR_INVALID_ARG;
+    std::uint64_t gen = 0;
+    const std::vector<std::string> paths = eng(ctx).sensitive_paths(&gen);
+    if (out_generation) *out_generation = gen;
+    for (const std::string& p : paths) {
+      if (visit(user, p.c_str()) == 0) return MV_ERR_CANCELLED;
+    }
+    return MV_OK;
+  });
+}
+uint64_t MV_CALL t_sensitive_generation(void* ctx) { return eng(ctx).sensitive_generation(); }
 mv_status MV_CALL t_each_location(void* ctx, mv_addon_location_fn visit, void* user) {
   return guard([&] {
     if (!visit) return MV_ERR_INVALID_ARG;
@@ -642,6 +669,54 @@ void MV_CALL shutdown(void* addon) {
   }
 }
 
+// ---- timeline, on this day, trips (#814, #815) ---------------------------------------
+// The answer is computed once: a buffer retry takes the text the first call made.
+mv_status json_answer(const std::string& key, const std::function<mv::result<std::string>()>& make, char* out,
+                      uint32_t cap, uint32_t* needed) {
+  mv_status bad = MV_OK;
+  const mv_status s = write_out_once(key, [&] {
+    auto r = make();
+    if (!r) {
+      bad = to_mv(r.error());
+      return std::string();
+    }
+    return std::move(*r);
+  }, out, cap, needed);
+  return bad != MV_OK ? bad : s;
+}
+mv_status MV_CALL t_timeline_json(void* ctx, const char* scope_dir, uint32_t scope, uint32_t kinds, char* out,
+                                  uint32_t cap, uint32_t* needed) {
+  return guard([&] {
+    const std::string key = "timeline:" + std::to_string(scope) + ":" + std::to_string(kinds) + ":" + str(scope_dir);
+    return json_answer(key, [&] { return eng(ctx).timeline_json(str(scope_dir), scope, kinds); }, out, cap, needed);
+  });
+}
+mv_status MV_CALL t_timeline_items_json(void* ctx, const char* ranges, const char* scope_dir, uint32_t scope,
+                                        uint32_t kinds, char* out, uint32_t cap, uint32_t* needed) {
+  return guard([&] {
+    if (!ranges) return MV_ERR_INVALID_ARG;
+    const std::string key = "timeline_items:" + std::string(ranges) + ":" + std::to_string(scope) + ":" +
+                            std::to_string(kinds) + ":" + str(scope_dir);
+    return json_answer(key, [&] { return eng(ctx).timeline_items_json(ranges, str(scope_dir), scope, kinds); }, out,
+                       cap, needed);
+  });
+}
+mv_status MV_CALL t_moments_json(void* ctx, int32_t today, const char* scope_dir, uint32_t scope, uint32_t kinds,
+                                 char* out, uint32_t cap, uint32_t* needed) {
+  return guard([&] {
+    const std::string key = "moments:" + std::to_string(today) + ":" + std::to_string(scope) + ":" +
+                            std::to_string(kinds) + ":" + str(scope_dir);
+    return json_answer(key, [&] { return eng(ctx).moments_json(today, str(scope_dir), scope, kinds); }, out, cap,
+                       needed);
+  });
+}
+mv_status MV_CALL t_asset_thumb(void* ctx, int64_t asset, char* out, uint32_t cap) {
+  return guard([&] {
+    auto r = eng(ctx).asset_thumb(asset);
+    return r ? write_out(*r, out, cap, nullptr) : to_mv(r.error());
+  });
+}
+
 const void* MV_CALL query(void* addon, const char* interface_id) {
   if (!addon || !interface_id) return nullptr;
   if (std::strcmp(interface_id, MV_AI_INTERFACE) != 0) return nullptr;
@@ -732,6 +807,8 @@ mv_status make(uint32_t host_api, const mv_host_api* host, mv_addon_api* out, bo
     a.photos_access = &t_photos_access;
     a.people_in_json = &t_people_in_json;
     a.people_dedupe = &t_people_dedupe;
+    a.assets_of_size_json = &t_assets_of_size_json;  // albums
+    a.album_suggestions_json = &t_album_suggestions_json;  // suggested albums
 
     a.people_reanalyse = &t_people_reanalyse;
     a.each_location = &t_each_location;
@@ -749,6 +826,12 @@ mv_status make(uint32_t host_api, const mv_host_api* host, mv_addon_api* out, bo
     a.person_refine_json = &t_person_refine_json;  // 2026-11-02, in detail
     a.people_dedupe_json = &t_people_dedupe_json;
     a.faces_json = &t_faces_json;              // edit-refresh S10
+    a.timeline_json = &t_timeline_json;          // #814
+    a.timeline_items_json = &t_timeline_items_json;
+    a.moments_json = &t_moments_json;            // #815
+    a.asset_thumb = &t_asset_thumb;
+    a.each_sensitive = &t_each_sensitive;      // #833
+    a.sensitive_generation = &t_sensitive_generation;
 
     *out = mv_addon_api{};
     out->struct_size = sizeof(mv_addon_api);

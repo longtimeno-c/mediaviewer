@@ -449,8 +449,8 @@ TEST_CASE("survey: Shift+G, arrows, Enter and Esc; cull keys reach the focused s
   CHECK(r.on_key(down(char_key('G'), mod_shift), s).command == command_id::survey_toggle);
   CHECK(r.on_key(down(key::left), s).command == command_id::survey_left);
   CHECK(r.on_key(down(key::right), s).command == command_id::survey_right);
-  CHECK(r.on_key(down(key::up), s).command == command_id::survey_up);
-  CHECK(r.on_key(down(key::down), s).command == command_id::survey_down);
+  CHECK(r.on_key(down(key::up), s).command == command_id::gallery_up);
+  CHECK(r.on_key(down(key::down), s).command == command_id::gallery_down);
   // A / D walk the folder in every mode: survey refuses them rather than leave the grid.
   CHECK(r.on_key(down(char_key('D')), s).blocked);
   CHECK(r.on_key(down(key::enter), s).command == command_id::survey_open);

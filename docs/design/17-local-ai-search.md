@@ -398,6 +398,7 @@ and retract it before unload (unload waits for walks). Stale or removed → `MV_
   | `search.similar` (Find similar) | `Ctrl+Shift+F` | `⌘⇧F` |
   | `search.next_match` / `search.prev_match` | `N` / `Shift+N` | same |
   | Find this person | `Ctrl+Shift+P` | see [16](16-commands.md) |
+  | `timeline.open` (Timeline) | `Ctrl+Shift+T` | `⌘⇧T` |
 
 - **Index this folder and subfolders:** offered for an unindexed folder with Core installed.
 - **Status pill** (never modal; `mv_ai_status`): progress ring, active root, rate, ETA range from
@@ -449,6 +450,7 @@ POD, opaque ids, `[no-block]` / worker annotations, append-only (`struct_size`).
 | People | `faces_enable`, `people_json`, `people_in_json`, `person_faces_json`, `person_rename`, `person_merge`, `face_reject`, `face_split`, `search_person`, `search_this_person`, `face_thumb`, `person_refine`, `people_dedupe`, `people_reanalyse`, review entries (*People*) |
 | Sharing | `export_index`, `inspect_export`, `import_index`, `transfer_json`, `transfer_cancel` |
 | Photos library (Mac) | `index_photos_library`, `photos_access` |
+| Timeline | `timeline_json`, `timeline_items_json`, `moments_json`, `asset_thumb` |
 
 `mv_ai_reader_get` (`MV_AI_READER_ENTRY_SYMBOL`) builds the engine read-only for the Final Cut Pro
 agent. The host table (`mediaviewer_addon.h`, append-only, every layout served) gives pixels
@@ -789,6 +791,93 @@ or clips, or **one when fewer than 100 are in view** (`people_min_faces`).
 + Subfolders" (default + Subfolders, follows the viewer's folder, absent with no folder, not
 persisted). Settings shows the first 24 people and "Show all N" (Mac `AllPeopleSheet`, lazy).
 
+## Timeline, On this day and trips
+
+Issues #814 and #815. A year → month → day view of the index on both desktop chromes, and of the
+catalogue on the phone, with Memories (On this day, trips) above it. Everything is computed on the
+device; nothing is sent anywhere.
+
+**One accessor for the day.** `timeline::capture_day(taken_at, now)` (`src/addons/ai/timeline.h`) is
+the only place a capture time becomes a day. `taken_at` is the camera's wall clock read as UTC, so
+the day is floor division: no time zone, and the same answer on every machine. It gives No date for
+a missing time, 0, anything before 1825, and anything more than a day after `now`. The grouping
+reads whatever `assets.taken_at` (desktop) and the catalogue's `taken_at` (phone) hold, so a change
+to how capture times are derived reaches the timeline without touching it. On the desktop a Photos
+asset with no `taken_at` uses its Photos creation date, as search does.
+
+**Buckets.** `bucket_days` puts items in days, newest first, with No date as its own bucket after the
+oldest day. A day's cover is its most preferred item (rating × 2, rejected −10, a photo +1), then the
+one nearest the middle of the day. `months_of` and `years_of` take the busiest day's cover. The query
+is `index_db::dated_assets` (`ORDER BY taken_at DESC, id DESC` over the index
+`assets_taken(taken_at, kind)`, added with `CREATE INDEX IF NOT EXISTS` on open, not a schema step).
+On a 25k-item list the bucketing is a single pass. Thumbnails are asked for only as tiles come on
+screen.
+
+**On this day.** The same month and day in earlier years, newest first. On 28 February in a year
+that is not a leap year, 29 February is included.
+
+**Trips.**
+
+- *Day positions.* Each located day is placed at the median of its items' positions. (0, 0) and
+  impossible points are skipped.
+- *Homes.* The 0.5° cell with the most days is a home, and so is any other cell holding ≥ 20 % of
+  the days. No home means no trips: the top cell must hold at least two days.
+- *Away days.* A day more than 80 km from every home is away. Away days run into one trip when they
+  are adjacent, or when a gap of up to two days separates points within 500 km of each other. A day
+  at home ends a trip.
+- *Size.* A trip needs at least two days and three located items.
+- *Name.* Built from Places' labels (`place_labels`, at most 24 points per trip). Within one country
+  the name is a town shared by ≥ 3/5 of the labels, else such a region, else the country. Two
+  countries give "A and B"; more give "A and N more".
+- *Without Places.* A trip with no labels is shown by its dates alone (`"places": false`). People is
+  not used.
+
+**Desktop.** No view of its own (owner, 2026-12-14: one place to browse); the timeline is the
+gallery's date groups (docs/design/16 "Gallery").
+
+- *Opening it.* ⌘⇧T / Ctrl+Shift+T (`timeline_open`; it loads the pack on demand like search) opens
+  **All photos** in the gallery: every indexed photo and clip (`timeline_items_json`, all of time
+  and No date, with each item's day), newest first, No date last, grouped by month. Mac:
+  `AllPhotos.swift` in AI.bundle; Windows: `AllPhotos.cs` in `MediaViewer.Ai.Chrome`.
+- *Memories.* `moments_json` (On this day, then trips) becomes a row of cards above the groups,
+  each a run of All photos' positions (first, count, cover); a card opens the viewer at its first
+  item.
+- *Groups.* The gallery's Group control (None / Days / Months / Years) works on any date-ordered
+  listing: All photos, or a folder sorted by date taken (choosing a group sorts a folder so). A
+  folder's days come from the tag pass through the same accessor (`calendar::capture_day`); while
+  grouped, the sort puts No date last (`sort_order.undated_last`). Each group starts a row and has
+  a header ("December 2024 · 291"); the arrow keys move by those rows (`io/gallery_groups.h`).
+
+**Phone.**
+
+- *Catalogue.* `mobile::catalogue::timeline()` and `moments(today)` (`src/mobile/catalogue.*`) group
+  the rows already in memory, through the same `timeline.h` functions and with the same accessor.
+  They are reached through `MV_MOBILE_SCOPE_TIMELINE` / `MV_MOBILE_SCOPE_DAYS`,
+  `mv_mobile_list_day_count/at` and `mv_mobile_library_moments`. Trip names come from the
+  catalogue's `place` column, so a library published without Places has unnamed trips.
+- *Screen.* All media itself (`LibraryTimeline.swift`, owner 2026-12-14: on the main screen, not a
+  separate view). Under the folders: Memories, a row of On this day and trip cards that open the
+  viewer on their days, then a Years / Months / Days switch. Days is the grid with a header per day,
+  No date last, and a scrubber down the right edge that goes month by month; a month or year tile
+  goes to its first day.
+- *Kept and dismissed.* Owner, 2026-12-14: trips and On this day are suggested collections of the
+  one collection type that albums owns (`docs/plans/albums.md` §8). Until that type lands they reach
+  it through one narrow seam: in the core `timeline::suggest` / `timeline::suggested` (a stable id,
+  kind, day range, name, place, cover, count), on the phone `LibraryStore.suggestions`
+  (`SuggestedCollections`: states, keep, dismiss), nil until a library has albums. The id is albums'
+  own `mv::album::suggestion_id` (`src/album/album.h`, #819), worked out here by the formula that
+  header documents until that code is on main: 32 hex of two FNV-1a hashes of
+  `mv.collection.v1|kind|first|last|place|` with no people. On this day has first = last = the
+  earlier day and no place; a trip's place is its median floored to whole degrees (`38,-10`), not
+  its name, so a renamed place never brings a dismissed trip back. It is the same on every device
+  and every run; `moments_json` (with `place`)
+  and `mv_mobile_moment.id` carry it. A card's menu has Keep as album and Don't suggest this; a kept
+  one wears an Album badge. The Days headers name the trip or On this day memory a day belongs to,
+  and a month or year tile holding a trip has an airplane beside its count.
+- *Not offered.* File mode has no catalogue and so no timeline.
+- *No format change.* The catalogue schema and the wire format are unchanged: the timeline reads
+  the existing `taken_at`, `lat`, `lon` and `place` columns.
+
 ## Sharing an index
 
 `src/addons/ai/transfer.*`, `export_index` / `inspect_export` / `import_index`. A one-off merge.
@@ -919,6 +1008,65 @@ CC0 / public-domain files (B/32, CPU) and publishes under a fixed id and the sam
   `static_base`.
 - **Forget:** `mv_link_shut_down` stops reads and returns once core writers are done and refuse
   more; app writers run under `LinkConnection.whileLive`.
+
+## Sensitive content
+
+Issue #833. Owner calls of 2026-12-14 are in the issue.
+
+**Off by default.** It is turned on only in Settings → Local search → Sensitive content, and
+nothing offers it anywhere else. While it is off, `sensitive_generation()` is 0 and nothing is
+blurred.
+
+**Scoring.**
+- The score comes from LAION's safety head (MIT, pinned) on the CLIP vectors the index already
+  holds. No new model runs on the pictures.
+  - `tools/package/sensitive-export.py` converts each tower's head to `sensitive.bin`
+    (`MVSHEAD1`: norm, dense, relu, then sigmoid; H/14 ends with a clamp, as clip-retrieval does).
+  - Model.json names the head and three levels (Low, Standard, High). The levels are from
+    `tools/ai-eval/sensitive-eval.py` on LAION's labelled test set only; the results are in
+    `docs/perf/sensitive-eval.md`.
+- `score_sensitive` runs in the control loop after tags, in 2 s slices that yield to the viewer.
+  It writes table `sensitive(asset_id, spec, score, pts_ms, frames)`.
+- A clip takes `combine_moments`: with three or more moments, `min(best, second + 0.15)`, so one
+  odd frame does not flag a whole clip.
+
+**Marks and Show.**
+- Right-click "This isn't sensitive" and "Blur this one" are marks in table `sensitive_mark`,
+  keyed by (file name, mtime, size), so they survive moves and re-indexing. They are the only
+  thing remembered.
+- "Show" lasts until quit (`addon/sensitive_set`), or on the phone until it leaves the screen.
+- Neither table is in a `.mvindex` transfer. "Forget my choices" clears the marks.
+
+**Where it shows.**
+- Desktop:
+  - Tiles and filmstrip show the blurred copy (`image/sensitive_blur`: area average to 10 cells,
+    then smoothed). The copy is cached as thumb key `path + "\x1fsensitive"`.
+  - The viewer opens a blurred item as that copy, with a Show bar (Mac) or a hint card and Enter
+    (Windows).
+  - Slideshows skip flagged items. People covers skip them.
+  - Covers chosen by the app skip them too while there is anything else: the gallery's date
+    groups and Memories (On this day, trips: `timeline::kSensitivePreference` on the desktop and
+    the phone), suggested albums (`suggest::photo::sensitive`; never a Highlight), and an album's
+    cover unless the owner chose it (`album::cover_of` with an avoid test). A cover that is
+    flagged anyway (all of it is) is blurred and badged as its tile is.
+  - Tiles by path are blurred by the host's `thumbnail` (`addon_abi.cpp`, `addons_mac.mm`):
+    Local search's result tiles, Collections' covers and items, add-on screens' grids. Clips are
+    scored too (their frames), so a hit at a clip's moment is a flagged file's tile: the host's
+    `moment_thumbnail` (`addon_media.cpp`) gives that moment's blurred copy (key
+    `path + "\x1fsensitive@" + ms`).
+- Phone:
+  - The catalogue carries the set as asset ids only (score 1), and only while the setting is on
+    on the Mac. `tiny.pack` holds the blurred tile, and `thumbs.idx` leaves out the item's
+    JPEG-512, so the phone never has the real picture before Show, which fetches the original.
+  - `SensitiveImages` (MobileKit) blurs tiles, the timeline's and Memories' covers and
+    Collections' covers, and holds the viewer until Show. A search hit at a clip's moment shows
+    the clip's own tile, blurred the same way. An album's cover on the phone is blurred but not
+    yet skipped for another item as the desktop's is. Settings offers
+    "Require Face ID to show".
+- Explorer and Finder previews are not blurred: see [the spike](../plans/sensitive-shell-previews.md).
+
+**Privacy.** Nothing is counted or labelled anywhere a person looking over a shoulder could read
+it. Telemetry has no field for it.
 
 ## Photos library source (macOS)
 

@@ -139,7 +139,7 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | `F` / `F11` | all | Fullscreen |
 | `Ctrl+O` | All but crop | Open media… |
 | `Ctrl+Shift+O` | All but crop | Open folder… |
-| `Ctrl+E` | all | Reveal in Explorer / Finder; a Mac Photos library item opens in Photos ([26](26-photos-library.md)) |
+| `Ctrl+E` | all | Reveal in Explorer / Finder; in the gallery the outlined folder tile, and with no file selected the open folder itself; a Mac Photos library item opens in Photos ([26](26-photos-library.md)) |
 | `Ctrl+W` | all | Close window |
 | `Ctrl+N` | all | New window (also File ▸ New Window and the Dock menu on the Mac) |
 | `Ctrl+,` | All but crop | Settings |
@@ -257,6 +257,16 @@ click selects a tile, a double-click or `Enter` opens it, `/` finds one. Opening
 a clip; closing resumes it. Folder path sits in the command bar left of `?`, with Back, Forward, Up
 and Root.
 
+**Date groups (#814).** A Group control (None / Days / Months / Years; Mac `mv.galleryGroup`,
+Windows `gallery-group.txt`) puts a header over each run of photos sharing a day, month or year
+("December 2024 · 291", "No date · 12"), with each group starting a row. It applies to a
+date-ordered listing only: a folder sorted by date taken (picking a group in another folder sorts
+it so, newest first) or a list opened dated (All photos, ⌘⇧T / Ctrl+Shift+T, with Memories above;
+docs/design/17 "Timeline"). Days come from `calendar::capture_day`, the one accessor the index and
+the phone use; while grouped, No date sorts last. The arrow keys step by the drawn rows
+(`io/gallery_groups.h`: `section_starts`, `step_row`) over the photos shown after a file-search
+filter; folder tiles keep their block above.
+
 #### Folder navigation
 
 Finder's and Explorer's model on both hosts (`shell/browse_history.h`, beside `browse_path.h`):
@@ -270,14 +280,27 @@ Finder's and Explorer's model on both hosts (`shell/browse_history.h`, beside `b
   shows its title and count instead. The grid starts right of the folder pane, never under it.
 - Its folders are tiles ahead of its photos, as a local folder's are (the server's top: its named
   folders), opened with a double click or Return; a folder of folders alone lands on its first
-  tile. Only a folder with neither says it is empty. A remote tile is a plain folder: no count or
-  cover (each would be a listing over the network).
+  tile. Only a folder with neither says it is empty. A remote folder's tile has a count and covers
+  (#835, `remote::library::cover`) as a local one does: from the listing kept on disk and the tiles
+  already made here, with no network; a server that offers `thumb` also lists a folder never
+  listed here once (kept like any listing) and its covers come from the server as small JPEGs.
+  Without either, the tile is a plain folder.
+- Another computer's tiles (#835): the server's `thumb` (a 512 px JPEG made there, tens of KB)
+  when it offers one, else the file as before (a still whole, a RAW over 16 MB by its head, a
+  clip's poster by range reads). At most two tiles use the network at once
+  (`remote::config::tile_fetches`); a tile whose cell has left the screen is called off while it
+  waits or fetches (Mac: `mv_chrome_thumb_gone` → `folder_model::thumb_gone`, the provider's ctx;
+  Windows: outside the range `mv_folder_thumbs_visible` names, by more than 8 cells). Windows
+  makes a remote folder's tiles only as `mv_folder_thumbs_visible` asks, never a backfill.
 - The grid's scroll comes back with Back / Forward (Mac `GalleryScroll`, per folder); any other
   arrival starts at the top on what the host selected. Listings load on the pool as before.
 - The folder pane (`Ctrl+Shift+E`, Mac) leads with places: the home folders, every mounted volume
   (re-read on mount / eject, off the main thread), paired servers, the Photos library, then the
   trail's tree. Each row, tile and crumb is a drop target.
 - Type-to-select is `/` (letters are commands here).
+- A folder's other files (installers, documents) are rows under its photos, opened in their own
+  app with a double click or Return ([10 "Other files"](10-roadmap.md#other-files)); a folder
+  tile's right-click menu has Show in Explorer / Finder beside Share.
 
 #### Drag and drop into folders
 
@@ -529,6 +552,7 @@ that clashes with a built-in or earlier row is dropped and Settings says why (`s
 | `Ctrl+F` | Viewing | **With Local search:** its panel, focused. **Without:** file search |
 | `Ctrl+Shift+F` | Viewing | Find similar to the still or paused frame (Local search) |
 | `Ctrl+Shift+P` | Viewing | Find this person: largest face in the still or paused frame (Local search, People on) |
+| `Ctrl+Shift+T` | Viewing | Timeline: the index by year, month and day, with On this day and trips (Local search; loads it on demand) |
 | `N` / `Shift+N` | video | On a clip opened from results: next / previous matching moment |
 
 Also from the search icon on the command bar's folder path. Local search field keys:

@@ -47,20 +47,24 @@ final class FolderCard: ObservableObject {
   /// The big tile's two small photos (one big, two small), after `cover`.
   @Published fileprivate(set) var smallCovers: [CGImage?] = [nil, nil]
   @Published fileprivate(set) var loaded = false
+  /// The folder holds files that are not media (an installer, a PDF).
+  @Published fileprivate(set) var otherFiles = false
 
   var status: String {
-    if !loaded { return "" }
-    if searchStopped { return "Search stopped" }
-    if mediaCount > 0 {
-      let items = mediaCount == 1 ? "1 item" : "\(mediaCount) items"
-      if subfolderCount == 0 { return items }
-      let folders = subfolderCount == 1 ? "1 folder" : "\(subfolderCount) folders"
-      return "\(items), \(folders)"
-    }
-    if photosInside { return "Photos inside" }
-    if subfolderCount > 0 { return "Folders only" }
-    return "Empty"
+    FolderWords.status(loaded: loaded, searchStopped: searchStopped, media: mediaCount,
+                       subfolders: subfolderCount, photosInside: photosInside, otherFiles: otherFiles)
   }
+}
+
+/// One of the open folder's other files (docs/design/10 "Other files"): neither
+/// media nor a folder. The gallery lists them under the photos; the viewer
+/// never opens them, their own app does.
+struct OtherFile: Identifiable, Equatable {
+  let path: String
+  let name: String
+  let size: Int64
+  let modified: Date
+  var id: String { path }
 }
 
 /// The selection, apart from the listing (issue #179). Arrow keys move only
@@ -122,6 +126,8 @@ final class FolderStore: ObservableObject {
   @Published private(set) var galleryCellSize: CGFloat = 152
   /// Child folders of the open folder, as full paths (natural order).
   @Published private(set) var folders: [String] = []
+  /// The open folder's other files, re-read with the folder tiles.
+  @Published private(set) var otherFiles: [OtherFile] = []
   /// Each tile's name from the host, by path (set with `folders`, before it).
   private var folderNames: [String: String] = [:]
   /// Breadcrumb from the highest folder reached down to the one on screen.
@@ -155,6 +161,16 @@ final class FolderStore: ObservableObject {
   /// Milestone H: a search result list is open instead of a folder; its title
   /// (the query, or "Similar to …") replaces the breadcrumb. Nil for a folder.
   @Published private(set) var listTitle: String?
+  /// #814 (GalleryGroups.swift): each item's capture day (yyyymmdd, 0 none), parallel
+  /// to `names`; the Group setting (0 None, 1 Days, 2 Months, 3 Years); whether the
+  /// listing is in date order and whether the control shows; a dated list's memories.
+  /// Re-read when the host's days generation moves (mv_chrome_item_days_generation).
+  @Published private(set) var days: [Int32] = []
+  @Published private(set) var galleryGroup: Int32 = 0
+  @Published private(set) var dated = false
+  @Published private(set) var groupable = false
+  @Published private(set) var memories: [GalleryMemory] = []
+  private(set) var daysGeneration: UInt64 = .max
 
   private var cards: [String: FolderCard] = [:]
   /// By index, made as cells appear; at most one is current.
@@ -169,6 +185,13 @@ final class FolderStore: ObservableObject {
   // keys of the listing on screen stay in here, so a late result for a folder
   // just left finds nothing to fill.
   private var requested: Set<String> = []
+  // Another computer's tiles that failed and were asked for once more (a dropped link, or the
+  // remote library's 10 s pause after a failed connect, fails every queued tile at once).
+  private var retriedThumbs = Set<String>()
+  // Issue #835: per key, the C requests not yet answered, and the cells showing it now (the
+  // filmstrip's and the gallery's). A remote tile whose last cell goes is called off.
+  private var thumbsInFlight: [String: Int] = [:]
+  private var thumbCellsShown: [String: Int] = [:]
   // Decode order, oldest first, for eviction.
   private var decoded: [String] = []
   private let maxDecoded = 300
@@ -242,6 +265,11 @@ final class FolderStore: ObservableObject {
       // File search closes on another folder and re-filters new names.
       FileSearchStore.shared.listingChanged(self)
     }
+    let daysGen = mv_chrome_item_days_generation()
+    if listingChanged || daysGen != daysGeneration {
+      daysGeneration = daysGen
+      reloadDays()
+    }
     let thumbs = mv_chrome_thumb_generation()
     if listingChanged || thumbs != thumbGeneration {
       thumbGeneration = thumbs
@@ -314,6 +342,9 @@ final class FolderStore: ObservableObject {
     let keep = Set(fresh)
     slots = slots.filter { keep.contains($0.key) }
     requested.formIntersection(keep)
+    retriedThumbs.formIntersection(keep)
+    thumbsInFlight = thumbsInFlight.filter { keep.contains($0.key) }
+    thumbCellsShown = thumbCellsShown.filter { keep.contains($0.key) }
     decoded.removeAll { !keep.contains($0) }
   }
 
@@ -326,6 +357,35 @@ final class FolderStore: ObservableObject {
   }
 
   func closeList() { mv_chrome_close_list() }
+
+  /// #814: the gallery's Group control.
+  func setGalleryGroup(_ group: Int32) {
+    mv_chrome_set_gallery_group(group)
+    let now = mv_chrome_gallery_group()
+    if now != galleryGroup { galleryGroup = now }  // drawn now, not on the next poll
+  }
+
+  private func reloadDays() {
+    let group = mv_chrome_gallery_group()
+    if group != galleryGroup { galleryGroup = group }
+    let isDated = mv_chrome_gallery_dated()
+    if isDated != dated { dated = isDated }
+    let canGroup = mv_chrome_gallery_groupable()
+    if canGroup != groupable { groupable = canGroup }
+    // A folder's days are filled only while it is dated; the host keeps them per
+    // listing, so this is one copy of what it already has.
+    var fresh: [Int32] = []
+    let need = Int(mv_chrome_item_days(nil, 0))
+    if need > 0 {
+      fresh = [Int32](repeating: 0, count: need)
+      let got = fresh.withUnsafeMutableBufferPointer { mv_chrome_item_days($0.baseAddress, Int32($0.count)) }
+      if Int(got) != need { fresh = [] }
+    }
+    if fresh != days { days = fresh }
+    let json = isDated ? Self.bridgeString { mv_chrome_list_memories_json($0, $1) } : ""
+    let cards = GalleryDates.memories(json: json, count: names.count)
+    if cards != memories { memories = cards }
+  }
 
   private struct Listing {
     var names: [String] = []
@@ -403,6 +463,17 @@ final class FolderStore: ObservableObject {
         requestFolderSummaryIfNeeded(at: index)
       }
     }
+    var freshFiles: [OtherFile] = []
+    for i in 0..<Int(mv_chrome_file_count()) {
+      guard let path = Self.string({ mv_chrome_file_path(Int32(i), $0, $1) }) else { continue }
+      var size: Int64 = 0
+      var mtime: Int64 = 0
+      _ = mv_chrome_file_info(Int32(i), &size, &mtime)
+      let name = Self.string({ mv_chrome_file_name(Int32(i), $0, $1) }) ?? URL(fileURLWithPath: path).lastPathComponent
+      freshFiles.append(OtherFile(path: path, name: name, size: size,
+                                  modified: Date(timeIntervalSince1970: TimeInterval(mtime))))
+    }
+    if freshFiles != otherFiles { otherFiles = freshFiles }
     var freshCrumbs: [Crumb] = []
     for i in 0..<Int(mv_chrome_crumb_count()) {
       guard let path = Self.string({ mv_chrome_crumb_path(Int32(i), $0, $1) }) else { continue }
@@ -487,6 +558,7 @@ final class FolderStore: ObservableObject {
     card.subfolderCount = subfolders
     card.photosInside = (flags & 1) != 0
     card.searchStopped = (flags & 2) != 0
+    card.otherFiles = (flags & 4) != 0
     card.loaded = true
     guard let coverThumbPath else { return }
     Self.decodeQueue.async {
@@ -540,6 +612,11 @@ final class FolderStore: ObservableObject {
 
   func thumbKey(at index: Int) -> String {
     thumbKeys.indices.contains(index) ? thumbKeys[index] : ""
+  }
+
+  /// #833: the item is blurred now (its key says so: mv_chrome_item_thumb_key).
+  func isBlurred(at index: Int) -> Bool {
+    thumbKey(at: index).contains("\n#sensitive\n") || thumbKey(at: index).hasSuffix("\n#sensitive")
   }
 
   func slot(at index: Int) -> ThumbSlot { slot(for: thumbKey(at: index)) }
@@ -642,7 +719,30 @@ final class FolderStore: ObservableObject {
     let key = thumbKey(at: index)
     guard !key.isEmpty, !requested.contains(key) else { return }
     requested.insert(key)
+    thumbsInFlight[key, default: 0] += 1
     mv_chrome_request_thumb(Int32(index))
+  }
+
+  /// A filmstrip or gallery cell showing `key` at `index` appeared: counted, then asked for.
+  func thumbCellAppeared(key: String, at index: Int) {
+    if !key.isEmpty { thumbCellsShown[key, default: 0] += 1 }
+    requestThumbnailIfNeeded(at: index)
+  }
+
+  /// A cell showing `key` went. When it was the last one and another computer's tile has not
+  /// come yet, that fetch is called off (issue #835): a fast scroll through a share does not
+  /// leave a queue of whole tiles behind it. Appearing again asks anew.
+  func thumbCellDisappeared(key: String, at index: Int) {
+    guard !key.isEmpty, let shown = thumbCellsShown[key] else { return }
+    if shown > 1 {
+      thumbCellsShown[key] = shown - 1
+      return
+    }
+    thumbCellsShown.removeValue(forKey: key)
+    guard Self.isRemoteThumbKey(key), requested.contains(key), slots[key]?.image == nil,
+          (thumbsInFlight[key] ?? 0) > 0, thumbKey(at: index) == key else { return }
+    requested.remove(key)
+    mv_chrome_thumb_gone(Int32(index))
   }
 
   /// Keeps the neighbours of the selection warm so arrow-key stepping lands on
@@ -661,12 +761,18 @@ final class FolderStore: ObservableObject {
   }
 
   fileprivate func thumbnailReady(key: String, path: String?) {
+    let waiting = max(0, (thumbsInFlight[key] ?? 0) - 1)
+    if waiting == 0 { thumbsInFlight.removeValue(forKey: key) } else { thumbsInFlight[key] = waiting }
     // A result for a key no longer listed (another folder opened, the file
     // rewritten) has no cell to fill.
     guard requested.contains(key) else { return }
     guard let path else {
+      // A request called off (its cell went) while a newer one for the key is still out:
+      // that one answers.
+      if waiting > 0 { return }
       // Failed: allow a later re-request rather than pinning a placeholder.
       requested.remove(key)
+      retryRemoteThumbnail(key)
       return
     }
     // Read + decode off the main thread (CLAUDE.md rule 1 applies to chrome
@@ -679,6 +785,23 @@ final class FolderStore: ObservableObject {
       }
     }
   }
+
+  /// A cell on screen asks only on appearing, so a failed tile of another computer's folder
+  /// would stay grey until scrolled away and back: ask once more after the remote library's
+  /// retry pause (remote/library.h retry_after_ms, 10 s), while that key is still listed.
+  private func retryRemoteThumbnail(_ key: String) {
+    guard Self.isRemoteThumbKey(key), retriedThumbs.insert(key).inserted else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.remoteThumbRetrySeconds) {
+      MainActor.assumeIsolated {
+        let store = FolderStore.shared
+        guard let i = store.thumbKeys.firstIndex(of: key) else { return }
+        store.requestThumbnailIfNeeded(at: i)
+      }
+    }
+  }
+
+  nonisolated static let remoteThumbRetrySeconds: Double = 11
+  nonisolated static func isRemoteThumbKey(_ key: String) -> Bool { key.hasPrefix("remote:") }
 
   private func thumbnailDecoded(key: String, image: CGImage?) {
     // Left the listing while decoding: drop it rather than pin a slot.

@@ -40,6 +40,8 @@ void MvAddonsStartReader(MvAddonsOpenPathFn open_path, void* ctx);
 // for the former. False: do what ⌘F does without Local search (not
 // installed; or a reader tried less than 10 s ago, the note then in the bar).
 bool MvAddonsSearchOnDemand();
+// The same for the Timeline (⌘⇧T, #814): the pack starts and its Timeline opens once it attaches.
+bool MvAddonsTimelineOnDemand();
 // A tool that needs the AI pack (Faces) while it waits on demand: start it, as
 // Settings' Start now does (the pack in the first window, the reader in a later
 // one). True when a load is on its way; when it settles, attached or not,
@@ -94,6 +96,10 @@ void MvSlotAddonsQuit();
 // now on the calling thread), for a screen's thumbnail and thumbnail_grid nodes.
 // "" when it has none (a clip, an unreadable file).
 std::string MvAddonsThumbnailPath(const std::string& path);
+// #833: a person's mark on `path` for the AI pack (mv.ai.1 set_setting
+// "sensitive_mark"): 1 blur, 0 not sensitive, -1 forget. False when the pack
+// is not attached or refused. [main-thread]
+bool MvAddonsSensitiveMark(const std::string& path, int state);
 // docs/design/25 PR 57: script add-ons. The viewer's folder model, for scripts
 // with folder.read (read through its own lock, on their workers); set once,
 // before MvAddonsStart. The item on screen comes from MvAddonsItemChanged.

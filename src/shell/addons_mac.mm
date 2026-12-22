@@ -56,10 +56,12 @@
 #include "addon/ai_resume.h"
 #include "addon/host.h"
 #include "addon/index_locations.h"
+#include "addon/sensitive_set.h"
 #include "addon/manifest.h"
 #include "addon/open_json.h"
 #include "addon/script_host.h"
 #include "abi/addon_media.h"
+#include "image/sensitive_blur.h"
 #include "addon/store.h"
 #include "core/json.h"
 #include "image/thumb.h"
@@ -167,6 +169,8 @@ struct addon_slot {
   // ⌘F started this load: the panel opens once it attaches (or file search
   // and the reason, if it does not).
   bool open_when_attached = false;
+  // What opens then: "search_open", or "timeline_open" when ⌘⇧T started it (#814).
+  const char* open_command = "search_open";
   // The first window's pack verified at launch and waits, unloaded, for the
   // first search or Settings (issue #292, docs/design/17 "Starting on
   // demand"): no runtime, no model sessions, no indexing threads until then.
@@ -448,14 +452,21 @@ mv::result<std::string> thumbnail(const std::string& path) {
   }
   MV_TRY(mv::io::file_stat st, mv::io::stat_path(path));
   const mv::image::thumb_key key{path, st.mtime_unix, st.size};
-  MV_TRY(std::string hit, s.thumbs.lookup(key));
-  if (!hit.empty()) return hit;
-  // Stills only: a clip's poster needs the player, and reading a whole clip
-  // to find that out would cost gigabytes (Windows' twin says the same).
-  if (mv::shell::is_video_name(path)) return mv::err(mv::status::unsupported_format);
-  MV_TRY(auto bytes, mv::io::read_all(path));
-  MV_TRY(auto jpeg, mv::image::make_thumb_jpeg(bytes));
-  return s.thumbs.store(key, jpeg);
+  MV_TRY(std::string tile, s.thumbs.lookup(key));
+  if (tile.empty()) {
+    // Stills only: a clip's poster needs the player, and reading a whole clip
+    // to find that out would cost gigabytes (Windows' twin says the same).
+    if (mv::shell::is_video_name(path)) return mv::err(mv::status::unsupported_format);
+    MV_TRY(auto bytes, mv::io::read_all(path));
+    MV_TRY(auto jpeg, mv::image::make_thumb_jpeg(bytes));
+    MV_TRY(std::string made, s.thumbs.store(key, jpeg));
+    tile = std::move(made);
+  }
+  // #833: a picture blurred now (addon/sensitive_set) gives its blurred copy, as
+  // the folder's tiles do: Local search's result tiles, Collections' covers and
+  // items, an add-on screen's grid (Windows' twin: addon_abi.cpp thumbnail()).
+  if (!mv::addon::is_sensitive(path)) return tile;
+  return mv::image::blurred_thumb_file(s.thumbs, path, st.mtime_unix, st.size, -1, tile);
 }
 
 bool import_installed_ok() {
@@ -688,6 +699,7 @@ mv::addon::host_services ai_services() {
   svc.jpeg_shrink = &mv::addon::media::jpeg_shrink;     // the phone's catalogue
   svc.jpeg_face_crop = &mv::addon::media::jpeg_face_crop;  // its People covers
   svc.face_hints = &mv::addon::media::face_hints;          // People: faces the camera marked
+  svc.jpeg_sensitive_blur = &mv::image::blur_thumb_jpeg;  // #833: blurred tiles in shared packs
   svc.thumbnail_make = &mv::addon::media::make_thumbnail_jpeg;
   // piece_dir is left empty: loaded_addon::load serves the family's own
   // verified pieces from the store.
@@ -716,6 +728,7 @@ void unload_ai() {
   // pack runs on addon_queue(), ahead of the retire queued there: never on
   // the main thread.
   mv::addon::retract_index_locations();
+  mv::addon::retract_sensitive();  // #833: a copy of the set in flight finishes first (no file, no SQL)
   if (!g_quitting.load(std::memory_order_relaxed)) {
     dispatch_async(addon_queue(), ^{
       mv::addon::wait_index_locations_idle();
@@ -777,9 +790,12 @@ bool attach_ai(std::unique_ptr<mv::addon::loaded_addon>& loaded) {
   // both read index.db), its index's coordinates serve every add-on's
   // locations_of_index (Places' place: over the whole index).
   mv::addon::publish_index_locations(mv::addon::ai_index_locations(static_cast<const mv_ai_api*>(table)));
+  mv::addon::publish_sensitive(mv::addon::ai_sensitive(static_cast<const mv_ai_api*>(table)));  // #833
   mv::addon::publish_ai_eyes(mv::addon::ai_eyes(static_cast<const mv_ai_api*>(table)));  // edit-adjust slice 6
   mv::addon::publish_ai_faces(mv::addon::ai_faces(static_cast<const mv_ai_api*>(table)));  // edit-refresh S10
   mv::addon::publish_ai_person_faces(mv::addon::ai_person_faces(static_cast<const mv_ai_api*>(table)));  // Faces donors
+  mv::addon::publish_ai_same_size(mv::addon::ai_same_size(static_cast<const mv_ai_api*>(table)));  // albums: a moved file
+  mv::addon::publish_ai_suggestions(mv::addon::ai_suggestions(static_cast<const mv_ai_api*>(table)));  // suggested albums
   // The phone's catalogue for the Phone access add-on (host table catalogue_*,
   // docs/plans/phone-access-addon.md §2): the writer only.
   if (!s.reader) mv::addon::catalogue::set_provider(mv::addon::catalogue::from_ai(static_cast<const mv_ai_api*>(table)));
@@ -847,6 +863,8 @@ bool start_ai_load(bool hold_models = false) {
       } on_settled;
       const bool asked = sm.ai.open_when_attached;
       sm.ai.open_when_attached = false;
+      // ⌘F falls back to file search; ⌘⇧T (Timeline) has no such stand-in.
+      const bool asked_search = asked && std::string_view(sm.ai.open_command) == "search_open";
       sm.ai.tried_at = std::chrono::steady_clock::now();
       sm.ai.empty = false;
       sm.ai.absent = false;
@@ -854,7 +872,7 @@ bool start_ai_load(bool hold_models = false) {
         if (reader && st == mv::status::invalid_arg) {
           // Not installed: ⌘F is what it is without Local search, silently.
           sm.ai.absent = true;
-          if (asked) mv_chrome_file_search();
+          if (asked_search) mv_chrome_file_search();
           return;
         }
         sm.ai.error = mv::status_name(st);
@@ -863,7 +881,7 @@ bool start_ai_load(bool hold_models = false) {
           sm.ai.empty = true;
           sm.ai.reason = kReaderEmptyText;
           if (asked) {
-            mv_chrome_file_search();  // as without Local search, and why
+            if (asked_search) mv_chrome_file_search();  // as without Local search, and why
             raise_alert("ai", kReaderEmptyTitle, kReaderEmptyText, false, true);
           }
           return;
@@ -879,7 +897,7 @@ bool start_ai_load(bool hold_models = false) {
           sm.ai.resume_on_attach = false;
           resume_held_roots();  // the launch notice's Resume (issue #299)
         }
-        if (asked) (void)MvAddonsRunCommand("search_open");
+        if (asked) (void)MvAddonsRunCommand(sm.ai.open_command);
         return;
       }
       sm.ai.reason = chrome_reason(sm.ai.error.c_str(), "Local search");
@@ -948,6 +966,11 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
 
 // {"title": String, "paths": [String], "moments": [Number] (ms, -1 none),
 //  "select": Number, "gallery": Bool}. Enter / Cmd+Enter in the search panel.
+// #814, all optional, for a date-ordered list (All photos, ⌘⇧T): "dated": Bool,
+// "days": [Number] (yyyymmdd, 0 No date; aligned with "paths"), "group": Number
+// (1-3: the Group setting when it is None), "memories": String (a JSON array of
+// {"title","detail","first","count","cover"}, positions in "paths");
+// mv_chrome_set_list_days.
 - (NSNumber*)openList:(NSDictionary*)request {
   NSArray* paths = [request[@"paths"] isKindOfClass:[NSArray class]] ? request[@"paths"] : nil;
   if (paths.count == 0) return @NO;
@@ -984,7 +1007,21 @@ std::string read_bridge(int32_t (*fn)(char*, int32_t)) {
   // (Places' "portugal"), on their workers; their rows show under the result
   // list's title when they arrive (CommandBarView ListTitleBar). A query with
   // place terms asks nobody: the pack intersected them already (#441).
-  if (ok) (void)mv::addon::default_slots().search(MV_SLOT_SCOPE_LOCAL, title.UTF8String ?: "", "");
+  const bool dated = [request[@"dated"] respondsToSelector:@selector(boolValue)] && [request[@"dated"] boolValue];
+  if (ok && dated) {
+    NSArray* days = [request[@"days"] isKindOfClass:[NSArray class]] ? request[@"days"] : nil;
+    std::vector<int32_t> day;
+    if (days.count == paths.count) {
+      day.reserve(days.count);
+      for (id d in days) day.push_back([d isKindOfClass:[NSNumber class]] ? [(NSNumber*)d intValue] : 0);
+    }
+    const int32_t group = [request[@"group"] respondsToSelector:@selector(intValue)] ? [request[@"group"] intValue] : 0;
+    NSString* memories = [request[@"memories"] isKindOfClass:[NSString class]] ? request[@"memories"] : @"";
+    (void)mv_chrome_set_list_days(ptrs.data(), day.empty() ? nullptr : day.data(), static_cast<int32_t>(ptrs.size()),
+                                  true, group, memories.UTF8String ?: "");
+  }
+  // A dated list is the library, not a query: nobody else is asked.
+  if (ok && !dated) (void)mv::addon::default_slots().search(MV_SLOT_SCOPE_LOCAL, title.UTF8String ?: "", "");
   return ok ? @YES : @NO;
 }
 
@@ -1184,6 +1221,7 @@ bool ai_begin() {
 bool MvAddonsSearchOnDemand() {
   mac_addons& s = state();
   if (s.ai.chrome) return false;
+  s.ai.open_command = "search_open";
   if (!s.reader) {
     if (!ai_begin()) return false;
     s.ai.open_when_attached = true;  // the panel once it attaches, else the reason
@@ -1196,6 +1234,14 @@ bool MvAddonsSearchOnDemand() {
   // Too soon to look again: file search, with the note in the bar if that is why.
   if (s.ai.empty && s.alert.addon != "ai") raise_alert("ai", kReaderEmptyTitle, kReaderEmptyText, false, false);
   return false;
+}
+
+bool MvAddonsTimelineOnDemand() {
+  mac_addons& s = state();
+  if (s.ai.chrome) return false;
+  const bool started = MvAddonsSearchOnDemand();
+  if (started) s.ai.open_command = "timeline_open";
+  return started;
 }
 
 void MvAddonsOpenImport(const std::vector<std::string>& marks) {
@@ -1322,6 +1368,7 @@ void MvAddonsQuit() {
   s.ai.loading = false;
   // #398: no index walk starts now (not waited on: quit does not wait on a pack).
   mv::addon::retract_index_locations();
+  mv::addon::retract_sensitive();
   if (idle) {
     mv::addon::stop_for_exit(std::move(s.ai.addon));
   } else {
@@ -2357,6 +2404,19 @@ extern "C" bool mv_chrome_slot_addon_reload(const char* id) {
     note_slot_addons_changed();
   });
   return true;
+}
+
+// [main-thread] #833: "This isn't sensitive" / "Blur this one".
+bool MvAddonsSensitiveMark(const std::string& path, int mark) {
+  const auto* api = static_cast<const mv_ai_api*>(state().ai.table);
+  if (!api || !api->set_setting || path.empty()) return false;
+  mv::json::writer w;
+  w.begin_object();
+  w.key("path").string(path);
+  w.key("state").integer(mark);
+  w.end_object();
+  const std::string body = w.take();
+  return api->set_setting(api->ctx, "sensitive_mark", body.c_str()) == MV_OK;
 }
 
 std::string MvAddonsThumbnailPath(const std::string& path) {

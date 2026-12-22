@@ -35,6 +35,8 @@
 #include <mediaviewer/mediaviewer_ai.h>
 
 #include "addons/ai/catalog.h"
+#include "addons/ai/suggest.h"
+#include "addons/ai/timeline.h"
 #include "addons/ai/faces.h"
 #include "addons/ai/fetch.h"
 #include "addons/ai/host.h"
@@ -45,6 +47,7 @@
 #include "addons/ai/photos_source.h"
 #include "addons/ai/platform.h"
 #include "addons/ai/query.h"
+#include "addons/ai/sensitive.h"
 #include "addons/ai/text_reader.h"
 #include "addons/ai/transfer.h"
 #include "addons/ai/vectors.h"
@@ -68,6 +71,8 @@ struct clip_meta {
   float result_margin = 0.015f;
   float similar_min = 0.62f;
   std::vector<std::string> generic_prompts;
+  std::string sensitive_file;  // #833: this tower's head file, or ""
+  std::array<float, 3> sensitive_levels{0.9986f, 0.9925f, 0.985f};  // L/14's, docs/perf/sensitive-eval.md
 };
 
 struct loaded_clip {
@@ -190,6 +195,10 @@ struct engine_deps {
   // The index key of a quality's tower, without opening it (sharing an
   // index: which Quality a file's vectors belong to). "" when not carried.
   std::function<std::string(std::uint32_t quality)> clip_spec;
+  // #833: a tower's meta by its index key, read from its model.json without
+  // opening it (nullopt: no installed tower has that key). Lets the flagged
+  // set be read at start, before any model loads.
+  std::function<std::optional<clip_meta>(const std::string& spec_key)> clip_meta_of;
   std::function<std::string()> runtime_version;
   // A vendor piece installed or removed since the runtime loaded: the
   // change needs the app to start again (the runtime cannot be swapped live).
@@ -365,6 +374,11 @@ struct settings {
   // the add-on's picker opens and nothing is fetched (the pack's default runs
   // whatever the pack already carries).
   std::string tier;
+  // #833: blur pictures likely to be sensitive. Off by default (owner call
+  // 2026-12-14): nothing is scored until it is turned on. `sensitive_level`
+  // is the Sensitivity: 0 Low (blurs least), 1 Standard, 2 High.
+  bool sensitive = false;
+  std::uint32_t sensitive_level = 1;
 };
 
 // A spoken-phrase search's share of the query's words a transcript line must
@@ -394,6 +408,17 @@ class engine {
   [[nodiscard]] std::string settings_json() const;
   [[nodiscard]] expected set_setting(const std::string& key, const std::string& value_json);
   void pause(bool paused);
+
+  // ---- sensitive content (#833) ------------------------------------------------
+  // The pictures to blur now: under the answering tower's scores, the
+  // Sensitivity setting and the marks; empty while the setting is off. Index
+  // paths (photos: keys included), sorted. `generation` moves whenever the
+  // set may have changed (MV_ADDON_EVENT_AI_SENSITIVE says so).
+  [[nodiscard]] std::vector<std::string> sensitive_paths(std::uint64_t* generation = nullptr) const;
+  // 0 while the setting is off (the app then offers no sensitive commands).
+  [[nodiscard]] std::uint64_t sensitive_generation() const noexcept {
+    return sensitive_on_.load() ? sensitive_gen_.load() : 0;
+  }
 
   // ---- roots -------------------------------------------------------------------
   [[nodiscard]] std::string roots_json();                                  // [worker-thread]
@@ -458,6 +483,27 @@ class engine {
   // [{"id":1,"name":"Tristan","completion":"Tristan "}]  [worker-thread]
   [[nodiscard]] std::string suggest_json(const std::string& query);
 
+  // ---- timeline, on this day, trips (#814, #815; docs/design/17 "Timeline") -------
+  // Photos and clips in scope (as a search's; `kinds` 0: both) by the day they were taken:
+  // {"total":N,"undated":{"count":N,"cover":id},"days":[[20240614,12,1234],...]} newest first,
+  // each [day, count, cover asset]. Months and years are the chrome's sums. [worker-thread]
+  [[nodiscard]] result<std::string> timeline_json(const std::string& scope_dir, std::uint32_t scope,
+                                                  std::uint32_t kinds);
+  // The items of `ranges` (timeline::parse_ranges: "20240601-20240630,20230614", "none"), newest
+  // first, undated ones last by id: {"paths":[...],"ids":[...]}, every one (no result-list cap).
+  // invalid_arg for ranges that do not parse. [worker-thread]
+  [[nodiscard]] result<std::string> timeline_items_json(const std::string& ranges, const std::string& scope_dir,
+                                                        std::uint32_t scope, std::uint32_t kinds);
+  // On this day for `today` (yyyymmdd, the caller's local calendar) and trips:
+  // {"today":..,"places":true,"on_this_day":[{"day":..,"count":..,"cover":..}],
+  //  "trips":[{"first":..,"last":..,"days":..,"count":..,"cover":..,"name":"Lisbon"}]}
+  // "places" false: no add-on names places (trips are then named by their dates alone).
+  // Nothing leaves the machine: labels come from the Places add-on's own database. [worker-thread]
+  [[nodiscard]] result<std::string> moments_json(std::int32_t today, const std::string& scope_dir,
+                                                 std::uint32_t scope, std::uint32_t kinds);
+  // An asset's tile by id, as result_thumb's (a still's JPEG-512, a clip's poster). [worker-thread]
+  [[nodiscard]] result<std::string> asset_thumb(std::int64_t asset) const;
+
   // ---- people ------------------------------------------------------------------
   [[nodiscard]] expected faces_enable(bool enable);
   // People, or with `scope` (mv_ai_scope over scope_dir, as a search) the
@@ -465,6 +511,12 @@ class engine {
   [[nodiscard]] std::string people_json(const std::string& scope_dir = std::string(),
                                         std::uint32_t scope = MV_AI_SCOPE_ALL);
   [[nodiscard]] std::string person_faces_json(std::int64_t person); // [worker-thread]
+  // Albums: the indexed files of exactly `size` bytes, {"files":[{"path","taken"}]}. [worker-thread]
+  [[nodiscard]] result<std::string> assets_of_size_json(std::uint64_t size);
+  // Suggested albums (docs/plans/albums.md §8): the last pass's suggestions, starting a pass in
+  // the background when there is none or it is over 15 minutes old ("computing" until the first
+  // is done). Never computes on the caller's thread. [no-block]
+  [[nodiscard]] result<std::string> album_suggestions_json();
   [[nodiscard]] expected person_rename(std::int64_t person, const std::string& name, std::int64_t cover = 0);
   [[nodiscard]] expected person_merge(std::int64_t into, std::int64_t from);
   [[nodiscard]] expected face_reject(std::int64_t face);
@@ -827,6 +879,14 @@ class engine {
   // bookmark. True while more remain.
   bool backfill_tags();
   void adopt_tags(const asset_tags& t);
+  // #833: scores the pictures whose rows changed since they were scored, from
+  // their stored vectors (no decode), a few seconds per turn, yielding to the
+  // viewer. True while more remain. Only while the setting is on.
+  bool score_sensitive();
+  // Recomputes sensitive_paths_ and posts MV_ADDON_EVENT_AI_SENSITIVE when it changed.
+  void refresh_sensitive();
+  // The tower's head, opened once per spec (nullptr: none, or unreadable).
+  std::shared_ptr<sensitive_head> head_for(const clip_meta& m);
   // Pixels and files for an asset path: a file goes to the host, a Photos
   // library key ("photos:...") to the Photos source.
   [[nodiscard]] result<rgb_frame> still_of(const std::string& path, std::uint32_t edge) const;
@@ -916,6 +976,15 @@ class engine {
   std::mutex photos_tags_m_;
   std::unordered_map<std::string, photos_tag> photos_tags_;
   std::atomic<bool> tags_pending_{true};
+  // #833 (sensitive_m_ guards the maps and the set).
+  mutable std::mutex sensitive_m_;
+  std::map<std::string, std::shared_ptr<sensitive_head>> heads_;  // spec key -> head (or null)
+  std::vector<std::string> sensitive_paths_;
+  std::atomic<std::uint64_t> sensitive_gen_{1};
+  std::atomic<bool> sensitive_on_{false};
+  clip_meta sensitive_start_meta_;  // the stored tower's, until a model loads (models_m_)  // settings_.sensitive, readable without settings_m_
+  std::atomic<bool> sensitive_refresh_{true};  // the set needs recomputing
+  std::uint64_t sensitive_seen_ = 0;           // frames_version when nothing was pending (control thread)
   // The tag level this host can serve (#405): kTagsLevel, or 1 once its
   // tag_facts came back without the rating and exposure fields.
   std::atomic<int> tags_level_{kTagsLevel};
@@ -980,6 +1049,31 @@ class engine {
   // second by path. A filter-only query, and a description the engine cannot
   // answer, list this rather than a score ranking or an empty page.
   void newest_first(search_state& st, const std::set<std::int64_t>& allowed);
+  // #814: the photos and clips in scope with their capture day (timeline::capture_day over
+  // taken_at, or a Photos item's creationDate while its tags are unread), from index_db's
+  // dated_assets. `paths` false leaves path empty.
+  struct dated_item {
+    std::int64_t id = 0;
+    std::optional<std::int32_t> day;
+    std::int64_t wall = 0;
+    std::int32_t preference = 0;
+    std::optional<double> lat, lon;
+    std::string path;
+  };
+  [[nodiscard]] result<std::vector<dated_item>> dated_in_scope(const std::string& scope_dir, std::uint32_t scope,
+                                                               std::uint32_t kinds, bool paths);
+  // On this day and trips (timeline::suggest) over the items in scope, which come back too (with
+  // paths when asked); `places`: the Places add-on named the trips. moments_json and the
+  // suggested albums (compute_suggestions) both read them from here.
+  struct moments {
+    std::vector<timeline::suggested> all;
+    bool places = false;
+    std::vector<dated_item> items;
+  };
+  [[nodiscard]] result<moments> find_moments(std::int32_t today, const std::string& scope_dir, std::uint32_t scope,
+                                             std::uint32_t kinds, bool paths);
+  // The suggested albums' trips and On this day, with their items (docs/plans/albums.md §8).
+  [[nodiscard]] std::vector<suggest::suggestion> moment_suggestions();
   std::vector<float> query_vector(const loaded_clip& answer, const std::string& text);
   // sharing an index
   struct transfer_job {
@@ -1389,6 +1483,13 @@ class engine {
   phone_view phone_;
   std::atomic<bool> phone_cancel_{false};
   std::thread phone_thread_;
+  // Suggested albums: one pass at a time on its own thread, joined in stop().
+  std::mutex suggest_m_;
+  std::thread suggest_thread_;     // under suggest_m_
+  bool suggest_running_ = false;   // under suggest_m_
+  std::string suggest_json_;       // under suggest_m_: the last pass's answer, "" before one
+  std::chrono::steady_clock::time_point suggest_at_{};  // under suggest_m_
+  [[nodiscard]] std::string compute_suggestions();
   // The control thread's alone (phone_tick).
   bool phone_check_ = true;      // compare the index with the published stamp, once
   bool phone_was_busy_ = false;

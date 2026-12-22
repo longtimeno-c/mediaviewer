@@ -1,6 +1,6 @@
 # Administering the server from another computer
 
-**Status: slices 0–3 built (2026-12-01; the Mac's sheet unverified until macOS CI), the Windows sheet built 2026-12-07; slices 4–5 planned.** The owner's ask, 2026-11-30: "a remote
+**Status: slices 0–3 built (2026-12-01; the Mac's sheet unverified until macOS CI), the Windows sheet built 2026-12-07, the shares' Trash 2026-12-14 (§3b); slices 4–5 planned.** The owner's ask, 2026-11-30: "a remote
 client should be able to manage settings of the host from its MediaViewer app … I should just have to
 put in the admin passphrase. It should let me update the device's software, manage users and other
 settings as I would", and "control AI indexing / pause / start it as part of this". The owner's
@@ -31,6 +31,20 @@ Until now only the host's own card (`src/addons/phone/desk.cpp`, the owner key) 
 Tests: `[remote-admin]` in `tests/test_phone_pairing.cpp` (a computer behind the passphrase, a
 phone never, a guest or timed computer never) and `tests/test_desktop_client.cpp` (the Mac's library
 unlocks, and again after the host restarts, with nothing typed).
+
+### Why a computer is refused (built, 2026-12-14)
+
+The owner's Mac was refused with no reason: it paired on 2026-11-27, the day before the service
+began keeping its computers (`device_shares`, 0.1.48), so to the service it is a phone, and a
+phone is never offered admin (nor a share login at home). A device that asks for `kAdminOp` and
+is not given it now gets `admin_refused` in its caps: `not-computer`, `limited` (an end date or
+only some folders) or `guest`. Each names only what the device already knows of its own pairing.
+Older clients ignore the field; from an older service the client says `older` and keeps the old
+words. The owner fixes `not-computer` on the host: Phone access → the device's row → **This is a
+computer** (`serve_admin set_computer`, behind the unlock), which adds it to `device_shares` with
+the access it has. The client asks afresh (a reconnect) when the sheet opens and admin was not
+offered, so the change shows without a relaunch. Settings → Servers on both desktops lists each
+paired server with its state, role and this answer, with Administer… and Forget….
 
 ## 2. The Mac's side (built: core only)
 
@@ -81,6 +95,18 @@ administer it at all.
   inside the sheet. Every native call runs on a worker; Done, Lock, Esc or any close locks.
   Answers, lists, words and verbs: `src.managed/Shared/ServerAdminWords.cs`, tested in
   `ServerAdminWordsTests`.
+
+## 3b. A shared folder's trash (built 2026-12-14, #834)
+
+Both sheets end with a **Trash** section (`ServerAdminTrash.swift` with `ServerTrashWords.swift`;
+`IslandHost.ServerTrash.cs` with `ServerAdminWords`' trash block). It lists each shared folder from
+`roots` with its trash's size; Show lists its files by deletion day, newest first, with Restore per
+file and Show More for the next page; "Empty Trash…" asks with the count and size; "Empty
+automatically" sets Never, 30, 90 or 365 days (`set_trash_days`). Owner calls 2026-12-14: owner and
+unlocked admin only (never a `change` device or a phone), emptied by hand or by the owner's
+age setting (off by default), desktops only (the phone later). The verbs go through the same
+`mv_remote_admin_request` / `mv_chrome_remote_admin_request` as the rest; no new ABI. The server's
+side: design/28 "A shared folder's trash".
 
 ## 4. Updates from the Mac (planned)
 

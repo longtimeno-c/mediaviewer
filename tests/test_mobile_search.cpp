@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
@@ -171,6 +172,119 @@ TEST_CASE("a generation opens as the phone's grid: newest first, folders, tiles"
   CHECK(places == std::vector<std::string>{"Ortisei"});
   CHECK(cameras == std::vector<std::string>{"Cam A", "Cam B"});
   CHECK(years == std::vector<int32_t>{1970});
+  mv_mobile_library_close(lib);
+}
+
+// #814, #815: the Timeline over the catalogue: by capture day, the item with no capture time
+// in No date (not on its file's day), a day range opens as a list, and On this day.
+TEST_CASE("the timeline groups by the day taken, with No date last", "[mobile][timeline]") {
+  generation_fixture g("timeline", "clip-vit-l14/fp16/pre1", "undated.jpg");
+  mv_mobile_library* lib = g.open();
+  REQUIRE(lib);
+  mv_mobile_list* list = nullptr;
+  REQUIRE(mv_mobile_list_open(lib, MV_MOBILE_SCOPE_TIMELINE, nullptr, &list) == MV_MOBILE_OK);
+  REQUIRE(mv_mobile_list_count(list) == 4);
+  std::vector<std::string> names;
+  for (uint32_t i = 0; i < 4; ++i) {
+    mv_mobile_row r{};
+    REQUIRE(mv_mobile_list_row_at(list, i, &r) == MV_MOBILE_OK);
+    names.push_back(row_name(r));
+  }
+  // The undated photo's file time (500 s) is not a capture day: it is in No date, not 1 January.
+  CHECK(names == std::vector<std::string>{"b.jpg", "c.mov", "a.jpg", "undated.jpg"});
+  REQUIRE(mv_mobile_list_day_count(list) == 4);
+  mv_mobile_day d{};
+  REQUIRE(mv_mobile_list_day_at(list, 0, &d) == MV_MOBILE_OK);
+  CHECK(d.key == 19700124);  // 2,000,000 s
+  CHECK(d.first == 0);
+  CHECK(d.count == 1);
+  CHECK(d.cover_asset_id == 2);
+  REQUIRE(mv_mobile_list_day_at(list, 3, &d) == MV_MOBILE_OK);
+  CHECK(d.key == 0);
+  CHECK(d.first == 3);
+  CHECK(d.cover_asset_id == 5);
+  CHECK(mv_mobile_list_day_at(list, 4, &d) == MV_MOBILE_ERR_INVALID_ARG);
+  REQUIRE(mv_mobile_list_month_count(list) == 2);
+  mv_mobile_month m{};
+  REQUIRE(mv_mobile_list_month_at(list, 0, &m) == MV_MOBILE_OK);
+  CHECK(m.key == 197001);
+  CHECK(m.count == 3);
+  REQUIRE(mv_mobile_list_month_at(list, 1, &m) == MV_MOBILE_OK);
+  CHECK(m.key == 0);
+  CHECK(m.first == 3);
+  mv_mobile_list_close(list);
+
+  // The everything list has no days.
+  REQUIRE(mv_mobile_list_open(lib, MV_MOBILE_SCOPE_EVERYTHING, nullptr, &list) == MV_MOBILE_OK);
+  CHECK(mv_mobile_list_day_count(list) == 0);
+  mv_mobile_list_close(list);
+
+  REQUIRE(mv_mobile_list_open(lib, MV_MOBILE_SCOPE_DAYS, "19700112-19700118,none", &list) == MV_MOBILE_OK);
+  REQUIRE(mv_mobile_list_count(list) == 3);
+  mv_mobile_row r{};
+  mv_mobile_list_row_at(list, 0, &r);
+  CHECK(row_name(r) == "c.mov");
+  mv_mobile_list_row_at(list, 2, &r);
+  CHECK(row_name(r) == "undated.jpg");
+  mv_mobile_list_close(list);
+  CHECK(mv_mobile_list_open(lib, MV_MOBILE_SCOPE_DAYS, "1970-01-12", &list) == MV_MOBILE_ERR_INVALID_ARG);
+  CHECK(mv_mobile_list_open(lib, MV_MOBILE_SCOPE_DAYS, nullptr, &list) == MV_MOBILE_ERR_INVALID_ARG);
+
+  struct seen {
+    uint32_t kind;
+    int32_t first, last;
+    uint32_t count;
+    int64_t cover;
+    std::string name, id;
+  };
+  std::vector<seen> got;
+  REQUIRE(mv_mobile_library_moments(
+              lib, 19900112,
+              [](void* u, const mv_mobile_moment* m) {
+                static_cast<std::vector<seen>*>(u)->push_back({m->kind, m->first_day, m->last_day, m->count,
+                                                               m->cover_asset_id, m->name, m->id});
+              },
+              &got) == MV_MOBILE_OK);
+  REQUIRE(got.size() == 1);  // no positions in this catalogue: no trips
+  CHECK(got[0].kind == MV_MOBILE_MOMENT_ON_THIS_DAY);
+  CHECK(got[0].first == 19700112);
+  CHECK(got[0].cover == 1);
+  CHECK(got[0].id == "0204d06bfedab366926928d2f292afcb");  // albums' suggestion_id
+  CHECK(mv_mobile_library_moments(lib, 19900230, [](void*, const mv_mobile_moment*) {}, nullptr) ==
+        MV_MOBILE_ERR_INVALID_ARG);
+  mv_mobile_library_close(lib);
+}
+
+TEST_CASE("a phone blurs what the desktop blurred, and only that", "[mobile][sensitive]") {
+  generation_fixture f("sensitive");
+  mv_mobile_library* lib = f.open();
+  REQUIRE(lib);
+  CHECK(mv_mobile_library_sensitive(lib, 2) == 1);  // trip/b.jpg
+  CHECK(mv_mobile_library_sensitive(lib, 1) == 0);
+  CHECK(mv_mobile_library_sensitive(lib, 3) == 0);
+  CHECK(mv_mobile_library_sensitive(lib, 999) == 0);
+  CHECK(mv_mobile_library_sensitive(nullptr, 2) == 0);
+  // S5: its tile in tiny.pack is the blurred one; the others are as they were.
+  const uint8_t* bytes = nullptr;
+  uint32_t length = 0;
+  REQUIRE(mv_mobile_library_tile(lib, 2, &bytes, &length) == MV_MOBILE_OK);
+  CHECK(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
+  REQUIRE(mv_mobile_library_tile(lib, 1, &bytes, &length) == MV_MOBILE_OK);
+  CHECK_FALSE(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
+  REQUIRE(mv_mobile_library_tile(lib, 3, &bytes, &length) == MV_MOBILE_OK);
+  CHECK_FALSE(std::string(reinterpret_cast<const char*>(bytes), length).ends_with("#blurred"));
+  // Its JPEG-512 is zeroed in the shared pack the phone reads; the others' stay.
+  std::size_t packs = 0, zero_runs = 0;
+  for (const auto& e : fs::recursive_directory_iterator(f.nas / ".mediaviewer")) {
+    if (!e.is_regular_file() || e.path().extension() != ".pack" || e.path().filename().string() == "tiny.pack") continue;
+    if (e.path().parent_path().filename() != "thumbs") continue;
+    ++packs;
+    std::ifstream in(e.path(), std::ios::binary);
+    const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (body.find(std::string(64, '\0')) != std::string::npos) ++zero_runs;
+  }
+  CHECK(packs >= 1);
+  CHECK(zero_runs == 1);
   mv_mobile_library_close(lib);
 }
 

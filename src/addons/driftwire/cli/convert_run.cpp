@@ -22,6 +22,7 @@ fs::path fs_path(const std::string& s) { return fs::path(std::u8string(reinterpr
 constexpr int kCheckMs = 20000;
 constexpr int kPlanMs = 60000;    // a probe of a clip on a slow drive
 constexpr int kSegmentMs = 120000;
+constexpr int kThumbMs = 30000;  // a 100 MP still or a large RAW on a slow drive
 
 // The helper's exit codes (tools/clipjob/main.cpp): 0 done, 2 not a clip, 3 no hardware encoder.
 cv::ran run(const std::string& helper, const std::vector<std::string>& args, int timeout_ms) {
@@ -80,6 +81,28 @@ std::shared_ptr<cv::service> start_converter(const std::string& helper, const st
   o.cache_dir = cache_dir;
   o.run = helper_runner(helper);
   return std::shared_ptr<cv::service>(cv::service::start(std::move(o)));
+}
+
+serve::thumbs::maker helper_thumb_maker(const std::string& helper) {
+  return [helper](const std::string& src, std::uint32_t edge, const std::string& out) {
+    // The helper's exits: 0 done, 2 not a picture, else failed (as run()'s, with clips).
+    switch (run(helper, {"--thumb", src, std::to_string(edge), out}, kThumbMs)) {
+      case cv::ran::ok: return serve::thumbs::made::ok;
+      case cv::ran::not_a_clip: return serve::thumbs::made::not_a_picture;
+      case cv::ran::failed: break;
+    }
+    return serve::thumbs::made::failed;
+  };
+}
+
+std::shared_ptr<serve::thumbs::service> start_thumbs(const std::string& helper, const std::string& cache_dir) {
+  std::error_code ec;
+  if (helper.empty() || !fs::is_regular_file(fs_path(helper), ec)) return nullptr;
+  if (run(helper, {"--thumb-check"}, kCheckMs) != cv::ran::ok) return nullptr;
+  serve::thumbs::service::options o;
+  o.cache_dir = cache_dir;
+  o.make = helper_thumb_maker(helper);
+  return std::shared_ptr<serve::thumbs::service>(serve::thumbs::service::start(std::move(o)));
 }
 
 }  // namespace mv::driftwire::cli

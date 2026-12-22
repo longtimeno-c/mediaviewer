@@ -32,6 +32,7 @@
 #include "addons/ai/passages.h"
 #include "addons/ai/platform.h"
 #include "addons/ai/query.h"
+#include "addons/ai/suggest.h"
 #include "addons/ai/transfer.h"
 #include "addons/ai/vocabulary.h"
 #include "core/fold.h"
@@ -296,6 +297,15 @@ expected engine::start() {
     std::lock_guard lock(settings_m_);
     deps_.set_tier(settings_.tier);
   }
+  // #833: the flagged set now, from the stored tower's scores and levels, so
+  // nothing shows unblurred while the models load.
+  if (!options_.read_only && deps_.clip_meta_of) {
+    if (auto m = deps_.clip_meta_of(db_->meta("active_spec"))) {
+      std::lock_guard lock(models_m_);
+      sensitive_start_meta_ = std::move(*m);
+    }
+  }
+  if (!options_.read_only) refresh_sensitive();
   if (options_.read_only) {
     control_ = std::thread([this] { reader_loop(); });
   } else {
@@ -396,6 +406,137 @@ int match_fields(const std::string& folded, const std::vector<std::string>& word
   return first;
 }
 }  // namespace
+
+// ---- sensitive content (#833) ------------------------------------------------------
+
+std::shared_ptr<sensitive_head> engine::head_for(const clip_meta& m) {
+  std::lock_guard lock(sensitive_m_);
+  if (auto it = heads_.find(m.spec_key); it != heads_.end()) return it->second;
+  std::shared_ptr<sensitive_head> h;
+  if (!m.sensitive_file.empty()) {
+    if (auto opened = sensitive_head::open(m.sensitive_file); opened && opened->dim() == m.dim) {
+      h = std::make_shared<sensitive_head>(std::move(*opened));
+    }
+  }
+  heads_[m.spec_key] = h;  // a missing or unreadable head is not retried every turn
+  return h;
+}
+
+bool engine::score_sensitive() {
+  if (sensitive_refresh_.exchange(false)) refresh_sensitive();
+  {
+    std::lock_guard lock(settings_m_);
+    if (!settings_.sensitive) return false;
+  }
+  // The tower answering first (its rows are the ones that blur now), then
+  // the one a migration is indexing, so its rows are ready when it answers.
+  std::vector<clip_meta> towers;
+  {
+    std::lock_guard lock(models_m_);
+    if (!answer_.meta.spec_key.empty()) towers.push_back(answer_.meta);
+    if (!build_.meta.spec_key.empty() && build_.meta.spec_key != answer_.meta.spec_key) {
+      towers.push_back(build_.meta);
+    }
+  }
+  if (towers.empty()) return false;
+  const std::uint64_t version = db_->frames_version();
+  if (version == sensitive_seen_) return false;  // nothing committed since all was scored
+  const auto started = std::chrono::steady_clock::now();
+  bool wrote = false, more = false;
+  std::vector<moment_score> moments;
+  for (const clip_meta& m : towers) {
+    const std::shared_ptr<sensitive_head> head = head_for(m);
+    if (!head) continue;
+    std::vector<float> v(m.dim);
+    bool done = false;
+    while (!stopping_ && !more && std::chrono::steady_clock::now() - started < std::chrono::seconds(2)) {
+      const std::vector<index_db::sensitive_todo> todo = db_->sensitive_pending(m.spec_key, 128);
+      if (todo.empty()) {
+        done = true;
+        break;
+      }
+      std::vector<index_db::sensitive_score_in> rows;
+      rows.reserve(todo.size());
+      for (const index_db::sensitive_todo& t : todo) {
+        if (stopping_) return true;
+        // The viewer first, as the tag backfill does: what is scored is kept.
+        if (host_.should_yield()) {
+          more = true;
+          break;
+        }
+        moments.clear();
+        (void)db_->each_frame_of(t.asset, m.spec_key, [&](const frame_out& f) {
+          if (f.emb.size() != m.dim) return;
+          for (std::size_t i = 0; i < v.size(); ++i) v[i] = static_cast<float>(f.emb[i]) * f.scale;
+          moments.push_back({f.pts_ms, head->score(v)});
+        });
+        const asset_score a = combine_moments(moments);
+        rows.push_back({t.asset, a.score, a.pts_ms, t.frames});
+      }
+      if (!rows.empty() && db_->put_sensitive(m.spec_key, rows)) wrote = true;
+    }
+    if (!done) {
+      more = true;
+      break;
+    }
+  }
+  if (!more && !stopping_) sensitive_seen_ = version;
+  if (!more && std::chrono::steady_clock::now() - started >= std::chrono::seconds(2)) more = true;
+  if (wrote) refresh_sensitive();
+  return more;
+}
+
+void engine::refresh_sensitive() {
+  bool on = false;
+  std::uint32_t level = 1;
+  {
+    std::lock_guard lock(settings_m_);
+    on = settings_.sensitive;
+    level = settings_.sensitive_level;
+  }
+  const bool was_on = sensitive_on_.load();
+  std::vector<std::string> paths;
+  if (on && db_) {
+    // The tower answering searches: its scores and its thresholds. One that
+    // has no head (an older pack) blurs only what a person marked.
+    clip_meta m;
+    {
+      std::lock_guard lock(models_m_);
+      m = !answer_.meta.spec_key.empty() ? answer_.meta
+          : !build_.meta.spec_key.empty() ? build_.meta : sensitive_start_meta_;
+    }
+    const float threshold = m.sensitive_file.empty()
+                                ? 2.0f
+                                : m.sensitive_levels[std::min<std::uint32_t>(level, kSensitivityLevels - 1)];
+    for (index_db::sensitive_row& r : db_->sensitive_rows(m.spec_key)) {
+      const float score = r.score < 0 ? 0.0f : r.score;
+      const auto mark = r.mark < 0 ? sensitive_mark::none
+                                   : (r.mark > 0 ? sensitive_mark::blur : sensitive_mark::not_sensitive);
+      if (is_flagged(r.score < 0 ? -1.0f : score, threshold, mark)) paths.push_back(std::move(r.path));
+    }
+    std::sort(paths.begin(), paths.end());
+  }
+  bool changed = false;
+  {
+    // The switch and the paths together: a reader never sees "off" beside the
+    // old paths, nor "on" before them.
+    std::lock_guard lock(sensitive_m_);
+    if (paths != sensitive_paths_) {
+      sensitive_paths_ = std::move(paths);
+      changed = true;
+    }
+    sensitive_on_.store(on);
+  }
+  if (changed) sensitive_gen_.fetch_add(1);
+  // Turning it on or off with nothing flagged still changes what the app offers.
+  if (changed || on != was_on) post(MV_ADDON_EVENT_AI_SENSITIVE);
+}
+
+std::vector<std::string> engine::sensitive_paths(std::uint64_t* generation) const {
+  std::lock_guard lock(sensitive_m_);
+  if (generation) *generation = sensitive_generation();
+  return sensitive_paths_;
+}
 
 void engine::adopt_tags(const asset_tags& t) {
   std::lock_guard lock(assets_m_);
@@ -636,6 +777,14 @@ void engine::stop() noexcept {
   }
   workers_.clear();
   if (search_thread_.joinable()) search_thread_.join();
+  {
+    std::thread t;
+    {
+      std::lock_guard lock(suggest_m_);
+      t = std::move(suggest_thread_);
+    }
+    if (t.joinable()) t.join();  // a pass checks stopping_ between its steps
+  }
 }
 
 void engine::post(mv_addon_event_kind kind, std::uint64_t id, std::int64_t payload) const {
@@ -670,6 +819,9 @@ void engine::load_settings() {
   settings_.doc_index = static_cast<std::uint32_t>(std::clamp<std::int64_t>(doc->integer("doc_index").value_or(1), 0, 2));
   doc_index_ = settings_.doc_index;
   if (const std::string* tier = doc->str("tier"); tier && tier->size() < 32) settings_.tier = *tier;
+  settings_.sensitive = doc->boolean("sensitive").value_or(false);
+  settings_.sensitive_level = static_cast<std::uint32_t>(
+      std::clamp<std::int64_t>(doc->integer("sensitive_level").value_or(1), 0, kSensitivityLevels - 1));
 }
 
 void engine::save_settings() const {
@@ -691,6 +843,8 @@ void engine::save_settings() const {
     w.key("document_files").boolean(settings_.document_files);
     w.key("doc_index").integer(settings_.doc_index);
     w.key("tier").string(settings_.tier);
+    w.key("sensitive").boolean(settings_.sensitive);
+    w.key("sensitive_level").integer(settings_.sensitive_level);
     w.end_object();
   }
   const std::string tmp = join(data_dir_, "settings.json.tmp");
@@ -728,6 +882,14 @@ std::string engine::settings_json() const {
   w.key("audio_files").boolean(s.audio_files);
   w.key("document_files").boolean(s.document_files);
   w.key("doc_index").integer(s.doc_index);
+  // #833: on, the Sensitivity, and whether a loaded tower can score at all
+  // (an older pack's towers carry no head: the chromes say so). No counts.
+  w.key("sensitive").boolean(s.sensitive);
+  w.key("sensitive_level").integer(s.sensitive_level);
+  {
+    std::lock_guard ml(models_m_);
+    w.key("sensitive_available").boolean(!answer_.meta.sensitive_file.empty() || !build_.meta.sensitive_file.empty());
+  }
   // #354: PDFium loaded (false until the control thread has looked).
   w.key("pdf_available").boolean(pdf_ready_.load());
   // Whether the OS can read text here (Settings says why the switch does
@@ -809,6 +971,24 @@ expected engine::set_setting(const std::string& key, const std::string& value_js
     // the value is unused.
     request_models();
     post(MV_ADDON_EVENT_AI_STATUS);
+    return {};
+  }
+  if (key == "sensitive_mark") {
+    // #833 "This isn't sensitive" / "Blur this one" / forget: {"path", "state": 0 | 1 | -1}.
+    const auto m = json::parse(value_json, 2);
+    const std::string* path = m ? m->str("path") : nullptr;
+    const auto state = m ? m->integer("state") : std::nullopt;
+    if (!path || !state || *state < -1 || *state > 1) return err(status::invalid_arg);
+    MV_TRY_VOID(db_->set_sensitive_mark(*path, static_cast<std::int32_t>(*state)));
+    sensitive_refresh_ = true;
+    control_cv_.notify_all();
+    return {};
+  }
+  if (key == "sensitive_forget") {
+    // "Forget my choices": every mark goes; the model's scores stay.
+    MV_TRY_VOID(db_->clear_sensitive_marks());
+    sensitive_refresh_ = true;
+    control_cv_.notify_all();
     return {};
   }
   const auto v = json::parse(value_json, 2);
@@ -901,6 +1081,18 @@ expected engine::set_setting(const std::string& key, const std::string& value_js
       if (level < 2 && settings_.doc_index == 2) drop_pages_ = true;
       settings_.doc_index = level;
       doc_index_ = level;
+    } else if (key == "sensitive") {
+      // #833: on scores what the index holds (from its vectors, no decode);
+      // off empties the set at once and scores nothing more. Scores already
+      // made stay, so turning it on again is immediate.
+      settings_.sensitive = x != 0;
+      sensitive_refresh_ = true;
+      control_cv_.notify_all();
+    } else if (key == "sensitive_level") {
+      settings_.sensitive_level = static_cast<std::uint32_t>(
+          std::clamp(std::round(x), 0.0, static_cast<double>(kSensitivityLevels - 1)));
+      sensitive_refresh_ = true;
+      control_cv_.notify_all();
     } else if (key == "precision") {
       // Read by each search as it starts: no reload, no re-index (docs/design/17
       // "Precision scale"). Out of range clamps to the nearest end.
@@ -1679,6 +1871,8 @@ void engine::load_models() {
     old_speech = std::move(speech_);
     build_ = std::move(build);
     answer_ = std::move(answer);
+    sensitive_refresh_ = true;  // #833: the answering tower's scores and thresholds
+    sensitive_seen_ = 0;
     build_compute_ = s.compute;
     faces_model_ = std::move(people.model);
     faces_ = std::move(people.db);
@@ -2398,6 +2592,7 @@ void engine::maybe_finish_migration() {
     answer_ = build_;
     dim = build_.meta.dim;
   }
+  sensitive_refresh_ = true;  // #833: the new tower's scores answer now
   (void)db_->set_meta("active_spec", build_spec);
   load_vectors(build_spec, dim);
   end_answer_swap();
@@ -2658,6 +2853,7 @@ void engine::control_loop() {
     // its tags, a few seconds' worth per turn; the wait below is skipped
     // while more remain.
     const bool more_tags = backfill_tags();
+    const bool more_sensitive = score_sensitive();
     if (walked || t - last_resume_write >= kResumeWriteSeconds) {
       // What a quit or a kill now would leave unfinished (issue #299): kept
       // current so the next launch can ask without loading the pack.
@@ -2722,10 +2918,10 @@ void engine::control_loop() {
     if (people_changed_.exchange(false)) post(MV_ADDON_EVENT_AI_PEOPLE);
     phone_tick(walked || backstop);
     std::unique_lock lock(control_m_);
-    control_cv_.wait_for(lock, std::chrono::milliseconds(more_tags ? 0 : 1000), [this] {
+    control_cv_.wait_for(lock, std::chrono::milliseconds(more_tags || more_sensitive ? 0 : 1000), [this] {
       if (stopping_.load() || reload_models_.load() || reload_pieces_.load() || rescan_all_ ||
           !rescan_roots_.empty() || drop_audio_.load() || drop_documents_.load() ||
-          drop_pages_.load()) {
+          drop_pages_.load() || sensitive_refresh_.load()) {
         return true;
       }
       std::lock_guard tl(transfer_m_);  // control_m_ -> transfer_m_ (a leaf)
@@ -6098,7 +6294,17 @@ std::string engine::phone_stamp(std::span<const std::int64_t> roots) const {
     if (people && !faces_) return {};
     if (faces_) names = faces_->people_stamp(db_->asset_ids_in(roots));
   }
-  return db_->content_stamp(db_->meta("active_spec"), roots) + "|" + names;
+  // #833: the set the catalogue would carry (the setting, its level, marks
+  // and scores all move it), as a hash: never a path in the stamp.
+  std::uint64_t flagged = 1469598103934665603ull;
+  {
+    std::lock_guard lock(sensitive_m_);
+    for (const std::string& p : sensitive_paths_) {
+      for (const char c : p) flagged = (flagged ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+      flagged = (flagged ^ 0xFFu) * 1099511628211ull;
+    }
+  }
+  return db_->content_stamp(db_->meta("active_spec"), roots) + "|" + names + "|s" + std::to_string(flagged);
 }
 
 std::vector<std::int64_t> engine::phone_carried_roots() {
@@ -6502,8 +6708,15 @@ void engine::run_phone_publish(const std::string& destination, bool automatic) {
     w.key("tier").string(settings_.tier);
     people = settings_.faces;
     w.key("faces").boolean(people);
+    // #833: the phone blurs what this Mac blurs (the set below), and only
+    // while the setting is on here.
+    w.key("sensitive").boolean(settings_.sensitive);
     w.end_object();
     b.settings_json = w.take();
+  }
+  b.sensitive_paths = sensitive_paths();
+  if (host_.has_jpeg_sensitive_blur()) {
+    b.blur_tile = [this](std::span<const std::uint8_t> jpeg) { return host_.jpeg_sensitive_blur(jpeg); };
   }
   b.roots = roots;
   b.thumbs = thumbs.get();
@@ -6541,7 +6754,7 @@ void engine::run_phone_publish(const std::string& destination, bool automatic) {
     const std::string keep = std::to_string(generation);
     for (std::filesystem::directory_iterator it(fs_path(local), ec), end; !ec && it != end; it.increment(ec)) {
       const auto name = it->path().filename();
-      if (name != fs_path(keep) && name != fs_path(keep + ".shared.json")) {
+      if (name != fs_path(keep) && name != fs_path(keep + ".shared.json") && name != fs_path(keep + ".redacted")) {
         std::error_code e2;
         std::filesystem::remove_all(it->path(), e2);
       }
@@ -9432,6 +9645,147 @@ std::string engine::people_json(const std::string& scope_dir, std::uint32_t scop
   }
   w.end_array();
   return w.take();
+}
+
+result<std::string> engine::assets_of_size_json(std::uint64_t size) {
+  if (!db_) return err(status::not_found);
+  MV_TRY(std::vector<index_db::sized> files, db_->assets_of_size(size, 4096));
+  json::writer w;
+  w.begin_object().key("files").begin_array();
+  for (const auto& f : files) w.begin_object().key("path").string(f.path).key("taken").integer(f.taken_at).end_object();
+  w.end_array().end_object();
+  return w.take();
+}
+
+result<std::string> engine::album_suggestions_json() {
+  if (!db_) return err(status::not_found);
+  std::lock_guard lock(suggest_m_);
+  const auto now = std::chrono::steady_clock::now();
+  const bool stale = suggest_json_.empty() || now - suggest_at_ > std::chrono::minutes(15);
+  if (stale && !suggest_running_ && !stopping_) {
+    if (suggest_thread_.joinable()) suggest_thread_.join();  // the last pass, finished
+    suggest_running_ = true;
+    suggest_thread_ = std::thread([this] {
+      std::string json;
+      try {
+        json = compute_suggestions();
+      } catch (...) {
+        json.clear();  // a failed pass leaves the last answer
+      }
+      std::lock_guard l(suggest_m_);
+      if (!json.empty()) {
+        suggest_json_ = std::move(json);
+        suggest_at_ = std::chrono::steady_clock::now();
+      }
+      suggest_running_ = false;
+    });
+  }
+  if (suggest_json_.empty()) return std::string("{\"state\":\"computing\",\"suggestions\":[]}");
+  return suggest_json_;
+}
+
+// One pass (docs/plans/albums.md §8): the index's photos and clips, their faces, and three
+// readings of their stored vectors (screenshot or receipt, sharp versus blurred, near-duplicates
+// of a neighbour), then suggest::suggest_all. No file is read and nothing leaves the machine.
+// Without the picture model loaded the vectors are not read: sharpness is unknown and only a
+// file named like a screenshot is left out. Without faces there are no people suggestions; without
+// Places, names come from dates.
+std::string engine::compute_suggestions() {
+  auto rows = db_->album_rows();
+  if (!rows || stopping_) return {};
+  std::map<std::int64_t, faces_db::asset_faces> faces;
+  {
+    std::lock_guard lock(models_m_);
+    if (faces_) faces = faces_->faces_by_asset();
+  }
+  if (stopping_) return {};
+  // Screenshots, receipts and documents: the search's own calibrated answer to those words.
+  std::set<std::int64_t> junk;
+  for (const char* word : {"screenshot", "receipt", "document"}) {
+    for (const vector_store::hit& h : picture_hits(word, {}, true, kPrecisionDefault)) junk.insert(h.asset);
+    if (stopping_) return {};
+  }
+  // Sharp against blurred: the margin between two prompts, per asset (its best row).
+  std::unordered_map<std::int64_t, float> sharp_s, blur_s;
+  {
+    loaded_clip answer;
+    {
+      std::lock_guard lock(models_m_);
+      answer.model = answer_.model;
+      answer.meta = answer_.meta;
+    }
+    const std::vector<float> sv = query_vector(answer, "a sharp, in-focus photo");
+    const std::vector<float> bv = query_vector(answer, "a blurry, out of focus photo");
+    if (!sv.empty() && !bv.empty()) {
+      const std::size_t all = std::numeric_limits<std::size_t>::max();
+      for (const auto& h : store_.scan(sv, {}, all, false, -2.0f, -2.0f)) {
+        auto [it, fresh] = sharp_s.emplace(h.asset, h.score);
+        if (!fresh) it->second = std::max(it->second, h.score);
+      }
+      if (stopping_) return {};
+      for (const auto& h : store_.scan(bv, {}, all, false, -2.0f, -2.0f)) {
+        auto [it, fresh] = blur_s.emplace(h.asset, h.score);
+        if (!fresh) it->second = std::max(it->second, h.score);
+      }
+    }
+  }
+  if (stopping_) return {};
+  std::vector<suggest::photo> photos;
+  photos.reserve(rows->size());
+  std::vector<std::int64_t> ids;
+  // #833: what is blurred now is never a cover or a Highlight (sorted; empty while off).
+  const std::vector<std::string> sensitive = sensitive_paths(nullptr);
+  for (const index_db::album_row& r : *rows) {
+    suggest::photo p;
+    p.path = r.path;
+    p.sensitive = std::binary_search(sensitive.begin(), sensitive.end(), r.path);
+    p.when = r.when;
+    p.video = r.kind == asset_kind::video;
+    p.lat = r.lat;
+    p.lon = r.lon;
+    p.place = r.place;
+    p.rating = r.rating;
+    if (auto f = faces.find(r.id); f != faces.end()) {
+      p.faces = f->second.faces;
+      p.people = f->second.names;
+    }
+    const auto s = sharp_s.find(r.id);
+    const auto b = blur_s.find(r.id);
+    if (s != sharp_s.end() && b != blur_s.end()) {
+      p.sharp = 1.0f / (1.0f + std::exp(-40.0f * (s->second - b->second)));
+    }
+    const std::u8string u8 = fs_path(r.path).filename().u8string();  // .string() throws on Windows
+    std::string name(reinterpret_cast<const char*>(u8.data()), u8.size());
+    for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    p.junk = junk.count(r.id) != 0 || name.find("screenshot") != std::string::npos ||
+             name.find("screen shot") != std::string::npos;
+    photos.push_back(std::move(p));
+    ids.push_back(r.id);
+  }
+  // Near-duplicates: only where highlights look (the last two months), from the stored vectors.
+  suggest::options o;
+  o.now = static_cast<std::int64_t>(std::time(nullptr));
+  std::vector<std::vector<float>> vec(photos.size());
+  for (std::size_t i = 0; i < photos.size(); ++i) {
+    if (photos[i].video || photos[i].when < o.now - 62 * 86400) continue;
+    std::vector<float> v;
+    if (store_.vector_of(ids[i], -1, v)) {
+      float n = 0;
+      for (float x : v) n += x * x;
+      n = std::sqrt(n);
+      if (n > 0) {
+        for (float& x : v) x /= n;
+        vec[i] = std::move(v);
+      }
+    }
+  }
+  suggest::mark_near_duplicates(photos, vec);
+  if (stopping_) return {};
+  // The timeline's trips and On this day first (their ids are the timeline's), then the rest.
+  std::vector<suggest::suggestion> all = moment_suggestions();
+  if (stopping_) return {};
+  for (auto& s : suggest::suggest_all(std::move(photos), o)) all.push_back(std::move(s));
+  return suggest::to_json(all, true);
 }
 
 std::string engine::person_faces_json(std::int64_t person) {

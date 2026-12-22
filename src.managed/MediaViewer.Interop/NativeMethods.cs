@@ -129,6 +129,27 @@ internal static partial class NativeMethods
                                                               IntPtr utf8, uint cap,
                                                               out uint outBytes);
 
+    // 0.51 (#833) sensitive content.
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial MvStatus mv_folder_item_reveal(MvSessionHandle session, uint index, int reveal);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial MvStatus mv_sensitive_refresh(MvSessionHandle session);
+
+    [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial MvStatus mv_path_sensitive(string utf8Path, out int state);
+
+    [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial MvStatus mv_path_reveal(string utf8Path, int reveal);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial MvStatus mv_sensitive_enabled(out int on);
+
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial MvStatus mv_folder_select(MvSessionHandle session, uint index,
@@ -164,6 +185,12 @@ internal static partial class NativeMethods
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial MvStatus mv_folder_tag_generation(MvSessionHandle session, out ulong generation);
+
+    // 0.48 (#814): each stop's capture day (yyyymmdd, 0 unknown) for the gallery's date groups.
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static unsafe partial MvStatus mv_folder_item_days(MvSessionHandle session, int* days, uint cap,
+                                                                out uint count);
 
     // 0.34 (#612): Settings -> Storage. The report walks folders: worker only.
     [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
@@ -226,6 +253,26 @@ internal static partial class NativeMethods
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial MvStatus mv_folder_request_summary(MvSessionHandle session, uint index);
+
+    // ABI 0.50: the open folder's other files (neither media nor folders).
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial MvStatus mv_folder_file_count(MvSessionHandle session, out uint count);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial MvStatus mv_folder_file_at(MvSessionHandle session, uint index,
+                                                       out MvFolderFile file);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial MvStatus mv_folder_file_name(MvSessionHandle session, uint index,
+                                                         IntPtr utf8, uint cap, out uint outBytes);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial MvStatus mv_folder_file_path(MvSessionHandle session, uint index,
+                                                         IntPtr utf8, uint cap, out uint outBytes);
 
     // ABI 0.14 (Milestone H): result listings. [any-thread][no-block]
     [LibraryImport(Library)]

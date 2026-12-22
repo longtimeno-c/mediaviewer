@@ -165,20 +165,60 @@ public struct BackupLastRun: Hashable, Sendable, Codable {
   public var copied: Int
   public var failed: Int
   public var trashed: Int
+  /// Files another device (the Mac) had already backed up into the same folder: recorded, not sent
+  /// (issue #818: the two back up together).
+  public var byOther: Int = 0
+  /// Files another device was backing up at the end of the run: done there, counted on the next run.
+  public var elsewhere: Int = 0
+  /// The other devices' names, as the server knows them ("MacBook").
+  public var others: [String] = []
+  /// Copies on the server whose file date could not be set to when the photo was taken: the server
+  /// tries again at each backup (issue #817).
+  public var undated: Int = 0
 
-  public init(finished: Date, copied: Int, failed: Int, trashed: Int) {
+  public init(finished: Date, copied: Int, failed: Int, trashed: Int, byOther: Int = 0, elsewhere: Int = 0,
+              others: [String] = [], undated: Int = 0) {
     self.finished = finished
     self.copied = copied
     self.failed = failed
     self.trashed = trashed
+    self.byOther = byOther
+    self.elsewhere = elsewhere
+    self.others = others
+    self.undated = undated
   }
 
-  /// "Last backed up 3 minutes ago · 12 copied · 1 failed"
+  private enum CodingKeys: String, CodingKey { case finished, copied, failed, trashed, byOther, elsewhere, others, undated }
+
+  /// A run saved by an older build has none of the newer counts: they read as none.
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    finished = try c.decode(Date.self, forKey: .finished)
+    copied = try c.decode(Int.self, forKey: .copied)
+    failed = try c.decode(Int.self, forKey: .failed)
+    trashed = try c.decode(Int.self, forKey: .trashed)
+    byOther = try c.decodeIfPresent(Int.self, forKey: .byOther) ?? 0
+    elsewhere = try c.decodeIfPresent(Int.self, forKey: .elsewhere) ?? 0
+    others = try c.decodeIfPresent([String].self, forKey: .others) ?? []
+    undated = try c.decodeIfPresent(Int.self, forKey: .undated) ?? 0
+  }
+
+  /// "MacBook", "MacBook and iPad", or "another device" when the server named none.
+  public var othersName: String {
+    others.isEmpty ? "another device" : ListFormatter.localizedString(byJoining: others)
+  }
+
+  /// "Last backed up 3 minutes ago · 12 copied · 40 already backed up by MacBook · 1 failed"
   public func line(now: Date = Date()) -> String {
     let when = RelativeDateTimeFormatter().localizedString(for: finished, relativeTo: now)
     var parts = ["Last backed up \(when)", "\(copied.formatted()) copied"]
+    if byOther > 0 { parts.append("\(byOther.formatted()) already backed up by \(othersName)") }
+    if elsewhere > 0 { parts.append("\(elsewhere.formatted()) being backed up by \(othersName)") }
     if trashed > 0 { parts.append("\(trashed.formatted()) moved to the trash") }
     if failed > 0 { parts.append("\(failed.formatted()) failed") }
+    if undated > 0 {
+      parts.append("\(undated.formatted()) \(undated == 1 ? "copy" : "copies") on the server could not take the date the photo was taken; it tries again next time")
+    }
     return parts.joined(separator: " · ")
   }
 }

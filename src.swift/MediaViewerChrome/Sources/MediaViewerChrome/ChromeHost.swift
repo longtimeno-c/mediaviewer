@@ -241,6 +241,12 @@ public final class MVChromeHost: NSObject {
     host(ExportView())
   }
 
+  /// docs/plans/albums.md (#819): the Collections view, a full-window screen built fresh per
+  /// open like the export sheet; it reads what it was opened for itself.
+  @objc public static func makeCollectionsView() -> NSView {
+    host(CollectionsView())
+  }
+
   /// PR 13 / 14: the Jobs pane, on the metadata / adjust pane's edge.
   @objc public static func makeJobsView() -> NSView {
     lazyHost { JobsView() }
@@ -287,6 +293,16 @@ public final class MVChromeHost: NSObject {
     ResumeNoticeStore.shared.host = hosting
     // #510: MV_ADDON_RESTART_SELFTEST shows the restart card (this hosting view holds it).
     Task { @MainActor in RestartNoticeStore.shared.selfTest() }
+    return hosting
+  }
+
+  /// #833: the cover over a sensitive item on the canvas (SensitiveGateView.swift).
+  /// main_mac.mm pins it to the canvas; hidden until there is one to ask about.
+  @MainActor @objc public static func makeSensitiveGateView() -> NSView {
+    let hosting = NSHostingView(rootView: ThemedRoot(content: SensitiveGateView()))
+    hosting.translatesAutoresizingMaskIntoConstraints = false
+    hosting.isHidden = true
+    SensitiveGateStore.shared.host = hosting
     return hosting
   }
 

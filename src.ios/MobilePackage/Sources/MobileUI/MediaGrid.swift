@@ -30,8 +30,15 @@ struct MediaTile: View {
   /// Whether the last drawing painted a picture. A box, not state: written while drawing, read
   /// when a picture arrives, and never a reason to draw again.
   @State private var drawn = Drawn()
+  /// #833: bumped when an item is shown or blurred again, so the tile loads its picture again.
+  @State private var sensitiveTurn = 0
 
   private final class Drawn { var painted = false }
+
+  private struct LoadKey: Hashable {
+    let id: MediaID
+    let turn: Int
+  }
 
   private struct Loaded {
     let id: MediaID
@@ -65,7 +72,8 @@ struct MediaTile: View {
       .overlay(alignment: .bottomLeading) { caption }
       .overlay(alignment: .bottomTrailing) { badge }
       .contentShape(Rectangle())
-      .task(id: entry.item.id) { await load() }
+      .task(id: LoadKey(id: entry.item.id, turn: sensitiveTurn)) { await load() }
+      .onReceive(NotificationCenter.default.publisher(for: SensitiveImages.changed)) { _ in sensitiveTurn += 1 }
   }
 
   /// The ladder, off the main thread: the tile from the phone, then the sharper JPEG-512. Nothing
@@ -152,6 +160,8 @@ struct MediaGrid<Header: View>: View {
   /// are and the words they answer ("40|mountains"), so a test can tell an answer from the one
   /// before it and count what is off screen.
   var answering: String = ""
+  /// A position to bring to the top: the timeline's scrubber and its month and year tiles.
+  var scrollTarget: Binding<Int?>? = nil
   @ViewBuilder var header: Header
 
   @Environment(AppModel.self) private var model
@@ -185,12 +195,27 @@ struct MediaGrid<Header: View>: View {
                   .padding(.horizontal, Theme.inset)
                   .padding(.top, 16)
                   .padding(.bottom, 8)
+                  .id("section:\(section.id)")
               }
             }
           }
         }
       }
       .dropsHold()
+      .barHidesOnScroll()
+      .onChange(of: scrollTarget?.wrappedValue) { _, target in
+        guard let target, entries.indices.contains(target) else { return }
+        // A section starting there: its header, so the day's name is on screen too.
+        if let section = sections.first(where: { $0.range.lowerBound == target && $0.title != nil }) {
+          proxy.scrollTo("section:\(section.id)", anchor: .top)
+        } else if let ids = entries.ids {
+          proxy.scrollTo(ids[target], anchor: .top)
+        } else {
+          proxy.scrollTo(target, anchor: .top)
+        }
+        // Done: the same position asked again (scrubbed back after a scroll by hand) moves it again.
+        scrollTarget?.wrappedValue = nil
+      }
       .onChange(of: model.viewerFocus) { _, focus in
         guard let focus, focus.hasPrefix(context + "/") else { return }
         guard let position = Int(focus.dropFirst(context.count + 1)) else { return }
@@ -218,12 +243,47 @@ struct MediaGrid<Header: View>: View {
     // Never spoken: lets a test name which item a tile is (the live parity run).
     .accessibilityIdentifier(answering.isEmpty ? "tile:\(entry.item.id.raw)" : "tile:\(entry.item.id.raw)|\(answering)")
     .modifier(TransitionSource(id: source, namespace: namespace))
+    .modifier(TileMenu(item: entry.item))
   }
 
   private func open(_ entry: GridEntry) {
     model.open(ViewerRequest(context: context, entries: entries, startIndex: entry.position,
                              playClip: entry.item.kind == .clip),
                reduceMotion: reduceMotion)
+  }
+}
+
+/// One action in a tile's menu (a collection's Make Cover, Remove, ...).
+struct TileAction: Identifiable {
+  let id: String
+  let title: String
+  let systemImage: String
+  var destructive = false
+  let run: @MainActor () -> Void
+}
+
+extension EnvironmentValues {
+  /// What a grid's tiles offer when held, by item; nil: no menu (the library's own tiles).
+  @Entry var tileActions: (@MainActor (MediaItem) -> [TileAction])? = nil
+}
+
+/// The tile's menu, only where the grid offers one: elsewhere a hold keeps selecting (Choosable).
+private struct TileMenu: ViewModifier {
+  let item: MediaItem
+  @Environment(\.tileActions) private var actions
+
+  func body(content: Content) -> some View {
+    if let actions {
+      content.contextMenu {
+        ForEach(actions(item)) { action in
+          Button(role: action.destructive ? .destructive : nil) { action.run() } label: {
+            Label(action.title, systemImage: action.systemImage)
+          }
+        }
+      }
+    } else {
+      content
+    }
   }
 }
 

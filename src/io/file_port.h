@@ -108,7 +108,8 @@ struct file_id {
 
 // Deletes `utf8_dir` and everything in it, never following a link out of it.
 // Only for the app's own folders (an add-on version, a download staging
-// folder); never pointed at anything of the user's.
+// folder), and a shared folder's trash day its owner empties (serve_trash.h,
+// #834); never pointed at anything else of the user's.
 [[nodiscard]] expected remove_tree(std::string_view utf8_dir);
 
 // #612: the plain files directly in `utf8_dir` (and, with `with_directories`,

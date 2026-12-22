@@ -153,6 +153,17 @@ public sealed partial class MediaViewerSession : IDisposable
 
     public string FolderItemName(uint index) => ReadFolderString(NativeMethods.mv_folder_item_name, index);
     public string FolderItemPath(uint index) => ReadFolderString(NativeMethods.mv_folder_item_path, index);
+
+    // #833 sensitive content (ABI 0.51): Show / Hide again for the run, and
+    // the pack's set changed (MvAddonEvent.AiSensitive).
+    public void FolderItemReveal(uint index, bool reveal) =>
+        _ = NativeMethods.mv_folder_item_reveal(_handle, index, reveal ? 1 : 0);
+    public void SensitiveRefresh() => _ = NativeMethods.mv_sensitive_refresh(_handle);
+    /// <summary>0 not sensitive, 1 blurred now, 2 shown this run.</summary>
+    public static int PathSensitive(string path) =>
+        NativeMethods.mv_path_sensitive(path, out int state) == MvStatus.Ok ? state : 0;
+    public static void PathReveal(string path, bool reveal) => _ = NativeMethods.mv_path_reveal(path, reveal ? 1 : 0);
+    public static bool SensitiveEnabled => NativeMethods.mv_sensitive_enabled(out int on) == MvStatus.Ok && on != 0;
     public string FolderItemThumbPath(uint index) =>
         ReadFolderString(NativeMethods.mv_folder_item_thumb_path, index);
     /// <summary>The other half of a paired stop (RAW, or a Live Photo's MOV); empty if unpaired.</summary>
@@ -309,6 +320,31 @@ public sealed partial class MediaViewerSession : IDisposable
         }
     }
 
+    /// <summary>
+    /// ABI 0.48 (#814): each stop's capture day, yyyymmdd (0 while unread or none),
+    /// in listing order, from the tag pass's memory: never a read. All 0 in a result
+    /// list. Empty on an older core. Any thread.
+    /// </summary>
+    public unsafe int[] FolderItemDays()
+    {
+        try
+        {
+            ThrowIfFailed(NativeMethods.mv_folder_item_days(_handle, null, 0, out uint count));
+            // The listing may grow between the two calls: whatever fits is filled.
+            var days = new int[count];
+            if (count == 0) return days;
+            fixed (int* d = days)
+            {
+                ThrowIfFailed(NativeMethods.mv_folder_item_days(_handle, d, count, out uint now));
+                return now == count ? days : days.AsSpan(0, (int)Math.Min(now, count)).ToArray();
+            }
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return [];
+        }
+    }
+
     public uint FolderSubfolderCount
     {
         get
@@ -339,6 +375,35 @@ public sealed partial class MediaViewerSession : IDisposable
 
     public void FolderRequestSummary(uint index) =>
         ThrowIfFailed(NativeMethods.mv_folder_request_summary(_handle, index));
+
+    /// <summary>ABI 0.50: the open folder's files that are neither media nor folders.
+    /// An older core has none.</summary>
+    public uint FolderFileCount
+    {
+        get
+        {
+            try
+            {
+                ThrowIfFailed(NativeMethods.mv_folder_file_count(_handle, out uint count));
+                return count;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return 0;
+            }
+        }
+    }
+
+    public MvFolderFile FolderFileAt(uint index)
+    {
+        ThrowIfFailed(NativeMethods.mv_folder_file_at(_handle, index, out MvFolderFile file));
+        return file;
+    }
+
+    public string FolderFileName(uint index) =>
+        ReadFolderString(NativeMethods.mv_folder_file_name, index);
+    public string FolderFilePath(uint index) =>
+        ReadFolderString(NativeMethods.mv_folder_file_path, index);
 
     /// <summary>
     /// ABI 0.14: shows <paramref name="paths"/> as the listing, in that order

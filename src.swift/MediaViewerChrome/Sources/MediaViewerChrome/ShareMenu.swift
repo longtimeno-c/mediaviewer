@@ -400,7 +400,60 @@ final class TileMenu {
     menu.addItem(ShareMenu.shared.menuItem(clicked: tile, event: event))
     menu.addItem(.separator())
     menu.addItem(FileCommand.item("Move to Trash", kMenuTrash, tile: tile))
+    SensitiveCommand.add(to: menu, tile: tile)
     return menu
+  }
+}
+
+/// #833: a tile's sensitive-content rows, only while Settings → Local search
+/// → Sensitive content is on. Show / Hide again last until the app quits;
+/// the marks are remembered by Local search.
+@MainActor
+private final class SensitiveCommand: NSObject {
+  enum Kind { case show, hide, notSensitive, blur }
+  let kind: Kind
+  let tile: Int
+
+  private init(kind: Kind, tile: Int) {
+    self.kind = kind
+    self.tile = tile
+  }
+
+  static func add(to menu: NSMenu, tile: Int) {
+    guard mv_chrome_sensitive_enabled() else { return }
+    let state = mv_chrome_item_sensitive(Int32(clamping: tile))
+    menu.addItem(.separator())
+    switch state {
+    case 1:
+      menu.addItem(item("Show", .show, tile))
+      menu.addItem(item("This Isn't Sensitive", .notSensitive, tile))
+    case 2:
+      menu.addItem(item("Hide Again", .hide, tile))
+      menu.addItem(item("This Isn't Sensitive", .notSensitive, tile))
+    default:
+      menu.addItem(item("Blur This One", .blur, tile))
+    }
+  }
+
+  private static func item(_ title: String, _ kind: Kind, _ tile: Int) -> NSMenuItem {
+    let target = SensitiveCommand(kind: kind, tile: tile)
+    let row = NSMenuItem(title: title, action: #selector(run(_:)), keyEquivalent: "")
+    row.target = target
+    row.representedObject = target
+    return row
+  }
+
+  @objc func run(_ sender: Any?) {
+    let tile = Int32(clamping: self.tile)
+    switch kind {
+    case .show: mv_chrome_item_reveal(tile, true)
+    case .hide: mv_chrome_item_reveal(tile, false)
+    case .notSensitive: _ = mv_chrome_item_sensitive_mark(tile, 0)
+    case .blur:
+      // A picture shown this run and then marked blurs at once.
+      mv_chrome_item_reveal(tile, false)
+      _ = mv_chrome_item_sensitive_mark(tile, 1)
+    }
   }
 }
 

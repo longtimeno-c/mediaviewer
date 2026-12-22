@@ -373,6 +373,14 @@ constexpr binding kBindings[] = {
     row(C(']'), mod_ctrl, kViewing, edge, folder_forward),
     row(C('N'), mod_ctrl | mod_shift, kViewing, edge, new_folder),
     row(C('V'), mod_ctrl, kViewing, edge, paste_files),
+    // #814: the Timeline, beside Ctrl+F's search (Ctrl+T trims a clip; Shift+T is the page bar).
+    row(C('T'), mod_ctrl | mod_shift, kViewing, edge, timeline_open),
+    // docs/plans/albums.md: the Collections view (also from the empty window), and
+    // adding the selection to an album. A folder as an album ships unbound (the
+    // File menu, the Collections view's button, Settings).
+    row(C('L'), mod_ctrl, kNotCrop, edge, open_collections),
+    row(C('L'), mod_ctrl | mod_shift, kViewing, edge, add_to_album),
+    row(key::none, mod_none, kViewing, edge, album_from_folder),
     // The culling set, one appended block. Issue #578: plain P was trim
     // preview only (kTrim); in browse it pins compare's reference.
     row(C('P'), mod_none, kBrowse, edge, compare_pin),
@@ -382,8 +390,8 @@ constexpr binding kBindings[] = {
     row(C('G'), mod_shift, kBrowse | kSurvey, edge, survey_toggle),
     row(key::left, mod_none, kSurvey, repeat, survey_left),
     row(key::right, mod_none, kSurvey, repeat, survey_right),
-    row(key::up, mod_none, kSurvey, repeat, survey_up),
-    row(key::down, mod_none, kSurvey, repeat, survey_down),
+    row(key::up, mod_none, kSurvey, repeat, gallery_up),  // a grid's rows, as in the gallery
+    row(key::down, mod_none, kSurvey, repeat, gallery_down),
     row(key::enter, mod_none, kSurvey, edge, survey_open),
 };
 
@@ -624,13 +632,15 @@ constexpr command_info kCommands[] = {
     {folder_forward, "Go forward"},
     {new_folder, "New folder"},
     {paste_files, "Paste files here"},
+    {timeline_open, "Timeline"},
+    {open_collections, "Collections"},
+    {add_to_album, "Add to album…"},
+    {album_from_folder, "Album from folder…"},
     {compare_pin, "Pin compare reference"},
     {view_mode_cycle, "View aids"},
     {survey_toggle, "Survey"},
     {survey_left, "Survey: focus left"},
     {survey_right, "Survey: focus right"},
-    {survey_up, "Survey: focus up"},
-    {survey_down, "Survey: focus down"},
     {survey_open, "Survey: open focused"},
 };
 
@@ -1030,6 +1040,7 @@ addon_family addon_family_of(command_id id) noexcept {
     case search_next_match:
     case search_prev_match:
     case search_this_person:
+    case timeline_open:
       return addon_family::ai;
     default:
       return addon_family::none;

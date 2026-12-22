@@ -21,6 +21,8 @@
 #include "wire/known.h"
 #include "wire/noise.h"
 #include "wire/serve.h"
+#include "addons/driftwire/serve_albums.h"
+#include "album/album.h"
 #include "wire/serve_backup.h"
 #include "wire/serve_client.h"
 #include "wire/udp_hub.h"
@@ -113,6 +115,7 @@ struct service_fixture {
   std::function<std::unique_ptr<sp::net::listener>()> make_listener;
   std::function<std::string()> storage;  // options::storage (the host's drives keeper)
   std::shared_ptr<serve::convert::service> converter;  // options::converter
+  bool albums = false;                                  // options::albums: the library's albums
 
   explicit service_fixture(int per_minute = 10000, int pending_per_source = 2, int pending_all = 16, int sessions = 8,
                            std::function<std::unique_ptr<sp::net::listener>()> listener_maker = {})
@@ -184,6 +187,7 @@ struct service_fixture {
     o.make_listener = make_listener;
     o.storage = storage;
     o.converter = converter;
+    if (albums) o.albums = serve::album_hooks_for(std::make_shared<serve::album_book>(utf8(data)));
     auto started = serve::server::start(o);
     REQUIRE(started);
     srv = std::move(*started);
@@ -1540,6 +1544,174 @@ TEST_CASE("serve backup: a photo's file carries the time it was taken, not the d
   back = serve::parse_open(serve::encode_open(r), unknown);
   REQUIRE(back);
   CHECK(back->taken == serve::kNoTime);
+}
+
+// Issue #818: the claims request and its answer, as they go on the wire.
+TEST_CASE("serve backup: who has which photo goes on the wire and back", "[driftwire-serve]") {
+  serve::open_request r;
+  r.id = 11;
+  r.kind = serve::op::claims;
+  r.root = "b0b0b0b0b0b0b0b0";
+  r.asks = {{"CLOUD-1", "IMG_0001.HEIC"}, {"CLOUD-1", "IMG_0001.MOV"}};
+  r.drops = {{"CLOUD-9", "IMG_0009.JPG"}};
+  bool unknown = false;
+  auto back = serve::parse_open(serve::encode_open(r), unknown);
+  REQUIRE(back);
+  CHECK(back->kind == serve::op::claims);
+  CHECK(back->asks == r.asks);
+  CHECK(back->drops == r.drops);
+  CHECK(std::string(serve::op_name(serve::op::claims)) == "claims");
+
+  // A write carries the photo it is.
+  serve::open_request w;
+  w.id = 12;
+  w.kind = serve::op::write;
+  w.root = r.root;
+  w.rel = "2026/01/IMG_0001.HEIC";
+  w.size = 1;
+  w.hash = std::string(64, 'a');
+  w.asset = "CLOUD-1";
+  back = serve::parse_open(serve::encode_open(w), unknown);
+  REQUIRE(back);
+  CHECK(back->asset == "CLOUD-1");
+
+  serve::claims_reply reply;
+  serve::asset_claim done;
+  done.k = serve::asset_claim::kind::done;
+  done.rel = "2026/01/IMG_0001.HEIC";
+  done.size = 42;
+  done.hash = std::string(64, 'b');
+  done.by = "MacBook";
+  done.other = true;
+  serve::asset_claim busy;
+  busy.k = serve::asset_claim::kind::busy;
+  busy.by = "iPhone";
+  reply.answers = {done, busy, serve::asset_claim{}};
+  reply.unstamped = 3;
+  const auto parsed = serve::parse_claims_json(serve::claims_json(reply), 3);
+  REQUIRE(parsed);
+  REQUIRE(parsed->answers.size() == 3);
+  CHECK(parsed->answers[0].k == serve::asset_claim::kind::done);
+  CHECK(parsed->answers[0].rel == done.rel);
+  CHECK(parsed->answers[0].size == 42);
+  CHECK(parsed->answers[0].hash == done.hash);
+  CHECK(parsed->answers[0].by == "MacBook");
+  CHECK(parsed->answers[0].other);
+  CHECK(parsed->answers[1].k == serve::asset_claim::kind::busy);
+  CHECK(parsed->answers[1].by == "iPhone");
+  CHECK(parsed->answers[2].k == serve::asset_claim::kind::mine);
+  CHECK(parsed->unstamped == 3);
+  // One answer short of the asks, or a place outside the folder: not an answer at all.
+  CHECK_FALSE(serve::parse_claims_json(serve::claims_json(reply), 4));
+  reply.answers[0].rel = "../elsewhere.jpg";
+  CHECK_FALSE(serve::parse_claims_json(serve::claims_json(reply), 3));
+}
+
+// Issue #818: the service's register of who has which photo, on its own clock.
+TEST_CASE("serve backup: who has which photo, claimed, delivered, gone and dated", "[driftwire-serve]") {
+  scratch_dir dir("serve_who_has");
+  serve::root_config root{kRootC, "Photos backup", utf8(dir.root())};
+  root.backup = true;
+  const serve::backup::who_has::device_key mac{1}, phone{2};
+  auto t = std::chrono::steady_clock::now();
+  bool times_ok = false;
+  const auto make = [&] {
+    auto w = std::make_unique<serve::backup::who_has>();
+    w->now = [&] { return t; };
+    w->stamp = [&](const std::string& path, std::int64_t taken) {
+      return times_ok && mv::io::set_file_times(path, taken).has_value();
+    };
+    return w;
+  };
+  auto who = make();
+  const serve::asset_ref photo{"CLOUD-1", "IMG_0001.HEIC"}, clip{"CLOUD-1", "IMG_0001.MOV"};
+
+  // The Mac asks first: both its. The phone, asking now, is told the Mac has them.
+  auto a = who->claim(root, mac, "MacBook", {photo, clip}, {}, nullptr);
+  REQUIRE(a.size() == 2);
+  CHECK(a[0].k == serve::asset_claim::kind::mine);
+  auto b = who->claim(root, phone, "iPhone", {photo, clip}, {}, nullptr);
+  REQUIRE(b.size() == 2);
+  CHECK(b[0].k == serve::asset_claim::kind::busy);
+  CHECK(b[0].by == "MacBook");
+  // The Mac could not fetch the clip and lets it go: the phone may have it at once.
+  a = who->claim(root, mac, "MacBook", {}, {clip}, nullptr);
+  CHECK(a.empty());
+  b = who->claim(root, phone, "iPhone", {clip}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);
+
+  // The Mac delivers the photo (and could not date it): the phone records it, the Mac sees its own.
+  const std::string bytes = "photo bytes";
+  fs::create_directories(dir.root() / "2026" / "01");
+  { std::ofstream(dir.root() / "2026" / "01" / "IMG_0001.HEIC", std::ios::binary) << bytes; }
+  who->delivered(root, photo, "2026/01/IMG_0001.HEIC", bytes.size(), hash_of(bytes), mac, "MacBook");
+  const std::int64_t taken = 1'700'000'000;
+  CHECK_FALSE(who->stamp_file(root, "2026/01/IMG_0001.HEIC", taken));
+  b = who->claim(root, phone, "iPhone", {photo}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::done);
+  CHECK(b[0].rel == "2026/01/IMG_0001.HEIC");
+  CHECK(b[0].hash == hash_of(bytes));
+  CHECK(b[0].by == "MacBook");
+  CHECK(b[0].other);
+  a = who->claim(root, mac, "MacBook", {photo}, {}, nullptr);
+  CHECK(a[0].k == serve::asset_claim::kind::done);
+  CHECK_FALSE(a[0].other);
+  CHECK(who->retry_stamps(root) == 1);
+
+  // A restart keeps what was delivered and what is not dated yet; the volume takes times again.
+  who = make();
+  times_ok = true;
+  b = who->claim(root, phone, "iPhone", {photo}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::done);
+  CHECK(who->retry_stamps(root) == 0);
+  CHECK(modified_of(dir.root() / "2026" / "01" / "IMG_0001.HEIC") == taken);
+
+  // Claims are not kept across a restart (only deliveries are): the phone asks for the clip again.
+  b = who->claim(root, phone, "iPhone", {clip}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);
+  // A claim with no sign of life ends: after kClaimSeconds the clip is the Mac's to take. Asking
+  // again meanwhile (a phone whose runs keep being cut short) does not make it last longer.
+  a = who->claim(root, mac, "MacBook", {clip}, {}, nullptr);
+  CHECK(a[0].k == serve::asset_claim::kind::busy);
+  CHECK(a[0].by == "iPhone");
+  t += std::chrono::seconds(serve::backup::kClaimSeconds / 2);
+  b = who->claim(root, phone, "iPhone", {clip}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);
+  t += std::chrono::seconds(serve::backup::kClaimSeconds / 2 + 1);
+  a = who->claim(root, mac, "MacBook", {clip}, {}, nullptr);
+  CHECK(a[0].k == serve::asset_claim::kind::mine);
+
+  // Someone deletes the copy from the folder: it is no longer done, and is copied back.
+  fs::remove(dir.root() / "2026" / "01" / "IMG_0001.HEIC");
+  b = who->claim(root, phone, "iPhone", {photo}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);
+  // A changed copy (other bytes, same size) is not the photo either.
+  { std::ofstream(dir.root() / "2026" / "01" / "IMG_0001.HEIC", std::ios::binary) << bytes; }
+  who->delivered(root, photo, "2026/01/IMG_0001.HEIC", bytes.size(), hash_of(bytes), phone, "iPhone");
+  { std::ofstream(dir.root() / "2026" / "01" / "IMG_0001.HEIC", std::ios::binary) << "PHOTO BYTES"; }
+  // An edit changes the file's time; two writes this close can share one tick (NTFS), so it is set.
+  fs::last_write_time(dir.root() / "2026" / "01" / "IMG_0001.HEIC",
+                      fs::last_write_time(dir.root() / "2026" / "01" / "IMG_0001.HEIC") + std::chrono::seconds(5));
+  t += std::chrono::seconds(serve::backup::kClaimSeconds + 1);
+  a = who->claim(root, mac, "MacBook", {photo}, {}, nullptr);
+  CHECK(a[0].k == serve::asset_claim::kind::mine);
+
+  // A copy deleted, then another photo of the same name and size put at its place and dated: the
+  // first photo's record never takes the newcomer's time, so it is not "done" with other bytes.
+  const serve::asset_ref raw_a{"CLOUD-A", "DSC_0001.NEF"}, raw_b{"CLOUD-B", "DSC_0001.NEF"};
+  const fs::path place = dir.root() / "2026" / "12" / "DSC_0001.NEF";
+  fs::create_directories(place.parent_path());
+  { std::ofstream(place, std::ios::binary) << "raw A bytes"; }
+  who->delivered(root, raw_a, "2026/12/DSC_0001.NEF", 11, hash_of("raw A bytes"), mac, "MacBook");
+  CHECK(who->stamp_file(root, "2026/12/DSC_0001.NEF", taken));
+  fs::remove(place);
+  { std::ofstream(place, std::ios::binary) << "raw B bytes"; }
+  who->delivered(root, raw_b, "2026/12/DSC_0001.NEF", 11, hash_of("raw B bytes"), phone, "iPhone");
+  CHECK(who->stamp_file(root, "2026/12/DSC_0001.NEF", taken));
+  t += std::chrono::seconds(serve::backup::kClaimSeconds + 1);
+  b = who->claim(root, phone, "iPhone", {raw_a, raw_b}, {}, nullptr);
+  CHECK(b[0].k == serve::asset_claim::kind::mine);  // A is copied back
+  CHECK(b[1].k == serve::asset_claim::kind::done);
 }
 
 TEST_CASE("serve backup: bytes that are not what was promised never become the file", "[driftwire-serve]") {
@@ -3358,4 +3530,382 @@ TEST_CASE("serve change: a device made view-only during a long copy stops it at 
   CHECK_FALSE(fs::exists(s.backup / "Album"));
   CHECK(leftovers_under(s.backup) == 0);
   for (int i = 0; i < 4; ++i) CHECK(slurp(s.library / "Album" / ("p" + std::to_string(i) + ".jpg")) == marker(i, 40000));
+}
+
+// ---- thumb (issue #835) -----------------------------------------------------------------------
+
+namespace {
+
+namespace th = serve::thumbs;
+
+// A maker that stands in for the clip helper: a "JPEG" whose bytes say the file and the edge
+// (so the tests see what was made, and that the size bound reached it), counted; a name with
+// "clip" is not a picture; "broken" writes something that is no JPEG.
+struct fake_maker {
+  std::shared_ptr<std::atomic<int>> runs = std::make_shared<std::atomic<int>>(0);
+  th::maker make() const {
+    return [runs = runs](const std::string& src, std::uint32_t edge, const std::string& out) {
+      ++*runs;
+      if (src.find("clip") != std::string::npos) return th::made::not_a_picture;
+      std::string body = src.find("broken") != std::string::npos ? std::string("GIF89a") : std::string("\xFF\xD8");
+      body += "edge=" + std::to_string(edge) + ";" + fs::path(src).filename().string();
+      std::ofstream f(fs::path(out), std::ios::binary | std::ios::trunc);
+      f << body;
+      return f.good() ? th::made::ok : th::made::failed;
+    };
+  }
+};
+
+}  // namespace
+
+TEST_CASE("serve thumb: listed in the caps with a maker, made once, bounded, refused outside", "[driftwire-serve][serve-thumb]") {
+  service_fixture s;
+  write_file(s.library / "Trip" / "a.jpg", "pretend photo");
+  write_file(s.library / "Trip" / "clip.mov", "pretend clip");
+  write_file(s.library / "Trip" / "broken.jpg", "pretend photo");
+  write_file(s.library / "Trip" / ".hidden.jpg", "secret");
+  write_file(s.library / ".private" / "b.jpg", "secret");
+  write_file(s.outside / "secret.jpg", "nope");
+  fs::create_directories(s.library / "Trip" / "folder.jpg");
+
+  // No maker: not in the caps, and the client never asks.
+  {
+    auto opts = s.client_options();
+    opts.ops |= serve::kThumbOp;
+    auto c = serve::client::open(s.connect(), opts);
+    REQUIRE(c);
+    CHECK(((*c)->caps().ops & serve::kThumbOp) == 0);
+    CHECK((*c)->thumb(kRootA, "Trip/a.jpg").error() == mv::status::unsupported_format);
+  }
+
+  fake_maker fake;
+  scratch_dir cache{"serve_thumb_cache"};
+  th::service::options o;
+  o.cache_dir = utf8(cache.root());
+  o.make = fake.make();
+  std::shared_ptr<th::service> maker = th::service::start(o);
+  REQUIRE(maker);
+  s.srv->set_thumbs(maker);
+
+  // A client from before `thumb` does not list it, and is not given it.
+  CHECK((s.open_client()->caps().ops & serve::kThumbOp) == 0);
+
+  auto opts = s.client_options();
+  opts.ops |= serve::kThumbOp;
+  auto c = serve::client::open(s.connect(), opts);
+  REQUIRE(c);
+  REQUIRE(((*c)->caps().ops & serve::kThumbOp) != 0);
+  const auto thumb_of = [&](const std::string& rel, std::uint32_t edge) -> std::pair<serve::end_code, std::string> {
+    auto st = (*c)->thumb(kRootA, rel, edge);
+    REQUIRE(st);
+    std::string bytes = read_all(**st);
+    return {(*st)->code(), bytes};
+  };
+
+  // A JPEG out, made at the edge asked; the second ask is the cache's.
+  auto [code, bytes] = thumb_of("Trip/a.jpg", 512);
+  CHECK(code == serve::end_code::ok);
+  REQUIRE(bytes.size() > 2);
+  CHECK(static_cast<unsigned char>(bytes[0]) == 0xFF);
+  CHECK(static_cast<unsigned char>(bytes[1]) == 0xD8);
+  CHECK(bytes.find("edge=512;a.jpg") != std::string::npos);
+  CHECK(*fake.runs == 1);
+  CHECK(thumb_of("Trip/a.jpg", 512).second == bytes);
+  CHECK(*fake.runs == 1);
+  CHECK(maker->now().hits >= 1);
+  // The edge is bounded: the client clamps what it asks to kMaxThumbEdge, and so does the maker's
+  // side; a request past it on the wire is not a request.
+  CHECK(thumb_of("Trip/a.jpg", 100000).second.find("edge=" + std::to_string(serve::kMaxThumbEdge) + ";") != std::string::npos);
+  {
+    serve::open_request r;
+    r.id = 7;
+    r.kind = serve::op::thumb;
+    r.root = kRootA;
+    r.rel = "Trip/a.jpg";
+    r.edge = serve::kMaxThumbEdge + 1;
+    const auto wire = serve::encode_open(r);
+    bool unknown = false;
+    CHECK_FALSE(serve::parse_open(wire, unknown));
+    r.edge = serve::kDefaultThumbEdge;
+    auto back = serve::parse_open(serve::encode_open(r), unknown);
+    REQUIRE(back);
+    CHECK(back->kind == serve::op::thumb);
+    CHECK(back->edge == serve::kDefaultThumbEdge);
+  }
+
+  // A clip: not a picture, remembered (not made again).
+  const int before_clip = *fake.runs;
+  CHECK(thumb_of("Trip/clip.mov", 512).first == serve::end_code::unsupported);
+  CHECK(thumb_of("Trip/clip.mov", 512).first == serve::end_code::unsupported);
+  CHECK(*fake.runs == before_clip + 1);
+  // What a maker wrote that is no JPEG is never sent.
+  CHECK(thumb_of("Trip/broken.jpg", 512).first == serve::end_code::error);
+
+  // Hidden, escaping and folders are refused before the maker hears of them.
+  const int before_refused = *fake.runs;
+  CHECK(thumb_of("Trip/.hidden.jpg", 512).first == serve::end_code::refused);
+  CHECK(thumb_of(".private/b.jpg", 512).first == serve::end_code::refused);
+  CHECK(thumb_of("../outside/secret.jpg", 512).first == serve::end_code::refused);
+  CHECK(thumb_of("Trip/folder.jpg", 512).first == serve::end_code::refused);
+  CHECK(thumb_of("Trip/missing.jpg", 512).first == serve::end_code::not_found);
+#if !defined(_WIN32)
+  fs::create_symlink(s.outside / "secret.jpg", s.library / "Trip" / "link.jpg");
+  CHECK(thumb_of("Trip/link.jpg", 512).first != serve::end_code::ok);
+#endif
+  CHECK(*fake.runs == before_refused);
+
+  // The maker gone since the caps: said so.
+  s.srv->set_thumbs(nullptr);
+  CHECK(thumb_of("Trip/a.jpg", 512).first == serve::end_code::unsupported);
+}
+
+TEST_CASE("serve thumb: the newest ask first, one making per key, the cache kept to its bound", "[driftwire-serve][serve-thumb]") {
+  scratch_dir cache{"serve_thumb_order"};
+  std::mutex m;
+  std::condition_variable cv;
+  bool open_gate = false;
+  std::vector<std::string> order;
+  th::service::options o;
+  o.cache_dir = utf8(cache.root());
+  o.workers = 1;
+  o.max_bytes = 64;  // a few files' worth
+  o.make = [&](const std::string& src, std::uint32_t, const std::string& out) {
+    {
+      std::unique_lock lock(m);
+      order.push_back(src);
+      cv.wait(lock, [&] { return open_gate || order.size() > 1; });
+    }
+    std::ofstream f(fs::path(out), std::ios::binary | std::ios::trunc);
+    f << std::string("\xFF\xD8") + std::string(30, 'x');
+    return th::made::ok;
+  };
+  auto svc = th::service::start(o);
+  REQUIRE(svc);
+  std::atomic<int> done{0};
+  std::atomic<int> ok{0};
+  const auto ask = [&](const std::string& name) {
+    th::source src{"/lib/" + name, "a1a1a1a1a1a1a1a1", name, 10, 1};
+    svc->thumb(src, 512, [&](th::outcome out, const std::string& file) {
+      if (out == th::outcome::ok && fs::exists(fs::path(file))) ++ok;
+      ++done;
+    });
+  };
+  ask("first.jpg");  // holds the one worker
+  for (int i = 0; i < 100 && [&] { std::lock_guard l(m); return order.empty(); }(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ask("b.jpg");
+  ask("c.jpg");
+  ask("b.jpg");  // asked again: moved to the front, still made once
+  ask("d.jpg");
+  {
+    std::lock_guard lock(m);
+    open_gate = true;
+  }
+  cv.notify_all();
+  for (int i = 0; i < 400 && done.load() < 5; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  REQUIRE(done.load() == 5);
+  CHECK(ok.load() == 5);
+  std::lock_guard lock(m);
+  CHECK(order == std::vector<std::string>{"/lib/first.jpg", "/lib/d.jpg", "/lib/b.jpg", "/lib/c.jpg"});
+  CHECK(svc->now().made == 4);
+  CHECK(svc->now().cached_bytes <= 64);
+}
+
+// ---- albums on the server (docs/plans/albums.md §3–§5, issue #819 slice 2) ---------------------
+
+namespace {
+
+struct album_device {
+  mv::album::state s;
+  mv::album::clock c;
+  int n = 0;
+  char tag;
+  std::int64_t now = 1'000'000;
+  album_device(const char* name, char t) : c(name), tag(t) {}
+  mv::album::editor ed() {
+    now += 1000;
+    return mv::album::editor{s, c, now, [this](std::size_t digits) {
+                               std::string h = std::string(1, tag) + std::to_string(++n);
+                               std::string out;
+                               for (char ch : h) {
+                                 static constexpr char k[] = "0123456789abcdef";
+                                 out.push_back(k[(ch >> 4) & 0xF]);
+                                 out.push_back(k[ch & 0xF]);
+                               }
+                               out.resize(digits, '0');
+                               return out;
+                             }};
+  }
+  void take(const std::string& json) {
+    auto in = mv::album::decode(json);
+    REQUIRE(in);
+    mv::album::merge(s, *in);
+    c.observe(mv::album::newest(*in));
+  }
+};
+
+mv::album::item_ref server_item(const std::string& root, const std::string& rel) {
+  mv::album::item_ref r;
+  r.src = mv::album::source::server;
+  r.library = "1234567890abcdef";
+  r.path = mv::album::server_path(root, rel);
+  return r;
+}
+
+}  // namespace
+
+TEST_CASE("serve albums: the book merges, numbers its changes and shows a guest only its albums",
+          "[driftwire-serve][album]") {
+  scratch_dir dir{"serve_albums_book"};
+  serve::album_book book(utf8(dir.root()));
+  album_device mac("mac", 'a');
+  const std::string trip = mac.ed().create("Trip");
+  const std::string home = mac.ed().create("Home");
+  const auto entries = mac.ed().add(trip, {server_item(kRootA, "a.jpg"), server_item(kRootA, "b.jpg")});
+  REQUIRE(entries.size() == 2);
+  REQUIRE_FALSE(mac.ed().add(home, {server_item(kRootA, "c.jpg")}).empty());
+  serve::album_view owner;
+  owner.edit = true;
+  auto a = book.sync(0, mv::album::encode(mac.s), owner, 0);
+  REQUIRE(a);
+  CHECK(a->rev == 1);
+  // Since 1: nothing new. Since 0: both.
+  CHECK(mv::album::decode(book.sync(1, "", owner, 0)->body)->collections.empty());
+  CHECK(mv::album::decode(book.sync(0, "", owner, 0)->body)->collections.size() == 2);
+  // A change to one album: only it comes back after rev 1.
+  REQUIRE(mac.ed().rename(home, "At home"));
+  REQUIRE(book.sync(0, mv::album::encode(mac.s), owner, 0)->rev == 2);
+  auto changed = mv::album::decode(book.sync(1, "", owner, 0)->body);
+  REQUIRE(changed->collections.size() == 1);
+  CHECK(changed->collections.begin()->first == home);
+  // The same put again changes nothing: no new revision.
+  CHECK(book.sync(0, mv::album::encode(mac.s), owner, 0)->rev == 2);
+  // A guest of the trip: only it, only its present entries, read-only.
+  REQUIRE(mac.ed().remove(trip, {entries[1]}));
+  REQUIRE(book.sync(0, mv::album::encode(mac.s), owner, 0));
+  serve::album_view guest;
+  guest.only = std::set<std::string>{trip};
+  auto seen = mv::album::decode(book.sync(0, "", guest, 0)->body);
+  REQUIRE(seen->collections.size() == 1);
+  CHECK(seen->collections.at(trip).entries.size() == 1);
+  CHECK(book.sync(0, mv::album::encode(mac.s), guest, 0).error() == mv::status::permission_denied);
+  CHECK(book.allows_file({trip}, kRootA, "a.jpg"));
+  CHECK_FALSE(book.allows_file({trip}, kRootA, "b.jpg"));  // removed from the album
+  CHECK_FALSE(book.allows_file({trip}, kRootA, "c.jpg"));  // in another album
+  CHECK_FALSE(book.allows_file({home}, kRootA, "a.jpg"));
+  // Folder-scoped, no albums: none.
+  serve::album_view folders;
+  folders.only = std::set<std::string>{};
+  CHECK(mv::album::decode(book.sync(0, "", folders, 0)->body)->collections.empty());
+  // A Mac file in a server album is refused (O2): nothing on a Mac is ever a guest's.
+  album_device pc("pc", 'b');
+  const std::string mixed = pc.ed().create("Mixed");
+  mv::album::item_ref mine;
+  mine.path = "/Users/me/x.jpg";
+  REQUIRE_FALSE(pc.ed().add(mixed, {mine}).empty());
+  CHECK(book.sync(0, mv::album::encode(pc.s), owner, 0).error() == mv::status::invalid_arg);
+  // The revisions survive a restart.
+  serve::album_book again(utf8(dir.root()));
+  CHECK(again.rev() == 3);
+  CHECK(mv::album::decode(again.sync(2, "", owner, 0)->body)->collections.size() == 1);
+}
+
+TEST_CASE("serve albums: two devices edit offline and converge through the service; a guest sees its album",
+          "[driftwire-serve][album]") {
+  service_fixture s;
+  s.srv.reset();
+  s.albums = true;
+  s.start(10000);
+  write_file(s.library / "a.jpg", std::string(64, 'a'));
+  write_file(s.library / "b.jpg", std::string(64, 'b'));
+  write_file(s.library / "secret.jpg", std::string(64, 's'));
+  auto opts = s.client_options();
+  opts.ops |= serve::kAlbumsOp;
+  auto mac_link = serve::client::open(s.connect(), opts);
+  REQUIRE(mac_link);
+  REQUIRE((*mac_link)->has_albums());
+  const key32 pc_key = random_key();
+  REQUIRE(s.pair(pc_key, "PC"));
+  auto pc_opts = s.client_options(pc_key);
+  pc_opts.ops |= serve::kAlbumsOp;
+  auto pc_link = serve::client::open(s.connect(), pc_opts);
+  REQUIRE(pc_link);
+
+  album_device mac("mac", 'a'), pc("pc", 'b');
+  const std::string trip = mac.ed().create("Trip");
+  REQUIRE_FALSE(mac.ed().add(trip, {server_item(kRootA, "a.jpg")}).empty());
+  auto up = (*mac_link)->albums(0, mv::album::encode(mac.s));
+  REQUIRE(up);
+  const std::int64_t r1 = up->rev;
+  auto down = (*pc_link)->albums(0, "");
+  REQUIRE(down);
+  pc.take(down->state);
+  REQUIRE(mv::album::find(pc.s, trip));
+  // Offline, both rename and both add; the PC's rename is the later one.
+  REQUIRE(mac.ed().rename(trip, "Lisbon"));
+  REQUIRE_FALSE(mac.ed().add(trip, {server_item(kRootA, "b.jpg")}).empty());
+  pc.now = mac.now + 5000;
+  REQUIRE(pc.ed().rename(trip, "Lisbon 2026"));
+  REQUIRE_FALSE(pc.ed().add(trip, {server_item(kRootA, "secret.jpg")}).empty());
+  REQUIRE((*pc_link)->albums(r1, mv::album::encode(mv::album::changed_since(pc.s, {}))));
+  auto back = (*mac_link)->albums(r1, mv::album::encode(mac.s));
+  REQUIRE(back);
+  mac.take(back->state);
+  pc.take((*pc_link)->albums(r1, "")->state);
+  CHECK(mv::album::encode(mac.s) == mv::album::encode(pc.s));
+  CHECK(mv::album::find(mac.s, trip)->name.v == "Lisbon 2026");
+  CHECK(mv::album::ordered(*mv::album::find(mac.s, trip)).size() == 3);  // every add survived
+  // The PC takes secret.jpg out again: the guest below must not read it.
+  for (const mv::album::entry* e : mv::album::ordered(*mv::album::find(pc.s, trip))) {
+    if (e->ref.path == mv::album::server_path(kRootA, "secret.jpg")) REQUIRE(pc.ed().remove(trip, {e->id}));
+  }
+  REQUIRE((*pc_link)->albums(0, mv::album::encode(pc.s)));
+
+  // A guest scoped to the trip: sees it alone, reads its files though it may list no folder.
+  const key32 guest_key = random_key();
+  {
+    std::vector<serve::grants::grant> list;
+    REQUIRE(serve::grants::load(*s.store, list));
+    serve::grants::grant g;
+    g.name = "Guest";
+    g.key = public_of(guest_key);
+    g.guest = true;
+    g.backup = false;
+    g.roots = std::vector<std::string>{};
+    g.albums = std::vector<std::string>{trip};
+    g.created = 1;
+    list.push_back(g);
+    REQUIRE(serve::grants::save(*s.store, list));
+  }
+  auto g_opts = s.client_options(guest_key);
+  g_opts.ops |= serve::kAlbumsOp;
+  auto guest = serve::client::open(s.connect(), g_opts);
+  REQUIRE(guest);
+  auto theirs = (*guest)->albums(0, "");
+  REQUIRE(theirs);
+  auto st = mv::album::decode(theirs->state);
+  REQUIRE(st->collections.size() == 1);
+  CHECK(st->collections.begin()->second.entries.size() == 2);  // present ones only
+  CHECK((*guest)->albums(0, mv::album::encode(pc.s)).error() == mv::status::permission_denied);
+  auto roots = (*guest)->roots();
+  REQUIRE(roots);
+  CHECK(root_of(*roots, kRootA) == nullptr);           // no folder to browse
+  CHECK((*guest)->stat(kRootA, "a.jpg"));              // but its album's photos
+  CHECK((*guest)->stat(kRootA, "b.jpg"));
+  CHECK_FALSE((*guest)->stat(kRootA, "secret.jpg"));   // taken out of the album
+  CHECK_FALSE((*guest)->list(kRootA, ""));
+  auto rs = (*guest)->read_range(kRootA, "a.jpg", 0, UINT64_MAX);
+  REQUIRE(rs);
+  CHECK(read_all(**rs).size() == 64);
+}
+
+TEST_CASE("serve albums: a service without albums does not offer them", "[driftwire-serve][album]") {
+  service_fixture s;
+  auto opts = s.client_options();
+  opts.ops |= serve::kAlbumsOp;
+  auto c = serve::client::open(s.connect(), opts);
+  REQUIRE(c);
+  CHECK_FALSE((*c)->has_albums());
+  CHECK((*c)->albums(0, "").error() == mv::status::unsupported_format);
 }

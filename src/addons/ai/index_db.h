@@ -97,6 +97,7 @@
 // serialised; every call is a worker-thread call.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -583,6 +584,35 @@ class index_db {
     std::vector<track_point> track;  // #606: its route, from tracks; empty for most
   };
   [[nodiscard]] result<std::vector<located>> located_assets(std::int64_t after_id, std::size_t limit);
+  // #814, #815: every photo and clip's capture-time facts for the Timeline, On this day and
+  // trips (docs/design/17 "Timeline"), in one SELECT that walks the `assets_taken` index newest
+  // first (undated rows last). `taken_at` as stored: timeline::capture_day decides what counts.
+  struct dated {
+    std::int64_t id = 0;
+    std::optional<std::int64_t> taken_at;
+    std::uint8_t kind = 0;
+    std::int32_t rating = 0;
+    std::optional<double> lat, lon;
+  };
+  [[nodiscard]] result<std::vector<dated>> dated_assets();
+  // Albums (docs/plans/albums.md §1): the files of exactly `size` bytes, with their capture time
+  // (0 when unknown), so an album can find a file again after a rename or a move. At most `limit`.
+  struct sized {
+    std::string path;
+    std::int64_t taken_at = 0;
+  };
+  [[nodiscard]] result<std::vector<sized>> assets_of_size(std::uint64_t size, std::size_t limit);
+  // Suggested albums (docs/plans/albums.md §8): every photo and clip with what grouping reads.
+  struct album_row {
+    std::int64_t id = 0;
+    std::string path;
+    asset_kind kind = asset_kind::photo;
+    std::int64_t when = 0;  // taken_at, else mtime
+    std::optional<double> lat, lon;
+    std::string place;
+    int rating = 0;
+  };
+  [[nodiscard]] result<std::vector<album_row>> album_rows();
   // An FTS5 MATCH over asset_text (empty when the index has no FTS5). For a
   // reader that does not keep the text in memory. `words` is what was typed:
   // each word is matched as a quoted string (fts_phrases), never parsed as
@@ -593,6 +623,48 @@ class index_db {
 
   // Specs that have rows (a half-migrated index has two).
   [[nodiscard]] std::vector<std::string> specs();
+
+  // ---- sensitive content (#833) --------------------------------------------------
+  // Tables made by open() when missing, never a schema step: schema 12 stays
+  // 12, so a phone or reader that predates them opens the index as before.
+  //   sensitive(asset_id, spec, score, pts_ms, frames)   the model's, per spec
+  //   sensitive_mark(name, mtime, size, state)            a person's: 1 blur, 0 not sensitive
+  // A mark is kept by file name, mtime and size, so it holds when the
+  // picture is moved or indexed again; it is never written to the file.
+  struct sensitive_todo {
+    std::int64_t asset = 0;
+    std::int64_t frames = 0;  // the picture rows it has now under the spec
+  };
+  // Photos and clips whose picture rows under `spec` changed since they were
+  // scored (or never were); documents and audio are never scored.
+  [[nodiscard]] std::vector<sensitive_todo> sensitive_pending(const std::string& spec, std::size_t limit);
+  struct sensitive_score_in {
+    std::int64_t asset = 0;
+    float score = 0;
+    std::int64_t pts_ms = -1;
+    std::int64_t frames = 0;
+  };
+  [[nodiscard]] expected put_sensitive(const std::string& spec, std::span<const sensitive_score_in> rows);
+  struct sensitive_row {
+    std::int64_t asset = 0;
+    std::string path;
+    float score = -1;          // -1: not scored under the spec
+    std::int64_t pts_ms = -1;
+    std::int32_t mark = -1;    // -1 none, 0 not sensitive, 1 blur
+  };
+  // Every asset with a score under `spec` or a mark, with both.
+  [[nodiscard]] std::vector<sensitive_row> sensitive_rows(const std::string& spec);
+  // `state` -1 forgets the mark. not_found: no such asset.
+  [[nodiscard]] expected set_sensitive_mark(const std::string& path, std::int32_t state);
+  [[nodiscard]] expected clear_sensitive_marks();
+  [[nodiscard]] expected clear_sensitive_scores();
+  // The scored count and the marks, for content_stamp and status.
+  [[nodiscard]] std::uint64_t sensitive_scored(const std::string& spec);
+  // Moves on every commit_frames on this connection: the scoring pass asks
+  // for pending work only when it has (a GROUP BY over every frame).
+  [[nodiscard]] std::uint64_t frames_version() const noexcept { return frames_version_.load(); }
+  // A file name as marks key it: after the last slash or backslash.
+  [[nodiscard]] static std::string mark_name(std::string_view path);
 
   // ---- housekeeping ---------------------------------------------------------------
   [[nodiscard]] std::string meta(const std::string& key);
@@ -619,6 +691,7 @@ class index_db {
   std::int64_t speech_totals_version_ = -1;
   [[nodiscard]] const std::map<std::string, std::int64_t>& speech_totals_locked();
   std::string path_;
+  std::atomic<std::uint64_t> frames_version_{1};
 };
 
 }  // namespace mv::ai
