@@ -44,6 +44,9 @@ struct cached_facts {
   // A row stored before schema 3 (facts.duration_ms 0): cached_or_read reads
   // a clip's again for its length.
   bool duration_unread = false;
+  // A row stored before schema 4 (#832): no width, height, audio or software
+  // yet; cached_or_read reads the file again for them.
+  bool shape_unread = false;
 };
 
 class meta_cache {

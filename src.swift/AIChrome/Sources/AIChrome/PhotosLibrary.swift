@@ -6,7 +6,9 @@
 //
 // The pack indexes the library; this file is everything the chrome itself
 // asks of PhotoKit. Every request here has network access off: nothing is
-// downloaded from iCloud, and nothing in the library is ever changed (rule 5).
+// downloaded from iCloud, and nothing in the library is ever changed (rule 5),
+// with one exception: Clear out's final summary (#832 S3) deletes what the
+// person confirmed, through PhotoKit, which asks them again itself.
 //
 // Opening a result is the host's (docs/design/26, shell/photos_items_mac.h): a
 // result's path is its library key, the host lists it as a virtual item and
@@ -52,6 +54,30 @@ enum PhotosLibrary {
     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos") {
       NSWorkspace.shared.open(url)
     }
+  }
+
+  /// #832 S3, Clear out's final summary only: the items to Recently Deleted
+  /// (30 days, recoverable there; iCloud carries it to every device). The
+  /// system asks the person itself. Returns the keys deleted: none when they
+  /// said no or access is not read-write; with limited access, only those
+  /// the app may see.
+  static func deleteForClearOut(_ keys: [String]) async -> [String] {
+    guard readable else { return [] }
+    let ids = keys.filter(isKey).map(identifier)
+    let found = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+    guard found.count > 0 else { return [] }
+    var seen: [String] = []
+    found.enumerateObjects { asset, _, _ in seen.append(rootKey + asset.localIdentifier) }
+    do {
+      try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(found) }
+      return seen
+    } catch {
+      return []
+    }
+  }
+
+  static func openPhotos() {
+    NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Photos.app"))
   }
 
   private static func asset(_ key: String) -> PHAsset? {

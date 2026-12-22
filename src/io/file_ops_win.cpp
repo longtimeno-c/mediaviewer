@@ -9,9 +9,12 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 
+#include <filesystem>
 #include <string>
+#include <system_error>
 
 #include "io/collision_name.h"
+#include "io/file_port.h"
 #include "io/verified_copy.h"
 
 namespace mv::io {
@@ -128,6 +131,7 @@ attempt move_to(const std::wstring& src, const std::wstring& dest,
 class recycle_only_sink final : public IFileOperationProgressSink {
  public:
   bool refused = false;
+  std::wstring recycled_at;
 
   IFACEMETHODIMP QueryInterface(REFIID riid, void** out) override {
     if (!out) return E_POINTER;
@@ -163,7 +167,15 @@ class recycle_only_sink final : public IFileOperationProgressSink {
                               IShellItem*) override {
     return S_OK;
   }
-  IFACEMETHODIMP PostDeleteItem(DWORD, IShellItem*, HRESULT, IShellItem*) override {
+  IFACEMETHODIMP PostDeleteItem(DWORD, IShellItem*, HRESULT hr, IShellItem* recycled) override {
+    // The item as the Recycle Bin now holds it: its `$R…` file (#832 S3).
+    if (SUCCEEDED(hr) && recycled) {
+      PWSTR name = nullptr;
+      if (SUCCEEDED(recycled->GetDisplayName(SIGDN_FILESYSPATH, &name)) && name) {
+        recycled_at = name;
+        ::CoTaskMemFree(name);
+      }
+    }
     return S_OK;
   }
   IFACEMETHODIMP PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
@@ -238,7 +250,12 @@ result<std::string> transfer_file(std::string_view src_utf8, std::string_view de
 }
 
 result<recycle_outcome> recycle_file(std::string_view utf8_path) noexcept {
+  return recycle_file(utf8_path, nullptr);
+}
+
+result<recycle_outcome> recycle_file(std::string_view utf8_path, std::string* recycled_at) noexcept {
   try {
+    if (recycled_at) recycled_at->clear();
     const std::wstring path = wide_from_utf8(utf8_path);
     if (path.empty()) return err(status::invalid_arg);
     if (!path_taken(path)) return err(status::io);
@@ -275,8 +292,42 @@ result<recycle_outcome> recycle_file(std::string_view utf8_path) noexcept {
       }
       op->Release();
     }
-    return detail::recycle_outcome_from(sink.refused, performed_ok, aborted != FALSE,
-                                        path_taken(path));
+    auto outcome = detail::recycle_outcome_from(sink.refused, performed_ok, aborted != FALSE,
+                                                path_taken(path));
+    if (outcome && *outcome == recycle_outcome::recycled && recycled_at && !sink.recycled_at.empty()) {
+      *recycled_at = utf8_from_wide(sink.recycled_at);
+    }
+    return outcome;
+  } catch (...) {
+    return err(status::out_of_memory);
+  }
+}
+
+result<bool> put_back_recycled(std::string_view recycled_at_utf8, std::string_view original_utf8) noexcept {
+  try {
+    const std::filesystem::path from(wide_from_utf8(recycled_at_utf8));
+    const std::filesystem::path to(wide_from_utf8(original_utf8));
+    if (from.empty() || to.empty() || !to.has_parent_path()) return err(status::invalid_arg);
+    const std::wstring name = from.filename().wstring();
+    // Only a file the Recycle Bin holds: `$R…` in a `$Recycle.Bin` folder.
+    if (name.size() < 3 || name.compare(0, 2, L"$R") != 0) return err(status::invalid_arg);
+    bool in_bin = false;
+    for (const std::filesystem::path& part : from.parent_path()) {
+      in_bin = in_bin || ::_wcsicmp(part.c_str(), L"$Recycle.Bin") == 0;
+    }
+    if (!in_bin) return err(status::invalid_arg);
+    std::error_code ec;
+    if (!std::filesystem::exists(from, ec)) return err(status::not_found);
+    std::filesystem::create_directories(to.parent_path(), ec);
+    if (ec) return err(status::io);
+    auto renamed = rename_no_replace(utf8_from_wide(from.wstring()), utf8_from_wide(to.wstring()));
+    if (!renamed) return err(renamed.error());
+    if (*renamed == rename_outcome::name_taken) return false;
+    // Its record beside it, so the bin no longer lists a file that is back.
+    std::filesystem::path record = from;
+    record.replace_filename(L"$I" + name.substr(2));
+    std::filesystem::remove(record, ec);
+    return true;
   } catch (...) {
     return err(status::out_of_memory);
   }

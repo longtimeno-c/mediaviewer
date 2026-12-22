@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <ctime>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -627,13 +629,25 @@ NSURL* deletions_file() {
 struct deletions {
   NSData* token = nil;  // a PHPersistentChangeToken, archived
   std::vector<std::string> pending;
+  std::map<std::string, std::int64_t> deliberate;  // #832 S4: key -> when it was noted (unix s)
 };
+
+// A journal entry lives this long: Clear out's deletions reach the history within it.
+constexpr std::int64_t kDeliberateKeepSeconds = 60LL * 86400;
 
 deletions load_deletions() {
   deletions d;
   NSDictionary* dict = [NSDictionary dictionaryWithContentsOfURL:deletions_file()];
   if (![dict isKindOfClass:[NSDictionary class]]) return d;
   if ([dict[@"token"] isKindOfClass:[NSData class]]) d.token = dict[@"token"];
+  if ([dict[@"clearout"] isKindOfClass:[NSDictionary class]]) {
+    for (id k in (NSDictionary*)dict[@"clearout"]) {
+      id when = ((NSDictionary*)dict[@"clearout"])[k];
+      if ([k isKindOfClass:[NSString class]] && [(NSString*)k UTF8String] && [when isKindOfClass:[NSNumber class]]) {
+        d.deliberate[utf8(k)] = [(NSNumber*)when longLongValue];
+      }
+    }
+  }
   if ([dict[@"pending"] isKindOfClass:[NSArray class]]) {
     for (id k in (NSArray*)dict[@"pending"]) {
       if ([k isKindOfClass:[NSString class]] && [(NSString*)k UTF8String]) d.pending.push_back(utf8(k));
@@ -642,12 +656,17 @@ deletions load_deletions() {
   return d;
 }
 
-void save_deletions(const deletions& d) {
+bool save_deletions(const deletions& d) {
   NSMutableArray* pending = [NSMutableArray array];
   for (const auto& k : d.pending) [pending addObject:ns(k)];
   NSMutableDictionary* dict = [NSMutableDictionary dictionaryWithObject:pending forKey:@"pending"];
   if (d.token) dict[@"token"] = d.token;
-  [dict writeToURL:deletions_file() atomically:YES];
+  if (!d.deliberate.empty()) {
+    NSMutableDictionary* journal = [NSMutableDictionary dictionary];
+    for (const auto& [k, when] : d.deliberate) journal[ns(k)] = @(when);
+    dict[@"clearout"] = journal;
+  }
+  return [dict writeToURL:deletions_file() atomically:YES];
 }
 
 std::mutex g_deletions_m;
@@ -702,9 +721,53 @@ void deletions_handled(const std::vector<std::string>& keys) {
   const std::set<std::string> done(keys.begin(), keys.end());
   d.pending.erase(std::remove_if(d.pending.begin(), d.pending.end(), [&](const std::string& k) { return done.count(k) > 0; }),
                   d.pending.end());
+  for (const std::string& k : keys) d.deliberate.erase(k);  // the journal's entry is done with too
   @autoreleasepool {
     save_deletions(d);
   }
+}
+
+bool note_deliberate(const std::vector<std::string>& keys, bool withdraw) {
+  if (keys.empty()) return true;
+  std::lock_guard lock(g_deletions_m);
+  deletions d = load_deletions();
+  const auto now = static_cast<std::int64_t>(std::time(nullptr));
+  // Expired entries go here too: a Mac with no backup never reads the journal.
+  std::erase_if(d.deliberate, [&](const auto& e) { return now - e.second > kDeliberateKeepSeconds; });
+  for (const std::string& k : keys) {
+    if (!is_key(k)) continue;
+    if (withdraw) {
+      d.deliberate.erase(k);
+    } else {
+      d.deliberate[k] = now;
+    }
+  }
+  @autoreleasepool {
+    return save_deletions(d);
+  }
+}
+
+std::vector<std::string> deliberate_deletions() {
+  std::lock_guard lock(g_deletions_m);
+  deletions d = load_deletions();
+  const auto now = static_cast<std::int64_t>(std::time(nullptr));
+  std::vector<std::string> out;
+  bool pruned = false;
+  for (auto it = d.deliberate.begin(); it != d.deliberate.end();) {
+    if (now - it->second > kDeliberateKeepSeconds) {
+      it = d.deliberate.erase(it);
+      pruned = true;
+    } else {
+      out.push_back(it->first);
+      ++it;
+    }
+  }
+  if (pruned) {
+    @autoreleasepool {
+      save_deletions(d);
+    }
+  }
+  return out;
 }
 
 result<std::string> local_original(std::string_view key, int kind) {

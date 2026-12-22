@@ -179,6 +179,47 @@ result<std::vector<mv_addon_face_hint>> host::face_hints(const std::string& path
   return out;
 }
 
+bool host::has_trash() const noexcept {
+  return api_ && api_->struct_size >= offsetof(mv_host_api, put_back_item) + sizeof(api_->put_back_item) &&
+         api_->trash_item && api_->put_back_item;
+}
+
+result<host::trashed> host::trash_item(const std::string& key) const {
+  if (!has_trash()) return err(status::unsupported_format);
+  std::string at(4096, '\0');
+  uint32_t refused = 0, size = 0;
+  const mv_status s = api_->trash_item(api_->host, key.c_str(), &refused, at.data(), static_cast<uint32_t>(at.size()),
+                                       &size);
+  // MV_ERR_INVALID_ARG with a larger size: binned, but where is longer than
+  // any path; it goes on without a Put back rather than binning twice.
+  if (s == MV_ERR_INVALID_ARG && size > at.size()) return trashed{refused != 0, {}};
+  if (s != MV_OK) return err(to_status(s));
+  at.resize(size > 0 ? size - 1 : 0);
+  return trashed{refused != 0, std::move(at)};
+}
+
+result<bool> host::put_back_item(const std::string& key, const std::string& at) const {
+  if (!has_trash()) return err(status::unsupported_format);
+  uint32_t taken = 0;
+  const mv_status s = api_->put_back_item(api_->host, key.c_str(), at.c_str(), &taken);
+  if (s != MV_OK) return err(to_status(s));
+  return taken == 0;
+}
+
+expected host::note_deleted_photos(const std::vector<std::string>& keys, bool withdraw) const {
+  if (!api_ || api_->struct_size < offsetof(mv_host_api, note_deleted_photos) + sizeof(api_->note_deleted_photos) ||
+      !api_->note_deleted_photos) {
+    return err(status::unsupported_format);
+  }
+  std::vector<const char*> ptrs;
+  ptrs.reserve(keys.size());
+  for (const std::string& k : keys) ptrs.push_back(k.c_str());
+  const mv_status s = api_->note_deleted_photos(api_->host, ptrs.data(), static_cast<uint32_t>(ptrs.size()),
+                                                       withdraw ? 1u : 0u);
+  if (s != MV_OK) return err(to_status(s));
+  return {};
+}
+
 bool host::has_jpeg_sensitive_blur() const noexcept {
   return api_ &&
          api_->struct_size >= offsetof(mv_host_api, jpeg_sensitive_blur) + sizeof(api_->jpeg_sensitive_blur) &&

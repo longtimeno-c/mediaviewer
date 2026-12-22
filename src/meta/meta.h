@@ -117,6 +117,9 @@ struct summary {
   std::int64_t file_created_unix = 0;
   // EXIF orientation as stored (1..8, 1 when absent).
   std::uint8_t orientation = 1;
+  // #832: a clip's first video stream turns a quarter (its display matrix
+  // says 90° or 270°), so it is shown with width and height swapped.
+  bool quarter_turned = false;
   // PR 12: what the file (or its XMP sidecar, which wins) says. 1..5 stars,
   // -1 rejected, 0 unrated (no tag). The comment is EXIF UserComment, else
   // XMP exif:UserComment, else empty; UTF-8, newlines kept (the pane's table
