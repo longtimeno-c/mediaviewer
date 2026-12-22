@@ -127,6 +127,7 @@
 #include "meta/tag_index.h"
 #include "shell/present_busy.h"
 #include "shell/os_integration.h"
+#include "shell/meta_trust.h"
 #include "shell/meta_writer.h"
 #include "io/sort_order.h"
 #include "shell/settings.h"
@@ -1069,6 +1070,10 @@ struct MvListMemory {
 - (void)metaSetTag:(const char*)key value:(const char*)value;  // value NULL removes
 - (void)metaSetDate:(const char*)value;                        // NULL removes
 - (void)metaSetLocation:(const char*)text;                     // #352: as typed; blank removes
+- (std::string)metaPrivacyTable;                               // #604: meta/privacy.h privacy_table
+- (void)metaPrivacyRemove:(int)kind;                           // #604: one kind, or -1 for every removable one
+- (void)metaPrivacyCopy;                                       // #604: Save a copy without these
+- (BOOL)metaPrivacyCopyBusy;
 - (uint64_t)metaFocusSeq;
 - (BOOL)metaFocusTags;
 - (void)metaBlur;
@@ -2079,6 +2084,21 @@ extern "C" void mv_chrome_meta_set_location(const char* utf8) {
 extern "C" void mv_chrome_meta_set_date(const char* value) {
   (void)mv::shell::crash::note_native_call();
   if (g_chrome_app) [g_chrome_app metaSetDate:value];
+}
+// #604: What this file reveals.
+extern "C" int32_t mv_chrome_meta_privacy(char* buf, int32_t size) {
+  return MvCopyOut(g_chrome_app ? [g_chrome_app metaPrivacyTable] : std::string{}, buf, size);
+}
+extern "C" void mv_chrome_meta_privacy_remove(int32_t kind) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app metaPrivacyRemove:kind];
+}
+extern "C" void mv_chrome_meta_privacy_copy(void) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app metaPrivacyCopy];
+}
+extern "C" bool mv_chrome_meta_privacy_copy_busy(void) {
+  return g_chrome_app ? [g_chrome_app metaPrivacyCopyBusy] == YES : false;
 }
 extern "C" void mv_chrome_hint_learned(void) {
   (void)mv::shell::crash::note_native_call();
@@ -4463,6 +4483,12 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   mv::shell::meta_writer _metaWriter;
   NSTimer* _metaWriteDebounce;
   std::set<std::string> _metaWritten;
+  // #604: the pane's second pass (shell/meta_trust.h) over `_metaTrustFor`, the
+  // record it was run for; a newer record runs it again. One copy at a time.
+  mv::shell::meta_trust _metaTrust;
+  std::shared_ptr<const mv::meta::metadata> _metaTrustFor;
+  std::uint64_t _metaTrustSeq;
+  BOOL _privacyCopyBusy;
   // Issue #185: each ask for the pane's keyboard bumps the sequence; `I` asks
   // for the pane (its tabs), ⌘I for the All tags search (_metaFocusTags).
   std::uint64_t _metaFocusSeq;
@@ -15951,6 +15977,104 @@ static double mv_wall_seconds() {
   // leaves out: a clip's software tag, a HEIF's XMP).
   [self aiBadgeRefresh];
   if (_afFocusPending) [self afFocusFire];
+  [self metaTrustRequest];  // #604
+}
+
+// ---- #604: What this file reveals ---------------------------------------------------
+//
+// shell/meta_trust.h: once the pane's record is in, one pass on the pool lists
+// what the file gives away (meta/privacy.h). Remove goes through the PR 29 writer
+// like any tag; Save a copy writes a new file beside the original.
+
+// The file the record was read from (a Photos item's resolved file).
+- (std::string)metaRecordPath {
+  if (_items.empty() || _index.current() >= _items.size()) return {};
+  const std::string& path = _items[_index.current()].path_utf8;
+  if (!mv::shell::photos::is_key(path)) return path;
+  const auto hit = _photosResolved.find(path);
+  return hit == _photosResolved.end() ? std::string{} : hit->second.path;
+}
+
+- (void)metaTrustRequest {
+  if (!_metaPaneVisible || !_metaRecord || _metaTrustFor == _metaRecord) return;
+  const std::string path = [self metaRecordPath];
+  if (path.empty()) return;
+  _metaTrustFor = _metaRecord;
+  _metaTrust = {};
+  const std::uint64_t seq = ++_metaTrustSeq;
+  const std::shared_ptr<const mv::meta::metadata> rec = _metaRecord;
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [path, rec, seq, weakSelf](const mv::job_context&) -> mv::status {
+    mv::shell::meta_trust t = mv::shell::run_meta_trust(path, *rec);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf metaTrustArrived:t seq:seq];
+    });
+    return mv::status::ok;
+  });
+}
+
+- (void)metaTrustArrived:(const mv::shell::meta_trust&)t seq:(std::uint64_t)seq {
+  if (seq != _metaTrustSeq || _metaTrustFor != _metaRecord) return;  // navigated on, or re-read
+  _metaTrust = t;
+  ++_metaGeneration;
+}
+
+- (std::string)metaPrivacyTable {
+  if (!_metaRecord || _metaTrustFor != _metaRecord) return {};
+  return mv::meta::privacy_table(_metaTrust.privacy);
+}
+
+- (void)metaPrivacyRemove:(int)kind {
+  const mv::io::dir_entry* entry = [self currentEntry];
+  const auto rec = [self metaRecord];
+  if (!entry || !rec || _metaTrustFor != rec || [self refuseWriteTo:entry->path_utf8]) return;
+  const mv::meta::write_fields f = mv::shell::privacy_remove_fields(*rec, _metaTrust.privacy, kind);
+  if (f.empty()) {
+    NSBeep();
+    [self noticeShow:std::string("Only a copy can leave that out: this file is never rewritten for it")];
+    return;
+  }
+  _metaWriter.submit(entry->path_utf8, f);
+  [self scheduleMetaWrite:0.05];
+}
+
+- (BOOL)metaPrivacyCopyBusy { return _privacyCopyBusy; }
+
+- (void)metaPrivacyCopy {
+  const mv::io::dir_entry* entry = [self currentEntry];
+  const auto rec = [self metaRecord];
+  if (!entry || !rec || _metaTrustFor != rec || _privacyCopyBusy) return;
+  if (mv::shell::photos::is_key(entry->path_utf8)) {
+    NSBeep();
+    [self noticeShow:std::string("Export it from Photos first: a copy is saved beside the file")];
+    return;
+  }
+  // The copy is a new file in the folder: a Photos library folder takes none.
+  if ([self refuseWriteTo:entry->path_utf8]) return;
+  const std::string path = entry->path_utf8;
+  const std::vector<mv::meta::privacy_finding> findings = _metaTrust.privacy;
+  _privacyCopyBusy = YES;
+  ++_metaGeneration;
+  [self noticeShow:std::string("Saving a copy…")];
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [path, rec, findings, weakSelf](const mv::job_context&) -> mv::status {
+    auto made = mv::meta::save_private_copy(path, *rec, findings);
+    const std::string line = made ? mv::meta::describe_private_copy(*made) : mv::shell::private_copy_error(made.error());
+    const bool ok = made.has_value();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* app = weakSelf;
+      if (!app) return;
+      [app privacyCopyFinished:line ok:ok];
+    });
+    return ok ? mv::status::ok : made.error();
+  });
+}
+
+- (void)privacyCopyFinished:(const std::string&)line ok:(BOOL)ok {
+  _privacyCopyBusy = NO;
+  ++_metaGeneration;
+  if (!ok) NSBeep();
+  [self noticeShow:line];
 }
 
 - (BOOL)metaPaneVisible { return _metaPaneVisible; }
@@ -16459,6 +16583,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   ++_metaGeneration;
   if (!visible) [self workspacePaneClosed:mv::shell::edit_tab::info];
   if (visible) [self requestMetadataNow];
+  if (visible) [self metaTrustRequest];  // #604: a record read while the pane was closed
   if (visible && focus) {
     _metaFocusTags = NO;
     ++_metaFocusSeq;

@@ -835,6 +835,7 @@ public static partial class IslandHost
         // The Mac's card: 8 between rows, 14 all round.
         var rows = new StackPanel { Spacing = Space(8), Padding = Pad(14) };
         if (_metaFileName.Length > 0) rows.Children.Add(BuildFileNameHeader(rows));
+        if (BuildPrivacyStrip() is FrameworkElement privacy) rows.Children.Add(privacy);  // #604
         foreach ((string label, string value) in _metaSummary)
         {
             if (IsDateRow(label))
@@ -1811,6 +1812,11 @@ public static partial class IslandHost
             // and the field, still holding the draft, takes the keyboard back (as the
             // Mac's alert). S_FALSE tells native the pane kept the keyboard, so its
             // walk-back stops here instead of returning to the canvas.
+            if ((a.Flags & MetaEditFlags.DropDraft) != 0 && DropPrivacyConfirm())  // #604
+            {
+                RenderMeta();
+                return 1;
+            }
             if ((a.Flags & MetaEditFlags.DropDraft) != 0 && _metaConfirmLocation)
             {
                 _metaConfirmLocation = false;

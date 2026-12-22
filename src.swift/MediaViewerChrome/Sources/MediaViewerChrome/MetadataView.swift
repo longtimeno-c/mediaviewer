@@ -185,8 +185,15 @@ struct MetadataView: View {
         Text(store.loading ? "Reading…" : "Nothing selected")
           .font(MVTheme.font(14)).foregroundStyle(MVTheme.body).padding(MVTheme.space(14))
       } else {
+        // The file's name heads the card, above #604's strip. The strip and the
+        // rows each open with 14 above them; the name keeps the rows' 8.
+        if !store.fileName.isEmpty {
+          fileNameHeader
+            .padding([.horizontal, .top], MVTheme.space(14))
+            .padding(.bottom, -MVTheme.space(6))
+        }
+        PrivacyStripView(labelWidth: labelWidth)  // #604: what the file gives away
         VStack(alignment: .leading, spacing: MVTheme.space(8)) {
-          if !store.fileName.isEmpty { fileNameHeader }
           ForEach(store.summary) { row in
             if Self.dateLabels.contains(row.label) {
               dateRow(row)
@@ -235,7 +242,6 @@ struct MetadataView: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .help(store.fileName)
       .accessibilityLabel("File name: \(store.fileName)")
-      .padding(.bottom, MVTheme.space(2))
   }
 
   /// Issue #207: the colour label, XMP xmp:Label in Lightroom's words. A swatch
