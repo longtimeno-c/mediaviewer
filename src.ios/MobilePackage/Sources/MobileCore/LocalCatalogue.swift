@@ -239,6 +239,30 @@ public final class LocalCatalogue: @unchecked Sendable {
     return withExtendedLifetime(g) { mv_mobile_library_sensitive(g.raw, asset) != 0 }
   }
   public var search: SearchService { CoreSearch(catalogue: self) }
+
+  /// #832 S7: the desktop's Clear out over this catalogue, read only ({"do":"summary"} or
+  /// {"do":"pile",...}); nil when there is no catalogue or its engine will not start. Runs on the
+  /// search queue, never the caller's.
+  public func clearOut(_ request: String) async -> String? {
+    guard let g = try? await generation() else { return nil }
+    return await withCheckedContinuation { continuation in
+      CoreSearch.queue.async {
+        let answer: String? = withExtendedLifetime(g) {
+          guard mv_mobile_search_start(g.raw) == MV_MOBILE_OK else { return nil }
+          final class Box { var text: String? }
+          let box = Box()
+          let status = request.withCString { r in
+            mv_mobile_clearout(g.raw, r, { user, value in
+              guard let user, let value else { return }
+              Unmanaged<Box>.fromOpaque(user).takeUnretainedValue().text = String(cString: value)
+            }, Unmanaged.passUnretained(box).toOpaque())
+          }
+          return status == MV_MOBILE_OK ? box.text : nil
+        }
+        continuation.resume(returning: answer)
+      }
+    }
+  }
 }
 
 // ---- library --------------------------------------------------------------------------------
@@ -469,7 +493,7 @@ private final class CoreImages: ImageLadder, @unchecked Sendable {
 // ---- search ---------------------------------------------------------------------------------
 
 private final class CoreSearch: SearchService, @unchecked Sendable {
-  private static let queue = DispatchQueue(label: "mediaviewer.search", qos: .userInitiated)
+  static let queue = DispatchQueue(label: "mediaviewer.search", qos: .userInitiated)
   private static let recentsCap = 20
 
   let catalogue: LocalCatalogue

@@ -608,3 +608,24 @@ TEST_CASE("cancel and state never wait for an engine that is starting", "[mobile
   CHECK(quick.get() == MV_MOBILE_SEARCH_WARMING);
   mv_mobile_library_close(lib);
 }
+
+TEST_CASE("Clear-out over the catalogue answers its piles and changes nothing", "[mobile]") {
+  // #832 S7: the phone reviews the server's folders with the desktop's rules, read only.
+  generation_fixture g("no-model");
+  mv_mobile_library* lib = g.open();
+  REQUIRE(lib);
+  std::string got;
+  const auto take = [](void* user, const char* value) { *static_cast<std::string*>(user) = value; };
+  CHECK(mv_mobile_clearout(lib, R"({"do":"summary"})", take, &got) == MV_MOBILE_ERR_NOT_FOUND);  // not started
+  REQUIRE(mv_mobile_search_start(lib) == MV_MOBILE_OK);
+  REQUIRE(mv_mobile_clearout(lib, R"({"do":"summary"})", take, &got) == MV_MOBILE_OK);
+  CHECK(got.find("\"piles\"") != std::string::npos);
+  CHECK(got.find("\"error\"") == std::string::npos);
+  for (const char* write : {R"({"do":"decide","key":"a","decision":"bin"})", R"({"do":"commit"})",
+                            R"({"do":"rates_reset"})", "not json"}) {
+    REQUIRE(mv_mobile_clearout(lib, write, take, &got) == MV_MOBILE_OK);
+    CHECK(got == R"({"error":"read_only"})");
+  }
+  CHECK(mv_mobile_clearout(lib, nullptr, take, &got) == MV_MOBILE_ERR_INVALID_ARG);
+  mv_mobile_library_close(lib);
+}

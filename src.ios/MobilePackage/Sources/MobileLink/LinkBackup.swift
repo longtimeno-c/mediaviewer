@@ -666,6 +666,26 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     var token: Data?
     var pending: [String] = []
     var keys: [String: String] = [:]  // Photos local identifier -> ledger key, as of the last listing
+    /// #832 S7: Clear out's journal, the Photos local identifiers the person binned there, written
+    /// before Photos deletes them. Their backup copies go to the trash however many there are.
+    var deliberate: [String]?
+    /// The ledger keys of those, once a run has read them: what the core is told is deliberate.
+    var deliberateKeys: [String]?
+  }
+  /// One read-modify-write of `deletions.json` at a time: the run and Clear out both write it.
+  static let deletionsLock = NSLock()
+
+  /// #832 S7: Clear out notes the photos it is about to delete (`withdraw` false), and takes back
+  /// the ones Photos did not delete (the person declined, or it failed). false: not written, and
+  /// Clear out must not delete them.
+  public static func journalDeliberate(_ localIDs: [String], withdraw: Bool) -> Bool {
+    deletionsLock.withLock {
+      var d = loadDeletions()
+      var set = Set(d.deliberate ?? [])
+      if withdraw { set.subtract(localIDs) } else { set.formUnion(localIDs) }
+      d.deliberate = set.sorted()
+      return save(d)
+    }
   }
   static var deletionsFile: URL { root.appendingPathComponent("deletions.json") }
 
@@ -673,13 +693,17 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     (try? Data(contentsOf: deletionsFile)).flatMap { try? JSONDecoder().decode(Deletions.self, from: $0) } ?? Deletions()
   }
 
-  static func save(_ d: Deletions) {
-    guard let data = try? JSONEncoder().encode(d) else { return }
-    try? data.write(to: deletionsFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+  @discardableResult
+  static func save(_ d: Deletions) -> Bool {
+    guard let data = try? JSONEncoder().encode(d) else { return false }
+    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    return (try? data.write(to: deletionsFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil
   }
 
   /// Reads what Photos deleted since the last run and hands the core every key still waiting.
   private func noteDeletions(into b: OpaquePointer) {
+    Self.deletionsLock.lock()
+    defer { Self.deletionsLock.unlock() }
     var d = Self.loadDeletions()
     let library = PHPhotoLibrary.shared()
     if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized {
@@ -710,9 +734,22 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     }
     var keys: [String: String] = [:]
     for (key, local) in lock.withLock({ localIDs }) { keys[local] = key }
+    // Clear out's journal, by ledger key, from the listing the deletions were read against: a
+    // photo still listed stays a local identifier (its deletion may yet come); one never backed up
+    // has no copy to follow it.
+    var deliberateKeys = Set(d.deliberateKeys ?? [])
+    var waiting: [String] = []
+    for local in d.deliberate ?? [] {
+      if keys[local] != nil { waiting.append(local) } else if let key = d.keys[local] { deliberateKeys.insert(key) }
+    }
+    d.deliberate = waiting.isEmpty ? nil : waiting
+    d.deliberateKeys = deliberateKeys.isEmpty ? nil : deliberateKeys.sorted()
     d.keys = keys
     Self.save(d)
-    for key in d.pending { _ = key.withCString { mv_backup_add_deleted(b, $0) } }
+    for key in d.pending {
+      _ = key.withCString { mv_backup_add_deleted(b, $0) }
+      if deliberateKeys.contains(key) { _ = key.withCString { mv_backup_add_deliberate(b, $0) } }
+    }
   }
 
   /// Drops the keys the run finished with: in the trash now, never backed up there, or in Photos again.
@@ -724,9 +761,13 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       Unmanaged<Box>.fromOpaque(ctx).takeUnretainedValue().keys.insert(String(cString: key))
     }, Unmanaged.passUnretained(box).toOpaque())
     guard !box.keys.isEmpty else { return }
-    var d = Self.loadDeletions()
-    d.pending.removeAll { box.keys.contains($0) }
-    Self.save(d)
+    Self.deletionsLock.withLock {
+      var d = Self.loadDeletions()
+      d.pending.removeAll { box.keys.contains($0) }
+      // Clear out's journal keeps a photo only until its deletion is handled.
+      if let done = d.deliberateKeys?.filter({ !box.keys.contains($0) }) { d.deliberateKeys = done.isEmpty ? nil : done }
+      Self.save(d)
+    }
   }
 
   /// The originals as shot (§10b): the photo or video, a Live Photo's video, a RAW. Not Photos' edits.

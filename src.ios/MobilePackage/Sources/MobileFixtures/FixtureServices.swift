@@ -87,6 +87,7 @@ final class FixtureWorld: @unchecked Sendable {
                             connection: FixtureConnection(world: self), sync: FixtureSync(world: self),
                             clips: FixtureClips(world: self), saver: FixtureSaver(world: self), backup: FixtureBackup(world: self))
     services.changes = FixtureFolderChanges(world: self)
+    services.clearOut = FixtureClearOut(images: images)
     return services.with(vpn: vpn ?? NoVPN())
   }
 }

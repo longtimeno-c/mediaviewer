@@ -41,6 +41,12 @@ enum LiveServices {
       connection: link.connection, files: link.files, catalogueItem: { await catalogue.item(asset: $0) },
       sources: { [SampleCollections.Suggestions(collections: $0)] }, seed: SampleCollections.seed)
     services.sensitive = images
+    // Clear out (#832 S7): this phone's Photos by the desktop's rules, and the catalogue's piles of
+    // the server's folders; the sample shows a demo pile of its own.
+    let changes = services.changes
+    services.clearOut = LinkClearOut(
+      connection: link.connection, changes: { changes }, images: images,
+      catalogue: { await catalogue.clearOut($0) }, catalogueItem: { await catalogue.item(asset: $0) })
     // The sample library (a static copy, no server): its folders changeable on this phone, as a demo.
     return SampleChanges.wrap(services, isSample: { connection.current.isSample },
                               stamp: { connection.current.catalogue.map { "\($0.epoch)" } ?? "" })
