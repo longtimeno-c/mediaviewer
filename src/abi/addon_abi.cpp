@@ -40,6 +40,8 @@
 #include "io/file_ops.h"
 #include "io/file_port.h"
 #include "io/paths.h"
+#include "remote/key.h"
+#include "remote/library.h"
 #include "io/volume.h"
 #include "meta/location.h"
 #include "meta/meta.h"
@@ -174,6 +176,11 @@ bool tag_facts(const std::string& path, mv_addon_tag_facts& out) {
   out.shutter_us = f.shutter_us;
   put(out.label_utf8, sizeof(out.label_utf8), f.label);
   out.duration_ms = f.duration_ms;  // a clip's length from its header (the phone's catalogue)
+  // #832 (Clear-out): the size as shown, the sound track and the writing software.
+  out.width = f.width;
+  out.height = f.height;
+  out.audio = f.audio;
+  put(out.software_utf8, sizeof(out.software_utf8), f.software);
   return true;
 }
 
@@ -911,6 +918,35 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
     if (std::string_view(id) == "ai" && door == load_door::host) {
       svc.ai_hold_models = g_ai_hold_models.exchange(0, std::memory_order_acq_rel) != 0;
     }
+    // #832 S3, Clear-out: the Recycle Bin, refused where there is none, and a
+    // paired server's file into its folder's trash; each one put back.
+    svc.trash_item = [](const std::string& key) -> mv::result<mv::addon::host_services::trashed> {
+      mv::addon::host_services::trashed out;
+      if (mv::remote::is_key(key)) {
+        mv::remote::library* lib = mv::remote::library::shared();
+        if (!lib) return mv::err(mv::status::not_found);
+        auto r = lib->remove(key);
+        if (!r) return mv::err(r.error());
+        out.at = *r;
+        return out;
+      }
+      // Gone already: said so, not "could not be moved".
+      if (auto st = mv::io::stat_path(key); !st && st.error() == mv::status::not_found) {
+        return mv::err(mv::status::not_found);
+      }
+      auto r = mv::io::recycle_file(key, &out.at);
+      if (!r) return mv::err(r.error());
+      out.refused = *r == mv::io::recycle_outcome::refused_no_recycle_bin;
+      return out;
+    };
+    svc.put_back_item = [](const std::string& key, const std::string& at) -> mv::result<bool> {
+      if (mv::remote::is_key(key)) {
+        mv::remote::library* lib = mv::remote::library::shared();
+        if (!lib) return mv::err(mv::status::not_found);
+        return lib->restore(key, at);
+      }
+      return mv::io::put_back_recycled(at, key);
+    };
     // Find duplicates (PR 54): the Recycle Bin, refused where there is none.
     svc.recycle = [](const std::string& path) -> mv::result<bool> {
       auto r = mv::io::recycle_file(path);

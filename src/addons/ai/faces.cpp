@@ -1539,6 +1539,14 @@ std::map<std::int64_t, faces_db::asset_faces> faces_db::faces_by_asset() {
   return out;
 }
 
+std::vector<std::int64_t> faces_db::named_assets() {
+  std::lock_guard lock(m_);
+  std::vector<std::int64_t> out;
+  stmt s(db_, "SELECT DISTINCT f.asset_id FROM faces f JOIN people p ON p.id = f.person_id WHERE p.name != ''");
+  while (s.step_row()) out.push_back(s.i64(0));
+  return out;
+}
+
 std::int64_t faces_db::nearest_person(std::span<const float> emb) {
   std::lock_guard lock(m_);
   const match m = match_locked(emb, {}, true);

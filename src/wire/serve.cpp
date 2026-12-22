@@ -931,7 +931,9 @@ class session_state {
       return send_end(r.id, end_code::ok, roots_json(out));
     }
     // Changing the folders: answered from the worker, with its own checks.
-    if (r.kind == op::mkdir || r.kind == op::move || r.kind == op::remove) return open_change(r, cfg);
+    if (r.kind == op::mkdir || r.kind == op::move || r.kind == op::remove || r.kind == op::restore) {
+      return open_change(r, cfg);
+    }
     if (r.kind == op::albums) return open_albums(r);
     const root_config* root = find_root(*cfg, r.root);
     // A guest scoped to albums reads an item its albums hold, in a folder it cannot list (§5).
@@ -1512,6 +1514,10 @@ class session_state {
         return move_entry(r, *root, *to);
       }
       case op::remove: return trash_entry(r, *root);
+      case op::restore: {
+        if (r.to_rel.empty() || !safe_relative(r.to_rel)) return refused_why(kWhyPath);
+        return restore_entry(r, *root);
+      }
       default: return {end_code::unsupported, {}};
     }
   }
@@ -1902,6 +1908,32 @@ class session_state {
   }
 
 
+  // #832 S3: a delete undone. `r.rel` is the delete's "trash" answer, beneath the folder's
+  // trash; back to `r.to_rel` by a rename on that volume, never replacing what is there now.
+  answer restore_entry(const open_request& r, const root_config& root) {
+    const std::string in_trash = std::string(kTrashFolder) + "/" + r.rel;
+    auto src = io::stat_beneath(root.path, in_trash);
+    if (!src) return missing(root, src.error());
+    // A file only: a whole day, or a folder deleted whole, is its owner's to sort out on the host.
+    if (src->is_directory) return refused_why(kWhyPath);
+    const std::string src_path = path_of(root, in_trash);
+    const std::string dst_path = path_of(root, r.to_rel);
+    claims held{book_, {}};
+    if (!held.take(src_path) || !held.take(dst_path)) return refused_why(kWhyBusy);
+    const auto [to_dir, to_name] = split_rel(r.to_rel);
+    (void)to_name;
+    if (!to_dir.empty()) {
+      auto dir = io::make_directories_beneath(root.path, to_dir);
+      if (!dir) return dir.error() == status::permission_denied ? refused_why(kWhyPath) : missing(root, dir.error());
+    }
+    auto renamed = io::rename_no_replace(src_path, dst_path);
+    if (!renamed) return {end_code::error, {}};
+    if (*renamed != io::rename_outcome::renamed) return refused_why(kWhyExists);
+    json::writer w;
+    w.begin_object().key("name").string(r.to_rel).end_object();
+    return {end_code::ok, w.take()};
+  }
+
   // Flush, hash what is on disk, rename into place without replacing anything (serve_backup.h).
   std::pair<end_code, std::string> commit(write_stream& w) {
     if (!w.closed) {
@@ -2126,7 +2158,7 @@ void server::state::session(conn& c, std::optional<message> first_message) {
       // (no end, every folder, not a guest), and behind the owner's passphrase: until its
       // session unlocks, admin() answers it nothing but the unlock steps.
       const bool may_admin = c.is_owner || may_admin_remotely(c);
-      ops = hello->ops & (kAllOps | (c.is_owner ? 0 : kWriteOp | kWritesAtOnceOp | kChangeOps | kClaimsOp) | (may_admin ? kAdminOp : 0) |
+      ops = hello->ops & (kAllOps | (c.is_owner ? 0 : kWriteOp | kWritesAtOnceOp | kChangeOps | kClaimsOp | kRestoreOp) | (may_admin ? kAdminOp : 0) |
                           (c.relayed && !punched && !lan_only ? kUpgradeOp : 0) |
                           (converter() ? kConvertOp : 0) | (albums.sync ? kAlbumsOp : 0) |
                           (thumbs_now() ? kThumbOp : 0));

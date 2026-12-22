@@ -90,6 +90,12 @@ struct photos_item {
   bool has_location = false;
   double lat = 0, lon = 0;
   std::int64_t created = 0;  // unix seconds, 0 unknown
+  // #832 (Clear-out): PhotoKit's pixel size, the original's file name as shot
+  // ("IMG_0001.PNG", "RPReplay_Final1699.MP4"; empty when PhotoKit does not
+  // say), and photos_flag bits (index_db.h).
+  std::uint32_t width = 0, height = 0;
+  std::string name;
+  std::uint32_t flags = 0;
 };
 
 class photos_source {

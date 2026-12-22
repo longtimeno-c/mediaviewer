@@ -62,6 +62,8 @@ enum MvMenuCmd : int32_t {
   // The culling set, one appended block. Issue #578: View > Compare with
   // Previous (|) and Pin Compare Reference (P).
   kMenuCompare, kMenuComparePin, kMenuViewMode,
+  // #832 S2: File > Clear Out… (the AI pack's, while it is loaded).
+  kMenuClearOut,
 };
 typedef enum MvMenuCmd MvMenuCmd;
 
@@ -1136,6 +1138,8 @@ bool mv_chrome_open_collection(const char* title_utf8, const char* const* paths_
 int32_t mv_chrome_list_title(char* buf, int32_t size);
 // Back to the folder the list replaced (the path row's "Back to folder").
 void mv_chrome_close_list(void);
+// #832 S2: the open list is the AI chrome's Clear-out review (its keys live).
+void mv_chrome_set_clearout_review(bool on);
 // The full path of the item on the canvas ("" none). Length needed.
 int32_t mv_chrome_current_item_path(char* buf, int32_t size);
 // Match markers over the scrub bar for the clip at `clip_path_utf8` (the AI

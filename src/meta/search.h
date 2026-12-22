@@ -69,6 +69,17 @@ struct search_facts {
   // The AI pack's index takes it from here, so the phone's catalogue knows a
   // clip's length before the content pass opens it.
   std::int64_t duration_ms = 0;
+  // #832 (Clear-out): the picture's size as shown — after a still's EXIF
+  // orientation or a clip's display matrix, so a portrait phone screenshot is
+  // taller than wide — 0 when the head does not say. Whether a clip has a
+  // sound track (1) or none (0); -1 for a still, or when nothing says. The
+  // software or encoder that wrote the file (Exif Software, XMP CreatorTool,
+  // QuickTime's software key, a container's `encoder`: "Lavf60.3.100"), as
+  // written; empty when none. None of them is a search field.
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  int audio = -1;
+  std::string software;
 };
 
 // #405: the summary's printed exposure values as numbers (pure; exposed for
