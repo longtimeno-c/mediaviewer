@@ -1387,6 +1387,15 @@ TEST_CASE("change: the C ABI the app calls", "[mobile-link]") {
   REQUIRE(mv_files_mkdir(link, kSharedRoot.c_str(), "Docs2", &out) == MV_LINK_OK);
   CHECK(mv_files_move(link, kSharedRoot.c_str(), "Docs2", kSharedRoot.c_str(), "Docs", &out) == MV_LINK_DENIED);
   CHECK(out.why == MV_CHANGE_EXISTS);
+  // #832 S7: a file deleted, then put back from where the delete said it went.
+  REQUIRE(mv_files_delete(link, kSharedRoot.c_str(), "Docs/notes.txt", &out) == MV_LINK_OK);
+  CHECK_FALSE(fs::exists(n.shared / "Docs" / "notes.txt"));
+  const std::string trash = out.rel;
+  REQUIRE_FALSE(trash.empty());
+  REQUIRE(mv_files_restore(link, kSharedRoot.c_str(), trash.c_str(), "Docs/notes.txt", &out) == MV_LINK_OK);
+  CHECK(fs::exists(n.shared / "Docs" / "notes.txt"));
+  CHECK(mv_files_restore(link, kSharedRoot.c_str(), trash.c_str(), "Docs/notes.txt", &out) != MV_LINK_OK);
+  CHECK(mv_files_restore(link, kSharedRoot.c_str(), "", "Docs/notes.txt", &out) == MV_LINK_INVALID);
   REQUIRE(mv_files_delete(link, kSharedRoot.c_str(), "Docs", &out) == MV_LINK_OK);
   CHECK_FALSE(fs::exists(n.shared / "Docs"));
   CHECK(mv_files_delete(link, kSharedRoot.c_str(), "Docs", &out) == MV_LINK_NOT_FOUND);

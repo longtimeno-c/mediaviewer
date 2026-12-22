@@ -56,6 +56,10 @@ class search_engine {
   // status::cancelled when a newer run or cancel() overtakes it. timeout_ms 0: no limit.
   [[nodiscard]] result<std::vector<hit>> run(const std::string& query, std::uint32_t kinds, std::uint32_t timeout_ms);
   void cancel() noexcept;
+  // #832 S7: Clear-out's piles over the catalogue, read only: {"do":"summary"}
+  // or {"do":"pile",...} as the desktop's engine answers them (src/addons/ai);
+  // any other op is {"error":"read_only"}. Never waits for the model.
+  [[nodiscard]] std::string clearout(const std::string& request);
 
  private:
   search_engine() = default;
