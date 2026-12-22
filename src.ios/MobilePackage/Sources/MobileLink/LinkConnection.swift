@@ -103,10 +103,16 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
   public init() {
     // What launch paints first comes from a stored value: no Keychain, no files on the main thread.
     let paired = defaults.bool(forKey: Self.pairedKey)
+    var catalogue = Self.catalogue(from: defaults.object(forKey: Self.catalogueKey) as? [String: Any])
+    // An Apple TV may have cleared the copy since the last launch: then there is none, and it is
+    // copied again. The one look at the disk here, and only there.
+    if LibraryStorage.mayBeCleared, paired, catalogue != nil, !LibraryStorage.keepOnlyWholeCopy(in: LinkFolders.library) {
+      catalogue = nil
+    }
     var first = paired
       ? ConnectionSnapshot(hasLibrary: true, synology: defaults.bool(forKey: Self.endedKey) ? .accessEnded : .unreachable([]),
                            macNearby: false,
-                           catalogue: Self.catalogue(from: defaults.object(forKey: Self.catalogueKey) as? [String: Any]),
+                           catalogue: catalogue,
                            cacheBytes: 0)
       : .noLibrary
     if paired {
@@ -191,11 +197,13 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
 
   /// Must run before the app finishes launching (Apple's rule for task registration).
   public static func registerBackgroundWork() {
+    #if os(iOS)  // BGContinuedProcessingTask is iPhone and iPad only (the Apple TV app, docs/plans/apple-tv.md)
     guard #available(iOS 26.0, *) else { return }
     _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: copyTaskIdentifier, using: nil) { task in
       guard let task = task as? BGContinuedProcessingTask else { task.setTaskCompleted(success: false); return }
       LinkConnection.shared?.adopt(task)
     }
+    #endif
   }
 
   /// The service the app runs with; the background handler reaches it through this.
@@ -1140,6 +1148,15 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     return String(cString: mv_sound_base())
   }
 
+  /// Not on an Apple TV: it has no search, so the model (152 MB) would never be used.
+  private static var hearsClips: Bool {
+    #if os(tvOS)
+    return false
+    #else
+    return true
+    #endif
+  }
+
   public func downloadSoundSearch(overMobileData: Bool) async {
     lock.withLock {
       if overMobileData { soundOverMobileData = true }
@@ -1169,6 +1186,7 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
   /// or on mobile data once the person allowed it. One at a time; a later call while one runs
   /// finds it running and leaves it.
   private func soundSync(_ link: LinkHandle) async {
+    guard Self.hearsClips else { return }
     let start = lock.withLock { () -> Bool in
       guard !forgotten, handle === link else { return false }
       if soundRunning {
@@ -1260,6 +1278,9 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
   /// copy still runs while the app is open, and for the short grace after it is left.
   @discardableResult
   private func submitContinuedTask() async -> Bool {
+    #if !os(iOS)
+    return false  // the Apple TV has no continued tasks
+    #else
     guard #available(iOS 26.0, *) else { return false }
     return await MainActor.run { () -> Bool in
       let inFront = UIApplication.shared.applicationState == .active
@@ -1272,6 +1293,7 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
         try BGTaskScheduler.shared.submit(request)
       }
     }
+    #endif
   }
 
   @MainActor private func beginCopyGrace() {
@@ -1296,6 +1318,7 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     if id != .invalid { UIApplication.shared.endBackgroundTask(id) }
   }
 
+  #if os(iOS)
   @available(iOS 26.0, *)
   fileprivate func adopt(_ task: BGContinuedProcessingTask) {
     task.expirationHandler = { [weak self] in
@@ -1309,6 +1332,7 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     // The system's progress view starts from where the copy already is, not from nothing.
     if let now = lock.withLock({ copyProgress }) { continued.progress(done: now.done, total: now.total) }
   }
+  #endif
 
   private func reportContinued(done: UInt64, total: UInt64) {
     lock.withLock { copyProgress = (Int64(done), Int64(total)) }
@@ -1372,6 +1396,7 @@ enum OutsideRoute {
   }
 }
 
+#if os(iOS)
 @available(iOS 26.0, *)
 private final class SystemContinuedTask: ContinuedTaskHandle {
   private let task: BGContinuedProcessingTask
@@ -1382,6 +1407,7 @@ private final class SystemContinuedTask: ContinuedTaskHandle {
     task.progress.completedUnitCount = done
   }
 }
+#endif
 
 private final class OnceFlag: @unchecked Sendable {
   private let lock = NSLock()

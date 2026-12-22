@@ -303,6 +303,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
 
   /// Must run before the app finishes launching (Apple's rule for task registration).
   public static func registerBackgroundWork() {
+    #if os(iOS)  // BGContinuedProcessingTask is iPhone and iPad only (the Apple TV app, docs/plans/apple-tv.md)
     guard #available(iOS 26.0, *) else { return }
     _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: backupTaskIdentifier, using: nil) { task in
       guard let task = task as? BGContinuedProcessingTask, let me = LinkBackup.shared else {
@@ -311,6 +312,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       }
       me.adopt(task)
     }
+    #endif
   }
 
   /// The service the app runs with; the background handler reaches it through this.
@@ -326,6 +328,9 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
   /// app is in front (the person's action is what the system allows it for): false when refused,
   /// or not then. So every person-started `begin` is called on the main thread.
   private func submitContinuedTask() -> Bool {
+    #if !os(iOS)
+    return false  // the Apple TV has no continued tasks
+    #else
     guard #available(iOS 26.0, *), Thread.isMainThread,
           MainActor.assumeIsolated({ UIApplication.shared.applicationState == .active }) else { return false }
     let request = BGContinuedProcessingTaskRequest(identifier: backupTaskIdentifier, title: "Backing up photos",
@@ -334,8 +339,10 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     lock.withLock { continuedLine = "" }
     // Refused (the Simulator, or one already running): the run still goes on while the app is open.
     return continued.submit { try BGTaskScheduler.shared.submit(request) }
+    #endif
   }
 
+  #if os(iOS)
   @available(iOS 26.0, *)
   private func adopt(_ task: BGContinuedProcessingTask) {
     task.expirationHandler = { [weak self] in
@@ -348,6 +355,7 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     continued.adopt(BackupContinuedTask(task))
     publishQueue.async { [weak self] in self.map { $0.reportContinued($0.current) } }  // in order with the sends
   }
+  #endif
 
   /// The system's progress: Photos looked through while listing, then files backed up, as one
   /// bar that only goes forward. It moves within a file too (a long video is still progress to the
@@ -1073,6 +1081,7 @@ private extension BackupSnapshot {
   }
 }
 
+#if os(iOS)
 @available(iOS 26.0, *)
 private final class BackupContinuedTask: ContinuedTaskHandle {
   private let task: BGContinuedProcessingTask
@@ -1084,3 +1093,4 @@ private final class BackupContinuedTask: ContinuedTaskHandle {
   }
   func describe(_ subtitle: String) { task.updateTitle("Backing up photos", subtitle: subtitle) }
 }
+#endif

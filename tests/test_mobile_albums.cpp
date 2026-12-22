@@ -306,3 +306,93 @@ TEST_CASE("mobile albums: the outbox sends an edit once, and the server's answer
   CHECK(call(s.file, R"({"do":"outbox"})").json->find("pieces")->a.size() == 1);
   CHECK(call(s.file, R"({"do":"merge_server","state":"nope","rev":8})").status == MV_ALBUMS_INVALID);
 }
+
+// #833: the phone skips a blurred first item for another, as the desktop's cover_of does, but leaves
+// a cover the album stores. The list says which of the two its cover is.
+TEST_CASE("mobile albums: the list says whether the cover is stored or the first item standing in", "[mobile-albums][sensitive]") {
+  scratch s;
+  const std::string a = item("a.jpg"), b = item("b.jpg");
+  const std::string id =
+      str(*call(s.file, R"({"do":"create","name":"X","items":[")" + a + R"(",")" + b + R"("]})").json, "id");
+  // Answers are kept whole: a row points into its reply.
+  const auto cover_is = [&](const std::string& album_id, const std::string& path, bool chosen) {
+    const auto list = call(s.file, R"({"do":"list"})");
+    REQUIRE(list.status == MV_ALBUMS_OK);
+    for (const auto& row : list.json->find("albums")->a) {
+      if (str(row, "id") != album_id) continue;
+      CHECK(str(row, "cover") == path);
+      CHECK(row.boolean("cover_chosen") == chosen);
+      return;
+    }
+    FAIL("no such album");
+  };
+  cover_is(id, a, false);
+  const auto items = call(s.file, R"({"do":"items","id":")" + id + R"("})");
+  const auto& rows = items.json->find("items")->a;
+  REQUIRE(rows.size() == 2);
+  const std::string ea = str(rows[0], "entry"), eb = str(rows[1], "entry");
+  const auto set = [&](const std::string& entry) {
+    return call(s.file, R"({"do":"cover","id":")" + id + R"(","entry":")" + entry + R"("})").status;
+  };
+  REQUIRE(set(ea) == MV_ALBUMS_OK);
+  cover_is(id, a, true);  // the first item, but chosen
+  REQUIRE(set(eb) == MV_ALBUMS_OK);
+  cover_is(id, b, true);
+  // Chosen, then taken out of the album: the first item stands in again.
+  REQUIRE(call(s.file, R"({"do":"remove","id":")" + id + R"(","entries":[")" + eb + R"("]})").status == MV_ALBUMS_OK);
+  cover_is(id, a, false);
+  REQUIRE(set("") == MV_ALBUMS_OK);
+  cover_is(id, a, false);
+  // An empty album has no cover, chosen or not.
+  const std::string empty = str(*call(s.file, R"({"do":"create","name":"Empty"})").json, "id");
+  cover_is(empty, "", false);
+  // A kept suggestion stores the cover it was offered with.
+  const auto kept = call(s.file, R"({"do":"keep","suggestion":{"kind":"trip","first":20240503,"last":20240507,)"
+                                 R"("place":"38,-10","people":[],"name":"Lisbon","items":[")" + a + R"(",")" + b +
+                                 R"("],"cover":1}})");
+  REQUIRE(kept.status == MV_ALBUMS_OK);
+  cover_is(str(*kept.json, "id"), b, true);
+}
+
+// The albums op carries each album's whole state, so either end picks a cover for itself: nothing on
+// the wire changed, and an older phone or server still gets a cover.
+TEST_CASE("mobile albums: a server album's cover needs nothing new from the server", "[mobile-albums][sensitive]") {
+  scratch s;
+  album::state server;
+  album::clock pc("pc");
+  int n = 0;
+  album::editor ed{server, pc, 1'000'000, [&](std::size_t digits) {
+                     std::string out = "e" + std::to_string(++n);
+                     out.resize(digits, '0');
+                     return out;
+                   }};
+  const auto ref = [](const std::string& rel) {
+    album::item_ref r;
+    r.src = album::source::server;
+    r.library = kServer;
+    r.path = std::string(kRoot) + "/" + rel;
+    return r;
+  };
+  const std::string plain = ed.create("Plain"), chosen = ed.create("Chosen");
+  REQUIRE(ed.add(plain, {ref("a.jpg"), ref("b.jpg")}).size() == 2);
+  const auto entries = ed.add(chosen, {ref("a.jpg"), ref("b.jpg")});
+  REQUIRE(entries.size() == 2);
+  REQUIRE(ed.set_cover(chosen, entries[1]));
+
+  const std::string sent = album::encode(server);
+  CHECK(sent.find("cover_chosen") == std::string::npos);
+  mv::json::writer w;
+  w.begin_object().key("do").string("merge_server").key("state").string(sent).key("rev").integer(1).end_object();
+  REQUIRE(call(s.file, w.take()).status == MV_ALBUMS_OK);
+
+  const auto list = call(s.file, R"({"do":"list"})");
+  REQUIRE(list.json->find("albums")->a.size() == 2);
+  for (const auto& row : list.json->find("albums")->a) {
+    const bool is_chosen = str(row, "id") == chosen;
+    CHECK(str(row, "cover") == item(is_chosen ? "b.jpg" : "a.jpg"));
+    CHECK(row.boolean("cover_chosen") == is_chosen);
+  }
+  // What this phone sends back is the shared state alone.
+  const auto box = call(s.file, R"({"do":"outbox"})");
+  CHECK(box.text.find("cover_chosen") == std::string::npos);
+}
