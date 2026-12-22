@@ -1480,7 +1480,13 @@ void engine::run() {
           going.push_back(id);
         }
       }
-      const bool bulk = going.size() > kMaxDeletedAtOnce;
+      // #832 S4: what Clear out deleted on purpose (its journal) goes however many; only the
+      // rest can look like a library reset.
+      const std::vector<std::string> journal = source_->deliberate();
+      const std::unordered_set<std::string> deliberate(journal.begin(), journal.end());
+      const bool bulk = static_cast<std::size_t>(std::count_if(going.begin(), going.end(), [&](const std::string& id) {
+                          return deliberate.count(id) == 0;
+                        })) > kMaxDeletedAtOnce;
       const std::unordered_set<std::string> to_go(going.begin(), going.end());
       char day[16] = {};
       const std::time_t now = std::time(nullptr);
@@ -1495,7 +1501,7 @@ void engine::run() {
       for (const std::string& id : deleted) {
         if (cancel_.load(std::memory_order_acquire)) break;
         bool finished = true;
-        if (to_go.count(id) > 0 && !bulk) {
+        if (to_go.count(id) > 0 && (!bulk || deliberate.count(id) > 0)) {
           for (const auto& r : log.rows_of(id)) {
             if (r.found || r.path.empty()) continue;
             const std::string place = stored_place(r.path);

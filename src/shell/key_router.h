@@ -60,6 +60,9 @@ struct view_state {
   // is a pinned reference. Esc unpins first, then leaves compare.
   bool compare = false;
   bool compare_pinned = false;
+  // #832 S2: a Clear-out review is on the canvas (the AI chrome's list). Review
+  // mode layers over the item's own mode while nothing covers the canvas.
+  bool review = false;
   bool survey = false;  // issue #579: survey is up over a still
 };
 
@@ -90,6 +93,9 @@ enum class back_target : std::uint8_t {
   // after the gallery (which covers the canvas), before slideshow / fullscreen.
   compare_unpin,
   compare,
+  // #832 S2: leave the Clear-out review (its decisions are kept), before the
+  // result list it is shown in. Appended.
+  review,
   survey,  // issue #579: leave survey (the focused still stays current)
 };
 
@@ -100,6 +106,11 @@ enum class back_target : std::uint8_t {
 // first / last / the folder walks, page skips). The host says why
 // ("Remove or clear the strokes first").
 [[nodiscard]] bool blocked_in_tool(command_id id, bool pending) noexcept;
+
+// #832 S2: what review mode refuses of the rows underneath it: walking (the
+// review moves through its list itself), the Bin (nothing leaves its place
+// until the final summary), moving or renaming it, adding files, and the geometry.
+[[nodiscard]] bool blocked_in_review(command_id id) noexcept;
 
 // docs/plans/edit-refresh.md S4a: what strokes refuse in any mode, the tool
 // armed or put down with them kept: a turn or a flip, which would move the

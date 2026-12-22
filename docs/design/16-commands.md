@@ -82,6 +82,7 @@ Resolved from state at every keydown (`resolve_mode`), never a stack, in this or
 | **loupe** | `Z` held | Over browse/video: only arrows and `Z` / `\` differ |
 | **slideshow** | Slideshow running | |
 | **skim** | Clip with filmstrip hidden (`T`) | Over **video**: `←` `→` skip ±2 s like `Q` / `E` |
+| **review** | A Clear-out review's list is open (#832 S2; the AI chrome says so: `clearout_review`), on an item, no popup or Settings | Over the item's own mode. `X` / `←` bin, `K` / `→` keep, `↓` / `S` skip, `Ctrl+Z` undo, `Shift+K` keep all like this. `blocked_in_review` refuses walking, the Bin, reject, rotate / flip / crop and opening something else |
 | **video** | Clip or animation | |
 | **browse** | Otherwise | |
 
@@ -91,8 +92,8 @@ The command bar and transport are not modes: focused, `A` / `D` still walk and `
 
 `resolve_back` picks one target per press, never quits: text field → popup (`?`, go-to, find) →
 Settings → Live Photo motion → selected text → crop (cancel) → canvas tool (put down) → trim
-(disarm) → pane → gallery → compare's pin → compare (a still, canvas focus) → slideshow → fullscreen → runner → canvas focus → result list ("Back
-to folder"; from the empty window, back to it). Nothing to leave: not handled. A confirmation in
+(disarm) → pane → gallery → compare's pin → compare (a still, canvas focus) → slideshow → fullscreen → runner → canvas focus →
+Clear-out review (leave; #832) → result list ("Back to folder"; from the empty window, back to it). Nothing to leave: not handled. A confirmation in
 a pane field takes the first `Esc` (Windows: `SetMetaEdit` returns `S_FALSE`).
 `Ctrl+W` / `Alt+F4` close the window.
 

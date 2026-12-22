@@ -26,6 +26,10 @@ public final class MVAIChrome: NSObject {
   private var panel: SearchPanelController?
   /// #814: the All photos read in flight (⌘⇧T again while it reads starts no second one).
   private var allPhotosSeq = 0
+  /// #832 S2: Clear out's model, its summary window and the panel over the canvas.
+  private var clearOut: ClearOutModel?
+  private var clearOutWindow: ClearOutWindowController?
+  private var clearOutHUD: ClearOutHUD?
   private var settingsHost: NSView?
   private var folder = ""
   private var showAudio = false  // #355: File types "Show audio files"
@@ -118,6 +122,23 @@ public final class MVAIChrome: NSObject {
     return m
   }
 
+  @MainActor private func clearOutModel() -> ClearOutModel? {
+    if let clearOut { return clearOut }
+    guard let table, !table.readOnly, table.canClearOut else { return nil }
+    let m = ClearOutModel(table: table)
+    m.chrome = self
+    clearOut = m
+    return m
+  }
+
+  @MainActor private func clearOutWindowController() -> ClearOutWindowController? {
+    if let clearOutWindow { return clearOutWindow }
+    guard let m = clearOutModel() else { return nil }
+    let w = ClearOutWindowController(model: m)
+    clearOutWindow = w
+    return w
+  }
+
   @MainActor private func panelController() -> SearchPanelController? {
     if let panel { return panel }
     guard let model = searchModel() else { return nil }
@@ -195,6 +216,31 @@ public final class MVAIChrome: NSObject {
         guard v["video"] as? Bool == true, let m = lister ?? searchModel() else { return false }
         return m.stepMatch(forward: name == "search_next_match", path: v["path"] as? String ?? "",
                            positionMs: int64(v["position_ms"]))
+      // #832 S2: Clear out… and, while its review is on the canvas
+      // (mode::review), the review's keys. clearout_leave is the host's Esc.
+      case "clearout_open":
+        guard let m = clearOutModel(), let w = clearOutWindowController() else { return false }
+        if m.reviewing { m.leave(closeList: true) }
+        m.folderChanged(folder)
+        m.opened()
+        w.show(over: viewerWindow())
+        return true
+      case "clearout_bin", "clearout_keep", "clearout_skip":
+        guard let m = clearOut, m.reviewing else { return false }
+        m.decide(String(name.dropFirst("clearout_".count)))
+        return true
+      case "clearout_undo":
+        guard let m = clearOut, m.reviewing else { return false }
+        m.undo()
+        return true
+      case "clearout_keep_like":
+        guard let m = clearOut, m.reviewing else { return false }
+        m.keepAllLikeThis()
+        return true
+      case "clearout_leave":
+        guard let m = clearOut, m.reviewing else { return false }
+        m.leave(closeList: false)
+        return true
       // The command bar pill's "Index anyway" while it waits on battery.
       case "index_anyway":
         guard let table, !table.readOnly else { return false }
@@ -219,6 +265,7 @@ public final class MVAIChrome: NSObject {
         _ = table.a.note_folder_opened?(table.ctx, dir)
       }
       manage?.folderChanged(dir)
+      clearOut?.folderChanged(dir)
     }
   }
 
@@ -296,6 +343,15 @@ public final class MVAIChrome: NSObject {
       allPhotosSeq += 1  // a read still in flight opens nothing
       tierPicker?.close()
       tierPicker = nil
+      if clearOut?.reviewing == true, let host {
+        let end = NSSelectorFromString("endClearoutReview")
+        if host.responds(to: end) { _ = host.perform(end) }
+      }
+      clearOutHUD?.hide()
+      clearOutHUD = nil
+      clearOutWindow?.hide()
+      clearOutWindow = nil
+      clearOut = nil
       search?.disappeared()
       search?.releaseAll()
       search = nil
@@ -384,6 +440,55 @@ public final class MVAIChrome: NSObject {
           ok.boolValue else { return }
     lister = nil
     hostSetMarkers(path: "", ms: [], current: -1)
+  }
+
+  // MARK: Clear out (#832 S2)
+
+  /// The pile as the viewer's list, in review mode (its keys live).
+  @MainActor func clearOutOpenList(title: String, keys: [String], select: Int) -> Bool {
+    let sel = NSSelectorFromString("openList:")
+    guard let host, host.responds(to: sel), !keys.isEmpty else { return false }
+    let request: NSDictionary = [
+      "title": title,
+      "paths": keys,
+      "moments": keys.map { _ in NSNumber(value: -1) },
+      "select": NSNumber(value: min(max(select, 0), keys.count - 1)),
+      "gallery": NSNumber(value: false),
+      "review": NSNumber(value: true),
+    ]
+    guard let ok = host.perform(sel, with: request)?.takeUnretainedValue() as? NSNumber, ok.boolValue else {
+      return false
+    }
+    panel?.hide()
+    lister = nil
+    return true
+  }
+
+  /// The next item of the review's list on the canvas.
+  @MainActor func clearOutSelect(_ index: Int) {
+    let sel = NSSelectorFromString("selectListIndex:")
+    guard let host, host.responds(to: sel) else { return }
+    _ = host.perform(sel, with: NSNumber(value: index))
+  }
+
+  @MainActor func clearOutReviewStarted() {
+    clearOutWindow?.hide()
+    if clearOutHUD == nil, let m = clearOut { clearOutHUD = ClearOutHUD(model: m) }
+    clearOutHUD?.show(over: viewerWindow())
+    viewerWindow()?.makeKeyAndOrderFront(nil)
+  }
+
+  /// Esc (the host left review mode already), Done, or the pile's end: back
+  /// to the summary. Done and the end also leave the list for the folder.
+  @MainActor func clearOutReviewEnded(closeList: Bool) {
+    clearOutHUD?.hide()
+    if let host {
+      let end = NSSelectorFromString("endClearoutReview")
+      if host.responds(to: end) { _ = host.perform(end) }
+      let close = NSSelectorFromString("closeList")
+      if closeList, host.responds(to: close) { _ = host.perform(close) }
+    }
+    clearOutWindow?.show(over: viewerWindow())
   }
 
   func hostSetMarkers(path: String, ms: [Int64], current: Int) {

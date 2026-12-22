@@ -306,6 +306,9 @@ struct app_state {
   // breadcrumb; Up, Ctrl+Up and Esc from its gallery go back to current_dir
   // on the item that was open before (list_return_select).
   std::string list_title;
+  // #832 S2: the open list is the AI chrome's Clear-out review (mode::review).
+  // Island argument command clearout_review; a closed list ends it.
+  bool clearout_review = false;
   std::string list_return_select;
   // PR 26: breadcrumb trail, gallery folder-tile cursor, auto-open for a
   // folder of folders. trail is string arithmetic, no I/O.
@@ -757,6 +760,14 @@ struct app_state {
   bool keep_awake = false;
 };
 
+// #832 S2: a Clear-out review ends with its list, whichever way the list
+// closes; the AI chrome puts its panel away (SearchCommand.ClearOutLeave).
+void end_clearout_review(app_state* app) {
+  if (!app->clearout_review) return;
+  app->clearout_review = false;
+  (void)app->chrome.show_addon(static_cast<std::int32_t>(mv::shell::addon_family::ai), 13, "{}");  // SearchCommand.ClearOutLeave
+}
+
 // PR 8 updater (shell/update_guard.h). Set once at startup on the UI thread.
 mv::shell::update::install_layout g_install;
 // Set on the UI thread when the confirm is STARTED. The worker below may not
@@ -1192,6 +1203,7 @@ void open_folder(app_state* app, std::wstring_view wide_dir, std::wstring_view w
     app->reveal_child = app->history_move ? app->history_reveal : std::string();
     app->folder_find = false;
     app->folder_query.clear();
+    end_clearout_review(app);
     app->list_title.clear();
     app->list_return_select.clear();
     app->early_open_dir.clear();
@@ -1228,6 +1240,7 @@ void open_folder(app_state* app, std::wstring_view wide_dir, std::wstring_view w
   app->folder_find = false;
   app->folder_query.clear();
   // A directory ends a result list (mediaviewer.h 0.14).
+  end_clearout_review(app);
   app->list_title.clear();
   app->list_return_select.clear();
   const bool opened_early =
@@ -6559,6 +6572,7 @@ void push_browse_state(app_state* app) {
 // the clip and the listing (mv_folder_close tells the island the list is
 // empty) and the canvas drops the picture it held.
 void return_to_welcome(app_state* app) {
+  end_clearout_review(app);
   (void)mv_video_close(app->session);
   (void)mv_folder_close(app->session);
   app->list_title.clear();
@@ -8158,6 +8172,12 @@ chrome_dispatch chrome_canvas_command(app_state* app, int command, float arg) {
       app->input.zoom_preset = arg;
       ++app->input.zoom_preset_seq;
       return chrome_dispatch::bump;
+    case static_cast<int>(mv::shell::command_id::clearout_review):
+      // #832 S2: arg 1 a review is on the canvas, 0 it is over, 2 it is over
+      // and its list goes back to the folder (Done, the pile's end).
+      app->clearout_review = arg == 1.0f;
+      if (arg >= 2.0f) (void)leave_result_list(app);
+      return chrome_dispatch::done;
     case mv::shell::chrome_cmd_overlay:     ++app->input.toggle_overlay_seq; return chrome_dispatch::bump;
     case mv::shell::chrome_cmd_select_item:
       folder_select(app, static_cast<std::uint32_t>(arg));
@@ -8952,6 +8972,7 @@ mv::shell::view_state view_state_of(app_state* app) noexcept {
   // Milestone H: Esc from a result list is the path bar's "Back to folder"
   // (leave_result_list's own condition, so the key is never swallowed).
   s.list_open = !app->list_title.empty();
+  s.review = app->clearout_review && s.list_open;
   s.text_selected = app->text.has_selection();
   // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
   s.tool = tool_armed(app);
@@ -9653,6 +9674,10 @@ void walk_back(app_state* app, mv::shell::back_target target) noexcept {
     case back_target::compare:
       app->input.compare = false;
       (void)set_level(app);
+      return;
+    case back_target::review:  // #832 S2: the chrome shows the pile summary again
+      app->clearout_review = false;
+      (void)app->chrome.show_addon(static_cast<std::int32_t>(mv::shell::addon_family::ai), 13, "{}");  // SearchCommand.ClearOutLeave
       return;
     case back_target::survey:
       survey_end(app);
@@ -12096,7 +12121,13 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
     case search_next_match:
     case search_prev_match:
     case search_this_person:
-    case timeline_open: {
+    case timeline_open:
+    case clearout_open:
+    case clearout_bin:
+    case clearout_keep:
+    case clearout_skip:
+    case clearout_undo:
+    case clearout_keep_like: {
       if (!mv::shell::addon_command_available(command)) {
         // #814: Ctrl+Shift+T starts a pack waiting since launch; its Timeline opens on attach.
         if (command == timeline_open) {
@@ -12120,8 +12151,14 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
                                 : command == search_similar     ? 1
                                 : command == search_next_match  ? 2
                                 : command == search_prev_match  ? 3
+                                : command == search_this_person ? 5
                                 : command == timeline_open      ? 6
-                                                                : 5;
+                                : command == clearout_open      ? 7
+                                : command == clearout_bin       ? 8
+                                : command == clearout_keep      ? 9
+                                : command == clearout_skip      ? 10
+                                : command == clearout_undo      ? 11
+                                                                : 12;  // clearout_keep_like
       const bool video = video_mode(app);
       std::uint32_t state = MV_PLAY_STOPPED;
       if (video) (void)mv_video_state(app->session, &state);
@@ -12182,6 +12219,11 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
       }
       // docs/plans/edit-refresh.md S3: a canvas tool layers over browse (the Mac's twin).
       if (under_mode == mv::shell::mode::tool) modes |= mv::shell::kBrowse;
+      // #832 S2: the review layers over the item's own mode.
+      if (under_mode == mv::shell::mode::review) {
+        underneath.review = false;
+        modes |= static_cast<std::int32_t>(mv::shell::mask_of(mv::shell::resolve_mode(underneath)));
+      }
       app->popup_open = true;
       if (app->fullscreen) layout_chrome(app);  // the flyouts hang off the bar
       app->chrome.show_popup(kind, modes);
@@ -12289,6 +12331,8 @@ bool run_command(app_state* app, mv::shell::command_id command) noexcept {
     tool_blocked(app);
     return true;
   }
+  // #832 S2: the review walks its own list and moves nothing before the summary.
+  if (app->clearout_review && !app->list_title.empty() && mv::shell::blocked_in_review(command)) return true;
   // S4a: strokes kept with the tool put down refuse a turn or a flip too.
   if (!app->brush.empty() && mv::shell::blocked_by_strokes(command)) {
     notice_show(app, "Remove or clear the strokes first");

@@ -13,6 +13,7 @@
 #include "core/json.h"
 #include "shell/commands.h"
 #include "shell/key_router.h"
+#include "shell/keymap.h"
 
 using namespace mv::shell;
 
@@ -57,7 +58,7 @@ TEST_CASE("no two bindings share a key, modifiers and mode", "[shell][commands]"
                b.command == command_id::pane_narrower ||
                b.command == command_id::auto_enhance || b.command == command_id::tool_red_eye ||
                b.command == command_id::tool_extend || b.command == command_id::tool_faces ||
-               b.command == command_id::album_from_folder));
+               b.command == command_id::album_from_folder || b.command == command_id::clearout_open));
       continue;
     }
     for (int m = 0; m < kModeCount; ++m) {
@@ -797,7 +798,11 @@ TEST_CASE("issue #361 / #416: `?` and Settings list the arrows' skim rows", "[sh
   // video key cannot collide with it.
   int skim_rows = 0;
   for (const binding& b : default_bindings()) {
-    if ((b.modes & kSkim) == 0 || b.modes == kAllModes || b.modes == (kAllModes & ~kCrop)) continue;
+    // The all-mode rows, and those only the Clear-out review leaves out (#832 S2).
+    if ((b.modes & kSkim) == 0 || b.modes == kAllModes || b.modes == (kAllModes & ~kCrop) ||
+        b.modes == (kAllModes & ~(kCrop | kReview))) {
+      continue;
+    }
     ++skim_rows;
     REQUIRE((b.k == key::left || b.k == key::right));
     REQUIRE(b.policy == repeat_policy::tap_hold);
@@ -1026,9 +1031,10 @@ TEST_CASE("the command table the chrome gets lists every PR 6 verify binding",
     pos = end + 1;
     ++lines;
   }
-  // Import's two rows (docs/design/18) and three of the AI pack's four (docs/design/17) are
-  // absent while their add-ons are; Ctrl+F is file search then.
-  REQUIRE(lines + 5 >= default_bindings().size());
+  // Import's two rows (docs/design/18), three of the AI pack's four (docs/design/17)
+  // and Clear out's nine (#832 S2) are absent while their add-ons are; Ctrl+F
+  // is file search then.
+  REQUIRE(lines + 14 >= default_bindings().size());
 }
 
 TEST_CASE("Import's commands exist only while the add-on is installed", "[shell][router]") {
@@ -1967,4 +1973,124 @@ TEST_CASE("tool mode: Esc puts the tool down after crop and before the pane", "[
   CHECK_FALSE(blocked_in_tool(command_id::next, false));
   CHECK(blocked_in_tool(command_id::next, true));
   CHECK_FALSE(blocked_in_tool(command_id::fit, true));
+}
+
+TEST_CASE("review mode: the Clear-out keys, over the item's own keys, never walking or binning", "[shell][router][clearout]") {
+  key_router r;
+  view_state s = still();
+  s.list_open = true;
+  s.review = true;
+  CHECK(resolve_mode(s) == mode::review);
+  // Not over an empty canvas, a popup or Settings; the gallery covers it.
+  view_state empty = s;
+  empty.item = item_kind::none;
+  CHECK(resolve_mode(empty) != mode::review);
+  view_state popup = s;
+  popup.popup_open = true;
+  CHECK(resolve_mode(popup) != mode::review);
+  view_state gallery = s;
+  gallery.gallery_open = true;
+  CHECK(resolve_mode(gallery) == mode::gallery);
+
+  // #832 §2.3: X / ← bin, K / → keep, ↓ / S skip, Ctrl+Z undo, Shift+K keep all like this.
+  const std::pair<key, std::uint8_t> keys[] = {
+      {char_key('X'), mod_none}, {key::left, mod_none},  {char_key('K'), mod_none}, {key::right, mod_none},
+      {key::down, mod_none},     {char_key('S'), mod_none}, {char_key('Z'), mod_ctrl}, {char_key('K'), mod_shift}};
+  const command_id want[] = {command_id::clearout_bin,  command_id::clearout_bin,  command_id::clearout_keep,
+                             command_id::clearout_keep, command_id::clearout_skip, command_id::clearout_skip,
+                             command_id::clearout_undo, command_id::clearout_keep_like};
+  for (std::size_t i = 0; i < std::size(keys); ++i) {
+    for (const view_state& v : {s, [&] {
+           view_state c = clip();
+           c.list_open = true;
+           c.review = true;
+           return c;
+         }()}) {
+      const route got = r.on_key(down(keys[i].first, keys[i].second), v);
+      CHECK(got.command == want[i]);
+      (void)r.on_key(up(keys[i].first, keys[i].second), v);
+    }
+  }
+  // A held key decides once, not per typematic repeat.
+  CHECK(r.on_key(down(char_key('K')), s).command == command_id::clearout_keep);
+  CHECK(r.on_key(rep(char_key('K')), s).command == command_id::none);
+  (void)r.on_key(up(char_key('K')), s);
+
+  // The item's own keys still work: Space plays the clip, Shift+M unmutes it, F fullscreens.
+  view_state c = clip();
+  c.list_open = true;
+  c.review = true;
+  CHECK(resolve_mode(c) == mode::review);
+  CHECK(r.on_key(down(key::space), c).command == command_id::play_pause);
+  (void)r.on_key(up(key::space), c);
+  CHECK(r.on_key(down(char_key('M'), mod_shift), c).command == command_id::mute);
+  (void)r.on_key(up(char_key('M'), mod_shift), c);
+  CHECK(r.on_key(down(char_key('F')), s).command == command_id::fullscreen);
+  (void)r.on_key(up(char_key('F')), s);
+
+  // Walking, the Bin, rotating and opening something else are refused, not passed on.
+  for (const auto& [k, mods] : {std::pair{char_key('A'), mod_none}, std::pair{char_key('D'), mod_none},
+                                std::pair{key::del, mod_none}, std::pair{key::home, mod_none},
+                                std::pair{char_key('O'), mod_ctrl}, std::pair{char_key('['), mod_none}}) {
+    const route refused = r.on_key(down(k, static_cast<std::uint8_t>(mods)), s);
+    CHECK(refused.command == command_id::none);
+    CHECK(refused.handled);
+    (void)r.on_key(up(k, static_cast<std::uint8_t>(mods)), s);
+  }
+  CHECK(blocked_in_review(command_id::delete_to_recycle_bin));
+  CHECK(blocked_in_review(command_id::reject));
+  CHECK(blocked_in_review(command_id::next));
+  // Nothing leaves its place or is renamed under its decision (the review's findings).
+  for (command_id id : {command_id::move_to, command_id::move_to_pick, command_id::rename_file,
+                        command_id::paste_files, command_id::new_folder}) {
+    CHECK(blocked_in_review(id));
+  }
+  const route f2 = r.on_key(down(key::f2), s);
+  CHECK(f2.command == command_id::none);
+  CHECK(f2.handled);
+  (void)r.on_key(up(key::f2), s);
+  CHECK_FALSE(blocked_in_review(command_id::set_rating_5));
+  CHECK_FALSE(blocked_in_review(command_id::clearout_keep));
+
+  // Without the review the same keys are the viewer's again.
+  view_state plain = s;
+  plain.review = false;
+  CHECK(r.on_key(down(char_key('X')), plain).command == command_id::reject);
+  (void)r.on_key(up(char_key('X')), plain);
+  CHECK(r.on_key(down(key::right), plain).command == command_id::next);
+  (void)r.on_key(up(key::right), plain);
+}
+
+TEST_CASE("review mode: Esc leaves the review after the overlays, before the result list", "[shell][router][clearout]") {
+  key_router r;
+  view_state s = still();
+  s.list_open = true;
+  s.review = true;
+  CHECK(resolve_back(s) == back_target::review);
+  CHECK(r.on_key(down(key::escape), s).back == back_target::review);
+  view_state pane = s;
+  pane.pane_open = true;
+  CHECK(resolve_back(pane) == back_target::pane);
+  view_state full = s;
+  full.fullscreen = true;
+  CHECK(resolve_back(full) == back_target::fullscreen);
+  s.review = false;
+  CHECK(resolve_back(s) == back_target::result_list);
+}
+
+TEST_CASE("the Clear-out commands are the AI pack's, unbound outside review, named for keymaps", "[shell][router][clearout]") {
+  for (command_id id : {command_id::clearout_open, command_id::clearout_bin, command_id::clearout_keep,
+                        command_id::clearout_skip, command_id::clearout_undo, command_id::clearout_keep_like}) {
+    CHECK(addon_family_of(id) == addon_family::ai);
+    CHECK(command_by_slug(command_slug(id)) == id);
+  }
+  CHECK(addon_family_of(command_id::clearout_review) == addon_family::none);
+  const command_info* review = find_command(command_id::clearout_review);
+  REQUIRE(review != nullptr);
+  CHECK(review->keyless);
+  // Clear out… has no default key; the review's rows live only in review mode.
+  for (const binding& b : default_bindings()) {
+    if (b.command == command_id::clearout_open) CHECK(b.k == key::none);
+    if (b.command >= command_id::clearout_bin && b.command <= command_id::clearout_keep_like) CHECK(b.modes == kReview);
+  }
 }

@@ -339,6 +339,8 @@ class faces_db {
     std::vector<std::string> names;
   };
   [[nodiscard]] std::map<std::int64_t, asset_faces> faces_by_asset();
+  // #832: every asset with a face filed under a person who has a name.
+  [[nodiscard]] std::vector<std::int64_t> named_assets();
   // The person nearest a face vector, if within `same_person`: the online
   // matcher's scorer (exemplars over a shortlist), without the ambiguity rule.
   [[nodiscard]] std::int64_t nearest_person(std::span<const float> emb);

@@ -310,7 +310,11 @@ Every tag searchable, without the AI pack ([16](16-commands.md) "File search"). 
   already opens (`avformat_find_stream_info`, bounded; no decode, no extra open), for the AI
   pack's `assets.duration_ms` and so the phone's catalogue. The column is added in place
   (`DEFAULT -1`): rows survive, a still's row is served as before, and only a clip whose row
-  predates it is read again, once. A damaged or foreign file (not a database, another schema,
+  predates it is read again, once. Cache schema 4 (#832, Clear-out) adds `width`, `height` (the
+  picture as shown: a still's EXIF orientation 5–8 or a clip's quarter-turn display matrix swaps
+  them), `audio` (a clip's sound track: 1 / 0, −1 for a still) and `software` (Software,
+  CreatorTool, QuickTime's software key, the container's `encoder`), the same way (`width
+  DEFAULT -1`); every row from before it, still or clip, is read again once. A damaged or foreign file (not a database, another schema,
   or corruption found by a later write) is deleted and made again (it is a cache); a file another
   process has locked (a second window) is busy, never deleted, and an open that fails is retried
   at most every 30 s. Rows of files gone from a folder are dropped when the folder is seen again

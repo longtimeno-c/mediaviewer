@@ -105,10 +105,15 @@ enum class mode : std::uint8_t {
   // brush, red-eye). Layers over browse: a key with no kTool row falls back to
   // the browse row unless key_router's blocked_in_tool refuses it.
   tool = 10,
+  // #832 S2: a Clear-out review is on the canvas (the AI chrome opened its
+  // list and said so). Layers over the mode underneath: only the review's own
+  // keys differ, and key_router's blocked_in_review refuses walking, binning
+  // and the geometry (the review walks the list itself).
+  review = 11,
   // Issue #579: survey (Shift+G) over a still. Layers over browse: the arrows
   // and Enter move and open the focus ring; the cull keys fall through to
   // browse and act on the focused cell (the still the host keeps current).
-  survey = 11,
+  survey = 12,
   count
 };
 
@@ -127,9 +132,10 @@ inline constexpr mode_mask kCrop = 1 << 7;
 inline constexpr mode_mask kTrim = 1 << 8;
 inline constexpr mode_mask kSkim = 1 << 9;
 inline constexpr mode_mask kTool = 1 << 10;
-inline constexpr mode_mask kSurvey = 1 << 11;  // issue #579
-inline constexpr mode_mask kAllModes = kBrowse | kVideo | kSlideshow | kIsland | kLoupe | kGallery |
-                                       kRunner | kCrop | kTrim | kSkim | kTool | kSurvey;
+inline constexpr mode_mask kReview = 1 << 11;
+inline constexpr mode_mask kSurvey = 1 << 12;  // issue #579
+inline constexpr mode_mask kAllModes = kBrowse | kVideo | kSlideshow | kIsland | kLoupe | kGallery | kRunner |
+                                       kCrop | kTrim | kSkim | kTool | kReview | kSurvey;
 
 [[nodiscard]] constexpr mode_mask mask_of(mode m) noexcept {
   return static_cast<mode_mask>(1u << static_cast<unsigned>(m));
@@ -473,6 +479,18 @@ enum class command_id : std::uint16_t {
   // Issue #581 (docs/design/16 "View"): Shift+P cycles the view mode: focus
   // peaking, then red / green / blue / luma isolation, then back to normal.
   view_mode_cycle,
+  // #832 S2: the AI pack's Clear-out review (unbound; the palette, Settings and the menus),
+  // and its keys in mode::review (X / ← bin, K / → keep, ↓ / S skip, Ctrl+Z undo,
+  // Shift+K keep all like this). The AI chrome does the work.
+  clearout_open,
+  clearout_bin,
+  clearout_keep,
+  clearout_skip,
+  clearout_undo,
+  clearout_keep_like,
+  // Island argument, no key: the AI chrome says a review is on the canvas (1)
+  // or over (0; 2 also leaves its list); the host keeps it in view_state.review.
+  clearout_review,
   // Issue #579 (docs/design/16 "Survey"): Shift+G lays the marked stills (or
   // the still on screen and its neighbours) side by side; the arrows move the
   // focus ring (up / down reuse gallery_up / gallery_down, a grid's rows),
