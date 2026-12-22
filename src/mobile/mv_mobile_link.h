@@ -402,6 +402,11 @@ int32_t mv_files_move(mv_mobile_link* link, const char* root, const char* rel, c
                       mv_change_result* out);
 /* BLOCKS. Deletes a file or a folder: it goes to the folder's trash on the server, where its owner can restore it. */
 int32_t mv_files_delete(mv_mobile_link* link, const char* root, const char* rel, mv_change_result* out);
+/* BLOCKS. #832 S7: puts back what mv_files_delete moved to the folder's trash: `trash_rel` is the
+ * place it answered ("YYYY-MM-DD/<rel>"), `to_rel` where it goes. Never replaces: a name taken
+ * since answers MV_CHANGE_EXISTS. MV_LINK_UNSUPPORTED from a service without Put back. */
+int32_t mv_files_restore(mv_mobile_link* link, const char* root, const char* trash_rel, const char* to_rel,
+                         mv_change_result* out);
 
 /* ---- clips this phone can't play (docs/plans/phone-clip-convert.md) ------------------------
  * The service converts them on its graphics hardware: H.264 and AAC in MPEG-TS segments of
@@ -517,6 +522,15 @@ int32_t mv_backup_add_item(mv_backup* b, const char* key, const char* local_id, 
  * in the folder into the folder's trash on the server, unless it is among the items again. Never a
  * photo merely missing from the items (hidden ones and a burst's other frames are left out of them). */
 int32_t mv_backup_add_deleted(mv_backup* b, const char* key);
+/* #832 S7: the key of a photo the person deleted on purpose in Clear out (the phone's journal,
+ * cleared with the items). Its files go to the folder's trash however many there are: the
+ * bulk-delete guard counts only the other deletions. Give it with mv_backup_add_deleted too. */
+int32_t mv_backup_add_deliberate(mv_backup* b, const char* key);
+
+/* #832 S7: Clear-out's rules (the desktop's) over what the phone knows of each item; pure, any
+ * thread. `request_json` and the answer are documented in src/mobile/clearout.h. MV_LINK_INVALID
+ * for a NULL argument; a request that is not one answers {"error":".."}. */
+int32_t mv_clearout_judge(const char* request_json, mv_text_fn fn, void* ctx);
 
 /* BLOCKS (the core's run thread calls it). Writes resource `index` of the photo `local_id`, the
  * original as shot (from iCloud first if need be), to `path`. MV_LINK_OK, MV_LINK_NOT_FOUND (gone from
