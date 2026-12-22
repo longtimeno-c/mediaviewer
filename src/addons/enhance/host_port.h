@@ -23,7 +23,7 @@ namespace mv::enhance {
 // Restore faces' row (docs/plans/edit-refresh.md S10), appended after still_mask.
 [[nodiscard]] bool has_faces_row(const mv_host_api* h);
 
-// Merge's rows (docs/design/29 "Merge"), appended after face_hints.
+// Merge's rows (docs/design/29 "Merge"), appended after jpeg_sensitive_blur.
 [[nodiscard]] bool has_merge_rows(const mv_host_api* h);
 
 // The picture rows (slice 5), appended after the sound rows.

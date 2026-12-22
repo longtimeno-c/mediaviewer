@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 
+#include "addon/sensitive_set.h"
 #include "codec/decode.h"
 #include "core/json.h"
 #include "edit/bake.h"
@@ -28,6 +29,7 @@
 #include "image/half.h"
 #include "image/linear.h"
 #include "image/pipeline.h"
+#include "image/sensitive_blur.h"
 #include "image/thumb.h"
 #include "io/file.h"
 #include "io/file_port.h"
@@ -1483,10 +1485,18 @@ result<std::string> moment_thumbnail(const std::string& path, std::int64_t pts_m
   MV_TRY(image::thumb_store* opened, thumbs());
   image::thumb_store& store = *opened;
   MV_TRY(image::thumb_key key, moment_key(path, pts_ms));
+  // #833: a clip blurred now gives its moment's blurred copy, as its poster
+  // does (addon_abi.cpp / addons_mac.mm thumbnail()): Local search's result
+  // tiles on both desktops. The phone's tiles never come through here.
+  const auto shown = [&](std::string tile) -> result<std::string> {
+    if (!mv::addon::is_sensitive(path)) return tile;
+    MV_TRY(io::file_stat st, io::stat_path(path));
+    return image::blurred_thumb_file(store, path, st.mtime_unix, st.size, pts_ms, tile);
+  };
   if (!image) {
     MV_TRY(std::string hit, store.lookup(key));
     if (hit.empty()) return err(status::io);
-    return hit;
+    return shown(std::move(hit));
   }
   if (image->width == 0 || image->height == 0 ||
       image->rgb.size() < static_cast<std::size_t>(image->width) * image->height * 3) {
@@ -1506,7 +1516,8 @@ result<std::string> moment_thumbnail(const std::string& path, std::int64_t pts_m
     }
   }
   MV_TRY(auto jpeg, image::encode_thumb_rgba(rgba, w, h));
-  return store.store(key, jpeg);
+  MV_TRY(std::string made, store.store(key, jpeg));
+  return shown(std::move(made));
 }
 
 result<std::vector<std::uint8_t>> make_thumbnail_jpeg(const std::string& path, std::int64_t pts_ms) {

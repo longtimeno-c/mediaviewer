@@ -151,6 +151,24 @@ result<clip_spec> read_clip_spec(const std::string& folder, const std::string& f
       s.coreml_dims[i] = d->a[i].s;
     }
   }
+  if (const json::value* sv = doc->find("sensitive"); sv && sv->k == json::kind::object) {
+    // Optional: a tower without it, or with a damaged entry, scores nothing.
+    const std::string* head = sv->str("head");
+    const json::value* lv = sv->find("levels");
+    if (head && inside(*head) && lv && lv->k == json::kind::object) {
+      static constexpr const char* kLevels[] = {"low", "standard", "high"};
+      bool ok = true;
+      for (std::size_t i = 0; i < 3; ++i) {
+        const json::value* t = lv->find(kLevels[i]);
+        if (!t || t->k != json::kind::number || !(t->d >= 0.0 && t->d <= 1.0)) {
+          ok = false;
+          break;
+        }
+        s.sensitive_levels[i] = static_cast<float>(t->d);
+      }
+      if (ok) s.sensitive_file = model_file(folder, fetched, *head);
+    }
+  }
   const std::string fetched_tok = fetched_sibling(fetched, *tokenizer);
   s.image_file = model_file(folder, fetched, *image);
   s.text_file = model_file(folder, fetched, *text_file);

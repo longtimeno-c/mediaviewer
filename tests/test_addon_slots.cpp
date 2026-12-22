@@ -1573,7 +1573,7 @@ TEST_CASE("a docked Edit screen opens only by the workspace's command, which fol
   // Only an object, only for a docked screen the add-on has.
   CHECK(r.screen_command("docked", "tool", "/p/a.jpg", "[]", 340, 2) == status::invalid_arg);
   CHECK(r.screen_command("docked", "tool", "/p/a.jpg", "not json", 340, 2) == status::invalid_arg);
-  CHECK(r.screen_command("docked", "tool", "/p/a.jpg", std::string(5000, ' ') + "{}", 340, 2) == status::invalid_arg);
+  CHECK(r.screen_command("docked", "tool", "/p/a.jpg", std::string(mv::addon::slot_registry::kMaxScreenCommand, ' ') + "{}", 340, 2) == status::invalid_arg);
   CHECK(r.screen_command("docked", "explorer", "/p/a.jpg", "{}", 340, 2) == status::not_found);
   CHECK(r.screen_command("nobody", "tool", "/p/a.jpg", "{}", 340, 2) == status::not_found);
   CHECK(fc->opens == 0);

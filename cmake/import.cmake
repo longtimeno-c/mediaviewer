@@ -77,6 +77,9 @@ add_library(mv_addon STATIC
   # #398: the Local search index's coordinates, served to other add-ons.
   ${R}/src/addon/index_locations.cpp
   ${R}/src/addon/index_locations.h
+  # #833: which pictures the app blurs, from the AI pack.
+  ${R}/src/addon/sensitive_set.cpp
+  ${R}/src/addon/sensitive_set.h
   ${MV_ADDON_LOADER}
   ${R}/src/abi/include/mediaviewer/mediaviewer_addon.h
 )

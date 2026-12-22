@@ -52,7 +52,7 @@ bool has_keep_rows(const mv_host_api* h) {
          h->sound_keep;
 }
 
-// Merge's rows (docs/design/29 "Merge"), appended after face_hints.
+// Merge's rows (docs/design/29 "Merge"), appended after jpeg_sensitive_blur.
 bool has_merge_rows(const mv_host_api* h) {
   return h->struct_size >= offsetof(mv_host_api, still_write_merged) + sizeof(h->still_write_merged) &&
          h->still_open_as_shot && h->still_pixels16 && h->still_pixels && h->still_close && h->tag_values &&

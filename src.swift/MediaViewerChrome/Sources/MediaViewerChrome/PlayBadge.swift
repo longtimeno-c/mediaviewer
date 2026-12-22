@@ -20,3 +20,21 @@ struct PlayBadge: View {
       .accessibilityLabel("Video")
   }
 }
+
+/// #833: "this picture is blurred" over a gallery or filmstrip cell (in place
+/// of the play glyph). Says nothing about what it is.
+struct SensitiveBadge: View {
+  let diameter: CGFloat
+
+  var body: some View {
+    Image(systemName: "eye.slash.fill")
+      .font(.system(size: diameter * 0.4, weight: .semibold))
+      .foregroundStyle(.white)
+      .frame(width: diameter, height: diameter)
+      .background(Circle().fill(.black.opacity(0.6)))
+      .overlay(Circle().strokeBorder(.white.opacity(0.8), lineWidth: 1.5))
+      .shadow(radius: 1)
+      .allowsHitTesting(false)
+      .accessibilityLabel("Hidden")
+  }
+}

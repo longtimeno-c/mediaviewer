@@ -324,6 +324,20 @@ set; keymap packs native applies).
   on the media's own pass and relist (natural order; none for a result list or a remote folder),
   and `mv_folder_summary` flag bit 4 when a tile's folder holds some
   ([10 "Other files"](10-roadmap.md#other-files)). `[any-thread][no-block]`.
+- **Sensitive content** (0.51, after #838's 0.50; #833, [design](17-local-ai-search.md#sensitive-content)):
+  - `mv_folder_item.flags` bit 3 (8) means blurred now; bit 4 (16) means in the set but shown
+    this run.
+  - While an item is blurred, its thumbnail path is the blurred copy, `""` until that copy is
+    made. `mv_folder_select` on a blurred item opens its blurred copy as a still; a clip does not
+    play.
+  - `mv_folder_item_reveal(index, 1|0)` shows the item, or blurs it again, until quit. On the
+    selected item it opens the item again.
+  - `mv_sensitive_refresh` re-reads the set after `MV_ADDON_EVENT_AI_SENSITIVE` (25).
+  - `mv_path_sensitive` and `mv_path_reveal` do the same for paths outside the folder: People
+    covers and the Mac's own model.
+  - `mv_sensitive_enabled`: whether to offer the menu items at all.
+  - Pack table: `each_sensitive` and `sensitive_generation`, after albums' `album_suggestions_json`. Host table: `jpeg_sensitive_blur`,
+    for the phone's shared tiles.
 - **`mv_host_tray_start` / `_stop`**: the server's menu while `driftwire host` runs (the base app's
   shell keep), started by the first window's process; `_stop` at quit never waits on a `host` verb.
 

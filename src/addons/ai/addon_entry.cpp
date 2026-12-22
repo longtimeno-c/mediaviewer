@@ -444,6 +444,19 @@ mv_status MV_CALL t_people_reanalyse(void* ctx) {
     return r ? MV_OK : to_mv(r.error());
   });
 }
+mv_status MV_CALL t_each_sensitive(void* ctx, mv_addon_path_fn visit, void* user, uint64_t* out_generation) {
+  return guard([&] {
+    if (!visit) return MV_ERR_INVALID_ARG;
+    std::uint64_t gen = 0;
+    const std::vector<std::string> paths = eng(ctx).sensitive_paths(&gen);
+    if (out_generation) *out_generation = gen;
+    for (const std::string& p : paths) {
+      if (visit(user, p.c_str()) == 0) return MV_ERR_CANCELLED;
+    }
+    return MV_OK;
+  });
+}
+uint64_t MV_CALL t_sensitive_generation(void* ctx) { return eng(ctx).sensitive_generation(); }
 mv_status MV_CALL t_each_location(void* ctx, mv_addon_location_fn visit, void* user) {
   return guard([&] {
     if (!visit) return MV_ERR_INVALID_ARG;
@@ -817,6 +830,8 @@ mv_status make(uint32_t host_api, const mv_host_api* host, mv_addon_api* out, bo
     a.timeline_items_json = &t_timeline_items_json;
     a.moments_json = &t_moments_json;            // #815
     a.asset_thumb = &t_asset_thumb;
+    a.each_sensitive = &t_each_sensitive;      // #833
+    a.sensitive_generation = &t_sensitive_generation;
 
     *out = mv_addon_api{};
     out->struct_size = sizeof(mv_addon_api);

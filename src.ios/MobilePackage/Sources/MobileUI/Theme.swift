@@ -12,6 +12,8 @@ public enum Preferences {
   public static let appearance = "appearance"
   /// The core reads it too (LinkPreferences): a direct path after the relay on mobile data.
   public static let directOnMobileData = LinkPreferences.directOnMobileData
+  /// #833: Show on a blurred picture asks for Face ID (or the passcode) first. Off by default.
+  public static let sensitiveCheck = "sensitiveShowCheck"
 }
 
 /// The colour scheme the person chose, for `preferredColorScheme`; nil follows the system.

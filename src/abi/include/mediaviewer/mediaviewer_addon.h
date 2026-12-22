@@ -82,7 +82,10 @@ typedef enum mv_addon_event_kind {
   MV_ADDON_EVENT_AI_SEARCH_DONE = 21,/* id = search id; payload = result count */
   MV_ADDON_EVENT_AI_ROOTS = 22,      /* the remembered roots, a root's progress or its scan changed */
   MV_ADDON_EVENT_AI_COMPUTE = 23,    /* the compute self-test finished; payload = mv_ai_backend */
-  MV_ADDON_EVENT_AI_PEOPLE = 24      /* the people clusters changed (PR 24) */
+  MV_ADDON_EVENT_AI_PEOPLE = 24,     /* the people clusters changed (PR 24) */
+  /* #833: the pictures to blur may have changed; re-read the set
+   * (mv.ai.1 each_sensitive). Carries no count. */
+  MV_ADDON_EVENT_AI_SENSITIVE = 25
 } mv_addon_event_kind;
 
 /* ---- v2: pixels for the AI pack ------------------------------------------ */
@@ -1197,6 +1200,14 @@ typedef struct mv_host_api {
    * non-NULL. */
   mv_status(MV_CALL* face_hints)(void* host, const char* path_utf8, mv_addon_face_hint* out, uint32_t capacity,
                                  uint32_t* out_count);
+  /* [any-thread, CPU only] #833: a JPEG thumbnail blurred past recognition,
+   * as the desktop's blurred tiles are (image/sensitive_blur.h), same size,
+   * for the shared packs a phone reads. `*out_size` is always the bytes
+   * needed; MV_ERR_INVALID_ARG with it larger than `capacity`: call again.
+   * MV_ERR_CORRUPT: not a JPEG. Appended after face_hints: read only when
+   * `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* jpeg_sensitive_blur)(void* host, const uint8_t* jpeg, uint64_t jpeg_size, uint8_t* out,
+                                          uint64_t capacity, uint64_t* out_size);
   /* ---- merging photos (Enhance's merge tools, docs/design/29 "Merge") ----------- */
   /* [worker-thread] A still as a merge reads it: never with the edit the person
    * is making in Edit (each frame of a bracket must be as it was shot). Without
@@ -1206,7 +1217,7 @@ typedef struct mv_host_api {
    * point (no auto-brightening) and sRGB primaries, upright, 16 bits a sample
    * (65535 the camera's white level), read with still_pixels16; info->reserved
    * is 16; MV_ERR_UNSUPPORTED_FORMAT for a file that is not a RAW. Closed with
-   * still_close. Appended after face_hints: read these four only when
+   * still_close. Appended after jpeg_sensitive_blur: read these four only when
    * `struct_size` covers them and the pointers are non-NULL. */
   mv_status(MV_CALL* still_open_as_shot)(void* host, const char* path_utf8, uint32_t flags,
                                          mv_addon_still_info* out_info, void** out_still);
