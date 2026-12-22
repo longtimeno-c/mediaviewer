@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The owner's lock on the TV (TVKit's TVLock, docs/plans/apple-tv.md "Lock"): a window of its own
 // above the app's, so it covers a clip or a slideshow as well as the library. In it, a number pad
-// the Siri Remote moves through: choose a PIN (twice), or type it to open. Forget is there for a
-// PIN that is forgotten.
+// the Siri Remote moves through, for the library's 6-digit PIN. Forget is there for a PIN nobody
+// remembers; with no PIN from the owner yet, a line says so.
+import MobileKit
 import SwiftUI
 import TVKit
 import UIKit
@@ -64,51 +65,57 @@ private struct LockWindowHost: UIViewRepresentable {
 struct LockScreen: View {
   @Bindable var model: TVModel
 
-  private enum Step: Equatable {
-    case choose
-    case confirm(String)
-    case unlock
-  }
-
   @State private var typed = ""
-  @State private var choosing: Step = .choose
   @State private var line: String?
   @State private var confirmingForget = false
   /// Ticks while a wait runs, so the line counts down.
   @State private var tick = Date()
 
   private var lock: TVLock { model.lock }
-  private var step: Step { lock.needsPin ? choosing : .unlock }
-  private var waiting: Bool { (lock.waitUntil ?? .distantPast) > tick }
+  private var waiting: Bool { (lock.pins.waitUntil ?? .distantPast) > tick }
 
   var body: some View {
     ZStack {
       Color.black.ignoresSafeArea()
-      // Only the cover while the app is not in front, or before it is locked: nothing to press.
-      if lock.needsPin || lock.isLocked {
-        VStack(spacing: 36) {
+      if lock.needsOwnerPin {
+        // The owner requires the lock and set no PIN (or it has not come yet): nothing to type.
+        VStack(spacing: 40) {
           Image(systemName: "lock.fill").font(.system(size: 64)).foregroundStyle(.secondary)
             .accessibilityHidden(true)
-          Text(title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-          Text(detail).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 1100)
-          dots
-          Text(waiting ? waitLine : (line ?? " "))
-            .foregroundStyle(.secondary)
-            .accessibilityIdentifier("tv.lock.line")
-          PinPad(enabled: !waiting, press: press, delete: { if !typed.isEmpty { typed.removeLast() } })
-          Button("Forget this library") { confirmingForget = true }
-            .accessibilityIdentifier("tv.lock.forget")
+          Text("This library needs its PIN").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+          Text(TVWords.lockNoPin).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 1200)
+          HStack(spacing: 40) {
+            Button("Check again") { Task { await model.retryConnection() } }
+              .accessibilityIdentifier("tv.lock.check")
+            forgetButton
+          }
         }
         .confirmationDialog("Forget this library?", isPresented: $confirmingForget, titleVisibility: .visible) {
-          Button("Forget", role: .destructive) { model.forgetLibrary() }
-        } message: {
-          Text("Everything MediaViewer keeps on this Apple TV is removed, its PIN too. Nothing on your server changes. You'll need a new code to connect again.")
+          forgetConfirmation
+        } message: { forgetMessage }
+      } else if lock.isLocked {
+        // Only the cover while the app is not in front, or once it is open: nothing to press.
+        VStack(spacing: 32) {
+          Image(systemName: "lock.fill").font(.system(size: 64)).foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+          Text("MediaViewer is locked").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+          Text("Enter the library's PIN.").foregroundStyle(.secondary)
+          dots
+          Text(waiting ? waitLine : (line ?? lock.hint ?? " "))
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("tv.lock.line")
+          PinPad(enabled: !waiting && !lock.pins.isChecking, press: press,
+                 delete: { if !typed.isEmpty { typed.removeLast() } })
+          forgetButton
         }
+        .confirmationDialog("Forget this library?", isPresented: $confirmingForget, titleVisibility: .visible) {
+          forgetConfirmation
+        } message: { forgetMessage }
       }
     }
-    .task(id: lock.waitUntil) {
+    .task(id: lock.pins.waitUntil) {
       // Counts the wait down a second at a time, then lets the pad take presses again.
-      while let until = lock.waitUntil, until > Date(), !Task.isCancelled {
+      while let until = lock.pins.waitUntil, until > Date(), !Task.isCancelled {
         tick = Date()
         try? await Task.sleep(for: .seconds(1))
       }
@@ -117,32 +124,28 @@ struct LockScreen: View {
     .onChange(of: lock.isLocked) { _, locked in if locked { typed = ""; line = nil } }
   }
 
-  private var title: String {
-    switch step {
-    case .choose: return "Choose a PIN for this Apple TV"
-    case .confirm: return "Enter the PIN again"
-    case .unlock: return "MediaViewer is locked"
-    }
+  private var forgetButton: some View {
+    Button("Forget this library") { confirmingForget = true }
+      .accessibilityIdentifier("tv.lock.forget")
   }
 
-  private var detail: String {
-    switch step {
-    case .choose, .confirm:
-      return "The owner of this library requires MediaViewer to be locked. Choose \(TVLock.digits) digits: they're asked each time you open MediaViewer."
-    case .unlock:
-      return "Enter your PIN."
-    }
+  @ViewBuilder private var forgetConfirmation: some View {
+    Button("Forget", role: .destructive) { model.forgetLibrary() }
+  }
+
+  private var forgetMessage: Text {
+    Text("Everything MediaViewer keeps on this Apple TV is removed. Nothing on your server changes. You'll need a new code to connect again.")
   }
 
   private var waitLine: String {
-    let left = max(0, Int(((lock.waitUntil ?? tick).timeIntervalSince(tick)).rounded(.up)))
+    let left = max(0, Int(((lock.pins.waitUntil ?? tick).timeIntervalSince(tick)).rounded(.up)))
     let text = left >= 60 ? "\((left + 59) / 60) minute\((left + 59) / 60 == 1 ? "" : "s")" : "\(left) second\(left == 1 ? "" : "s")"
     return "Too many wrong PINs. Try again in \(text)."
   }
 
   private var dots: some View {
     HStack(spacing: 28) {
-      ForEach(0..<TVLock.digits, id: \.self) { i in
+      ForEach(0..<PinGate.digits, id: \.self) { i in
         Circle()
           .strokeBorder(.white.opacity(0.7), lineWidth: 3)
           .background(Circle().fill(i < typed.count ? .white : .clear))
@@ -150,35 +153,25 @@ struct LockScreen: View {
       }
     }
     .accessibilityElement()
-    .accessibilityLabel("\(typed.count) of \(TVLock.digits) digits")
+    .accessibilityLabel("\(typed.count) of \(PinGate.digits) digits")
     .accessibilityIdentifier("tv.lock.dots")
   }
 
   private func press(_ digit: Character) {
-    guard typed.count < TVLock.digits, !waiting else { return }
+    guard typed.count < PinGate.digits, !waiting, !lock.pins.isChecking else { return }
     typed.append(digit)
-    guard typed.count == TVLock.digits else { return }
+    line = nil
+    guard typed.count == PinGate.digits else { return }
     let pin = typed
-    typed = ""
-    switch step {
-    case .choose:
-      choosing = .confirm(pin)
-      line = nil
-    case .confirm(let first):
-      if pin == first, lock.choose(pin) {
-        choosing = .choose
-        line = nil
-      } else {
-        choosing = .choose
-        line = pin == first ? "The PIN couldn't be kept. Try again." : "The PINs didn't match. Choose one again."
-      }
-    case .unlock:
-      switch lock.enter(pin) {
-      case .opened: line = nil
-      case .wrong(let until): line = until == nil ? "Wrong PIN." : nil
-      case .waiting: line = nil
-      }
+    Task {
+      let outcome = await lock.enter(pin)
+      typed = ""
       tick = Date()
+      switch outcome {
+      case .opened, .waiting: line = nil
+      case .wrong(let until): line = until == nil ? "That isn't the library's PIN." : nil
+      case .unusable: line = "This library's PIN needs a newer MediaViewer. Update the app."
+      }
     }
   }
 }

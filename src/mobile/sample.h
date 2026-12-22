@@ -63,6 +63,9 @@ inline constexpr std::int64_t kGuestSeconds = 600;
 // so the app keeps it with the pairing. Nothing in the published folder changes.
 inline constexpr std::string_view kLockedCode = "LOCKED";
 inline constexpr std::string_view kLockedLink = "mediaviewer://sample-locked";
+// Its lock PIN, the one an owner chooses on the host for a real library: a phone without Face ID
+// and an Apple TV ask for it. Everyone may know it; the lock screen says it for this library.
+inline constexpr std::string_view kLockedPin = "123456";
 
 // One folder whose drive is not connected (docs/plans/self-hosted.md §6), so the phone's
 // "Not connected" can be seen with no server: roots() adds it after the published ones, offline.
@@ -77,6 +80,9 @@ inline constexpr std::string_view kOfflineRootLabel = "Travel drive";
 [[nodiscard]] bool is_guest_code(std::string_view text);
 // Whether `text` is the locked sample code or its link.
 [[nodiscard]] bool is_locked_code(std::string_view text);
+// kLockedPin's verifier (wire/lock_pin.h) as JSON, as a service's caps would carry it: made once
+// (about half a second) under a fixed salt, so it is the same on every device.
+[[nodiscard]] std::string lock_pin_verifier();
 // The sample library as a scanned code would describe it: no service, no expiry;
 // `guest`, with the guest code's grant; `locked`, with the owner's lock.
 [[nodiscard]] pair_payload payload(bool guest = false, bool locked = false);

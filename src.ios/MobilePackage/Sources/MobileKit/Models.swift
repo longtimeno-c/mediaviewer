@@ -607,6 +607,9 @@ public struct ConnectionSnapshot: Hashable, Sendable {
   /// The library's owner requires the app locked with Face ID or the passcode (docs/plans/mobile.md
   /// §12), as the service last said; kept with the pairing, so it holds offline too.
   public var lockRequired = false
+  /// With it, the library's lock PIN as its verifier (MobileKit LockPin), as the service last said;
+  /// nil when the owner set none. A phone without Face ID, and an Apple TV, open the library with it.
+  public var lockPin: String?
 
   public init(hasLibrary: Bool, synology: SynologyState, macNearby: Bool, catalogue: CatalogueInfo?,
               cacheBytes: Int64) {
@@ -638,14 +641,19 @@ public struct LibraryIdentity: Hashable, Sendable {
   /// The library's owner requires the app locked (docs/plans/mobile.md §12): the phone asks for
   /// Face ID or its passcode before it pairs, and locks from the first launch.
   public let lockRequired: Bool
+  /// With it, the owner set the library's lock PIN: a phone with no passcode, and an Apple TV, may
+  /// pair, and open the library with the PIN the first connect brings. Without it, a lock-required
+  /// library needs the owner's check (and an Apple TV can't open it).
+  public let lockPin: Bool
 
   public init(name: String, fingerprint: String, isSample: Bool = false, guestFor: TimeInterval? = nil,
-              lockRequired: Bool = false) {
+              lockRequired: Bool = false, lockPin: Bool = false) {
     self.name = name
     self.fingerprint = fingerprint
     self.isSample = isSample
     self.guestFor = guestFor
     self.lockRequired = lockRequired
+    self.lockPin = lockRequired && lockPin
   }
 }
 

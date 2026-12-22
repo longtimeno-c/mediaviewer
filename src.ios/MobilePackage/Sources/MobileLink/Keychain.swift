@@ -58,6 +58,9 @@ struct PairingRecord: Codable, Sendable {
   /// The library's owner requires the app locked (Face ID or the passcode), as the service last
   /// said (nil: never said, as in a record written before it existed).
   var lockRequired: Bool? = nil
+  /// With it, the library's lock PIN as its verifier (wire/lock_pin.h), as the service last said;
+  /// nil for none, and in a record written before PINs.
+  var lockPin: String? = nil
   static let account = "pairing"
 
   static func load() -> PairingRecord? {

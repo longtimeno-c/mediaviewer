@@ -1,7 +1,9 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The Apple TV's PIN for a library whose owner requires a locked app (docs/plans/apple-tv.md "Lock").
+// The Apple TV opens a library whose owner requires a locked app with the library's PIN
+// (docs/plans/apple-tv.md "Lock"); MobileKit's PinGate counts the wrong tries.
 import Foundation
+import MobileKit
 import XCTest
 
 @testable import TVKit
@@ -11,135 +13,144 @@ private final class Clock: @unchecked Sendable {
   var now = Date(timeIntervalSince1970: 1_800_000_000)
 }
 
+/// Stands in for the core's Argon2id: a verifier "pin:<digits>" opens with those digits; anything
+/// else is one this device can't use.
+private struct FakeCheck: LockPinCheck {
+  func check(pin: String, against verifier: String) async -> Bool? {
+    guard verifier.hasPrefix("pin:") else { return nil }
+    return verifier == "pin:\(pin)"
+  }
+}
+
 @MainActor
 final class TVLockTests: XCTestCase {
   private let clock = Clock()
-  private func lock(_ store: PinStore, required: Bool) -> TVLock {
-    TVLock(store: store, required: required, now: { [clock] in clock.now })
+  private let pin = "pin:246810"
+
+  private func gate(_ store: PinTriesStore) -> PinGate {
+    PinGate(check: FakeCheck(), store: store, now: { [clock] in clock.now })
   }
 
-  func testARequiredLibraryAsksForAPINBeforeAnythingShows() {
-    let l = lock(MemoryPinStore(), required: true)
-    XCTAssertTrue(l.needsPin)
-    XCTAssertTrue(l.covers)
-    XCTAssertFalse(l.choose("12a4"))
-    XCTAssertFalse(l.choose("123"))
-    XCTAssertFalse(l.choose("12345"))
-    XCTAssertTrue(l.choose("2580"))
-    XCTAssertFalse(l.covers, "chosen, the library shows; it locks when the app next leaves the screen")
+  private func lock(_ store: PinTriesStore = MemoryPinTries(), required: Bool, verifier: String?) -> TVLock {
+    TVLock(required: required, verifier: verifier, pins: gate(store))
   }
 
-  func testLeavingLocksAndOnlyTheRightPINOpens() {
-    let l = lock(MemoryPinStore(), required: true)
-    l.choose("2580")
-    l.leftScreen()
-    XCTAssertTrue(l.isLocked)
-    l.cameBack()
+  func testARequiredLibraryIsCoveredUntilItsPIN() async {
+    let l = lock(required: true, verifier: pin)
+    XCTAssertTrue(l.covers, "at launch, locked")
+    XCTAssertFalse(l.needsOwnerPin)
+    let wrong = await l.enter("135790")
+    XCTAssertEqual(wrong, .wrong(waitUntil: nil))
     XCTAssertTrue(l.covers)
-    XCTAssertEqual(l.enter("0000"), .wrong(waitUntil: nil))
-    XCTAssertTrue(l.covers)
-    XCTAssertEqual(l.enter("2580"), .opened)
+    let short = await l.enter("2468")
+    XCTAssertEqual(short, .wrong(waitUntil: nil), "not six digits: wrong, without the cost")
+    let right = await l.enter("246810")
+    XCTAssertEqual(right, .opened)
     XCTAssertFalse(l.covers)
   }
 
-  func testAMomentAwayCoversWithoutLocking() {
-    let l = lock(MemoryPinStore(), required: true)
-    l.choose("2580")
+  func testLeavingLocksAndAMomentAwayOnlyCovers() async {
+    let l = lock(required: true, verifier: pin)
+    _ = await l.enter("246810")
     l.becameInactive()
     XCTAssertTrue(l.covers)
     XCTAssertFalse(l.isLocked)
     l.cameBack()
     XCTAssertFalse(l.covers)
-  }
-
-  func testTheLockHoldsAcrossALaunch() {
-    let store = MemoryPinStore()
-    lock(store, required: true).choose("2580")
-    let again = lock(store, required: true)
-    XCTAssertTrue(again.isLocked, "at launch, locked")
-    XCTAssertEqual(again.enter("2580"), .opened)
-  }
-
-  func testThePINIsKeptAsASaltedHash() throws {
-    let store = MemoryPinStore()
-    lock(store, required: true).choose("2580")
-    let record = try XCTUnwrap(store.load())
-    XCTAssertEqual(record.salt.count, 16)
-    XCTAssertNotEqual(record.hash, Data("2580".utf8))
-    XCTAssertEqual(record.hash, TVLock.hash("2580", salt: record.salt))
-  }
-
-  func testWrongTriesWaitLongerEachTimeAndTheWaitOutlastsALaunch() {
-    let store = MemoryPinStore()
-    let l = lock(store, required: true)
-    l.choose("2580")
     l.leftScreen()
-    for _ in 0..<TVLock.freeTries { XCTAssertEqual(l.enter("1111"), .wrong(waitUntil: nil)) }
+    l.cameBack()
+    XCTAssertTrue(l.isLocked)
+    XCTAssertTrue(l.covers)
+  }
+
+  func testWithNoPINFromTheOwnerTheLibraryStaysCovered() async {
+    let l = lock(required: true, verifier: nil)
+    XCTAssertTrue(l.needsOwnerPin)
+    XCTAssertTrue(l.covers)
+    let tried = await l.enter("246810")
+    XCTAssertEqual(tried, .unusable)
+    XCTAssertTrue(l.covers)
+    // The owner sets one: the next connect brings it.
+    l.setRequired(true, pin: pin)
+    XCTAssertFalse(l.needsOwnerPin)
+    XCTAssertTrue(l.covers)
+    let right = await l.enter("246810")
+    XCTAssertEqual(right, .opened)
+  }
+
+  func testAtLaunchTheOwnersWordComingLateStillFindsItLocked() {
+    // The first snapshot at launch is made before the pairing is read: "not required" for a moment.
+    let l = lock(required: false, verifier: nil)
+    XCTAssertFalse(l.covers)
+    l.setRequired(true, pin: pin)
+    XCTAssertTrue(l.covers, "locked at once: nothing of the library shows")
+  }
+
+  func testWrongTriesWaitLongerEachTimeAndTheWaitOutlastsALaunch() async {
+    let store = MemoryPinTries()
+    let l = lock(store, required: true, verifier: pin)
+    for _ in 0..<PinGate.freeTries {
+      let r = await l.enter("111111")
+      XCTAssertEqual(r, .wrong(waitUntil: nil))
+    }
     let fifth = clock.now.addingTimeInterval(60)
-    XCTAssertEqual(l.enter("1111"), .wrong(waitUntil: fifth))
+    let r5 = await l.enter("111111")
+    XCTAssertEqual(r5, .wrong(waitUntil: fifth))
     // Not even the right PIN is taken during the wait, nor after a relaunch.
-    XCTAssertEqual(l.enter("2580"), .waiting(until: fifth))
-    let relaunched = lock(store, required: true)
-    XCTAssertEqual(relaunched.waitUntil, fifth)
-    XCTAssertEqual(relaunched.enter("2580"), .waiting(until: fifth))
+    let during = await l.enter("246810")
+    XCTAssertEqual(during, .waiting(until: fifth))
+    let relaunched = lock(store, required: true, verifier: pin)
+    XCTAssertEqual(relaunched.pins.waitUntil, fifth)
+    let after = await relaunched.enter("246810")
+    XCTAssertEqual(after, .waiting(until: fifth))
     clock.now = fifth
-    XCTAssertEqual(relaunched.enter("1111"), .wrong(waitUntil: fifth.addingTimeInterval(5 * 60)))
+    let r6 = await relaunched.enter("111111")
+    XCTAssertEqual(r6, .wrong(waitUntil: fifth.addingTimeInterval(5 * 60)))
     clock.now = fifth.addingTimeInterval(5 * 60)
-    XCTAssertEqual(relaunched.enter("2580"), .opened)
+    let right = await relaunched.enter("246810")
+    XCTAssertEqual(right, .opened)
     // A right PIN starts the count again.
     relaunched.leftScreen()
-    XCTAssertEqual(relaunched.enter("1111"), .wrong(waitUntil: nil))
+    let again = await relaunched.enter("111111")
+    XCTAssertEqual(again, .wrong(waitUntil: nil))
   }
 
   func testTheWaitsGrowToAnHour() {
-    XCTAssertEqual(TVLock.wait(afterFailures: 4), 0)
-    XCTAssertEqual(TVLock.wait(afterFailures: 5), 60)
-    XCTAssertEqual(TVLock.wait(afterFailures: 6), 300)
-    XCTAssertEqual(TVLock.wait(afterFailures: 7), 900)
-    XCTAssertEqual(TVLock.wait(afterFailures: 8), 3600)
-    XCTAssertEqual(TVLock.wait(afterFailures: 50), 3600)
+    XCTAssertEqual(PinGate.wait(afterFailures: 4), 0)
+    XCTAssertEqual(PinGate.wait(afterFailures: 5), 60)
+    XCTAssertEqual(PinGate.wait(afterFailures: 6), 300)
+    XCTAssertEqual(PinGate.wait(afterFailures: 7), 900)
+    XCTAssertEqual(PinGate.wait(afterFailures: 8), 3600)
+    XCTAssertEqual(PinGate.wait(afterFailures: 50), 3600)
   }
 
-  func testOnlyForgetOrANewPairingRemovesThePIN() {
-    let store = MemoryPinStore()
-    let l = lock(store, required: true)
-    l.choose("2580")
-    l.setRequired(false)
-    XCTAssertNotNil(store.load(), "a word of \"not required\" never lets a new PIN be chosen")
-    XCTAssertFalse(l.covers)
-    l.setRequired(true)
-    XCTAssertFalse(l.needsPin)
+  func testAVerifierThisTVCantUseCountsNothing() async {
+    let store = MemoryPinTries()
+    let l = lock(store, required: true, verifier: "argon9:newer")
+    let r = await l.enter("246810")
+    XCTAssertEqual(r, .unusable)
+    XCTAssertEqual(store.load().failures, 0)
+    XCTAssertTrue(l.covers)
+  }
+
+  func testForgetOrANewPairingClearsTheTries() async {
+    let store = MemoryPinTries()
+    let l = lock(store, required: true, verifier: pin)
+    _ = await l.enter("111111")
+    XCTAssertEqual(store.load().failures, 1)
     l.forget()
-    XCTAssertNil(store.load())
+    XCTAssertEqual(store.load().failures, 0)
     XCTAssertFalse(l.covers)
-    l.choose("1357")
-    l.pairedAnew(required: true)
-    XCTAssertNil(store.load(), "the last library's PIN is not this one's")
-    XCTAssertTrue(l.needsPin)
-  }
-
-  func testAtLaunchAKeptPINIsLockedBeforeTheOwnersWordIsRead() {
-    let store = MemoryPinStore()
-    lock(store, required: true).choose("2580")
-    // The first snapshot at launch is made before the pairing is read: "not required" for a moment.
-    let launched = lock(store, required: false)
-    XCTAssertFalse(launched.covers)
-    launched.setRequired(true)
-    XCTAssertTrue(launched.covers, "locked at once, not from the next time the app leaves")
-    XCTAssertFalse(launched.needsPin, "and never a new PIN to choose")
-    XCTAssertEqual(launched.enter("2580"), .opened)
+    _ = await l.enter("111111")
+    l.pairedAnew(required: true, pin: pin)
+    XCTAssertEqual(store.load().failures, 0)
+    XCTAssertTrue(l.covers)
   }
 
   func testALibraryNotRequiredToLockIsNeverCovered() {
-    let l = lock(MemoryPinStore(), required: false)
+    let l = lock(required: false, verifier: pin)
+    XCTAssertNil(l.verifier, "no PIN kept without the lock")
     l.leftScreen()
     XCTAssertFalse(l.covers)
-  }
-
-  func testNewlyRequiredWhileWatchingAsksForAPINAtOnce() {
-    let l = lock(MemoryPinStore(), required: false)
-    l.setRequired(true)
-    XCTAssertTrue(l.needsPin)
-    XCTAssertTrue(l.covers)
   }
 }

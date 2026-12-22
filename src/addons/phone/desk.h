@@ -102,6 +102,7 @@ struct owner_state {
   bool vpn_running = false;
   // Phones must lock the app (feature "phone_lock"; docs/plans/mobile.md §12).
   bool phone_lock = false;
+  bool phone_lock_pin = false;  // with the library's lock PIN set
 };
 // What set_vpn answers: the port, whether it listens, and (turned on) the
 // relay's key for the owner's relay line, once.
@@ -176,9 +177,10 @@ class desk {
   // The NAS as a VPN host (docs/design/28): its own relay forwards the owner's
   // laptop traffic out, or stops. Needs an unlocked session once there is a passphrase.
   [[nodiscard]] result<vpn_answer> set_vpn(bool on);
-  // Phones must lock the app with Face ID or their passcode (serve_admin set_phone_lock). Off
-  // needs an unlocked session once there is a passphrase; on never does.
-  [[nodiscard]] expected set_phone_lock(bool on);
+  // Phones must lock the app with Face ID or the library's PIN (serve_admin set_phone_lock). Off
+  // needs an unlocked session once there is a passphrase; on never does, unless it changes the
+  // PIN of a lock already on. `pin_verifier`: a lock_pin verifier's JSON, "" to keep the PIN.
+  [[nodiscard]] expected set_phone_lock(bool on, const std::string& pin_verifier = {});
   // A device's limit from now: `for_s` seconds, or 0 for no limit at all.
   [[nodiscard]] expected grant(const key32& key, std::int64_t for_s);
   // The self-hosted computer's users (wire/share_users.h, docs/plans/self-host-users-smb.md §4):

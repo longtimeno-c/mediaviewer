@@ -27,6 +27,7 @@
 #include "mobile/sound_tower.h"
 #include "mobile/sync.h"
 
+#include "wire/lock_pin.h"
 #include "wire/serve_wire.h"
 
 using namespace mv;
@@ -354,6 +355,7 @@ int32_t mv_pair_parse(const char* text, int64_t now_unix, mv_pair_info* out) {
     put(out->fingerprint, p->fingerprint);
     put(out->relay, p->relay);
     out->lock_required = p->lock_required ? 1 : 0;
+    out->lock_pin = p->lock_required && p->lock_pin ? 1 : 0;
     if (!is_sample && p->expires <= now_unix) return MV_LINK_EXPIRED;
     return MV_LINK_OK;
   });
@@ -441,6 +443,49 @@ int32_t mv_link_lock_required(mv_mobile_link* l) {
     if (l->fixed || !l->session) return 0;  // the sample library: no owner to ask
     return l->session->lock_required();
   });
+}
+
+namespace {
+
+int32_t copy_out(const std::string& s, char* out, std::size_t out_size) {
+  if (s.size() + 1 > out_size) return -2;
+  std::memcpy(out, s.c_str(), s.size() + 1);
+  return static_cast<int32_t>(s.size());
+}
+
+}  // namespace
+
+int32_t mv_link_lock_pin(mv_mobile_link* l, char* out, size_t out_size) {
+  try {
+    if (!l || !out || out_size == 0) return -2;
+    if (l->fixed || !l->session) return 0;  // the sample library: its pairing keeps it
+    std::string v;
+    const int r = l->session->lock_pin(v);
+    return r <= 0 ? r : copy_out(v, out, out_size);
+  } catch (...) {
+    return -2;
+  }
+}
+
+int32_t mv_lock_pin_check(const char* verifier, const char* pin) {
+  try {
+    if (!verifier || !pin) return -1;
+    const auto v = mv::driftwire::lock_pin::parse(verifier);
+    if (!v) return -1;
+    return mv::driftwire::lock_pin::check(*v, pin) ? 1 : 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+int32_t mv_sample_lock_pin(char* out, size_t out_size) {
+  try {
+    if (!out || out_size == 0) return -2;
+    const std::string v = sample::lock_pin_verifier();
+    return v.empty() ? -2 : copy_out(v, out, out_size);
+  } catch (...) {
+    return -2;
+  }
 }
 
 int32_t mv_link_storage(mv_mobile_link* l) {

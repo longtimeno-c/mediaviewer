@@ -177,7 +177,8 @@ struct PairScreen: View {
     phase = .reading
     do {
       let identity = try await model.services.connection.identify(code: code)
-      phase = .check(identity)
+      // A library its owner requires locked opens here only with its PIN: one without stays out.
+      phase = identity.lockRequired && !identity.lockPin ? .failed(TVWords.lockRequired) : .check(identity)
     } catch let failure as PairingFailure {
       phase = .failed(TVWords.line(for: failure, sample: isSample))
     } catch {

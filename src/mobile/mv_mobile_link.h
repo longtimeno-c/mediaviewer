@@ -73,6 +73,10 @@ typedef struct mv_pair_info {
   /* 1: the library's owner requires the app locked with Face ID or the passcode (12): ask for it
    * before pairing. The caps say it again at every connect (mv_link_lock_required). */
   int32_t lock_required;
+  /* 1: with it, the owner set the library's lock PIN: a phone that cannot check its owner (no
+   * passcode), and an Apple TV, may pair and open the library with it (mv_link_lock_pin brings it at
+   * the first connect). 0 with lock_required: today's rule, the owner's check or nothing. */
+  int32_t lock_pin;
 } mv_pair_info;
 
 typedef struct mv_route_failure {
@@ -180,6 +184,18 @@ const char* mv_link_storage_words(int32_t code);
  * (docs/plans/mobile.md 12), as the live connection's caps said: 1 yes, 0 no (the sample library
  * too), -1 no live connection (keep what was said last). Never blocks. */
 int32_t mv_link_lock_required(mv_mobile_link* link);
+/* The library's lock PIN with it (docs/plans/mobile.md 12), as the live connection's caps said: the
+ * PIN's verifier as JSON (wire/lock_pin.h) into `out`, NUL-terminated (out_size >= 257 is always
+ * enough). Returns its length, 0 when the owner set no PIN (the sample library too: its pairing
+ * keeps mv_sample_lock_pin), -1 no live connection (keep what was said last), -2 a bad argument.
+ * The PIN itself never reaches the phone. Never blocks. */
+int32_t mv_link_lock_pin(mv_mobile_link* link, char* out, size_t out_size);
+/* Whether `pin` is the library's lock PIN: 1 yes, 0 no, -1 `verifier` is not one a device will
+ * use. BLOCKS for about half a second (Argon2id): never on the main thread. */
+int32_t mv_lock_pin_check(const char* verifier, const char* pin);
+/* The sample library's lock PIN verifier, for the code LOCKED, as mv_link_lock_pin gives one; its
+ * PIN is 123456. BLOCKS about half a second the first time. */
+int32_t mv_sample_lock_pin(char* out, size_t out_size);
 
 /* A direct path after the relay (docs/plans/nas-relay.md 9): once the link is through the person's
  * own relay, the core tries to punch a direct one and moves to it. On Wi-Fi always; on mobile data

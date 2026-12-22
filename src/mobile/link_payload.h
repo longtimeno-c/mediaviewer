@@ -36,6 +36,9 @@ struct pair_payload {
   // Not in the fingerprint; the caps at the first connect say it again, so a code without it
   // only skips the question at pairing.
   bool lock_required = false;
+  // With it, the owner set the library's lock PIN ("lock_pin"): a device that cannot check its
+  // owner may pair, and opens with the PIN the caps bring. Not in the fingerprint either.
+  bool lock_pin = false;
   std::string fingerprint;  // driftwire::pairing_check over the library, both keys and the access key
 };
 

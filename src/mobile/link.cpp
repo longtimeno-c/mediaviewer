@@ -897,6 +897,15 @@ int link_session::lock_required() const {
   return live_->caps().lock ? 1 : 0;
 }
 
+int link_session::lock_pin(std::string& verifier) const {
+  std::lock_guard lock(m_);
+  if (!live_ || live_->closed()) return -1;
+  const auto& c = live_->caps();
+  if (!c.lock || !c.lock_pin) return 0;
+  verifier = driftwire::lock_pin::to_json(*c.lock_pin);
+  return 1;
+}
+
 int link_session::role(std::string& word) const {
   std::lock_guard lock(m_);
   if (!live_ || live_->closed()) return -1;

@@ -79,25 +79,35 @@ or `mediaviewer://sample` link out of whatever arrives. Then the fingerprint che
 ### Lock
 
 A library whose owner requires a locked app ("Phones must lock MediaViewer", `mobile.md` §12) opens
-on the TV behind a PIN (owner, 2026-12-22: "enter the pin on tv"), as an Apple TV has no Face ID or
-passcode (`TVKit/TVLock`, `TVUI/LockScreens`):
+on the TV with the library's own PIN, which the owner sets on the host with that switch (owner,
+2026-12-22: "can we have included with the on switch for face id on the mediaviewer host enter a 6
+digit pin? this way phones that deny face id access will still be able to enter pin"). An Apple TV
+has no Face ID or passcode (`TVKit/TVLock`, `TVUI/LockScreens`, `MobileKit/LockPin`):
 
-- The pairing screen says so; right after pairing, before anything of the library shows, the TV asks
-  for a PIN of 4 digits, twice, on a number pad the remote moves through. A rule turned on later
-  asks for one at once.
-- It is asked at launch and each time the app comes back to the screen; a moment away (the app
-  switcher) only covers it. The cover is a window above the app, over a clip or a slideshow too.
-- Wrong PINs: four free tries, then a wait of 1, 5 and 15 minutes, then an hour each time. The count
-  and the wait are kept with the PIN, so a relaunch does not reset them.
-- The PIN is kept in the Keychain, this device only, as a salted SHA-256 hash. It goes only with
-  Forget (also on the lock screen, for a forgotten PIN) or a new pairing. The owner's word can read
-  "not required" for a moment (the first snapshot at launch is made before the pairing is read), so
-  that never removes the PIN, and a kept PIN starts locked. The owner turning the rule off stops
-  the covering; the PIN stays until Forget.
-- The server is not told and does not change: it never checks the lock; the device keeps the
-  owner's word, as the phone does. The phone is unchanged.
-- The code `LOCKED` (or `mediaviewer://sample-locked`) is the sample library with its owner's lock,
-  to try this with no server; on the phone it shows the phone's own required lock.
+- **On the host.** Turning the switch on asks for 6 digits, twice; "Change PIN…" changes them, and a
+  lock turned on before PINs offers "Choose PIN…". The desktop stretches the PIN with Argon2id
+  (128 MiB, 3 passes, a fresh salt; `wire/lock_pin.h`) and sends the service only that verifier
+  (`set_phone_lock` `pin`). The service keeps it in `serve.json` (`phone_lock_pin`, only with
+  `phone_lock`) and sends it in every paired device's caps beside `lock` (`lock_pin`). Off removes
+  it. Changing it on a lock already on needs the server passphrase's unlock, as turning the lock
+  off does: it adds a way in. A code made while a PIN is set says so (`lock_pin: true`, never the
+  PIN). No wire op or ABI number was needed: both are JSON members an older peer ignores.
+- **On the TV.** The pairing screen says the PIN will be asked for. A code with the lock and no PIN
+  is refused, as before PINs ("ask the owner to choose one"). The verifier comes with the first
+  connect and is kept with the pairing, so it holds offline. The PIN is asked at launch and each
+  time the app comes back to the screen, on a number pad the remote moves through. A moment away
+  (the app switcher) only covers the app. The cover is a window above the app, over a clip or a
+  slideshow too. A paired library that needs its PIN and has none yet stays covered with a line
+  that says so, "Check again" and Forget. A PIN changed on the host takes effect at the next
+  connect.
+- **Wrong PINs.** Four tries are free, then each try waits 1, 5 and 15 minutes, then an hour. The
+  count is kept in the Keychain, this device only, so a relaunch does not reset it; Forget and a
+  new pairing clear it. Nothing else is kept: the device checks what is typed against the
+  verifier (`mv_lock_pin_check`). Six digits are a million guesses: the cost makes each one slow.
+  The verifier is no stronger than that if it is copied off a device or the server.
+- **Demo.** The code `LOCKED` (or `mediaviewer://sample-locked`) is the sample library with its
+  owner's lock and the PIN 123456, which the lock screen says. On the phone it shows the phone's own
+  required lock: Face ID, or the PIN without it.
 
 ### When the connection changes
 

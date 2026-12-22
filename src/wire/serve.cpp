@@ -2185,11 +2185,14 @@ void server::state::session(conn& c, std::optional<message> first_message) {
       extra += (extra.empty() ? "" : ",") + sw.substr(1, sw.size() - 2);
     }
   }
-  if (cfg()->phone_lock) {
-    // Every paired session's: the owner asks phones to lock the app (kCapsLock). A phone keeps
-    // what it was last told, so a phone kept offline still locks.
+  if (const auto now = cfg(); now->phone_lock) {
+    // Every paired session's: the owner asks phones to lock the app (kCapsLock), with the PIN's
+    // verifier when the owner set one (kCapsLockPin). A phone keeps what it was last told, so a
+    // phone kept offline still locks.
     json::writer w;
-    w.begin_object().key(kCapsLock).boolean(true).end_object();
+    w.begin_object().key(kCapsLock).boolean(true);
+    if (now->phone_lock_pin) w.key(kCapsLockPin).raw(lock_pin::to_json(*now->phone_lock_pin));
+    w.end_object();
     const std::string lw = w.take();
     extra += (extra.empty() ? "" : ",") + lw.substr(1, lw.size() - 2);
   }
@@ -3246,6 +3249,7 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
     w.key("locked_until").integer(locked_until(owner_counter));
     w.key("relay").string(cfg()->relay);  // the address only, as in the caps
     w.key("phone_lock").boolean(cfg()->phone_lock);
+    w.key("phone_lock_pin").boolean(cfg()->phone_lock && cfg()->phone_lock_pin.has_value());
     if (vpn_offered) {
       std::lock_guard vl(vpn_m);
       w.key("vpn_port").integer(cfg()->vpn_port).key("vpn_running").boolean(vpn_relay != nullptr);
@@ -3927,17 +3931,31 @@ std::pair<end_code, std::string> server::state::admin(conn& c, std::string_view 
     return {end_code::ok, "{}"};
   }
   if (*what == "set_phone_lock") {
-    // Phones must lock the app (kCapsLock): {"on": bool}. On asks more of phones and adds no
-    // access; off takes a protection away, so it needs the unlock once there is a passphrase.
+    // Phones must lock the app (kCapsLock): {"on": bool, "pin"?: lock_pin verifier}. The desktop
+    // makes the verifier; the PIN itself never comes here. On asks more of phones and adds no
+    // access. Off takes a protection away, and a PIN on a lock already on adds a way in for a
+    // phone without Face ID: both need the unlock once there is a passphrase. On with no "pin"
+    // keeps the PIN there is (a desktop older than PINs); off removes it.
     const auto on = doc->boolean("on");
     if (!on) return {end_code::bad_request, {}};
-    if (!*on) {
+    std::optional<lock_pin::verifier> pin;
+    if (const json::value* p = doc->find("pin")) {
+      pin = lock_pin::parse_value(*p);
+      if (!pin || !*on) return {end_code::bad_request, {}};
+    }
+    const auto before = cfg();
+    if (!*on || (pin && before->phone_lock && before->phone_lock_pin != pin)) {
       if (auto refused = needs_unlock(c)) return *refused;
     }
     {
       std::lock_guard lock(claim_m);  // one change of serve.json at a time
       config next = *cfg();
       next.phone_lock = *on;
+      if (!*on) {
+        next.phone_lock_pin.reset();
+      } else if (pin) {
+        next.phone_lock_pin = *pin;
+      }
       if (!publish_config(std::move(next))) return {end_code::error, {}};
     }
     // Phones learn it at their next session's caps (each return to the app starts one).

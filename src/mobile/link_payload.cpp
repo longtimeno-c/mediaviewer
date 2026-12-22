@@ -133,6 +133,7 @@ result<pair_payload> parse_pair_payload(std::string_view text) {
     p.grant_scoped = g->boolean("scoped") == true;
   }
   p.lock_required = doc->boolean("lock") == true;
+  p.lock_pin = p.lock_required && doc->boolean("lock_pin") == true;
   // An address that does not parse is left out, never a reason to refuse the
   // code: the direct routes still work.
   if (const json::value* r = doc->find("relay"); r && r->k == json::kind::object) {

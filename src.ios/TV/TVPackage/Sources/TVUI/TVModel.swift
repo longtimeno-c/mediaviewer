@@ -16,7 +16,7 @@ public final class TVModel {
   public let services: Services
   public private(set) var connection: ConnectionSnapshot
   public private(set) var stage: TVStage
-  /// The owner's lock: the PIN this TV keeps for a library that requires one.
+  /// The owner's lock: the library's PIN, for a library that requires it.
   public let lock: TVLock
   public var slideshowSettings = SlideshowSettings.load() {
     didSet { slideshowSettings.save() }
@@ -31,7 +31,9 @@ public final class TVModel {
     let now = services.connection.current
     connection = now
     stage = TVStage.stage(for: now)
-    lock = TVLock(required: now.hasLibrary && now.lockRequired)
+    lock = TVLock(required: now.hasLibrary && now.lockRequired, verifier: now.lockPin,
+                  pins: PinGate(check: services.lockPin))
+    lock.hint = now.isSample ? TVWords.samplePin : nil
     Task { await follow() }
   }
 
@@ -40,7 +42,8 @@ public final class TVModel {
       let changed = snapshot.catalogue != connection.catalogue || snapshot.libraryID != connection.libraryID
         || snapshot.fileMode != connection.fileMode
       connection = snapshot
-      lock.setRequired(snapshot.hasLibrary && snapshot.lockRequired)
+      lock.setRequired(snapshot.hasLibrary && snapshot.lockRequired, pin: snapshot.lockPin)
+      lock.hint = snapshot.isSample ? TVWords.samplePin : nil
       let next = stage.following(snapshot)
       let moved = next != stage
       if moved { stage = next }
@@ -50,9 +53,10 @@ public final class TVModel {
 
   /// Pairing finished: the library's first copy comes next (none for a folder-only library).
   func paired() {
-    lock.pairedAnew(required: services.connection.current.lockRequired)
-    let now = TVStage.stage(for: services.connection.current)
-    stage = now == .welcome ? .firstCopy : now
+    let now = services.connection.current
+    lock.pairedAnew(required: now.hasLibrary && now.lockRequired, pin: now.lockPin)
+    let next = TVStage.stage(for: now)
+    stage = next == .welcome ? .firstCopy : next
     libraryGeneration += 1
   }
 

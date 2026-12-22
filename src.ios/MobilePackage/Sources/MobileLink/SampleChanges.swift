@@ -23,6 +23,7 @@ public enum SampleChanges {
     wrapped.changes = SampleFolderChanges(library: library, other: services.changes)
     wrapped.collections = services.collections
     wrapped.sensitive = services.sensitive
+    wrapped.lockPin = services.lockPin
     return wrapped.with(vpn: services.vpn)
   }
 }

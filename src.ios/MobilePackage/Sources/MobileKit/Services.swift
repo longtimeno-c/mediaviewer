@@ -267,6 +267,9 @@ public struct Services: Sendable {
   /// Albums and kept collections (docs/plans/albums.md §7): none by default.
   public var collections: CollectionsService = NoCollections()
 
+  /// The library's lock PIN (docs/plans/mobile.md §12), checked by the core: none by default.
+  public var lockPin: LockPinCheck = NoLockPin()
+
   /// The same services with this VPN.
   public func with(vpn: VPNService) -> Services {
     var copy = self

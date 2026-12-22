@@ -1,225 +1,80 @@
 // Copyright (C) 2026 longtimeno-c
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The owner's "Phones must lock MediaViewer" on an Apple TV (docs/plans/apple-tv.md "Lock"). An
-// Apple TV has no Face ID and no passcode, so the app keeps a PIN of its own, typed with the
-// remote. It is chosen right after pairing with a library that requires it, before anything of the
-// library shows; asked at launch and each time the app comes back to the screen; and kept in the
-// Keychain, this device only, as a salted hash. Wrong PINs make the next try wait, longer each
-// time, across launches. The PIN goes only with the library (Forget) or a new pairing: the owner's
-// word can read "not required" for a moment (at launch, before the pairing is read), and that must
-// never let anyone choose a new PIN. A kept PIN starts locked for the same reason. The server is
-// not told: it never checks the lock, the device keeps the owner's word, as the phone does.
-import CryptoKit
+// Apple TV has no Face ID and no passcode, so it opens such a library with the library's own PIN:
+// six digits the owner chose on the host, typed with the remote. The TV gets only the PIN's
+// verifier, in the service's caps (kept with the pairing, so it holds offline too), and checks
+// what is typed against it (MobileKit PinGate, which also counts wrong tries across launches).
+// The PIN is asked at launch and each time the app comes back to the screen. A library whose
+// owner set no PIN stays covered, with a line that says so, until the owner sets one.
 import Foundation
+import MobileKit
 import Observation
-import Security
-
-/// What the Keychain keeps: the PIN's hash and how many wrong tries there have been.
-public struct PinRecord: Codable, Equatable, Sendable {
-  public var salt: Data
-  public var hash: Data
-  /// Wrong tries since the last right one.
-  public var failures: Int
-  /// No try is taken before this (seconds since 1970), after too many wrong ones.
-  public var waitUntil: Double?
-
-  public init(salt: Data, hash: Data, failures: Int = 0, waitUntil: Double? = nil) {
-    self.salt = salt
-    self.hash = hash
-    self.failures = failures
-    self.waitUntil = waitUntil
-  }
-}
-
-/// Where the PIN is kept.
-public protocol PinStore: Sendable {
-  func load() -> PinRecord?
-  @discardableResult func save(_ record: PinRecord) -> Bool
-  func remove()
-}
-
-/// The Keychain, this device only: not in a backup, not on another Apple TV.
-public struct KeychainPinStore: PinStore {
-  private let service = "io.github.longtimeno-c.mediaviewer.tv.pin"
-  private let account = "pin"
-
-  public init() {}
-
-  private var query: [String: Any] {
-    [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-     kSecAttrAccount as String: account]
-  }
-
-  public func load() -> PinRecord? {
-    var q = query
-    q[kSecReturnData as String] = true
-    q[kSecMatchLimit as String] = kSecMatchLimitOne
-    var out: CFTypeRef?
-    guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-    return try? JSONDecoder().decode(PinRecord.self, from: data)
-  }
-
-  public func save(_ record: PinRecord) -> Bool {
-    guard let data = try? JSONEncoder().encode(record) else { return false }
-    let update = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-    if update == errSecSuccess { return true }
-    var add = query
-    add[kSecValueData as String] = data
-    add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-    return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
-  }
-
-  public func remove() { SecItemDelete(query as CFDictionary) }
-}
-
-/// In memory, for tests and previews.
-public final class MemoryPinStore: PinStore, @unchecked Sendable {
-  private let lock = NSLock()
-  private var record: PinRecord?
-  public init(_ record: PinRecord? = nil) { self.record = record }
-  public func load() -> PinRecord? { lock.withLock { record } }
-  public func save(_ record: PinRecord) -> Bool { lock.withLock { self.record = record }; return true }
-  public func remove() { lock.withLock { record = nil } }
-}
 
 @MainActor
 @Observable
 public final class TVLock {
-  /// The PIN's length: four digits, each a press or two of the remote.
-  public static let digits = 4
-  /// Wrong tries allowed before the first wait.
-  public static let freeTries = 4
-
-  /// The wait after the `failures`-th wrong try: none for the first four, then 1, 5 and 15 minutes,
-  /// then an hour each time.
-  public static func wait(afterFailures failures: Int) -> TimeInterval {
-    switch failures {
-    case ..<(freeTries + 1): return 0
-    case freeTries + 1: return 60
-    case freeTries + 2: return 5 * 60
-    case freeTries + 3: return 15 * 60
-    default: return 60 * 60
-    }
-  }
-
-  public enum Outcome: Equatable, Sendable {
-    case opened
-    /// Wrong; `waitUntil` set when the next try must wait.
-    case wrong(waitUntil: Date?)
-    /// Not tried: the wait from earlier wrong tries is not over.
-    case waiting(until: Date)
-  }
-
   /// The library's owner requires the lock (its pairing, and each connect's caps).
   public private(set) var isRequired: Bool
-  /// A PIN is kept on this TV.
-  public private(set) var hasPin: Bool
-  /// The app needs the PIN before it shows anything.
-  public private(set) var isLocked: Bool
+  /// The library's PIN as its verifier; nil when the owner set none (or it has not come yet).
+  public private(set) var verifier: String?
+  /// The app needs the PIN before it shows anything. True from launch: the owner's word may come a
+  /// moment after the first snapshot, and the library must not show in between.
+  public private(set) var isLocked = true
   /// Not in front: covered, though perhaps not locked yet.
   public private(set) var isHidden = false
-  /// No try is taken before this.
-  public private(set) var waitUntil: Date?
+  /// A line under the pad that says the PIN: the sample library's, which is no secret.
+  public var hint: String?
+  /// Typed PINs and their wrong tries.
+  public let pins: PinGate
 
-  /// The library is required to lock and no PIN is kept yet: one must be chosen before it shows.
-  public var needsPin: Bool { isRequired && !hasPin }
-  /// Everything is covered: a PIN to choose, the app locked, or not in front.
-  public var covers: Bool { isRequired && (needsPin || isLocked || isHidden) }
+  /// Required, and no PIN to open it with: covered until the owner sets one.
+  public var needsOwnerPin: Bool { isRequired && verifier == nil }
+  /// Everything is covered: no PIN yet, the app locked, or not in front.
+  public var covers: Bool { isRequired && (verifier == nil || isLocked || isHidden) }
 
-  @ObservationIgnored private let store: PinStore
-  @ObservationIgnored private let now: @Sendable () -> Date
-
-  /// `required`: the owner's word as known at launch. It may come later (the pairing is read after
-  /// the first snapshot), so a kept PIN starts locked whatever it says.
-  public init(store: PinStore = KeychainPinStore(), required: Bool, now: @escaping @Sendable () -> Date = { Date() }) {
-    self.store = store
-    self.now = now
-    let record = store.load()
+  public init(required: Bool, verifier: String?, pins: PinGate) {
     isRequired = required
-    hasPin = record != nil
-    isLocked = record != nil
-    waitUntil = record?.waitUntil.map { Date(timeIntervalSince1970: $0) }
+    self.verifier = required ? verifier : nil
+    self.pins = pins
   }
 
-  /// The owner's word, as each snapshot says it. Required with no PIN, one is chosen now; with one,
-  /// the app covers whenever it is locked. Not required, nothing is covered, and the PIN stays:
-  /// the word may be "required" again a moment later.
-  public func setRequired(_ required: Bool) {
+  /// The owner's word and the PIN's verifier, as each snapshot says them. A new PIN takes effect
+  /// the next time the app locks.
+  public func setRequired(_ required: Bool, pin: String?) {
     isRequired = required
+    verifier = required ? pin : nil
   }
 
-  /// The library is gone: nothing left to lock.
+  /// The library is gone: nothing left to lock, and its wrong tries go with it.
   public func forget() {
     isRequired = false
-    clear()
-  }
-
-  /// A new library was paired: whatever PIN was kept belonged to the one before it.
-  public func pairedAnew(required: Bool) {
-    clear()
-    isRequired = required
-  }
-
-  private func clear() {
-    store.remove()
-    hasPin = false
-    isLocked = false
+    verifier = nil
+    isLocked = true
     isHidden = false
-    waitUntil = nil
+    pins.forget()
   }
 
-  /// Whether `pin` can be a PIN: exactly `digits` digits.
-  public static func isWellFormed(_ pin: String) -> Bool {
-    pin.count == digits && pin.allSatisfy { $0.isASCII && $0.isNumber }
-  }
-
-  /// Keeps `pin` (entered twice by then) and opens. False when it is not a PIN or not kept.
-  @discardableResult
-  public func choose(_ pin: String) -> Bool {
-    guard Self.isWellFormed(pin) else { return false }
-    var salt = Data(count: 16)
-    let made = salt.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
-    guard made == errSecSuccess else { return false }
-    guard store.save(PinRecord(salt: salt, hash: Self.hash(pin, salt: salt))) else { return false }
-    hasPin = true
-    isLocked = false
-    waitUntil = nil
-    return true
+  /// A new library was paired: locked until its PIN, with no wrong tries from the one before.
+  public func pairedAnew(required: Bool, pin: String?) {
+    pins.forget()
+    isLocked = true
+    isHidden = false
+    setRequired(required, pin: pin)
   }
 
   /// Checks `pin`; right, the app opens.
-  public func enter(_ pin: String) -> Outcome {
-    guard var record = store.load() else {
-      // Nothing kept (removed under us): a PIN must be chosen again.
-      hasPin = false
-      return .wrong(waitUntil: nil)
-    }
-    let t = now()
-    if let until = record.waitUntil, until > t.timeIntervalSince1970 {
-      waitUntil = Date(timeIntervalSince1970: until)
-      return .waiting(until: Date(timeIntervalSince1970: until))
-    }
-    if Self.isWellFormed(pin), Self.hash(pin, salt: record.salt) == record.hash {
-      record.failures = 0
-      record.waitUntil = nil
-      store.save(record)
-      waitUntil = nil
-      isLocked = false
-      return .opened
-    }
-    record.failures += 1
-    let wait = Self.wait(afterFailures: record.failures)
-    record.waitUntil = wait > 0 ? t.timeIntervalSince1970 + wait : nil
-    store.save(record)
-    waitUntil = record.waitUntil.map { Date(timeIntervalSince1970: $0) }
-    return .wrong(waitUntil: waitUntil)
+  public func enter(_ pin: String) async -> PinGate.Outcome {
+    guard let verifier else { return .unusable }
+    let outcome = await pins.enter(pin, verifier: verifier)
+    if outcome == .opened { isLocked = false }
+    return outcome
   }
 
-  /// The app left the screen: covered at once, and locked if a PIN is kept.
+  /// The app left the screen: covered at once, and locked.
   public func leftScreen() {
-    guard isRequired else { return }
-    isHidden = true
-    if hasPin { isLocked = true }
+    isLocked = true
+    if isRequired { isHidden = true }
   }
 
   /// Not in front for a moment (the app switcher, a system panel): covered, not locked.
@@ -229,8 +84,4 @@ public final class TVLock {
 
   /// The app is in front again.
   public func cameBack() { isHidden = false }
-
-  static func hash(_ pin: String, salt: Data) -> Data {
-    Data(SHA256.hash(data: salt + Data(pin.utf8)))
-  }
 }

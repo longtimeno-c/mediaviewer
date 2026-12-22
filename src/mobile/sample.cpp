@@ -11,6 +11,7 @@
 
 #include <sodium.h>
 
+#include "wire/lock_pin.h"
 #include "wire/pair_check.h"
 #include "wire/serve_wire.h"
 #include "wire/wire.h"
@@ -85,6 +86,20 @@ bool is_locked_code(std::string_view text) {
           same_ignoring_case(t.substr(0, kLockedLink.size()), kLockedLink));
 }
 
+std::string lock_pin_verifier() {
+  static const std::string made = [] {
+    // A fixed salt: the demo PIN is no secret, and a fresh salt would only make every device's
+    // verifier differ.
+    driftwire::lock_pin::salt_t salt{};
+    constexpr char kSalt[] = "mv.sample.locked";  // 16 bytes
+    static_assert(sizeof kSalt - 1 == salt.size());
+    std::memcpy(salt.data(), kSalt, salt.size());
+    const auto v = driftwire::lock_pin::make_with_salt(kLockedPin, salt);
+    return v ? driftwire::lock_pin::to_json(*v) : std::string();
+  }();
+  return made;
+}
+
 pair_payload payload(bool guest, bool locked) {
   pair_payload p;
   p.library_id = std::string(kLibraryID);
@@ -94,6 +109,7 @@ pair_payload payload(bool guest, bool locked) {
   p.expires = 0;
   if (guest) p.grant_for_s = kGuestSeconds;
   p.lock_required = locked;  // not in the check code, as for a service's codes
+  p.lock_pin = locked;       // kLockedPin
   // No service: identity and access key stay zero, so the check code covers the
   // library and its publisher alone.
   p.fingerprint = driftwire::pairing_check(p.library_id, p.publisher_key, p.identity, p.access_key);

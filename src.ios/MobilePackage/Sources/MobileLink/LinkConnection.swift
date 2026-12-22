@@ -273,6 +273,7 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
       next.soundSearch = next.hasLibrary ? soundState : .notNeeded
       next.accessUntil = next.hasLibrary ? record?.accessUntil.map { Date(timeIntervalSince1970: $0) } : nil
       next.lockRequired = next.hasLibrary && record?.lockRequired == true
+      next.lockPin = next.lockRequired ? record?.lockPin : nil
       // A catalogue ends file mode, and so does having no library.
       if !next.hasLibrary || next.catalogue != nil { fileModeNow = false }
       // Settings' "Show server folders" lists them live with a catalogue too (never the sample's).
@@ -359,7 +360,7 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
       return LibraryIdentity(name: linkString(info.library_name), fingerprint: linkString(info.fingerprint),
                              isSample: info.sample != 0,
                              guestFor: info.grant_for_s > 0 ? TimeInterval(info.grant_for_s) : nil,
-                             lockRequired: info.lock_required != 0)
+                             lockRequired: info.lock_required != 0, lockPin: info.lock_pin != 0)
     }
   }
 
@@ -484,7 +485,13 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     if parsed.grant_for_s > 0 { probe.accessUntil = Date().timeIntervalSince1970 + Double(parsed.grant_for_s) }
     // LOCKED: the sample library with its owner's lock (§12's demo). The static folder has no
     // service to say it at each connect, so the pairing keeps it.
-    if parsed.lock_required != 0 { probe.lockRequired = true }
+    if parsed.lock_required != 0 {
+      probe.lockRequired = true
+      probe.lockPin = await onLinkQueue { () -> String? in
+        var out = [CChar](repeating: 0, count: 512)
+        return mv_sample_lock_pin(&out, out.count) > 0 ? String(cString: out) : nil
+      }
+    }
     let (status, report) = await withLinkCancel { cancel in
       await onLinkQueue { () -> (Int32, mv_route_report) in
         defer { try? FileManager.default.removeItem(at: probeDir) }
@@ -584,7 +591,15 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     // The sample library has no service to say it: its pairing's word stands (code LOCKED).
     let isSample = lock.withLock { record?.isSample == true }
     let lockRequired = status == 0 && !isSample ? await onLinkQueue { mv_link_lock_required(link.raw) } : Int32(-1)
-    if lockRequired >= 0 { noteLock(required: lockRequired == 1, from: link) }
+    if lockRequired >= 0 {
+      // With it, the PIN's verifier: -1 (closed meanwhile) keeps the one there was.
+      let pin = await onLinkQueue { () -> (Int32, String?) in
+        var out = [CChar](repeating: 0, count: 512)
+        let n = mv_link_lock_pin(link.raw, &out, out.count)
+        return (n, n > 0 ? String(cString: out) : nil)
+      }
+      noteLock(required: lockRequired == 1, pin: pin.0 >= 0 ? .some(pin.1) : .none, from: link)
+    }
     // §8.2: the NAS's "expired" shows the end and deletes the copy; the phone's own clock past
     // the end the NAS gave only says so, and only when no route answered at all.
     var unreachable = false
@@ -652,12 +667,17 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
     }
   }
 
-  /// Whether the library's owner requires the app locked, kept with the pairing so a phone kept
-  /// offline still locks. Never for a library replaced meanwhile.
-  private func noteLock(required: Bool, from link: LinkHandle) {
+  /// Whether the library's owner requires the app locked, and its PIN's verifier, kept with the
+  /// pairing so a phone kept offline still locks. `pin` nil: not known this time, keep it. Never
+  /// for a library replaced meanwhile.
+  private func noteLock(required: Bool, pin: String??, from link: LinkHandle) {
+    // The connect step publishes right after: the snapshot takes both from the record.
     lock.withLock {
-      guard handle === link, !forgotten, var r = record, (r.lockRequired == true) != required else { return }
+      guard handle === link, !forgotten, var r = record else { return }
+      let newPin = required ? (pin ?? r.lockPin) : nil
+      guard (r.lockRequired == true) != required || r.lockPin != newPin else { return }
       r.lockRequired = required
+      r.lockPin = newPin
       record = r
       _ = r.save()
     }
