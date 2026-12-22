@@ -140,6 +140,26 @@ int32_t mv_chrome_item_path(int32_t index, char* buf, int32_t size);
 // byte length needed, as mv_chrome_item_path; 0 when `index` is out of range.
 int32_t mv_chrome_item_thumb_key(int32_t index, char* buf, int32_t size);
 
+// #833 sensitive content (Settings -> Local search -> Sensitive content, off by
+// default; the AI pack decides). An item that is blurred now has a thumb key
+// of its own and its thumbnail is the blurred copy; mv_chrome_thumb_generation
+// moves when the set or a reveal changes, so the cells re-read. State: 0 not
+// sensitive, 1 blurred now, 2 sensitive but shown this run. Reveal "Show" (1)
+// shows it until the app quits; 0 blurs it again. Mark is a person's choice
+// the pack remembers: 0 "This isn't sensitive", 1 "Blur this one", -1 forget;
+// false when Local search is not running. The path forms are for a tile that
+// is no folder item (a People cover). [main-thread]
+bool mv_chrome_sensitive_enabled(void);  // the setting is on (Local search running)
+int32_t mv_chrome_item_sensitive(int32_t index);
+void mv_chrome_item_reveal(int32_t index, bool reveal);
+bool mv_chrome_item_sensitive_mark(int32_t index, int32_t mark);
+int32_t mv_chrome_path_sensitive(const char* path_utf8);
+void mv_chrome_path_reveal(const char* path_utf8, bool reveal);
+// Moves whenever the set, the setting or a Show / Hide again changes: tiles by
+// path (Collections, add-on screens) are asked for again, and Collections re-reads
+// its covers (a blurred picture is a cover only when chosen or alone). [any-thread]
+uint64_t mv_chrome_sensitive_generation(void);
+
 // Issue #226: the whole listing in one call, so a relist costs one bridge call
 // rather than three per item. For each of the mv_chrome_item_count() items in
 // order: the name (as mv_chrome_item_name), NUL, '1' for a clip or '0' (as
