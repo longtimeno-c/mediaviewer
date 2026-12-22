@@ -34,10 +34,12 @@ public struct SlideshowOrder: Equatable, Sendable {
   }
 
   /// The photos of a list, the clips left out: a slideshow is of pictures (a clip plays on its own).
+  /// `leaveOut` drops more: pictures the desktop blurs (#833) are not put on a big screen unasked.
   /// A list is read on the main thread (MediaList), so a long one is read in pieces, letting the
   /// screen draw in between. Cut short when the task is cancelled.
   @MainActor
-  public static func photoCandidates(of list: any MediaList) async -> [Int] {
+  public static func photoCandidates(of list: any MediaList,
+                                     leaveOut: (MediaItem) -> Bool = { _ in false }) async -> [Int] {
     var out: [Int] = []
     out.reserveCapacity(list.count)
     for i in 0..<list.count {
@@ -45,7 +47,8 @@ public struct SlideshowOrder: Equatable, Sendable {
         await Task.yield()
         if Task.isCancelled { break }
       }
-      if list.item(at: i).kind == .photo { out.append(i) }
+      let item = list.item(at: i)
+      if item.kind == .photo, !leaveOut(item) { out.append(i) }
     }
     return out
   }

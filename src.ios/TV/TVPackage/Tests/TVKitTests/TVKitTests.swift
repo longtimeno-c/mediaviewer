@@ -107,6 +107,17 @@ final class SlideshowOrderTests: XCTestCase {
     XCTAssertEqual(photos, [0, 2])
   }
 
+  @MainActor
+  func testPicturesLeftOutAreNotShown() async {
+    let day = Date(timeIntervalSince1970: 1_700_000_000)
+    let list = ArrayMediaList((0..<4).map {
+      MediaItem(id: MediaID("\($0)"), kind: .photo, capturedAt: day, pixelWidth: 4, pixelHeight: 3,
+                duration: nil, fileName: "\($0)")
+    })
+    let photos = await SlideshowOrder.photoCandidates(of: list, leaveOut: { $0.id == MediaID("1") })
+    XCTAssertEqual(photos, [0, 2, 3])
+  }
+
   func testNoPhotosIsEmptyAndMovesNowhere() {
     let order = SlideshowOrder(candidates: [], shuffle: true, seed: 3)
     XCTAssertTrue(order.isEmpty)

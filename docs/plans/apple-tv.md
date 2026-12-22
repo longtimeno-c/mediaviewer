@@ -48,6 +48,14 @@ from it, folders and clips included.
   system player with the standard transport bar and hardware decode. Clips that need converting
   follow the phone's `ClipRoute`s.
 
+### Pictures the desktop blurs (#833)
+
+The TV blurs what the phone blurs, the desktop's `sensitive` set, through the same
+`SensitiveImages` in `LiveServices`. Full screen, a blurred picture has a card saying it may be
+sensitive; Select shows it until the app leaves the screen. A blurred clip plays only once shown.
+A slideshow leaves blurred pictures out: nothing covered is put on a big screen unasked. The phone's
+"Require Face ID to show" has no TV equivalent, as an Apple TV has nothing to check with.
+
 ### Slideshow
 
 - From a folder, the whole library (the Slideshow button on any grid), or from the picture on

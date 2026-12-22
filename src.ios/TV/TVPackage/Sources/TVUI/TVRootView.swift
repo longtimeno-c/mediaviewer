@@ -10,6 +10,7 @@ import TVKit
 
 public struct TVRootView: View {
   @Bindable var model: TVModel
+  @Environment(\.scenePhase) private var phase
 
   public init(model: TVModel) { self.model = model }
 
@@ -23,6 +24,8 @@ public struct TVRootView: View {
       }
     }
     .animation(.easeInOut(duration: 0.3), value: model.stage)
+    // #833: a picture shown stays shown only until the app leaves the screen, as on the phone.
+    .onChange(of: phase) { _, new in if new == .background { model.services.sensitive?.blurAgain() } }
   }
 }
 

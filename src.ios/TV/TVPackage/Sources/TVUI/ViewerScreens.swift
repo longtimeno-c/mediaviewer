@@ -4,6 +4,8 @@
 // ladder brings better copies; left and right on the remote move through the list; Play/Pause
 // starts a slideshow from a photo; Select or Play/Pause on a clip plays it in AVPlayerViewController, which decodes
 // in hardware and gives tvOS's own transport controls (scrubbing, skip, info). Menu goes back.
+// A picture the desktop blurs (#833) shows blurred, with a card; Select shows it until the app
+// leaves the screen. A blurred clip plays only once shown.
 import AVKit
 import MobileKit
 import SwiftUI
@@ -62,6 +64,8 @@ struct ViewerScreen: View {
   @State private var index: Int
   @State private var playing: MediaItem?
   @State private var slideshow = false
+  /// #833: bumped when something is shown or blurred again, so the card reads again.
+  @State private var sensitiveTurn = 0
   @Environment(\.dismiss) private var dismiss
 
   init(model: TVModel, list: any MediaList, start: Int) {
@@ -76,7 +80,9 @@ struct ViewerScreen: View {
       Color.black.ignoresSafeArea()
       FittedPicture(item: item, images: model.services.images)
         .ignoresSafeArea()
-      if item.kind == .clip {
+      if blurred(item) {
+        SensitiveCard()
+      } else if item.kind == .clip {
         VStack(spacing: 16) {
           Image(systemName: "play.circle.fill").font(.system(size: 120))
           Text("Press Select to play").font(.headline)
@@ -110,12 +116,21 @@ struct ViewerScreen: View {
       default: break
       }
     }
-    .onPlayPauseCommand {  // a clip plays; from a photo, the slideshow
-      if item.kind == .clip { playing = item } else { slideshow = true }
+    .onPlayPauseCommand {  // a clip plays (once shown); from a photo, the slideshow
+      if item.kind == .clip {
+        if !blurred(item) { playing = item }
+      } else {
+        slideshow = true
+      }
     }
     .onTapGesture {  // Select on the remote
-      if item.kind == .clip { playing = item }
+      if blurred(item) {
+        model.services.sensitive?.reveal(item)
+      } else if item.kind == .clip {
+        playing = item
+      }
     }
+    .onReceive(NotificationCenter.default.publisher(for: SensitiveImages.changed)) { _ in sensitiveTurn += 1 }
     .onAppear { prefetch() }
     .onChange(of: index) { prefetch() }
     .fullScreenCover(item: $playing) { clip in
@@ -124,6 +139,12 @@ struct ViewerScreen: View {
     .fullScreenCover(isPresented: $slideshow) {
       SlideshowScreen(model: model, list: list, start: index)
     }
+  }
+
+  /// #833: in the desktop's set and not shown since the app came to the screen.
+  private func blurred(_ item: MediaItem) -> Bool {
+    _ = sensitiveTurn
+    return model.services.sensitive?.isBlurred(item) ?? false
   }
 
   private func step(_ by: Int) {
@@ -136,6 +157,22 @@ struct ViewerScreen: View {
   private func prefetch() {
     let around = (max(0, index - 2)...min(list.count - 1, index + 2)).filter { $0 != index }.map { list.item(at: $0) }
     model.services.images.prefetch(around, fittingPixels: UIScreen.main.nativeBounds.size)
+  }
+}
+
+/// #833: over a blurred picture, only that it is covered and how to see it; nothing of what it is.
+private struct SensitiveCard: View {
+  var body: some View {
+    VStack(spacing: 20) {
+      Image(systemName: "eye.slash.fill").font(.system(size: 64)).accessibilityHidden(true)
+      Text("This picture may be sensitive.").font(.title3.weight(.medium))
+      Text("Press Select to show it.").font(.callout).foregroundStyle(.white.opacity(0.8))
+    }
+    .foregroundStyle(.white)
+    .padding(48)
+    .background(RoundedRectangle(cornerRadius: 24).fill(.black.opacity(0.55)))
+    .accessibilityElement(children: .combine)
+    .accessibilityIdentifier("tv.sensitive")
   }
 }
 
@@ -222,7 +259,9 @@ struct SlideshowScreen: View {
     }
     .task {
       guard runner == nil else { return }
-      let photos = await SlideshowOrder.photoCandidates(of: list)
+      // #833: what the desktop blurs is left out, unless it was shown on this TV just now.
+      let sensitive = model.services.sensitive
+      let photos = await SlideshowOrder.photoCandidates(of: list, leaveOut: { sensitive?.isBlurred($0) ?? false })
       guard !Task.isCancelled else { return }
       let settings = model.slideshowSettings
       let order = SlideshowOrder(candidates: photos, startingAt: start, shuffle: settings.shuffle,

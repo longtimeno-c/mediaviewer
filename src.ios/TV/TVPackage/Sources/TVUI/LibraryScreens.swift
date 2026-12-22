@@ -17,6 +17,13 @@ struct Thumbnail: View {
   /// The sample library: no server makes its thumbnails, so its small photos stand in for them.
   let isSample: Bool
   @State private var image: UIImage?
+  /// #833: bumped when a picture is shown or blurred again, so the tile loads again.
+  @State private var sensitiveTurn = 0
+
+  private struct LoadKey: Hashable {
+    let item: MediaItem
+    let turn: Int
+  }
 
   var body: some View {
     // The picture is laid over the tile, not beside it: filling, it is larger than the tile, and
@@ -38,7 +45,9 @@ struct Thumbnail: View {
         .padding(10)
       }
     }
-    .task(id: item) { await load() }  // the whole item: a newer catalogue may give its id to another
+    // The whole item: a newer catalogue may give its id to another.
+    .task(id: LoadKey(item: item, turn: sensitiveTurn)) { await load() }
+    .onReceive(NotificationCenter.default.publisher(for: SensitiveImages.changed)) { _ in sensitiveTurn += 1 }
   }
 
   /// A tile on a TV is several hundred pixels wide, so the phone's 64 px catalogue tile is only a
