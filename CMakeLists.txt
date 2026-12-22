@@ -551,6 +551,7 @@ add_library(mv_image STATIC
   src/image/upload.cpp
   src/image/tiles.cpp
   src/image/thumb.cpp
+  src/image/sensitive_blur.cpp
   src/image/thumb_store.cpp
   src/image/page_thumbs.cpp
   src/image/page_thumbs.h
@@ -854,7 +855,7 @@ include("${CMAKE_SOURCE_DIR}/cmake/album.cmake")
 # it knows no add-on. The AI pack itself is cmake/ai.cmake.
 add_library(mv_addon_media STATIC src/abi/addon_media.cpp src/abi/addon_media.h src/addon/media.h)
 target_include_directories(mv_addon_media PUBLIC src src/abi/include)
-target_link_libraries(mv_addon_media PUBLIC mv_core mv_io PRIVATE mv_image mv_clip mv_edit mv_meta)
+target_link_libraries(mv_addon_media PUBLIC mv_core mv_io PRIVATE mv_addon mv_image mv_clip mv_edit mv_meta)  # mv_addon: #833 blurred moment tiles
 
 # Milestone H: the AI pack (mv_ai, packed separately; never installed with the
 # app) and its WinUI chrome. cmake/ai.cmake.
@@ -1398,6 +1399,7 @@ if(MV_BUILD_TESTS)
     tests/test_os_integration.cpp
     tests/test_thumb_pixels.cpp
     tests/test_thumb_store.cpp
+    tests/test_sensitive_blur.cpp
     # #612: Settings -> Storage.
     tests/test_storage.cpp
     tests/test_thumb_request.cpp
@@ -1552,6 +1554,7 @@ if(MV_BUILD_TESTS)
     tests/test_content_hash.cpp
     tests/test_verified_copy.cpp
     tests/test_addon_manifest.cpp
+    tests/test_sensitive_set.cpp  # #833: mv_addon's set (mv_tests has no mv_addon on Windows)
     tests/test_open_addons.cpp
     tests/test_addon_contributions.cpp
     tests/test_addon_screens.cpp
@@ -1626,6 +1629,7 @@ if(MV_BUILD_TESTS)
     tests/test_ai_audio.cpp
     tests/test_ai_query.cpp
     tests/test_ai_timeline.cpp  # #814, #815: date buckets, on this day, trips
+    tests/test_ai_sensitive.cpp
     tests/test_ai_documents.cpp
     tests/test_ai_docs.cpp
     tests/test_ai_tiers.cpp

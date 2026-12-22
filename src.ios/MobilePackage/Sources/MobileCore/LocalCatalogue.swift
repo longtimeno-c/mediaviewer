@@ -230,6 +230,13 @@ public final class LocalCatalogue: @unchecked Sendable {
 
   public var library: LibraryStore { CoreLibrary(catalogue: self) }
   public var images: ImageLadder { CoreImages(catalogue: self) }
+
+  /// #833: the desktop blurs this item (its catalogue's set). An item of file mode, or of a
+  /// generation no longer held, is not.
+  public func isSensitive(_ id: MediaID) -> Bool {
+    guard let g = generation(serial: id.catalogue), let asset = Int64(id.raw) else { return false }
+    return withExtendedLifetime(g) { mv_mobile_library_sensitive(g.raw, asset) != 0 }
+  }
   public var search: SearchService { CoreSearch(catalogue: self) }
 }
 

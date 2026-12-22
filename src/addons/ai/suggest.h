@@ -33,6 +33,9 @@ struct photo {
   bool junk = false;                // a screenshot, a receipt or a document
   bool near_dup = false;            // a near-duplicate of a better shot kept (see mark_near_duplicates)
   int rating = 0;                   // 0..5
+  // #833: in the pictures Local search blurs now (Sensitive content on). Never a suggestion's
+  // cover while it has another item, and never a Highlight.
+  bool sensitive = false;
 };
 
 struct options {

@@ -1269,6 +1269,24 @@ A local app build that should try the library in Settings needs the new `Info.pl
 with `-DMV_MAC_BUNDLE_ID=io.github.longtimeno-c.mediaviewer.dev`, so that the dev app's Photos
 permission and preferences stay apart from an installed MediaViewer.
 
+### Sensitive content (#833)
+
+Tests:
+- `build/bin/mv_ai_tests "[sensitive]"`: the head, the levels, marks and the index tables.
+- `build/bin/mv_tests "[sensitive]"`: the published set, the blur, and the JPEG round trip.
+- `build/bin/mv_ai_tests "[mobile][sensitive]"`: the catalogue's set and its blurred tiles.
+
+The heads and the levels:
+- `python3 tools/package/sensitive-export.py --tower <spec> --out <dir>` converts LAION's head.
+  The `--check` option compares the result with the original, in a venv with numpy<2 and
+  TensorFlow.
+- `tools/ai-eval/sensitive-eval.py` scores LAION's labelled test set and the negatives in
+  `tools/ai-eval/sensitive-negatives.json`, then writes `docs/perf/sensitive-eval.{json,md}`.
+
+Two rules for the evaluation:
+- Keep the kit in `~/Dev/.mv-toolchain/sensitive-eval` and delete it afterwards.
+- Never fetch LAION's metadata parquets, and never label pictures from a real library.
+
 ### The phone's catalogue
 
 `mv_ai_tests "[phone]"` publishes to a local folder and reads the result back as a phone would

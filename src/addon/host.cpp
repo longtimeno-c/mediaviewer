@@ -1388,6 +1388,21 @@ mv_status MV_CALL t_jpeg_face_crop(void* host, const uint8_t* jpeg, uint64_t siz
   });
 }
 
+mv_status MV_CALL t_jpeg_sensitive_blur(void* host, const uint8_t* jpeg, uint64_t size, uint8_t* out, uint64_t capacity,
+                                        uint64_t* out_size) {
+  return guarded([&] {
+    if (!jpeg || size == 0 || !out_size) return MV_ERR_INVALID_ARG;
+    const auto& fn = self(host).services().jpeg_sensitive_blur;
+    if (!fn) return MV_ERR_UNSUPPORTED_FORMAT;
+    auto made = fn(std::span<const std::uint8_t>(jpeg, static_cast<std::size_t>(size)));
+    if (!made) return to_mv(made.error());
+    *out_size = static_cast<uint64_t>(made->size());
+    if (!out || made->size() > capacity) return MV_ERR_INVALID_ARG;
+    std::memcpy(out, made->data(), made->size());
+    return MV_OK;
+  });
+}
+
 mv_status MV_CALL t_face_hints(void* host, const char* path, mv_addon_face_hint* out, uint32_t capacity,
                                uint32_t* out_count) {
   return guarded([&] {
@@ -1688,6 +1703,7 @@ host_table::host_table(host_services services) : svc_(std::move(services)) {
   api_.ai_models_held = &t_ai_models_held;
   if (svc_.jpeg_face_crop) api_.jpeg_face_crop = &t_jpeg_face_crop;  // the phone's People covers
   if (svc_.face_hints) api_.face_hints = &t_face_hints;  // People: faces the camera marked
+  if (svc_.jpeg_sensitive_blur) api_.jpeg_sensitive_blur = &t_jpeg_sensitive_blur;  // #833: shared packs
 }
 
 void host_table::set_negotiated(std::uint32_t version) noexcept { api_.host_api = version; }

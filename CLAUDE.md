@@ -15,7 +15,9 @@ audio, PDF and Office documents in one window, with on-device search, editing an
 
 ## Stack
 
-- C++20 core behind a flat C ABI (`src/abi`); the hosts and chromes call only the ABI.
+- C++20 core with a flat C ABI (`src/abi`). The Windows chrome reaches the core only through the
+  ABI; the native hosts in `src/shell` also include core and feature headers directly, and the Mac
+  chrome goes through the host's bridge (`mv_chrome_*`).
 - The canvas (D3D11 / Metal / EGL) is owned by C++; the chrome draws around it.
 - FFmpeg (LGPL build) for video, LibRaw and libheif for stills, Exiv2 for metadata, ONNX Runtime
   for the AI add-ons, SQLite for the thumbnail cache and search index.
@@ -28,6 +30,7 @@ src/core src/io src/codec src/gfx   low-level: jobs, I/O, decoders, GPU backends
 src/image src/player src/meta src/edit src/canvas   features
 src/addon  add-on host      src/infer  ONNX Runtime wrapper      src/geo  offline place names
 src/wire src/catalogue src/mobile src/remote   phone protocol, catalogue, phone core, remote folders
+src/album  collections: albums, trips, On this day (model, storage, sync)
 src/nle    Final Cut Pro search        src/shellext  Explorer thumbnails / Quick Look
 src/abi    C ABI the hosts call        src/shell  native hosts (Win32, *_mac.mm, *_linux.cpp)
 src/addons add-ons: ai driftwire enhance import phone places vpn (core only via mediaviewer_addon.h)
@@ -92,7 +95,8 @@ self-hosted GPU runners. The `policy` job runs the scripts in `tools/`:
 ## Performance
 
 The README's numbers come from the app's own harnesses; raw reports are in `docs/perf/`, and
-`python tools/perf/regenerate.py` re-measures and redraws every chart.
+`python tools/perf/regenerate.py` re-measures and redraws the charts. Only Windows can run every
+stage; a Mac run skips the rest. It overwrites the published data unless given `--out <dir>`.
 
 ## Docs
 
