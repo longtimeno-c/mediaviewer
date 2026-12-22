@@ -170,5 +170,6 @@ cv::Mat collapse(const std::vector<cv::Mat>& lap) {
 namespace mv::enhance::merge {
 
 bool available() noexcept { return true; }
+bool built(kind) noexcept { return true; }
 
 }  // namespace mv::enhance::merge

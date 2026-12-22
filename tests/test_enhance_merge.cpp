@@ -497,6 +497,40 @@ TEST_CASE("merge: a drawn bracket keeps both ends of its range", "[enhance][merg
   }
 }
 
+TEST_CASE("merge: a drawn focus stack is sharp throughout", "[enhance][merge]") {
+  if (!mg::available()) SKIP("built without OpenCV");
+  constexpr int w = 480, h = 320;
+  const auto frame_of = [&](int which) {
+    mg::frame a;
+    a.width = w;
+    a.height = h;
+    a.facts = shot_at("x", which * 300, 0.01);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        // A third in focus a frame; elsewhere a 9 x 9 mean.
+        float v = 0;
+        if (x * 3 / w == which) {
+          v = scene(x, y);
+        } else {
+          for (int dy = -4; dy <= 4; ++dy) {
+            for (int dx = -4; dx <= 4; ++dx) v += scene(x + dx, y + dy) / 81.0f;
+          }
+        }
+        const auto b = static_cast<std::uint8_t>(std::lround(v * 255));
+        a.srgb.insert(a.srgb.end(), {b, b, b});
+      }
+    }
+    return a;
+  };
+  std::vector<mg::frame> f = {frame_of(0), frame_of(1), frame_of(2)};
+  const mg::merged m = mg::stack_focus(f, [](double) { return true; }, 4);
+  INFO(m.error);
+  REQUIRE(m.ok());
+  // Cropped evenly at most a little; compare in the middle.
+  const double ox = (w - static_cast<double>(m.width)) / 2, oy = (h - static_cast<double>(m.height)) / 2;
+  CHECK(mean_error(m, ox, oy, 30) < 0.03);
+}
+
 TEST_CASE("merge: a drawn panorama joins, crops full, and a cancel stops it", "[enhance][merge]") {
   if (!mg::available()) SKIP("built without OpenCV");
   // Views turned about one point: a plane texture seen through a pinhole.
