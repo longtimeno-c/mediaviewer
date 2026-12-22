@@ -108,6 +108,10 @@ final class MetadataStore: ObservableObject {
   @Published private(set) var chapters: [MetaChapter] = []
   /// The item the record is for: a half-typed edit belongs to it (issue #190).
   @Published private(set) var itemPath = ""
+  /// The summary's header: the described file's name, extension and all (the
+  /// host's shell::pane_file_name). Empty with no record and for an unsaved
+  /// clipboard image. On screen only, never logged.
+  @Published private(set) var fileName = ""
   /// #290: provenance and position as the core decided them (meta::summary). The
   /// summary's "Made with" row already shows the first two; these are for the
   /// map (#344) and the AI badge (#345).
@@ -212,6 +216,8 @@ final class MetadataStore: ObservableObject {
     let index = mv_chrome_current_index()
     let path = index < 0 ? "" : readText { mv_chrome_item_path(index, $0, $1) }
     if path != itemPath { itemPath = path }
+    let name = readText { mv_chrome_meta_file_name($0, $1) }
+    if name != fileName { fileName = name }
     summary = readTable { mv_chrome_meta_summary($0, $1) }.enumerated().map { i, f in
       MetaRow(id: i, label: String(f.first ?? ""), value: f.count > 1 ? String(f[1]) : "")
     }

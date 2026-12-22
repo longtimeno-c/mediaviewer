@@ -115,4 +115,14 @@ class meta_store {
   std::shared_ptr<state> state_;
 };
 
+// The file name the Metadata pane's summary shows above its rows (owner,
+// 2026-12-22): the name the listing gives the item the record describes, with
+// its extension. That is the file's own name for a folder item and each half of
+// a RAW+JPEG stop, the server's name for a remote item (never its cache file),
+// and the library's name for a Photos item; without a listed name, the last
+// component of the path. Empty for an unsaved, in-memory item (New from
+// Clipboard's "clipboard:" keys), which has no file yet. Shown on screen only:
+// never logged, never in telemetry or a crash report (CLAUDE.md "Privacy").
+[[nodiscard]] std::string pane_file_name(std::string_view path_utf8, std::string_view name_utf8);
+
 }  // namespace mv::shell

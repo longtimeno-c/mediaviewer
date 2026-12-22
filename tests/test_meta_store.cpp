@@ -299,3 +299,20 @@ TEST_CASE("cull marks are read once per file and dropped by invalidate", "[meta]
   REQUIRE(g.wait_for(3));
   CHECK(reads == 4);
 }
+
+TEST_CASE("meta pane: the summary's file name", "[meta_store]") {
+  using mv::shell::pane_file_name;
+  // The listed name wins: the file's own, a RAW half's, a server's.
+  CHECK(pane_file_name("/photos/2026/IMG_0001.JPG", "IMG_0001.JPG") == "IMG_0001.JPG");
+  CHECK(pane_file_name("/photos/2026/IMG_0001.CR3", "IMG_0001.CR3") == "IMG_0001.CR3");
+  CHECK(pane_file_name("remote:abc/Holiday/DSC_0042.NEF", "DSC_0042.NEF") == "DSC_0042.NEF");
+  // A library item's key says nothing; its listed name does.
+  CHECK(pane_file_name("photos:9F2C1A/L0/001", "IMG_4410.HEIC") == "IMG_4410.HEIC");
+  // No listed name: the path's last component, either separator.
+  CHECK(pane_file_name("/a/b/clip.final.mov", "") == "clip.final.mov");
+  CHECK(pane_file_name("C:\\Users\\me\\scan 01.tif", "") == "scan 01.tif");
+  CHECK(pane_file_name("bare.png", "") == "bare.png");
+  // An unsaved clipboard image has no file name yet.
+  CHECK(pane_file_name("clipboard:1/Untitled", "Untitled").empty());
+  CHECK(pane_file_name("", "").empty());
+}

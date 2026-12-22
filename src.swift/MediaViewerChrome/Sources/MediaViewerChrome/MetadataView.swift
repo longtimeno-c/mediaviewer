@@ -186,6 +186,7 @@ struct MetadataView: View {
           .font(MVTheme.font(14)).foregroundStyle(MVTheme.body).padding(MVTheme.space(14))
       } else {
         VStack(alignment: .leading, spacing: MVTheme.space(8)) {
+          if !store.fileName.isEmpty { fileNameHeader }
           ForEach(store.summary) { row in
             if Self.dateLabels.contains(row.label) {
               dateRow(row)
@@ -219,6 +220,22 @@ struct MetadataView: View {
       AddonInfoSections()  // the last items, after the summary
       }
     }
+  }
+
+  /// The file the card describes, as the Edit pane names it: one line, cut in
+  /// the middle so a camera's number and the extension stay, the whole name on
+  /// hover (owner, 2026-12-22).
+  private var fileNameHeader: some View {
+    Text(store.fileName)
+      .font(MVTheme.font(15))
+      .foregroundStyle(MVTheme.title)
+      .lineLimit(1)
+      .truncationMode(.middle)
+      .textSelection(.enabled)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .help(store.fileName)
+      .accessibilityLabel("File name: \(store.fileName)")
+      .padding(.bottom, MVTheme.space(2))
   }
 
   /// Issue #207: the colour label, XMP xmp:Label in Lightroom's words. A swatch

@@ -342,7 +342,7 @@ set; keymap packs native applies).
 The metadata pane's record never crosses `mediaviewer.h`: each host hands its chrome text tables
 (`meta/tables.h`, written by `meta::editable_properties_table` on both) plus POD facts (position,
 altitude, "made with", flag bits) so the map and AI badge read numbers the core decided rather than
-parsing rows. Windows: `chrome_meta_args` (80 bytes, `src/shell/chrome_host.h`), matched by managed
+parsing rows. Windows: `chrome_meta_args` (96 bytes, the summary's file name last; `src/shell/chrome_host.h`), matched by managed
 `ChromeMetaArgs`; the attach probe refuses a size mismatch (`-11`). Mac: `mv_chrome_meta_facts`
 (`struct_size`-versioned). The AI-generated flag is positive evidence only; clear means "not
 stated" ([06](06-metadata.md#made-with-and-ai-provenance-290)). The AI badge's text comes from

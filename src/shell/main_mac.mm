@@ -973,6 +973,8 @@ struct MvListMemory {
 - (BOOL)metaLoading;
 - (uint64_t)metaGeneration;
 - (std::shared_ptr<const mv::meta::metadata>)metaRecord;
+// The summary's file name (shell::pane_file_name): empty with no record.
+- (std::string)metaFileName;
 - (BOOL)treeVisible;
 - (void)treeBlur;
 - (NSString*)currentFolder;
@@ -1925,6 +1927,10 @@ extern "C" int32_t mv_chrome_meta_summary(char* buf, int32_t size) {
     }
   }
   return MvCopyOut(out, buf, size);
+}
+// The summary's header: the described file's name (mv_chrome_bridge.h).
+extern "C" int32_t mv_chrome_meta_file_name(char* buf, int32_t size) {
+  return MvCopyOut(g_chrome_app ? [g_chrome_app metaFileName] : std::string{}, buf, size);
 }
 extern "C" int32_t mv_chrome_meta_properties(char* buf, int32_t size) {
   std::string out;
@@ -15953,6 +15959,13 @@ static double mv_wall_seconds() {
 }
 - (uint64_t)metaGeneration { return _metaGeneration; }
 - (std::shared_ptr<const mv::meta::metadata>)metaRecord { return _metaRecord; }
+// The record is the current item's (metadataSelectionChanged drops it on a
+// move), so the name is that item's, read live so a rename shows at once.
+- (std::string)metaFileName {
+  if (!_metaRecord || _items.empty() || _index.current() >= _items.size()) return {};
+  const mv::io::dir_entry& entry = _items[_index.current()];
+  return mv::shell::pane_file_name(entry.path_utf8, entry.name_utf8);
+}
 
 // ---- #345: the AI-generated badge --------------------------------------------------
 //

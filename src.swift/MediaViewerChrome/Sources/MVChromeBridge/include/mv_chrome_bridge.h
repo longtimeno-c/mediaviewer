@@ -501,6 +501,11 @@ bool mv_chrome_meta_loading(void);
 int32_t mv_chrome_meta_summary(char* buf, int32_t size);
 int32_t mv_chrome_meta_properties(char* buf, int32_t size);
 int32_t mv_chrome_meta_streams(char* buf, int32_t size);
+// The name of the file the record describes, extension and all, for the
+// summary's header (shell::pane_file_name): the listing's own name, a server's
+// name for a remote item; "" with no record and for an unsaved clipboard image.
+// Shown on screen only, never logged.
+int32_t mv_chrome_meta_file_name(char* buf, int32_t size);
 
 // #290 (docs/design/06 "Made with and AI provenance", docs/design/14): the record's
 // position and provenance as numbers, for the map (#344) and the AI badge (#345).

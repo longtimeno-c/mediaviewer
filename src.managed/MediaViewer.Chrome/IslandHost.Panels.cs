@@ -31,7 +31,7 @@ namespace MediaViewer.Chrome;
 public static partial class IslandHost
 {
     internal const int PanelArgsSize = 24;
-    internal const int MetaDataArgsSize = 80;
+    internal const int MetaDataArgsSize = 96;
     internal const int MetaEditArgsSize = 24;
     private const int MetaFactWhere = 1 << 0;
     private const int MetaFactAltitude = 1 << 1;
@@ -359,6 +359,8 @@ public static partial class IslandHost
     // summary's "Made with" row already shows the first two; these are for the
     // map (#344) and the AI badge (#345).
     private static string _metaMadeWith = "";
+    // The summary's header: the described file's name (native shell::pane_file_name).
+    private static string _metaFileName = "";
     private static bool _metaAiGenerated;
     private static (double Lat, double Lon, double? AltitudeM)? _metaWhere;
     private static int _metaLocationFacts;  // #352: MetaFactLocation*
@@ -832,6 +834,7 @@ public static partial class IslandHost
         }
         // The Mac's card: 8 between rows, 14 all round.
         var rows = new StackPanel { Spacing = Space(8), Padding = Pad(14) };
+        if (_metaFileName.Length > 0) rows.Children.Add(BuildFileNameHeader(rows));
         foreach ((string label, string value) in _metaSummary)
         {
             if (IsDateRow(label))
@@ -871,6 +874,28 @@ public static partial class IslandHost
         foot.Children.Add(_metaRevert);
         rows.Children.Add(foot);
         return new ScrollViewer { Content = WithSlotSections(rows), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+    }
+
+    // The file the card describes, as the Edit pane names it (owner, 2026-12-22):
+    // one line, cut in the middle (the Mac's .truncationMode(.middle)) so a
+    // camera's number and the extension stay, cut again when the pane's width
+    // moves; the whole name in the tooltip. Not selectable: a copy would take
+    // the cut text.
+    private static TextBlock BuildFileNameHeader(StackPanel card)
+    {
+        string full = _metaFileName;
+        TextBlock name = Text(full, Title, UiFontSize - 1, maxLines: 1);
+        name.TextWrapping = TextWrapping.NoWrap;
+        name.TextTrimming = TextTrimming.CharacterEllipsis;  // if a measure cannot run
+        name.Margin = Pad(0, 0, 0, 2);
+        ToolTipService.SetToolTip(name, full);
+        AutomationProperties_SetName(name, "File name: " + full);
+        card.SizeChanged += (_, e) =>
+        {
+            SetMiddleTrimmed(name, full, e.NewSize.Width - card.Padding.Left - card.Padding.Right);
+            AutomationProperties_SetName(name, "File name: " + full);
+        };
+        return name;
     }
 
     // Issue #207: the colour label, XMP xmp:Label, in Lightroom's words. A swatch
@@ -1702,6 +1727,7 @@ public static partial class IslandHost
             string props = Utf8(a.Properties, a.PropertiesLen);
             string streams = Utf8(a.Streams, a.StreamsLen);
             _metaMadeWith = Utf8(a.MadeWith, a.MadeWithLen);
+            string fileName = Utf8(a.FileName, a.FileNameLen);
             _metaAiGenerated = (a.Facts & MetaFactAiGenerated) != 0;
             _metaWhere = (a.Facts & MetaFactWhere) != 0
                 ? (a.WhereLat, a.WhereLon, (a.Facts & MetaFactAltitude) != 0 ? a.WhereAltitudeM : null)
@@ -1710,13 +1736,15 @@ public static partial class IslandHost
 
             // Native re-pushes on every layout; identical data must not rebuild the
             // pane, which would drop the keyboard focus sitting on one of its rows.
-            string fingerprint = string.Concat(a.Loading.ToString(), "\u0001", summary, "\u0001", props, "\u0001", streams);
+            string fingerprint = string.Concat(a.Loading.ToString(), "\u0001", fileName, "\u0001", summary, "\u0001",
+                                               props, "\u0001", streams);
             if (fingerprint == _metaLast)
             {
                 OpenAskedComment();
                 return 0;
             }
             _metaLast = fingerprint;
+            _metaFileName = fileName;
             // Another item (or a write landing, which re-reads): an editor open
             // on the old record would write the wrong file's value.
             if (summary.Length == 0) CancelMetaEdits();
@@ -2339,6 +2367,10 @@ internal struct ChromeMetaArgs
     public ulong MadeWith;
     public int MadeWithLen;
     public int Facts;
+    // The summary's header: the described file's name (chrome_host.h).
+    public ulong FileName;
+    public int FileNameLen;
+    public int Reserved;
 }
 
 [StructLayout(LayoutKind.Sequential)]
