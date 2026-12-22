@@ -21,6 +21,8 @@
 //     16384 px), multiband blending with bands from the overlap width.
 //  7. Crop to the largest rectangle inside the stitched area, or keep the
 //     full canvas with transparent edges.
+#include <opencv2/calib3d.hpp>
+#include <opencv2/imgproc/detail/gcgraph.hpp>
 #include <opencv2/features2d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/stitching/detail/autocalib.hpp>
@@ -129,6 +131,179 @@ cv::Rect crop_rect(const cv::Mat& mask) {
     }
   }
   return full;
+}
+
+// The gain solve is dense, over every block of every frame, so its time grows
+// with the cube of their number: blocks of 32 px for a few frames, larger ones
+// for many, kept under this many in all.
+constexpr double kMaxGainBlocks = 900;
+
+// cut_seams' first pass: its size in pixels, and the band each side of its
+// seam that the second pass decides again, in the first pass's pixels.
+constexpr double kCoarseCut = 12'000;
+constexpr int kCutBand = 4;
+
+int gain_block(const std::vector<cv::Size>& sizes) {
+  double area = 0;
+  for (const cv::Size& z : sizes) area += static_cast<double>(z.width) * z.height;
+  return std::max(32, static_cast<int>(std::ceil(std::sqrt(area / kMaxGainBlocks))));
+}
+
+// Who keeps a pixel two frames may share.
+enum : uchar { kNobody = 0, kFrameA = 1, kFrameB = 2, kOpen = 3 };
+
+// Settles every kOpen pixel of `owner` by the cheapest cut between the pixels
+// only A has and those only B has: where the two agree, or along an edge of
+// the scene, which hides it (the colour difference over the gradient, as
+// OpenCV's COST_COLOR_GRAD). Not cd::GraphCutSeamFinder: its max-flow runs on
+// floats, whose rounding can keep it finding ever smaller paths (a 12-photo
+// set never ended). Whole numbers always end.
+void cut_open(const cv::Mat& a, const cv::Mat& b, cv::Mat& owner) {
+  const int w = owner.cols, h = owner.rows;
+  cv::Mat node(h, w, CV_32S, cv::Scalar::all(-1));
+  int count = 0;
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      if (owner.at<uchar>(y, x) == kOpen) node.at<int>(y, x) = count++;
+    }
+  }
+  if (count == 0) return;
+  const auto squares = [](const cv::Mat& v) {
+    cv::Mat sq, one;
+    cv::multiply(v, v, sq);
+    cv::transform(sq, one, cv::Matx13f(1, 1, 1));
+    return one;
+  };
+  cv::Mat gx, gy;
+  {
+    cv::Mat g, t;
+    cv::Sobel(a, g, CV_32F, 1, 0);
+    cv::Sobel(b, t, CV_32F, 1, 0);
+    gx = squares(g) + squares(t);
+    cv::Sobel(a, g, CV_32F, 0, 1);
+    cv::Sobel(b, t, CV_32F, 0, 1);
+    gy = squares(g) + squares(t);
+  }
+  const cv::Mat apart = squares(a - b);
+  using weight = long long;
+  constexpr weight kSure = 100'000'000;
+  cv::detail::GCGraph<weight> graph;
+  graph.create(static_cast<unsigned>(count) + 2, static_cast<unsigned>(count) * 4 + 2);
+  for (int i = 0; i < count; ++i) graph.addVtx();
+  {  // The graph refuses to run without an edge (only lone pixels open).
+    const int u = graph.addVtx(), v = graph.addVtx();
+    graph.addEdges(u, v, 0, 0);
+  }
+  const auto price = [&](int y0, int x0, int y1, int x1, const cv::Mat& grad) {
+    const float d = apart.at<float>(y0, x0) + apart.at<float>(y1, x1);
+    const float g = grad.at<float>(y0, x0) + grad.at<float>(y1, x1) + 1.0f;
+    return static_cast<weight>(std::min(100.0f * (d / g + 1.0f), 1e6f));
+  };
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const int here = node.at<int>(y, x);
+      if (here < 0) continue;
+      if (x + 1 < w && node.at<int>(y, x + 1) >= 0) {
+        const weight c = price(y, x, y, x + 1, gx);
+        graph.addEdges(here, node.at<int>(y, x + 1), c, c);
+      }
+      if (y + 1 < h && node.at<int>(y + 1, x) >= 0) {
+        const weight c = price(y, x, y + 1, x, gy);
+        graph.addEdges(here, node.at<int>(y + 1, x), c, c);
+      }
+      weight to_a = 0, to_b = 0;
+      const auto beside = [&](int yy, int xx) {
+        if (yy < 0 || xx < 0 || yy >= h || xx >= w) return;
+        const uchar o = owner.at<uchar>(yy, xx);
+        if (o == kFrameA) to_a = kSure;
+        if (o == kFrameB) to_b = kSure;
+      };
+      beside(y, x - 1);
+      beside(y, x + 1);
+      beside(y - 1, x);
+      beside(y + 1, x);
+      if (to_a != 0 || to_b != 0) graph.addTermWeights(here, to_a, to_b);
+    }
+  }
+  graph.maxFlow();
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const int here = node.at<int>(y, x);
+      if (here >= 0) owner.at<uchar>(y, x) = graph.inSourceSegment(here) ? kFrameA : kFrameB;
+    }
+  }
+}
+
+// A cut for each pair of frames that still share pixels, the nearest pairs
+// first, so that in the end each pixel of the canvas comes from one frame.
+void cut_seams(const std::vector<cv::Mat>& images, const std::vector<cv::Point>& corners, std::vector<cv::UMat>& masks,
+               const progress_fn& progress, double from, double to) {
+  struct pair {
+    std::size_t a, b;
+    double apart;
+  };
+  const std::size_t m = images.size();
+  const auto box = [&](std::size_t i) { return cv::Rect(corners[i], images[i].size()); };
+  std::vector<pair> pairs;
+  for (std::size_t a = 0; a < m; ++a) {
+    for (std::size_t b = a + 1; b < m; ++b) {
+      const cv::Rect ra = box(a), rb = box(b);
+      if ((ra & rb).empty()) continue;
+      pairs.push_back({a, b, std::hypot(ra.x + ra.width / 2.0 - rb.x - rb.width / 2.0,
+                                        ra.y + ra.height / 2.0 - rb.y - rb.height / 2.0)});
+    }
+  }
+  std::sort(pairs.begin(), pairs.end(), [](const pair& x, const pair& y) { return x.apart < y.apart; });
+  std::vector<cv::Mat> own(m);
+  for (std::size_t i = 0; i < m; ++i) masks[i].copyTo(own[i]);
+  for (std::size_t k = 0; k < pairs.size(); ++k) {
+    step(progress, from + (to - from) * static_cast<double>(k) / static_cast<double>(pairs.size()));
+    const std::size_t a = pairs[k].a, b = pairs[k].b;
+    const cv::Rect both = box(a) & box(b);
+    cv::Rect part = cv::boundingRect(own[a](both - corners[a]) & own[b](both - corners[b]));
+    if (part.empty()) continue;
+    part += both.tl();
+    // Both frames over the shared part and one pixel round it, nothing where
+    // a frame does not reach.
+    const cv::Rect area(part.x - 1, part.y - 1, part.width + 2, part.height + 2);
+    const auto over = [&](const cv::Mat& from_mat, std::size_t i) {
+      cv::Mat out(area.size(), from_mat.type(), cv::Scalar::all(0));
+      const cv::Rect r = area & box(i);
+      from_mat(r - corners[i]).copyTo(out(r - area.tl()));
+      return out;
+    };
+    const cv::Mat ia = over(images[a], a), ib = over(images[b], b);
+    const cv::Mat ma = over(own[a], a) != 0, mb = over(own[b], b) != 0;
+    const auto owners = [](const cv::Mat& has_a, const cv::Mat& has_b) {
+      return cv::Mat((has_a & kFrameA) | (has_b & kFrameB));  // both: kOpen
+    };
+    cv::Mat owner = owners(ma, mb);
+    // First at about kCoarseCut pixels, then again at this size in a band
+    // around that seam: flow over a whole large overlap is slow.
+    const double shrink = std::sqrt(kCoarseCut / static_cast<double>(area.area()));
+    if (shrink < 0.7) {
+      const cv::Size z(std::max(3, cvRound(area.width * shrink)), std::max(3, cvRound(area.height * shrink)));
+      cv::Mat sa, sb, coarse;
+      cv::resize(ia, sa, z, 0, 0, cv::INTER_AREA);
+      cv::resize(ib, sb, z, 0, 0, cv::INTER_AREA);
+      cv::resize(owner, coarse, z, 0, 0, cv::INTER_NEAREST);
+      cut_open(sa, sb, coarse);
+      const cv::Mat band = cv::getStructuringElement(cv::MORPH_ELLIPSE, {2 * kCutBand + 1, 2 * kCutBand + 1});
+      cv::Mat near_a, near_b;
+      cv::dilate(coarse == kFrameA, near_a, band);
+      cv::dilate(coarse == kFrameB, near_b, band);
+      cv::resize(near_a, near_a, area.size(), 0, 0, cv::INTER_NEAREST);
+      cv::resize(near_b, near_b, area.size(), 0, 0, cv::INTER_NEAREST);
+      const cv::Mat open = owner == kOpen;
+      owner.setTo(kFrameA, open & near_a & ~near_b);
+      owner.setTo(kFrameB, open & near_b & ~near_a);
+    }
+    cut_open(ia, ib, owner);
+    const cv::Rect in = part - area.tl();
+    own[a](part - corners[a]).setTo(0, owner(in) == kFrameB);
+    own[b](part - corners[b]).setTo(0, owner(in) == kFrameA);
+  }
+  for (std::size_t i = 0; i < m; ++i) own[i].copyTo(masks[i]);
 }
 
 }  // namespace
@@ -262,15 +437,21 @@ merged stitch(std::vector<frame>& frames, const pano_options& opt, const progres
       }
     }
     seam_imgs.clear();
-    // Per-channel gains in 32 px blocks, fed twice (OpenCV's default kind).
-    cv::Ptr<cd::ExposureCompensator> comp = cv::makePtr<cd::BlocksChannelsCompensator>(32, 32, 2);
+    step(progress, 0.44);
+    // Per-channel gains in blocks, fed twice (OpenCV's default kind).
+    const int block = gain_block(sizes);
+    cv::Ptr<cd::ExposureCompensator> comp = cv::makePtr<cd::BlocksChannelsCompensator>(block, block, 2);
     comp->feed(corners, images_warped, masks_warped);
     step(progress, 0.5);
     {
-      std::vector<cv::UMat> images_f(m);
-      for (std::size_t i = 0; i < m; ++i) images_warped[i].convertTo(images_f[i], CV_32F);
-      cd::GraphCutSeamFinder seams(cd::GraphCutSeamFinderBase::COST_COLOR_GRAD);
-      seams.find(images_f, corners, masks_warped);
+      // Seams on the pictures as they will be joined: gains applied, so that a
+      // difference in exposure is not mistaken for one in the scene.
+      std::vector<cv::Mat> images_f(m);
+      for (std::size_t i = 0; i < m; ++i) {
+        comp->apply(static_cast<int>(i), corners[i], images_warped[i], masks_warped[i]);
+        images_warped[i].getMat(cv::ACCESS_READ).convertTo(images_f[i], CV_32F);
+      }
+      cut_seams(images_f, corners, masks_warped, progress, 0.5, 0.6);
     }
     images_warped.clear();
     step(progress, 0.6);
@@ -408,8 +589,6 @@ merged stitch(std::vector<frame>& frames, const pano_options& opt, const progres
   }
   return out;
 }
-
-bool available() noexcept { return true; }
 
 pair_overlap measure_overlap(frame& a, frame& b) {
   pair_overlap out;

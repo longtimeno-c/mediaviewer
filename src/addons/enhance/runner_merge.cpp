@@ -100,6 +100,68 @@ std::string why(status s) {
   }
 }
 
+// The person's marks as the merge reads them: stills only, and a JPEG whose
+// RAW lies beside it (a paired stop is marked by its JPEG) with that RAW.
+std::vector<std::string> with_raw_twins(const std::vector<std::string>& marked) {
+  const auto stem = [](const std::string& p) {
+    const std::size_t dot = p.rfind('.');
+    return lower(dot == std::string::npos ? p : p.substr(0, dot));
+  };
+  std::vector<std::string> out;
+  std::map<std::string, std::map<std::string, std::string>> raws;  // folder -> stem -> RAW
+  for (const std::string& p : marked) {
+    if (p.rfind("photos:", 0) == 0) {
+      out.push_back(p);
+      continue;
+    }
+    const std::size_t slash = p.find_last_of("/\\");
+    if (!still_name(slash == std::string::npos ? p : p.substr(slash + 1))) continue;
+    out.push_back(p);
+    if (merge::is_raw_name(p)) continue;
+    const std::string dir = slash == std::string::npos ? std::string() : p.substr(0, slash);
+    auto it = raws.find(dir);
+    if (it == raws.end()) {
+      it = raws.emplace(dir, std::map<std::string, std::string>{}).first;
+      for (const std::string& f : folder_stills(p)) {
+        if (merge::is_raw_name(f)) it->second.emplace(stem(f), f);
+      }
+    }
+    if (const auto twin = it->second.find(stem(p)); twin != it->second.end()) out.push_back(twin->second);
+  }
+  return out;  // one_per_shot keeps the RAW of each pair
+}
+
+merge::frame small_frame(const run_port& port, const std::string& path) {
+  merge::frame f;
+  if (auto pic = port.small(path, 512)) {
+    f.width = pic->width;
+    f.height = pic->height;
+    f.srgb = std::move(pic->rgb);
+  }
+  return f;
+}
+
+// What the pictures of a marked set say, where the tags may mislead (a
+// panorama in automatic exposure steps like a bracket; many cameras write no
+// focus distance): neighbours that overlap but move are a panorama, the same
+// view is a bracket when its exposures differ, else a focus stack. nullopt
+// when no pair could be matched.
+std::optional<merge::kind> seen_kind(const run_port& port, std::span<const merge::shot> shots) {
+  if (!port.small || shots.size() < 2) return std::nullopt;
+  std::size_t moved = 0, same = 0;
+  merge::frame last = small_frame(port, shots[0].path);
+  for (std::size_t i = 1; i < std::min<std::size_t>(shots.size(), 5); ++i) {
+    merge::frame next = small_frame(port, shots[i].path);
+    const merge::pair_overlap p = merge::measure_overlap(last, next);
+    if (p.matched) ++(merge::overlap_ok(p) ? moved : same);
+    last = std::move(next);
+  }
+  if (moved + same == 0) return std::nullopt;
+  if (moved > same) return merge::kind::panorama;
+  const merge::kind by_tags = merge::guess_kind(shots);
+  return by_tags == merge::kind::hdr ? by_tags : merge::kind::focus;
+}
+
 // How many neighbours each way the search reads at most.
 constexpr std::size_t kLookAround = 80;
 
@@ -110,18 +172,23 @@ std::optional<merge_found> job_runner::find_merge(const std::string& path, const
   tag_reader tags(port_);
   // The person's marks: their set, the kind guessed from its tags.
   if (marked.size() >= merge::kMinFrames) {
-    std::vector<std::string> paths = merge::one_per_shot(marked);
+    std::vector<std::string> paths = merge::one_per_shot(with_raw_twins(marked));
     if (paths.size() < merge::kMinFrames) return std::nullopt;
     std::vector<merge::shot> shots;
     for (const std::string& p : paths) {
       if (shots.size() >= 300) break;  // the card says how many it takes
       std::optional<merge::shot> s = tags.shot_of(p);
-      shots.push_back(s ? std::move(*s) : merge::shot{p});
+      if (!s) {
+        s.emplace();
+        s->path = p;
+      }
+      shots.push_back(std::move(*s));
     }
     merge::sort_by_time(shots);
     merge_found f;
     f.marked = true;
-    f.k = merge::guess_kind(shots);
+    f.k = seen_kind(port_, shots).value_or(merge::guess_kind(shots));
+    if (!merge::built(f.k)) f.k = merge::kind::hdr;
     for (const merge::shot& s : shots) f.paths.push_back(s.path);
     if (paths.size() > shots.size()) f.paths.insert(f.paths.end(), paths.begin() + shots.size(), paths.end());
     f.what = merge::describe(f.k, shots, true);
@@ -183,13 +250,7 @@ std::optional<merge_found> job_runner::find_merge(const std::string& path, const
       const std::optional<merge::group> run = merge::group_of(runs, mine);
       if (!run || !port_.small) return std::nullopt;
       std::vector<merge::frame> small(run->count);
-      for (std::size_t i = 0; i < run->count; ++i) {
-        auto pic = port_.small(shots[run->first + i].path, 512);
-        if (!pic) return std::nullopt;
-        small[i].width = pic->width;
-        small[i].height = pic->height;
-        small[i].srgb = std::move(pic->rgb);
-      }
+      for (std::size_t i = 0; i < run->count; ++i) small[i] = small_frame(port_, shots[run->first + i].path);
       const std::size_t pairs = run->count - 1;
       const std::unique_ptr<bool[]> ok(new bool[pairs]());
       for (std::size_t i = 0; i < pairs; ++i) ok[i] = merge::overlap_ok(merge::measure_overlap(small[i], small[i + 1]));
@@ -197,6 +258,7 @@ std::optional<merge_found> job_runner::find_merge(const std::string& path, const
       g = merge::group_of(pieces, mine);
       if (!g) return std::nullopt;
     }
+    if (!merge::built(g->k)) return std::nullopt;
     merge_found f;
     f.k = g->k;
     const std::span<const merge::shot> members(shots.data() + g->first, g->count);

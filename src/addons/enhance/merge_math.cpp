@@ -143,37 +143,25 @@ float linear_to_srgb(float v) noexcept {
   return 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
 }
 
-std::vector<double> fusion_stops(double dark, double bright, double step, std::size_t max_count) {
-  std::vector<double> out;
-  if (!(step > 0) || max_count == 0) return {0.0};
-  // The darkest exposure brings `bright` down to 0.85 (no highlight clips);
-  // the brightest lifts `dark` to 0.18 (shadows reach mid-grey's
-  // neighbourhood). Neither past what the merged picture itself needs.
-  double lo = 0, hi = 0;
-  if (bright > 0) lo = std::min(0.0, std::log2(0.85 / bright));
-  if (dark > 0) hi = std::max(0.0, std::log2(0.18 / dark));
-  lo = std::max(lo, -8.0);
-  hi = std::min(hi, 6.0);
-  const std::size_t below = static_cast<std::size_t>(std::ceil(-lo / step - 1e-9));
-  const std::size_t above = static_cast<std::size_t>(std::ceil(hi / step - 1e-9));
-  std::size_t n = below + above + 1;
-  double s = step;
-  if (n > max_count && max_count >= 2) {
-    // Fewer exposures, spread wider.
-    s = (hi - lo) / static_cast<double>(max_count - 1);
-    n = max_count;
-    for (std::size_t i = 0; i < n; ++i) out.push_back(lo + s * static_cast<double>(i));
-    // Keep 0 exactly: move the nearest stop onto it.
-    auto it = std::min_element(out.begin(), out.end(), [](double a, double b) { return std::fabs(a) < std::fabs(b); });
-    *it = 0.0;
-    std::sort(out.begin(), out.end());
-    return out;
-  }
-  for (std::size_t i = below; i > 0; --i) out.push_back(-s * static_cast<double>(i) < lo ? lo : -s * static_cast<double>(i));
-  out.push_back(0.0);
-  for (std::size_t i = 1; i <= above; ++i) out.push_back(s * static_cast<double>(i) > hi ? hi : s * static_cast<double>(i));
-  out.erase(std::unique(out.begin(), out.end(), [](double a, double b) { return std::fabs(a - b) < 1e-9; }), out.end());
-  return out;
+tone_curve tone_curve::fit(double dark, double middle, double bright, bool vivid) noexcept {
+  tone_curve c;
+  c.mid = middle;
+  // A third of a stop up: what a camera's own curve adds to its middle tones,
+  // which linear light lacks.
+  c.to = std::clamp(middle + 1.0 / 3, std::log2(0.14), std::log2(0.36));
+  // The brightest light stops short of white: the detail on it needs room.
+  const double top = std::log2(0.75), floor = std::log2(vivid ? 0.022 : 0.016);
+  if (bright > middle) c.above = std::clamp((top - c.to) / (bright - middle), 0.15, 1.0);
+  if (dark < middle) c.below = std::clamp((c.to - floor) / (middle - dark), 0.3, 1.0);
+  return c;
+}
+
+double tone_curve::at(double stops) const noexcept {
+  // One slope runs into the other over about a stop and a half (a softplus).
+  constexpr double kBlend = 0.5;
+  const double d = stops - mid;
+  const double up = d > 30 * kBlend ? d : kBlend * std::log1p(std::exp(d / kBlend));
+  return to + below * d + (above - below) * (up - kBlend * std::log(2.0));
 }
 
 }  // namespace mv::enhance::merge

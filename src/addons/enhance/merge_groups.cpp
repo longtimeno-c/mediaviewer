@@ -194,9 +194,16 @@ std::vector<group> exposure_and_focus_groups(std::span<const shot> shots) {
         lo = *std::min_element(seen.begin(), seen.end());
         hi = *std::max_element(seen.begin(), seen.end());
       }
-      if (n >= kMinFrames && hi - lo >= kBracketStepEv) {
-        bool mode = true;
-        for (std::size_t k = s; k < e; ++k) mode = mode && shots[k].auto_bracket;
+      // A bracket is set by someone: the camera's bracket mode, a bias that
+      // steps, or manual exposure. Automatic exposure that followed the light
+      // from one picture to the next is not one.
+      bool mode = true, manual = true, biased = false;
+      for (std::size_t k = s; k < e; ++k) {
+        mode = mode && shots[k].auto_bracket;
+        manual = manual && shots[k].manual;
+        biased = biased || (shots[k].has_bias && shots[s].has_bias && std::fabs(shots[k].bias_ev - shots[s].bias_ev) >= kSameEv);
+      }
+      if (n >= kMinFrames && hi - lo >= kBracketStepEv && (mode || manual || biased)) {
         out.push_back(group{kind::hdr, s, n, mode ? 1.0 : 0.7});
         s = e;
       } else {
@@ -281,7 +288,9 @@ std::optional<group> group_of(std::span<const group> groups, std::size_t index) 
 // ---- reading tags ------------------------------------------------------------------
 
 namespace {
-constexpr std::array<const char*, 22> kKeys{
+constexpr std::array<const char*, 24> kKeys{
+    "File.PixelWidth",
+    "File.PixelHeight",
     "Exif.Photo.DateTimeOriginal",
     "Exif.Photo.SubSecTimeOriginal",
     "Exif.Photo.ExposureTime",
@@ -385,6 +394,7 @@ shot shot_from_tags(std::string path, std::span<const tag_pair> tags) {
     s.has_bias = true;
   }
   if (auto v = rational(get("Exif.Photo.ExposureMode")); v && *v == 2) s.auto_bracket = true;
+  if (auto v = rational(get("Exif.Photo.ExposureMode")); v && *v == 1) s.manual = true;
   if (auto v = rational(get("Exif.Photo.FocalLength")); v && *v > 0 && std::isfinite(*v)) s.focal_mm = *v;
   s.camera = std::string(trim(get("Exif.Image.Model")));
   s.lens = std::string(trim(get("Exif.Photo.LensModel")));
@@ -405,8 +415,10 @@ shot shot_from_tags(std::string path, std::span<const tag_pair> tags) {
     focus = *ax >= 4294967295.0 ? kInf : *ax;
   }
   s.focus_m = focus;
-  if (auto w = rational(get("Exif.Photo.PixelXDimension")); w && *w > 0 && *w < 1e6) {
-    if (auto h = rational(get("Exif.Photo.PixelYDimension")); h && *h > 0 && *h < 1e6) {
+  // The file's own size first: EXIF often keeps the camera's after a resize.
+  const bool own = !get("File.PixelWidth").empty() && !get("File.PixelHeight").empty();
+  if (auto w = rational(get(own ? "File.PixelWidth" : "Exif.Photo.PixelXDimension")); w && *w > 0 && *w < 1e6) {
+    if (auto h = rational(get(own ? "File.PixelHeight" : "Exif.Photo.PixelYDimension")); h && *h > 0 && *h < 1e6) {
       s.width = static_cast<std::uint32_t>(*w);
       s.height = static_cast<std::uint32_t>(*h);
       if (auto o = rational(get("Exif.Image.Orientation")); o && *o >= 5 && *o <= 8) std::swap(s.width, s.height);

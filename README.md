@@ -332,6 +332,7 @@ The optional **Driftwire** add-on sends photos, video and audio to another Media
 
 The optional **Enhance** add-on writes a restored copy of what is on screen: a photo or an old phone clip at twice the size with the detail filled in, or the wind, hiss and room noise taken out of a voice memo, an interview or a clip's soundtrack.
 
+- **Several photos into one.** Mark a bracket, a sweep or a focus series and merge it into an HDR photo, a panorama or a focus stack. Often you don't have to mark anything: Enhance notices the group from the photo you are on. Moving people are taken from one frame, RAW files are merged from their full range, and no model has to be downloaded.
 - **Never the original.** The result is a new file beside it, `-enhance` in its name. Clean up just a clip's sound and its picture stays exactly as it was.
 - **Up to 4K video and 100-megapixel photos.** Choose the same size with more detail, twice or four times the size; Enhance tells you how long is left. A photo keeps its date, place and camera details.
 - **A choice of models.** Video comes with a quick model and a slower one that draws finer detail; photos with Sharpen & restore or Real-ESRGAN for detail, and more ways to restore them in Edit. Pick per kind, and switch whenever you like.

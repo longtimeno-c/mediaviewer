@@ -721,7 +721,7 @@ std::string lower_first(std::string s) {
 }
 
 void choice_node(json::writer& w, const std::string& id, const char* label,
-                 std::initializer_list<std::pair<const char*, const char*>> options, const std::string& value,
+                 const std::vector<std::pair<std::string, std::string>>& options, const std::string& value,
                  bool disabled) {
   w.begin_object().key("type").string("choice").key("id").string(id).key("label").string(label);
   w.key("options").begin_array();
@@ -742,8 +742,11 @@ void toggle_node(json::writer& w, const std::string& id, const char* label, bool
 void merge_card_tree(json::writer& w, const merge_card& m, bool busy) {
   begin_stack(w, "card.merge", "vertical", 8);
   if (!m.what.empty()) text(w, "merge.what", m.what, "secondary");
-  choice_node(w, "merge.kind", "Merge as", {{"hdr", "HDR"}, {"panorama", "Panorama"}, {"focus", "Focus stack"}},
-              m.kind, busy);
+  std::vector<std::pair<std::string, std::string>> kinds;
+  for (const std::string& k : m.kinds) {
+    kinds.emplace_back(k, k == "hdr" ? "HDR" : k == "panorama" ? "Panorama" : "Focus stack");
+  }
+  if (kinds.size() > 1) choice_node(w, "merge.kind", "Merge as", kinds, m.kind, busy);
   if (m.kind == "hdr") {
     choice_node(w, "merge.look", "Look", {{"natural", "Natural"}, {"vivid", "Vivid"}}, m.look, busy);
     toggle_node(w, "merge.deghost", "Remove ghosts", m.deghost, busy);

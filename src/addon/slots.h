@@ -222,7 +222,8 @@ class slot_registry {
   // value = `value_json`, one JSON object of at most kMaxScreenCommand bytes:
   // Enhance's {"photo": "remove", "run": true}). not_found for an add-on
   // without such a screen; invalid_arg for a value that is not an object.
-  static constexpr std::size_t kMaxScreenCommand = 4096;
+  // (64 KiB: Enhance's Merge card gets the marked photos' paths.)
+  static constexpr std::size_t kMaxScreenCommand = 64 * 1024;
   status screen_command(const std::string& addon_id, const std::string& screen_id, const std::string& path,
                         const std::string& value_json, float width_pt, float scale);
 

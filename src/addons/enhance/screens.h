@@ -181,6 +181,7 @@ inline constexpr const char* kCardsRoot = "cards";
 struct merge_card {
   std::size_t count = 0;
   std::string kind = "hdr";  // merge::kind_name
+  std::vector<std::string> kinds{"hdr", "panorama", "focus"};  // the choices: what this build merges
   std::string what;
   std::string look = "natural";
   bool deghost = true;

@@ -260,6 +260,10 @@ const mv_host_api*, mv_addon_api* out)`; it links nothing of the core.
   `_mask` / `_extend` (an opaque blob: host and core are built together); the Mac host sets them
   directly (`addon_media::set_*`). `still_faces` / `mv_eyes_json`: `MV_ERR_NOT_FOUND` without the
   pack, refused while People is off.
+- **Merging photos (Enhance).** `still_open_as_shot` reads a still without the edit in progress, or a
+  RAW's linear 16-bit develop (`still_pixels16`); `tag_values` gives raw Exiv2 values by key, and the
+  file's own `File.PixelWidth`/`Height`; `still_write_merged` publishes one new photo with the first
+  source's metadata and all sources' names in XMP. Appended without a version bump.
 - **`mv_addon_api`**: `id`, `version`, `shutdown` (`[ui-thread]`), and `query(interface_id)` →
   `"mv.import.1"`, `"mv.ai.1"` ([17](17-local-ai-search.md)) or `"mv.slots.1"`. The AI pack also
   exports `mv_ai_reader_get`, a read-only instance for the Final Cut Pro agent. Optional

@@ -1216,7 +1216,8 @@ typedef struct mv_host_api {
   /* [worker-thread] A file's tags by key, as Exiv2 names them
    * ("Exif.Photo.ExposureBiasValue", "Exif.CanonFi.FocusDistanceUpper",
    * "Xmp.aux.ApproximateFocusDistance"): a JSON object of the keys found and
-   * their raw values ({"Exif.Photo.ExposureTime":"1/250"}), at most 64 keys,
+   * their raw values ({"Exif.Photo.ExposureTime":"1/250"}), at most 64 keys
+   * (also "File.PixelWidth" and "File.PixelHeight", as stored),
    * NUL-terminated into `out_json`. `*out_needed` is the size with its NUL;
    * MV_ERR_INVALID_ARG when `capacity` is short. MV_ERR_IO when the file
    * cannot be read. The file's sidecar wins, as the Info pane reads it. */

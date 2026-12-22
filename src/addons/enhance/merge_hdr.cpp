@@ -22,11 +22,13 @@
 //     longer exposure has less noise). Deghosting: where a frame disagrees
 //     with what the frames nearer the reference agreed (by more than noise
 //     allows), it is left out there, under a feathered mask.
-//  6. Tone map: exposures made from the merged light (about 1.5 stops apart,
-//     covering its range) fused in a Laplacian pyramid on luminance
-//     (Mertens' weights: well exposed, local contrast), then the colour put
-//     back by ratio. Natural: the metered frame's brightness, gentle
-//     contrast. Vivid: more local contrast and colour.
+//  6. Tone map: the light and the detail apart (a guided filter on
+//     luminance in stops), the light brought into a picture's range by
+//     tone_curve (merge.h), the detail kept, the colour put back by ratio.
+//     Not exposure fusion (Mertens), tried first: on real brackets it came
+//     out grey and flat, with halos round dark objects. Vivid: more local
+//     contrast and colour.
+
 #include <opencv2/calib3d.hpp>
 #include <opencv2/features2d.hpp>
 #include <opencv2/imgproc.hpp>
@@ -46,6 +48,10 @@ namespace {
 using cvx::step;
 
 constexpr int kAlignEdge = 1600;
+// Light under this share of the clip level is too dark to compare.
+constexpr float kDarkest = 0.003f;
+// A colour balance this far apart is another thing, not noise.
+constexpr double kTintApart = 0.12;
 
 struct work {
   std::size_t n = 0;
@@ -57,6 +63,7 @@ struct work {
   std::vector<double> gain;        // frame light / reference light
   std::vector<float> clip;         // each frame's clipping level, linear
   std::vector<cv::Mat> ghost;      // per frame at the align scale, 0..1 (empty: none)
+  cv::Mat hole;                    // where the reference clipped and no other frame may fill in, 0..1 (empty: none)
   cv::Mat response;                // JPEG / HEIC: 256x1 CV_32FC3, encoded -> linear
   std::size_t ref = 0;
   std::size_t metered = 0;  // the frame the camera metered (bias nearest 0)
@@ -129,34 +136,46 @@ cv::Mat align_pair(const cv::Mat& ref8, const cv::Mat& ref_valid, const cv::Mat&
   } catch (const cv::Exception&) {
   }
   // ECC on the exposure-matched luminance, coarse then fine, over the pixels
-  // both saw (template mask: the reference's; input mask: the frame's).
+  // both saw and that agree so far: ECC fits every pixel it is given, so
+  // something that moved would pull the whole frame with it. A level is kept
+  // only where it lines the frames up better.
   cv::Mat warp32;
   warp.convertTo(warp32, CV_32F);
   for (const double s : {0.25, 0.5, 1.0}) {
     cv::Mat a, b, am, bm;
-    if (s < 1.0) {
-      cv::resize(ref8, a, cv::Size(), s, s, cv::INTER_AREA);
-      cv::resize(f8, b, cv::Size(), s, s, cv::INTER_AREA);
-      cv::resize(f_valid, bm, b.size(), 0, 0, cv::INTER_NEAREST);
-    } else {
-      a = ref8;
-      b = f8;
-      bm = f_valid;
-    }
+    cv::resize(ref8, a, cv::Size(), s, s, cv::INTER_AREA);
+    cv::resize(f8, b, cv::Size(), s, s, cv::INTER_AREA);
+    cv::resize(ref_valid, am, a.size(), 0, 0, cv::INTER_NEAREST);
+    cv::resize(f_valid, bm, b.size(), 0, 0, cv::INTER_NEAREST);
     if (std::min(a.cols, a.rows) < 64) continue;
-    cv::Mat w = warp32.clone();
-    // To this level's pixels.
-    const std::array<double, 9> lvl = scale_homography(cvx::arr9(w), s);
-    w = cvx::mat9(lvl);
-    w.convertTo(w, CV_32F);
+    cv::GaussianBlur(a, a, cv::Size(5, 5), 0);
+    cv::GaussianBlur(b, b, cv::Size(5, 5), 0);
+    const auto residual = [&](const cv::Mat& w, cv::Mat& diff, cv::Mat& seen) {
+      cv::Mat bw;
+      cv::warpPerspective(b, bw, w, a.size(), cv::INTER_LINEAR | cv::WARP_INVERSE_MAP);
+      cv::warpPerspective(bm, seen, w, a.size(), cv::INTER_NEAREST | cv::WARP_INVERSE_MAP);
+      seen &= am;
+      cv::absdiff(a, bw, diff);
+      cv::Mat capped = cv::min(diff, 16);
+      return cv::countNonZero(seen) > 400 ? cv::mean(capped, seen)[0] : 1e9;
+    };
+    cv::Mat w;
+    cvx::mat9(scale_homography(cvx::arr9(warp32), s)).convertTo(w, CV_32F);
     try {
-      cv::Mat af, bf;
-      a.convertTo(af, CV_32F, 1.0 / 255);
-      b.convertTo(bf, CV_32F, 1.0 / 255);
-      cv::findTransformECC(af, bf, w, cv::MOTION_HOMOGRAPHY,
-                           cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 80, 1e-6), bm, 5);
-      const std::array<double, 9> back = scale_homography(cvx::arr9(w), 1.0 / s);
-      cvx::mat9(back).convertTo(warp32, CV_32F);
+      cv::Mat diff, seen;
+      const double before = residual(w, diff, seen);
+      cv::Mat agree = (diff < 24) & seen;
+      cv::erode(agree, agree, cv::Mat(), cv::Point(-1, -1), 2);
+      cv::Mat use;  // in the frame's own pixels, as findTransformECC asks
+      cv::warpPerspective(agree, use, w, b.size(), cv::INTER_NEAREST);
+      if (cv::countNonZero(use) < 1000) continue;
+      cv::Mat found = w.clone();
+      cv::findTransformECC(a, b, found, cv::MOTION_HOMOGRAPHY,
+                           cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, s < 1.0 ? 50 : 15, 1e-5), use,
+                           1);
+      if (residual(found, diff, seen) < before) {
+        cvx::mat9(scale_homography(cvx::arr9(found), 1.0 / s)).convertTo(warp32, CV_32F);
+      }
     } catch (const cv::Exception&) {
       // Keep what the coarser level or the features found.
     }
@@ -216,21 +235,39 @@ cv::Mat apply_response(const cv::Mat& rgb8, const cv::Mat& resp) {
 // reference in exposure order; each is compared with the consensus of the
 // frames nearer the reference (where both saw well) and, where it agrees,
 // adds to it.
+// `tint` is each frame's colour balance (red against blue, -1..1): a blue
+// thing in front of a brown one of the same brightness moved as well.
 void find_ghosts(work& wk, const std::vector<cv::Mat>& rad_small, const std::vector<cv::Mat>& valid_small,
-                 const std::vector<std::size_t>& order) {
+                 const std::vector<cv::Mat>& tint,
+                 const std::vector<cv::Mat>& clipped, const std::vector<std::size_t>& order) {
   const std::size_t r_pos =
       static_cast<std::size_t>(std::find(order.begin(), order.end(), wk.ref) - order.begin());
   const cv::Size sz = rad_small[wk.ref].size();
   const int radius = std::max(3, static_cast<int>(std::lround(0.006 * std::max(sz.width, sz.height))));
   const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(2 * radius + 1, 2 * radius + 1));
   wk.ghost.assign(wk.n, cv::Mat());
+  // Where the reference clipped (in any channel), the light is at least what it
+  // reads, and where it was black at most the floor: a frame that reads far
+  // below the one or above the other shows something else there.
+  const float floor = wk.clip[wk.ref] * kDarkest;
+  const cv::Mat at_most = rad_small[wk.ref] <= floor;
+  const cv::Mat& ref_clipped = clipped[wk.ref];
+  // How far some frame still shows each place, 0..1.
+  cv::Mat covered;
+  cv::Mat(~ref_clipped).convertTo(covered, CV_32F, 1.0 / 255);
+  cv::Mat ref_soft;
+  cv::GaussianBlur(rad_small[wk.ref], ref_soft, cv::Size(0, 0), 1.5);
   for (const int dir : {-1, +1}) {
     cv::Mat cons = rad_small[wk.ref].clone();
     cv::Mat cons_ok = valid_small[wk.ref].clone();
+    cv::Mat cons_tint = tint[wk.ref].clone();
     for (std::ptrdiff_t p = static_cast<std::ptrdiff_t>(r_pos) + dir; p >= 0 && p < static_cast<std::ptrdiff_t>(order.size());
          p += dir) {
       const std::size_t j = order[static_cast<std::size_t>(p)];
-      cv::Mat both = cons_ok & valid_small[j];
+      // A clipped frame is compared as well: the dark parts between its clipped
+      // ones (print on a bright box) count in the merge. Turning down a clipped
+      // pixel by mistake costs nothing.
+      cv::Mat both = cons_ok & (valid_small[j] | clipped[j]);
       // Log difference, smoothed so sensor noise does not read as motion.
       cv::Mat a, b, la, lb;
       const double eps = 0.004 / std::max(1e-6, wk.gain[j]) + 0.0005;
@@ -239,111 +276,101 @@ void find_ghosts(work& wk, const std::vector<cv::Mat>& rad_small, const std::vec
       cv::log(a + eps, la);
       cv::log(b + eps, lb);
       cv::Mat diff = cv::abs(la - lb);
-      // 0.35 in natural log is half a stop: far above a well-exposed
-      // pixel's noise, below anything that moved.
-      cv::Mat bad = (diff > 0.35) & both;
+      // 0.22 in natural log is a third of a stop: above a well-exposed
+      // pixel's noise once smoothed, below nearly anything that moved.
+      cv::Mat bad = (diff > 0.22) & both;
+      bad |= (cv::abs(cons_tint - tint[j]) > kTintApart) & both;
+      bad |= ref_clipped & (b < ref_soft * 0.7f);
+      bad |= at_most & valid_small[j] & (b > floor * 3);
       cv::morphologyEx(bad, bad, cv::MORPH_OPEN, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
-      cv::dilate(bad, bad, kernel);
+      // A moved thing agrees with what it hid in places: the gaps between the
+      // places it does not are it as well.
+      cv::dilate(bad, bad, kernel, cv::Point(-1, -1), 3);
+      cv::erode(bad, bad, kernel, cv::Point(-1, -1), 2);
       cv::Mat g;
       bad.convertTo(g, CV_32F, 1.0 / 255);
       cv::GaussianBlur(g, g, cv::Size(0, 0), radius);
       cv::threshold(g * 1.6, g, 1.0, 1.0, cv::THRESH_TRUNC);
       if (cv::countNonZero(bad) > 0) wk.ghost[j] = g;
+      cv::Mat sees;
+      valid_small[j].convertTo(sees, CV_32F, 1.0 / 255);
+      covered = cv::max(covered, sees.mul(1.0f - g));
       // Where this frame agrees and the consensus had nothing, it adds.
       cv::Mat add = valid_small[j] & ~cons_ok & ~bad;
       rad_small[j].copyTo(cons, add);
+      tint[j].copyTo(cons_tint, add);
       cons_ok |= add;
     }
   }
+  cv::Mat hole = covered < 0.05;
+  if (cv::countNonZero(hole) > 0) {
+    cv::dilate(hole, hole, cv::Mat(), cv::Point(-1, -1), 2);
+    hole.convertTo(wk.hole, CV_32F, 1.0 / 255);
+    cv::GaussianBlur(wk.hole, wk.hole, cv::Size(0, 0), 2.0);
+  }
 }
 
-// Luminance-only exposure fusion of exposures made from `y` (linear), then
-// the colour put back by ratio. `y` is the merged luminance at the base
-// exposure (metered frame = 1).
-cv::Mat fuse_tone(const cv::Mat& rgb, const std::string& look, const progress_fn& progress, double p0, double p1) {
+// The light and the detail, apart: the light (large areas, in stops, found
+// with an edge-aware filter so that nothing glows along an edge) is brought
+// into a print's range by tone_curve, the detail stays as it was. `rgb` is
+// linear at the metered frame's exposure.
+cv::Mat tone_map(const cv::Mat& rgb, const std::string& look, const progress_fn& progress, double p0, double p1) {
   const bool vivid = look == "vivid";
-  cv::Mat y = cvx::luminance(rgb);
-  // The scene's range from a small copy.
-  double s = 1;
-  cv::Mat ys = cvx::shrink(y, 1024, s);
-  std::vector<float> v(ys.begin<float>(), ys.end<float>());
-  v.erase(std::remove_if(v.begin(), v.end(), [](float x) { return !(x > 0) || !std::isfinite(x); }), v.end());
-  double dark = 0.01, bright = 1.0;
-  if (!v.empty()) {
-    auto at = [&](double q) {
-      auto it = v.begin() + static_cast<std::ptrdiff_t>(std::clamp(q, 0.0, 1.0) * static_cast<double>(v.size() - 1));
-      std::nth_element(v.begin(), it, v.end());
-      return static_cast<double>(*it);
-    };
-    dark = at(0.02);
-    bright = at(0.997);
-  }
-  const std::vector<double> stops = fusion_stops(dark, bright, vivid ? 1.2 : 1.5, 7);
-  const int levels = cvx::pyramid_levels(y.cols, y.rows, vivid ? 8 : 24);
-  // Pass 1: the weights' sum.
-  const auto make = [&](double stop, cv::Mat& enc, cv::Mat& wgt) {
-    const float k = static_cast<float>(std::pow(2.0, stop));
-    enc.create(y.size(), CV_32F);
-    y.forEach<float>([&](const float& l, const int* p) {
-      enc.at<float>(p[0], p[1]) = linear_to_srgb(std::clamp(l * k, 0.0f, 1.0f));
-    });
-    cv::Mat lap;
-    cv::Laplacian(enc, lap, CV_32F, 3);
-    cv::Mat con = cv::abs(lap);
-    cv::Mat well(enc.size(), CV_32F);
-    const float sigma = vivid ? 0.22f : 0.2f;
-    enc.forEach<float>([&](const float& e, const int* p) {
-      const float d = e - 0.5f;
-      well.at<float>(p[0], p[1]) = std::exp(-(d * d) / (2 * sigma * sigma));
-    });
-    // Mertens' weights: contrast^wc x well-exposedness; natural leans on
-    // well-exposedness so global contrast stays.
-    cv::Mat c;
-    cv::pow(con + 1e-4f, vivid ? 1.0 : 0.5, c);
-    wgt = c.mul(well) + 1e-12f;
+  const auto stops_of = [](const cv::Mat& lum) {
+    cv::Mat l;
+    cv::log(cv::max(lum, 1e-5f), l);
+    return cv::Mat(l * (1.0 / std::log(2.0)));
   };
-  cv::Mat wsum = cv::Mat::zeros(y.size(), CV_32F);
-  for (std::size_t i = 0; i < stops.size(); ++i) {
-    cv::Mat enc, wgt;
-    make(stops[i], enc, wgt);
-    wsum += wgt;
-    step(progress, p0 + (p1 - p0) * 0.4 * static_cast<double>(i + 1) / static_cast<double>(stops.size()));
+  const cv::Mat y = cvx::luminance(rgb);
+  const cv::Mat l = stops_of(y);
+  step(progress, p0 + (p1 - p0) * 0.2);
+  // A guided filter (He, Sun, Tang) of the stops by themselves, its line fitted
+  // on a small copy ("Fast Guided Filter") and applied at full size.
+  cv::Mat a, b;
+  std::vector<float> light;
+  {
+    double s = 1;
+    const cv::Mat small = stops_of(cvx::luminance(cvx::shrink(rgb, 1024, s)));
+    const int radius = std::max(4, std::max(small.cols, small.rows) / 28);
+    const cv::Size box(2 * radius + 1, 2 * radius + 1);
+    const double soft = 0.6 * 0.6;  // steps under about 0.6 stop are detail
+    cv::Mat mean, mean2;
+    cv::boxFilter(small, mean, CV_32F, box, cv::Point(-1, -1), true, cv::BORDER_REFLECT);
+    cv::boxFilter(small.mul(small), mean2, CV_32F, box, cv::Point(-1, -1), true, cv::BORDER_REFLECT);
+    const cv::Mat var = cv::max(mean2 - mean.mul(mean), 0.0f);
+    a = var / (var + soft);
+    b = mean - a.mul(mean);
+    cv::boxFilter(a, a, CV_32F, box, cv::Point(-1, -1), true, cv::BORDER_REFLECT);
+    cv::boxFilter(b, b, CV_32F, box, cv::Point(-1, -1), true, cv::BORDER_REFLECT);
+    const cv::Mat base = a.mul(small) + b;
+    light.assign(base.begin<float>(), base.end<float>());
+    cv::resize(a, a, y.size(), 0, 0, cv::INTER_LINEAR);
+    cv::resize(b, b, y.size(), 0, 0, cv::INTER_LINEAR);
   }
-  // Pass 2: blend.
-  std::vector<cv::Mat> acc;
-  for (std::size_t i = 0; i < stops.size(); ++i) {
-    cv::Mat enc, wgt;
-    make(stops[i], enc, wgt);
-    wgt /= wsum;
-    std::vector<cv::Mat> gw = cvx::gaussian_pyramid(wgt, levels);
-    std::vector<cv::Mat> le = cvx::laplacian_pyramid(enc, levels);
-    if (acc.empty()) {
-      acc.resize(le.size());
-      for (std::size_t l = 0; l < le.size(); ++l) acc[l] = cv::Mat::zeros(le[l].size(), CV_32F);
-    }
-    for (std::size_t l = 0; l < le.size(); ++l) acc[l] += le[l].mul(gw[l]);
-    step(progress, p0 + (p1 - p0) * (0.4 + 0.5 * static_cast<double>(i + 1) / static_cast<double>(stops.size())));
-  }
-  cv::Mat fused = cvx::collapse(acc);
-  acc.clear();
-  wsum.release();
-  // Colour by ratio: out = rgb * (Y'/Y), Y' the fused luminance in linear.
-  const float sat = vivid ? 1.12f : 1.0f;
+  step(progress, p0 + (p1 - p0) * 0.5);
+  const auto at = [&](double q) {
+    const auto it = light.begin() + static_cast<std::ptrdiff_t>(q * static_cast<double>(light.size() - 1));
+    std::nth_element(light.begin(), it, light.end());
+    return static_cast<double>(*it);
+  };
+  const tone_curve curve = tone_curve::fit(at(0.01), at(0.5), at(0.995), vivid);
+  const float detail = vivid ? 1.3f : 1.08f;
+  const float sat = vivid ? 1.15f : 1.0f;
   cv::Mat out(rgb.size(), CV_32FC3);
   out.forEach<cv::Vec3f>([&](cv::Vec3f& px, const int* p) {
     const cv::Vec3f c = rgb.at<cv::Vec3f>(p[0], p[1]);
     const float yl = y.at<float>(p[0], p[1]);
-    const float target = srgb_to_linear(std::clamp(fused.at<float>(p[0], p[1]), 0.0f, 1.0f));
-    if (!(yl > 1e-7f)) {
+    const float stops = l.at<float>(p[0], p[1]);
+    const float base = a.at<float>(p[0], p[1]) * stops + b.at<float>(p[0], p[1]);
+    // The detail's own highlights roll off into white rather than clip.
+    float target = std::exp2(static_cast<float>(curve.at(base)) + detail * (stops - base));
+    if (target > 0.7f) target = 0.7f + 0.3f * (1.0f - std::exp(-(target - 0.7f) / 0.3f));
+    if (!(yl > 1e-5f)) {
       px = cv::Vec3f(target, target, target);
       return;
     }
     cv::Vec3f q;
-    for (int k = 0; k < 3; ++k) {
-      // Saturation about the luminance, in linear light.
-      const float rel = std::max(0.0f, c[k] / yl);
-      q[k] = target * (1.0f + (rel - 1.0f) * sat);
-    }
+    for (int k = 0; k < 3; ++k) q[k] = target * (1.0f + (std::max(0.0f, c[k] / yl) - 1.0f) * sat);
     // Out of gamut: towards grey at the same luminance, never a hue shift.
     const float mx = std::max(q[0], std::max(q[1], q[2]));
     if (mx > 1.0f) {
@@ -523,16 +550,21 @@ merged merge_hdr(std::vector<frame>& frames, const hdr_options& opt, const progr
     }
     // ---- 5a. ghosts ------------------------------------------------------------------
     if (opt.deghost) {
-      std::vector<cv::Mat> rad(wk.n), valid(wk.n);
+      std::vector<cv::Mat> rad(wk.n), valid(wk.n), clipped(wk.n), tint(wk.n);
       for (std::size_t i = 0; i < wk.n; ++i) {
         cv::Mat y = cvx::luminance(wk.small_lin[i]);
         std::vector<cv::Mat> ch;
         cv::split(wk.small_lin[i], ch);
         cv::Mat top = cv::max(ch[0], cv::max(ch[1], ch[2]));
-        valid[i] = (top < wk.clip[i] * 0.85f) & (y > wk.clip[i] * 0.01f);
+        valid[i] = (top < wk.clip[i] * 0.85f) & (y > wk.clip[i] * kDarkest);
+        clipped[i] = top >= wk.clip[i] * 0.85f;
         rad[i] = y / wk.gain[i];
+        cv::Mat apart, sum;
+        cv::GaussianBlur(ch[0] - ch[2], apart, cv::Size(0, 0), 2.0);
+        cv::GaussianBlur(ch[0] + ch[1] + ch[2], sum, cv::Size(0, 0), 2.0);
+        tint[i] = apart / cv::max(sum, 1e-6f);
       }
-      find_ghosts(wk, rad, valid, order);
+      find_ghosts(wk, rad, valid, tint, clipped, order);
     }
     step(progress, 0.4);
     // ---- 5b. the merge, one frame at a time at full size ------------------------------
@@ -567,6 +599,13 @@ merged merge_hdr(std::vector<frame>& frames, const hdr_options& opt, const progr
         cv::resize(wk.ghost[i], gm, full, 0, 0, cv::INTER_LINEAR);
         w = w.mul(1.0f - gm);
       }
+      if (i == wk.ref && !wk.hole.empty()) {
+        // Where the others were turned down, the reference fills the hole even
+        // where it clipped: a patch of white, never of something that moved.
+        cv::Mat gm;
+        cv::resize(wk.hole, gm, full, 0, 0, cv::INTER_LINEAR);
+        w = cv::max(w, gm * 0.02f);
+      }
       cv::Mat rad = lin * (1.0 / wk.gain[i]);
       cv::Mat w3;
       cv::merge(std::vector<cv::Mat>{w, w, w}, w3);
@@ -594,7 +633,7 @@ merged merge_hdr(std::vector<frame>& frames, const hdr_options& opt, const progr
     fallback_bright.release();
     // ---- 6. tone map at the metered frame's exposure ----------------------------------
     hdr *= wk.gain[wk.metered];
-    cv::Mat toned = fuse_tone(hdr, opt.look, progress, 0.66, 0.96);
+    cv::Mat toned = tone_map(hdr, opt.look, progress, 0.66, 0.96);
     hdr.release();
     cv::Mat out8 = cvx::linear_to_srgb8(toned);
     out.width = static_cast<std::uint32_t>(out8.cols);

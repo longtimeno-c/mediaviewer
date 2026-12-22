@@ -227,6 +227,7 @@ card.
 | Enhance image (`detail`) | Quality (the four models), Size (upscalers) | "About 2 min · 6048 × 8064" | *Enhance* |
 | Restyle | the words (Return runs), Quality | "About 40 seconds" (+", more the first time" above Standard) | *Restyle* |
 | Restore faces (under Faces) | Look, Strength | "About 2 seconds a face" | *Restore faces* |
+| Merge photos (`merge`; only while photos are marked or a group is found) | HDR, Panorama or Focus stack, then that kind's: Look and Deghost, or Keep the whole canvas | "About 12 seconds" ("Merge") | *Merge these 5 as HDR* |
 | Remove, Extend | none (tool bar's Remove ↵ / Fill ↵ runs them) | the run's own | only *Download (208 MB)* |
 
 A missing model makes the button *Download (161 MB) and enhance*: it downloads, the tool bar shows
@@ -260,6 +261,71 @@ Hosts: Mac `EnhanceRun.swift` (`mv_chrome_edit_enhance_run`), `EnhanceHubView.sw
 `IslandHost.ToolBar.cs`, `main.cpp` `enhance_cards_sync` / `enhance_run_state`. Palette rows, the
 context entry and the strip's Enhance… on a photo open the Enhance tab; audio, clips and the Video
 Editor keep the sheet. Tests: `mv_import_tests "[enhance][tool]"`, `mv_tests "[enhance-run]"`.
+
+## Merge: several photos into one
+
+Three kinds, one card, no model: the classical vision library OpenCV, linked into the add-on only
+([12](12-decision-log.md) "Merge runs on OpenCV, inside Enhance"). Each writes one new JPEG beside
+the sources (`-hdr`, `-pano`, `-focus`), with the time, place, lens and camera of a source frame and
+every source's file name in its XMP (`still_write_merged`). Originals are only read. Files:
+`merge.h` (types, the OpenCV-free maths in `merge_math.cpp`), `merge_groups.*` (which photos belong
+together), `merge_hdr.cpp`, `merge_pano.cpp`, `merge_focus.cpp`, `runner_merge.cpp` (reads frames,
+runs, writes). Linux builds `merge_none.cpp`.
+
+**Which photos.** The host sends the marked photos with `enhance/cards` (at most 250). Two or more
+marked: the set is theirs, the kind is guessed and can be changed. None marked: the neighbours of the
+photo on screen are read for a group. A RAW beside a marked JPEG is merged in its place.
+
+| Kind | Found when (neighbours ≤ 2.5 / 30 / 4 s apart) |
+|---|---|
+| HDR bracket | exposure steps ≥ 0.6 EV, and bracket mode, manual exposure or a stepping bias; ≤ 9 frames |
+| Panorama | same exposure and focal length, and the pictures themselves overlap sideways (10–92 %) |
+| Focus stack | same exposure, the focus distance moves; where the camera writes none, only a marked set |
+
+**HDR.** RAW frames come as a linear develop (`still_open_as_shot`, 16 bits, fixed white point);
+JPEG and HEIC through the response curve recovered from the bracket (Debevec). Lined up with SIFT
+and a homography, refined (ECC) over the pixels that agree. Exposure ratios are measured, EXIF only
+checks them. Deghosting compares each frame with what the frames nearer the reference agreed, in
+brightness and colour, and leaves it out where it differs; a place only the reference shows stays
+the reference's, white if it clipped. The tone map splits light from detail (guided filter, in
+stops) and brings only the light into range (`tone_curve`). Look: Natural, or Vivid.
+
+**Panorama.** SIFT matches between all pairs, bundle adjustment, horizon straightened; cylindrical
+for a single row, spherical for several. Brightness is evened per block, seams are our own integer
+graph cut (OpenCV's float one did not end on one set), blended over several bands. Cropped to the
+largest filled rectangle, or the whole canvas kept as a PNG with clear edges. Photos that overlap
+nothing are left out and counted in the note.
+
+**Focus stack.** Each frame is lined up with its neighbour nearer the middle (affine, so focus
+breathing is followed), then each detail band comes from the frame sharpest there. A frame gives
+detail only near where it is in focus (`in_focus`): without that, every blurred frame left an echo of
+each strong edge.
+
+**Memory.** `job_runner::check` refuses a set that would not fit, from the files' own sizes.
+
+### Measured on real sets (2026-12-20, Apple Silicon Mac)
+
+| Set | Frames | Time | Peak | Seen |
+|---|---|---|---|---|
+| HDR: Market (Empa, NEF) | 5 × 10 MP | 3.8 s | 2.1 GB | people moving between frames: no ghosts |
+| HDR: Museum (Empa, NEF) | 7 × 10 MP | 7.4 s | 2.4 GB | clean |
+| HDR: Cafe (Empa, CR2, 12 stops) | 7 × 16 MP | 9.5 s | 3.2 GB | clean |
+| HDR: two deghosting test sets (Cambridge, CR2) | 5 × 10 MP | 3.8–4.0 s | 2.1 GB | clean, though the basket, poster and boxes move in every frame |
+| Panorama: boat (OpenCV) | 6 × 10 MP | 3.9 s | 1.8 GB | no seams |
+| Panorama: zijing (OpenPano), 360° | 12 | 2.1 s | 0.8 GB | clean |
+| Panorama: CMU0, NSH (OpenPano), several rows, 360° | 38, 36 × 1 MP | 8.4 s each | 1.1 GB | clean; CMU0 left out 11 frames that overlap nothing |
+| Panorama: uav (OpenPano), from a drone | 19 × 3 MP | 9.4 s | 2.8 GB | joins; field lines step slightly where the drone moved |
+| Focus: circuit board (focus-stack) | 7 | 2.3 s | 0.6 GB | level with the set's own reference |
+| Focus: switch (focus-stack), enlarged to 12 MP | 10 × 12 MP | 6.1 s | 1.8 GB | faint echoes on lettering at the far edge (parallax) |
+
+Sets: [Empa HDR](https://zenodo.org/records/7861544), [Cambridge deghosting stacks](https://www.repository.cam.ac.uk/handle/1810/261766),
+[OpenPano example data](https://github.com/ppwwyyxx/OpenPano),
+OpenCV's `opencv_extra` stitching images, [focus-stack examples](https://github.com/PetteriAimonen/focus-stack).
+Each run alone on the machine; the card's estimate (`merge_seconds`) is fitted to these.
+
+Not run: a real JPEG or HEIC bracket (a drawn JPEG one is tested). Tests: `mv_import_tests
+"[enhance][merge]"`, `mv_ai_tests "[enhance][merge]"`; a folder of your own with
+`MV_MERGE_SET=<folder> mv_ai_tests "[.merge-real]"`.
 
 ## Docked in Edit (2026-11-05)
 
@@ -370,6 +436,8 @@ tilings: `[.extend-compare]`, `tools/enhance/extend_metrics.py`. Windows not mea
 
 ## Not built
 
+- Merge: an HDR file as output (the result is an SDR JPEG); parallax (subjects close to a camera
+  that moved); a focus stack suggested where the camera writes no focus distance.
 - Enhance image / Restore faces on Core ML or a GPU (CPU fp32 only).
 - Remove motion blur: hidden until a sound export or another model (owner call).
 - Sweeping unpinned files (e.g. old `still/realesr-general-x4v3.onnx`) before Remove.

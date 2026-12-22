@@ -225,14 +225,21 @@ bool job_runner::supports(model_kind k, item_kind item) const {
 
 std::string job_runner::check(const job_request& r) const {
   if (r.merge) {
-    // Every frame held at once, as read, and the merge's own working copies
-    // (float pictures, pyramids): about this many bytes a source pixel.
+    // Every frame held at once as read, the merge's own working copies (float
+    // pictures, pyramids) over the new picture's size, and a fixed part
+    // (alignment, the decoder). Fitted to measured peaks: docs/design/29.
     const job_request::merge_part& m = *r.merge;
     if (!port_.open_frame || !port_.write_merged) return "This version of Enhance cannot merge photos.";
     const std::uint64_t px = std::uint64_t{m.width} * m.height;
     if (px > 0 && port_.free_memory) {
-      const std::uint64_t per = m.k == merge::kind::hdr ? 36 : m.k == merge::kind::focus ? 28 : 24;
-      const std::uint64_t need = px * (per * m.paths.size() + 64);
+      const std::uint64_t all = px * m.paths.size();
+      constexpr std::uint64_t kMb = 1'000'000;
+      std::uint64_t need = 0;
+      switch (m.k) {
+        case merge::kind::hdr: need = 1200 * kMb + all * 6 + px * 90; break;
+        case merge::kind::panorama: need = 450 * kMb + all * 3 + std::min(all * 4 / 5, 100 * kMb) * 50; break;
+        case merge::kind::focus: need = 400 * kMb + all * 3 + px * 120; break;
+      }
       if (const auto free = port_.free_memory(); free && *free < need) {
         return "Merging these needs " + size_text(need) + " of free memory; " + size_text(*free) +
                " is free. Merge fewer, or close something and try again.";

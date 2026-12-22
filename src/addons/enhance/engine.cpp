@@ -696,18 +696,19 @@ std::string engine::merge_key_locked() const {
 
 namespace {
 
-// Seconds a merge takes on this Mac's class of machine, per frame and
-// megapixel (measured on the public sets in docs/design/29 "Merge").
+// Seconds a merge takes, from what the public sets in docs/design/29 "Merge"
+// took on an Apple Silicon Mac: per frame (a panorama's matching) and per
+// frame and megapixel. Rough by design; the run shows its own progress.
 double merge_seconds(merge::kind k, std::size_t frames, std::uint32_t w, std::uint32_t h) {
   if (w == 0 || h == 0) return -1;
   const double mp = static_cast<double>(w) * h / 1e6;
-  double per = 0.5;
+  double per = 0.07, each = 0;
   switch (k) {
-    case merge::kind::hdr: per = 0.45; break;
-    case merge::kind::panorama: per = 0.8; break;
-    case merge::kind::focus: per = 0.3; break;
+    case merge::kind::hdr: per = 0.07; break;
+    case merge::kind::panorama: per = 0.03; each = 0.15; break;
+    case merge::kind::focus: per = 0.035; break;
   }
-  return 2.0 + per * mp * static_cast<double>(frames);
+  return 2.0 + (each + per * mp) * static_cast<double>(frames);
 }
 
 }  // namespace
@@ -722,6 +723,10 @@ std::optional<card_view> engine::merge_card_locked() const {
   const merge::kind k = merge_kind_.value_or(merge_->k);
   m.count = merge_->paths.size();
   m.kind = merge::kind_name(k);
+  m.kinds.clear();
+  for (const merge::kind b : {merge::kind::hdr, merge::kind::panorama, merge::kind::focus}) {
+    if (merge::built(b)) m.kinds.emplace_back(merge::kind_name(b));
+  }
   m.what = merge_->what;
   m.look = prefs_.merge_look;
   m.deghost = prefs_.merge_deghost;
@@ -1577,7 +1582,7 @@ void engine::event(const std::string& screen, const std::string& node, std::uint
   // The Merge card's choices (docs/design/29 "Merge").
   if (docked && node.rfind("merge.", 0) == 0) {
     if (node == "merge.kind" && v->k == json::kind::string) {
-      if (const auto k = merge::kind_from(v->s)) merge_kind_ = *k;
+      if (const auto k = merge::kind_from(v->s); k && merge::built(*k)) merge_kind_ = *k;
     } else if (node == "merge.look" && v->k == json::kind::string && (v->s == "natural" || v->s == "vivid")) {
       prefs_.merge_look = v->s;
       save_locked();

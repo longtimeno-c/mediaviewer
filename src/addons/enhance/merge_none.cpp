@@ -18,6 +18,7 @@ merged merge_hdr(std::vector<frame>&, const hdr_options&, const progress_fn&, in
 merged stitch(std::vector<frame>&, const pano_options&, const progress_fn&, int) { return absent(); }
 merged stack_focus(std::vector<frame>&, const progress_fn&, int) { return absent(); }
 bool available() noexcept { return false; }
+bool built(kind) noexcept { return false; }
 pair_overlap measure_overlap(frame&, frame&) { return {}; }
 
 }  // namespace mv::enhance::merge

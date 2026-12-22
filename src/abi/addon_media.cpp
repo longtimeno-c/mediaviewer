@@ -1356,6 +1356,12 @@ result<std::string> tag_values(const std::string& path, std::span<const std::str
   json::writer w;
   w.begin_object();
   for (const std::string& key : keys) {
+    // The file's own size, not what its EXIF was left saying after a resize.
+    if (key == "File.PixelWidth" || key == "File.PixelHeight") {
+      const std::uint32_t v = key == "File.PixelWidth" ? m.s.width : m.s.height;
+      if (v > 0) w.key(key).string(std::to_string(v));
+      continue;
+    }
     // A later property of the same key wins: the reader lists the sidecar's
     // XMP after the file's own.
     const meta::property* found = nullptr;

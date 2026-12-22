@@ -219,12 +219,14 @@ ADDONS = {
                       "include": ["libmv_enhance.dylib", "libonnxruntime.dylib"],
                       "optional": ["models"]},
         },
+        # OpenCV (the merge tools) is linked into the add-on's own library.
         "licences": [("onnxruntime", "MIT"), ("libonnxruntime", "MIT")],
-        "ship_notices": ["ThirdPartyNotices.txt"],
+        "ship_notices": ["ThirdPartyNotices.txt", "LICENSE-OpenCV.txt"],
         # One weights file is at most 5 GB (#297, owner 2026-10-10); the add-on
         # refuses a bigger pin before any request, and so does packing.
         "max_remote_bytes": 5_000_000_000,
         "notice": ("Enhance add-on for MediaViewer. GPL-3.0-or-later. ONNX Runtime (MIT, Microsoft).\n"
+                   "Merging photos uses OpenCV (Apache-2.0, LICENSE-OpenCV.txt).\n"
                    "Its models are not in this package: each is downloaded from Hugging Face, at the\n"
                    "pinned revision and checked against its SHA-256, only when the person asks for it.\n"
                    "Each model's licence is listed with it in the signed manifest.\n"

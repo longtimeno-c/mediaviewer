@@ -171,6 +171,14 @@ add_custom_command(TARGET mv_enhance POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${_E}/models" "${_enhance_out}/models"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_E}/remote.json" "${_enhance_out}/remote.json"
   COMMENT "Staging ONNX Runtime, the models' specs and their pins beside mv_enhance")
+if(OpenCV_FOUND)
+  # vcpkg's share/opencv4/copyright: Apache-2.0 asks for its text with a copy.
+  # The config sits beside it, or in a folder of its own under it.
+  find_file(MV_OPENCV_LICENSE copyright PATHS "${OpenCV_DIR}" "${OpenCV_DIR}/../opencv4" NO_DEFAULT_PATH REQUIRED)
+  add_custom_command(TARGET mv_enhance POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MV_OPENCV_LICENSE}" "${_enhance_out}/LICENSE-OpenCV.txt"
+    COMMENT "Staging OpenCV's licence beside mv_enhance")
+endif()
 
 # The engine's own cases (tests/test_enhance.cpp) and the add-on through the
 # real loader (tests/test_enhance_addon.cpp): its manifest accepted, then
@@ -178,6 +186,7 @@ add_custom_command(TARGET mv_enhance POST_BUILD
 # the settings page and sheet answered through the v3 host table.
 function(mv_enhance_tests target)
   target_sources(${target} PRIVATE "${MV_SOURCE_ROOT}/tests/test_enhance.cpp"
+                                   "${MV_SOURCE_ROOT}/tests/test_enhance_merge.cpp"
                                    "${MV_SOURCE_ROOT}/tests/test_face_restore.cpp")
   target_link_libraries(${target} PRIVATE mv_enhance_engine)
   target_compile_definitions(${target} PRIVATE
@@ -198,7 +207,8 @@ endfunction()
 # sound rows' thunks over the hosts' FFmpeg reader and writer. Called where
 # the AI suite is built (it links mv_addon_media).
 function(mv_enhance_media_tests target)
-  target_sources(${target} PRIVATE "${MV_SOURCE_ROOT}/tests/test_enhance_media.cpp")
+  target_sources(${target} PRIVATE "${MV_SOURCE_ROOT}/tests/test_enhance_media.cpp"
+                                   "${MV_SOURCE_ROOT}/tests/test_enhance_merge_media.cpp")
   # mv_edit: the photo case's JPEG and PNG fixtures (edit::encode).
   target_link_libraries(${target} PRIVATE mv_enhance_engine mv_edit)
   # FFmpeg itself for the synthetic clips (clip_fixture.h), as mv_clipjob_test.

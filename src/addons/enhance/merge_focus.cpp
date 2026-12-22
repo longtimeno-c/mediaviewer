@@ -12,7 +12,8 @@
 //     coarsest, the frame whose coefficients carry the most local energy (a
 //     smoothed square of the luminance coefficient) wins there. The choice
 //     maps are median-filtered before any coefficient is taken, so noise in
-//     flat areas does not flicker between frames; the coarsest level is the
+//     flat areas does not flicker between frames, and a frame gives detail
+//     only near where it is in focus (in_focus); the coarsest level is the
 //     mean (no frame's blur dominates the tone).
 //  4. Crop to what every frame covers.
 #include <opencv2/imgproc.hpp>
@@ -30,6 +31,9 @@ namespace {
 
 using cvx::step;
 constexpr int kAlignEdge = 2000;
+// in_focus: pixels a cell, and how far round it looks (of the long edge).
+constexpr int kFocusCell = 8;
+constexpr double kFocusReach = 0.015;
 
 cv::Mat gray_small(const cv::Mat& rgb8, double& scale) {
   cv::Mat small = cvx::shrink(rgb8, kAlignEdge, scale);
@@ -70,6 +74,45 @@ cv::Mat align_affine(const cv::Mat& tmpl, const cv::Mat& input) {
     for (int c = 0; c < 3; ++c) out.at<double>(r, c) = w.at<float>(r, c);
   }
   return out;
+}
+
+// Where each frame may give detail (8-bit masks, small). Beside a sharp edge a
+// blurred frame carries the same edge spread wide and, with the scale change,
+// a little off: in the flat ground there it would win on energy alone and
+// leave an echo of the edge for every frame of the stack. So a frame counts
+// only near where it is in focus (its fine detail over a wide window is a fair
+// share of the best frame's), or where it is plainly the sharpest itself.
+std::vector<cv::Mat> in_focus(const std::vector<cv::Mat>& aligned) {
+  const std::size_t n = aligned.size();
+  std::vector<cv::Mat> fine(n), ok(n);
+  cv::Mat floor;
+  for (std::size_t k = 0; k < n; ++k) {
+    cv::Mat g, f, blurred;
+    cv::cvtColor(aligned[k], g, cv::COLOR_RGB2GRAY);
+    g.convertTo(f, CV_32F, 1.0 / 255);
+    cv::GaussianBlur(f, blurred, cv::Size(0, 0), 2.0);
+    f -= blurred;
+    f = f.mul(f);
+    cv::resize(f, fine[k], cv::Size(std::max(1, f.cols / kFocusCell), std::max(1, f.rows / kFocusCell)), 0, 0, cv::INTER_AREA);
+    cv::GaussianBlur(fine[k], fine[k], cv::Size(0, 0), 1.0);
+    floor = floor.empty() ? fine[k].clone() : cv::Mat(cv::min(floor, fine[k]));
+  }
+  // What every frame has there is noise.
+  const double sigma = std::max(1.0, kFocusReach * std::max(floor.cols, floor.rows));
+  std::vector<cv::Mat> wide(n);
+  cv::Mat top, top_wide;
+  for (std::size_t k = 0; k < n; ++k) {
+    fine[k] -= floor;
+    cv::GaussianBlur(fine[k], wide[k], cv::Size(0, 0), sigma);
+    top = top.empty() ? fine[k].clone() : cv::Mat(cv::max(top, fine[k]));
+    top_wide = top_wide.empty() ? wide[k].clone() : cv::Mat(cv::max(top_wide, wide[k]));
+  }
+  const cv::Mat real = top > floor;
+  for (std::size_t k = 0; k < n; ++k) {
+    const cv::Mat near = wide[k] >= top_wide * 0.6, here = (fine[k] >= top * 0.7) & real;
+    ok[k] = near | here;
+  }
+  return ok;
 }
 
 bool sane(const cv::Mat& a3, int w, int h) {
@@ -186,10 +229,14 @@ merged stack_focus(std::vector<frame>& frames, const progress_fn& progress, int 
       cv::GaussianBlur(e, e, cv::Size(0, 0), 1.5);
       return e;
     };
+    const std::vector<cv::Mat> focus = in_focus(aligned);
     for (std::size_t k = 0; k < n; ++k) {
       std::vector<cv::Mat> lap = pyramid_of(aligned[k]);
       for (int l = 0; l + 1 < levels; ++l) {
-        const cv::Mat e = energy(lap[static_cast<std::size_t>(l)]);
+        cv::Mat e = energy(lap[static_cast<std::size_t>(l)]);
+        cv::Mat may;
+        cv::resize(focus[k], may, e.size(), 0, 0, cv::INTER_LINEAR);
+        e.setTo(-1.0, may < 128);
         cv::Mat& b = best[static_cast<std::size_t>(l)];
         cv::Mat& c = choice[static_cast<std::size_t>(l)];
         if (b.empty()) {

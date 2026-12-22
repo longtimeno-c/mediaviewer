@@ -457,6 +457,7 @@ struct app_state {
   // docs/plans/edit-refresh.md S5: the photo Enhance's docked panel (place
   // "edit") was opened on; "" while it is closed.
   std::string enhance_dock_path;
+  std::vector<std::string> enhance_marks_sent;  // the marks the cards were last told of (the Merge card)
   // One-click Enhance (docs/design/29 "One click"): the run the cards' "run"
   // node describes (the glow, the tool bar's band, the result opened once),
   // and the photo it works on.
@@ -1660,6 +1661,7 @@ void open_dropped_wide_list(app_state* app, std::wstring_view blob) noexcept {
 // no marks does not look anything up.
 void refresh_mark_state(app_state* app) {
   if (!app) return;
+  enhance_cards_sync(app);  // the Merge card's set, while the Enhance tab shows
   if (app->marks.empty()) {
     app->input.item_marked = false;
     app->input.marked_count = 0;
@@ -5912,16 +5914,19 @@ void enhance_cards_sync(app_state* app) noexcept {
     return;
   }
   if (mv::shell::find_addon_command("enhance", "open") == mv::shell::command_id::none) return;
-  if (app->edit_path == app->enhance_dock_path) return;
   try {
-    mv::json::writer w;
-    w.begin_object().key("path").string(app->edit_path).end_object();
+    // The marks go with it: the Merge card merges them (docs/design/29 "Merge").
+    std::vector<std::string> marked;
+    if (!app->marks.empty()) marked = app->marks.targets({});
+    if (app->edit_path == app->enhance_dock_path && marked == app->enhance_marks_sent) return;
+    const std::string command = mv::shell::enhance_cards_command(app->edit_path, marked);
     const std::uint32_t dpi = app->window ? ::GetDpiForWindow(app->window) : 96u;
     const float scale = dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
     const int column = right_pane_px(*app, static_cast<int>(app->input.width), dpi);
     const float width = std::max(200.0f, static_cast<float>(column) / scale - 44.0f - 2 * 14.0f - 2 * 12.0f);
-    if (mv_slots_screen_command("enhance", "tool", app->edit_path.c_str(), w.str().c_str(), width, scale) == MV_OK) {
+    if (mv_slots_screen_command("enhance", "tool", app->edit_path.c_str(), command.c_str(), width, scale) == MV_OK) {
       app->enhance_dock_path = app->edit_path;
+      app->enhance_marks_sent = std::move(marked);
     }
   } catch (...) {
   }
@@ -5993,6 +5998,7 @@ bool enhance_open_tab_for(app_state* app, const std::vector<std::string>& paths)
 void enhance_dock_close(app_state* app) noexcept {
   if (!app || app->enhance_dock_path.empty()) return;
   app->enhance_dock_path.clear();
+  app->enhance_marks_sent.clear();
   (void)mv_slots_close_screen("enhance", "tool");
 }
 

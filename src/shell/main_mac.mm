@@ -4576,6 +4576,8 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // docs/plans/edit-refresh.md S5: the photo Enhance's docked panel (place
   // "edit") was opened on, "" while it is closed.
   std::string _enhanceDockPath;
+  // The marks the cards were last told of (the Merge card), by generation.
+  std::uint64_t _enhanceMarksSent;
   // One-click Enhance: the run the cards' "run" node describes (the glow, the
   // tool bar's band, the result opened once), and the photo it works on.
   mv::shell::enhance_run_follow _enhanceRun;
@@ -7643,6 +7645,7 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
 - (void)marksDidChange {
   ++_marksGeneration;
   [self updateMarkSnapshot];
+  [self enhanceCardsSync];  // the Merge card's set, while the Enhance tab shows
 }
 // File search (2026-09-28): whether its name filter decides what the
 // gallery's keys move over. Only while the grid is up and only for the listing
@@ -11330,15 +11333,17 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   }
   if (mv::shell::find_addon_command("enhance", "open") == mv::shell::command_id::none) return;
   const std::string path = _items[_index.current()].path_utf8;
-  if (path == _enhanceDockPath) return;
-  mv::json::writer w;
-  w.begin_object().key("path").string(path).end_object();
+  if (path == _enhanceDockPath && _enhanceMarksSent == _marksGeneration) return;
+  // The marks go with it: the Merge card merges them (docs/design/29 "Merge").
+  const std::vector<std::string> marked(_marks.begin(), _marks.end());
+  const std::string command = mv::shell::enhance_cards_command(path, marked);
   const CGFloat column = self.rightColumnWidth ? self.rightColumnWidth.constant : kInspectorDefaultPoints;
   const CGFloat width = std::max<CGFloat>(200.0, column - 2 * 14.0 - 2 * 12.0);
   const CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
-  if (mv::addon::default_slots().screen_command("enhance", "tool", path, w.str(), static_cast<float>(width),
+  if (mv::addon::default_slots().screen_command("enhance", "tool", path, command, static_cast<float>(width),
                                                 static_cast<float>(scale)) == mv::status::ok) {
     _enhanceDockPath = path;
+    _enhanceMarksSent = _marksGeneration;
   }
 }
 
@@ -11410,6 +11415,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
 - (void)enhanceDockClose {
   if (_enhanceDockPath.empty()) return;
   _enhanceDockPath.clear();
+  _enhanceMarksSent = ~std::uint64_t{0};  // told again when the cards open
   (void)mv::addon::default_slots().close_screen("enhance", "tool");
 }
 

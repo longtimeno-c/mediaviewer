@@ -143,10 +143,19 @@ enum class projection : std::uint8_t { cylindrical, spherical };
 [[nodiscard]] float srgb_to_linear(float v) noexcept;
 [[nodiscard]] float linear_to_srgb(float v) noexcept;
 
-// The exposures (stops, relative to the merged picture) a natural tone map
-// fuses, from the scene's luminance percentiles (linear): enough that the
-// darkest exposure keeps `bright` below 0.9 and the brightest lifts `dark` to
-// mid-grey, at most `max_count`, about `step` apart, always including 0.
-[[nodiscard]] std::vector<double> fusion_stops(double dark, double bright, double step, std::size_t max_count);
+// How the tone map brings a scene's light into a picture's range, in stops
+// (log2 of linear light, 0 = the metered frame's white). The scene's middle
+// goes a third of a stop above where the camera metered it, within what reads
+// as neither murky nor washed out; each side of it is compressed only as far
+// as its own end needs, so a scene that fits keeps its contrast. Rises
+// everywhere.
+struct tone_curve {
+  double mid = 0;             // the scene's middle
+  double to = 0;              // where it goes
+  double below = 1, above = 1;  // the slope each side
+  // From the light's darkest, middle and brightest (percentiles).
+  [[nodiscard]] static tone_curve fit(double dark, double middle, double bright, bool vivid) noexcept;
+  [[nodiscard]] double at(double stops) const noexcept;
+};
 
 }  // namespace mv::enhance::merge

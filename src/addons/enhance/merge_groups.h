@@ -32,6 +32,8 @@ namespace mv::enhance::merge {
 enum class kind : std::uint8_t { hdr = 0, panorama = 1, focus = 2 };
 [[nodiscard]] const char* kind_name(kind k) noexcept;   // "hdr" | "panorama" | "focus"
 [[nodiscard]] std::optional<kind> kind_from(std::string_view s) noexcept;
+// Whether this build merges `k` (none without OpenCV).
+[[nodiscard]] bool built(kind k) noexcept;
 
 // What one photo's tags say, as merge cares. Absent numbers are NaN / 0 / "".
 struct shot {
@@ -43,6 +45,7 @@ struct shot {
   double bias_ev = 0;          // exposure compensation the camera applied
   bool has_bias = false;
   bool auto_bracket = false;   // EXIF ExposureMode 2
+  bool manual = false;         // EXIF ExposureMode 1: every step was the person's
   double focal_mm = 0;         // 0 unknown
   double focus_m = 0;          // focus distance in metres; 0 unknown, +inf infinity
   std::string camera;          // model
@@ -93,6 +96,8 @@ void sort_by_time(std::vector<shot>& shots);
 // The HDR brackets and focus stacks in `shots` (sorted by sort_by_time).
 // Each shot is in at most one group; runs shorter than kMinFrames are not
 // groups.
+// Exposures that only drifted with the light (automatic exposure, one bias)
+// are not a bracket.
 [[nodiscard]] std::vector<group> exposure_and_focus_groups(std::span<const shot> shots);
 
 // Panorama candidates: runs of shots with the same setup, exposure and focus

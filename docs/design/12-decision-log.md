@@ -3591,6 +3591,18 @@ only when the app's Developer ID profile is embedded (every release with the VPN
 does not). A release without a profile still has no working store. A refused write now says so
 (`pair_problem_words`, `status::internal`) instead of "Can't reach".
 
+**Merge runs on OpenCV, inside Enhance (2026-12-14).** HDR brackets, panoramas and focus stacks all
+need feature matching, robust alignment and, for panoramas, bundle adjustment and multiband
+blending. Written in-house, the alignment is the part that decides the quality and takes longest to
+get right on real hand-held photos, so it is OpenCV's (Apache-2.0, 4.12.0 from the one vcpkg
+baseline, default features off, only `calib3d`, `intrinsics` and `thread` on; static, so nothing new ships beside the add-on). It is linked by Enhance alone; the app and the other
+add-ons do not carry it, and the Linux core builds without it. Cost: the Mac add-on (arm64, stripped) grows from 0.96 MB to 6.7 MB, 2.5 MB more compressed, and about six minutes of
+vcpkg build the first time on a Mac (then cached; Windows not measured). What OpenCV did badly on
+real sets is ours: the seam cut (its float max-flow never ended on one 360° set), the tone map (its
+exposure fusion came out flat, with halos), deghosting (it has none) and the focus stack (likewise).
+The host only reads and writes: four host-table rows, no merge code in the core. The marked photos
+travel with the cards command, so the sheetless pattern of 2026-11-05 holds.
+
 ## Not built
 
 - Voice query add-on (PRs 27–28): no voice add-on or `search_query` host entry exists.
