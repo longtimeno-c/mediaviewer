@@ -70,7 +70,8 @@ say "starts as 568 with the two mounts"
 run
 wait_for '^service +port 7878$'
 [ "$("$docker" exec "$name" id -u):$("$docker" exec "$name" id -g)" = 568:568 ] || fail "not user 568"
-"$docker" top "$name" -eo user,args | grep -q 'driftwire host child' || fail "no host child process"
+# docker top reads ps's output itself and needs the pid column in it.
+"$docker" top "$name" -eo pid,user,args | grep -q 'driftwire host child' || fail "no host child process"
 status | grep -Eq '^folder +Photos$' || fail "the library was not shared as Photos"
 status | grep -Eq '^relay +port [0-9]+$' || fail "the relay is not listening"
 [ "$(sudo stat -c '%u:%a' "$work/state/driftwire/host")" = 568:700 ] || fail "the host's folder is not 568's alone"
