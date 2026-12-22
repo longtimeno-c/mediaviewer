@@ -25,10 +25,9 @@ public struct LibraryLocation: Sendable {
     self.pairedLibrary = pairedLibrary
   }
 
-  /// `Application Support/library`. Cheap: no disk.
+  /// `Application Support/library` (Caches on an Apple TV). Cheap: no disk.
   public static var standard: LibraryLocation {
-    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-    return LibraryLocation(root: support.appendingPathComponent("library", isDirectory: true))
+    LibraryLocation(root: LibraryStorage.root.appendingPathComponent("library", isDirectory: true))
   }
 
   /// The file the sync replaces atomically when a generation has landed.

@@ -76,7 +76,9 @@ final class OpenedConnection: ConnectionService, @unchecked Sendable {
       for await snapshot in link.updates() {
         // Forgotten, or another library paired over this one: the open catalogue goes too, or
         // its generation (numbered higher than the new library's first) would stay in force.
-        if library.changed(to: snapshot.libraryID) || !snapshot.hasLibrary {
+        // So does one whose copy was deleted because a guest's access ended: it would go on listing.
+        let dropped = last != nil && snapshot.catalogue == nil
+        if library.changed(to: snapshot.libraryID) || !snapshot.hasLibrary || dropped {
           catalogue.forgetInForce()
           gone.clear()
           last = nil

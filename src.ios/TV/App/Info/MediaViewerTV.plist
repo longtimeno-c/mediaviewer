@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The Apple TV app's own keys (docs/plans/apple-tv.md); Xcode adds the generated ones from the
+     target and Config/MediaViewerTV.xcconfig. -->
+<plist version="1.0">
+<dict>
+	<!-- One window: the app has one model of what is on screen. -->
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<!-- The server on its own network (docs/plans/mobile.md §7.3). -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>MediaViewer connects to your server on this network to show your photos and videos.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_mediaviewer._tcp</string>
+	</array>
+	<!-- The TV never asks for Photos; the code it shares with the iPhone app links the framework, and
+	     App Store Connect wants the sentence from any app that does. -->
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>MediaViewer on Apple TV does not read your Photos library. It shows the library on your own server.</string>
+	<!-- As the iPhone app (App/Info/MediaViewer.plist): standard encryption only. -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+</dict>
+</plist>

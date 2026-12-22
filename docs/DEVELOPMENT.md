@@ -168,7 +168,8 @@ engine and its ports over loopback.
 The default target runs `tools/ios/licence_check.py` on the installed ports, ONNX Runtime's licence file and the
 smoke program. It fails on a GPL-family or non-permissive licence, an undeclared one, a non-system library or a known
 (L)GPL symbol. It does not see the app until the app's build calls it: `build-ios-*/ios-licence-check.sh --binary
-MediaViewer.app`, before the app is stripped. CI's `ios-core` job builds both SDKs and runs the smoke.
+MediaViewer.app`, before the app is stripped. CI's `ios-core` job builds both SDKs and runs the smoke, and does the same for tvOS (the Apple TV
+app: build, run and test recipes in `docs/plans/apple-tv.md` §5).
 
 ONNX Runtime's static build carries Microsoft's telemetry uploader. `src/infer/ort_static_ios.cpp` sets
 `ORT_DISABLE_TELEMETRY` before the runtime starts so the uploader is never made. `tools/ios/ort_telemetry_pin.py`
