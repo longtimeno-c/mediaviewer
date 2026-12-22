@@ -78,7 +78,14 @@ bool is_guest_code(std::string_view text) {
           same_ignoring_case(t.substr(0, kGuestLink.size()), kGuestLink));
 }
 
-pair_payload payload(bool guest) {
+bool is_locked_code(std::string_view text) {
+  const std::string_view t = trimmed(text);
+  return same_ignoring_case(t, kLockedCode) || same_ignoring_case(t, kLockedLink) ||
+         (t.size() == kLockedLink.size() + 1 && t.back() == '/' &&
+          same_ignoring_case(t.substr(0, kLockedLink.size()), kLockedLink));
+}
+
+pair_payload payload(bool guest, bool locked) {
   pair_payload p;
   p.library_id = std::string(kLibraryID);
   p.library_name = std::string(kLibraryName);
@@ -86,6 +93,7 @@ pair_payload payload(bool guest) {
   p.code = std::string(guest ? kGuestCode : kCode);
   p.expires = 0;
   if (guest) p.grant_for_s = kGuestSeconds;
+  p.lock_required = locked;  // not in the check code, as for a service's codes
   // No service: identity and access key stay zero, so the check code covers the
   // library and its publisher alone.
   p.fingerprint = driftwire::pairing_check(p.library_id, p.publisher_key, p.identity, p.access_key);

@@ -76,9 +76,28 @@ TV's text field, and the link is pasted there. `PairingInput` takes the first `m
 or `mediaviewer://sample` link out of whatever arrives. Then the fingerprint check is the phone's.
 "SAMPLE" typed by hand also works.
 
-A library whose owner requires a locked app ("Phones must lock MediaViewer", `mobile.md` §12) is
-refused at pairing, and hidden if the rule is turned on later: an Apple TV has no passcode or Face
-ID to lock with. Allowing it anyway is the owner's decision to make.
+### Lock
+
+A library whose owner requires a locked app ("Phones must lock MediaViewer", `mobile.md` §12) opens
+on the TV behind a PIN (owner, 2026-12-22: "enter the pin on tv"), as an Apple TV has no Face ID or
+passcode (`TVKit/TVLock`, `TVUI/LockScreens`):
+
+- The pairing screen says so; right after pairing, before anything of the library shows, the TV asks
+  for a PIN of 4 digits, twice, on a number pad the remote moves through. A rule turned on later
+  asks for one at once.
+- It is asked at launch and each time the app comes back to the screen; a moment away (the app
+  switcher) only covers it. The cover is a window above the app, over a clip or a slideshow too.
+- Wrong PINs: four free tries, then a wait of 1, 5 and 15 minutes, then an hour each time. The count
+  and the wait are kept with the PIN, so a relaunch does not reset them.
+- The PIN is kept in the Keychain, this device only, as a salted SHA-256 hash. It goes only with
+  Forget (also on the lock screen, for a forgotten PIN) or a new pairing. The owner's word can read
+  "not required" for a moment (the first snapshot at launch is made before the pairing is read), so
+  that never removes the PIN, and a kept PIN starts locked. The owner turning the rule off stops
+  the covering; the PIN stays until Forget.
+- The server is not told and does not change: it never checks the lock; the device keeps the
+  owner's word, as the phone does. The phone is unchanged.
+- The code `LOCKED` (or `mediaviewer://sample-locked`) is the sample library with its owner's lock,
+  to try this with no server; on the phone it shows the phone's own required lock.
 
 ### When the connection changes
 

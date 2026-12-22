@@ -1717,6 +1717,34 @@ TEST_CASE("thumb cache: neighbours merge into one read; a disk hit needs no netw
 
 // ---- the sample library (docs/plans/mobile.md §11.1): a static folder, the same sync ----------
 
+TEST_CASE("sample: LOCKED is the same library with its owner's lock, with no service", "[mobile-link]") {
+  CHECK(mob::sample::is_locked_code("LOCKED"));
+  CHECK(mob::sample::is_locked_code(" locked\n"));
+  CHECK(mob::sample::is_locked_code("mediaviewer://sample-locked"));
+  CHECK(mob::sample::is_locked_code("MediaViewer://Sample-Locked/"));
+  CHECK_FALSE(mob::sample::is_locked_code("SAMPLE"));
+  CHECK_FALSE(mob::sample::is_locked_code("GUEST"));
+  CHECK_FALSE(mob::sample::is_code("LOCKED"));
+  CHECK_FALSE(mob::sample::is_guest_code("LOCKED"));
+  const auto locked = mob::sample::payload(false, true);
+  const auto plain = mob::sample::payload();
+  CHECK(locked.lock_required);
+  CHECK_FALSE(plain.lock_required);
+  CHECK(locked.grant_for_s == 0);
+  // The same signed library: the same id, key and check code; only the lock differs.
+  CHECK(locked.library_id == plain.library_id);
+  CHECK(locked.publisher_key == plain.publisher_key);
+  CHECK(locked.fingerprint == plain.fingerprint);
+  mv_pair_info info{};
+  REQUIRE(mv_pair_parse("LOCKED", 0, &info) == MV_LINK_OK);
+  CHECK(info.sample == 1);
+  CHECK(info.lock_required == 1);
+  CHECK(info.grant_for_s == 0);
+  mv_pair_info sample{};
+  REQUIRE(mv_pair_parse("SAMPLE", 0, &sample) == MV_LINK_OK);
+  CHECK(sample.lock_required == 0);
+}
+
 TEST_CASE("sample: GUEST is the same library as a ten-minute guest, with no service", "[mobile-link]") {
   CHECK(mob::sample::is_guest_code("GUEST"));
   CHECK(mob::sample::is_guest_code(" guest\n"));

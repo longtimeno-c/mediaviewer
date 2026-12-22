@@ -482,6 +482,9 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
                               local: "", publicName: "", identity: "", accessKey: "", deviceName: await deviceName(), sample: true)
     // GUEST: the sample library as a guest, its time counted from now (§8.2's demo; no NAS).
     if parsed.grant_for_s > 0 { probe.accessUntil = Date().timeIntervalSince1970 + Double(parsed.grant_for_s) }
+    // LOCKED: the sample library with its owner's lock (§12's demo). The static folder has no
+    // service to say it at each connect, so the pairing keeps it.
+    if parsed.lock_required != 0 { probe.lockRequired = true }
     let (status, report) = await withLinkCancel { cancel in
       await onLinkQueue { () -> (Int32, mv_route_report) in
         defer { try? FileManager.default.removeItem(at: probeDir) }
@@ -578,7 +581,9 @@ public final class LinkConnection: ConnectionService, CatalogueSync, @unchecked 
       if record?.isSample == true { storageNow = sampleLostDrive ? 2 : 0 } else if storage >= 0 { storageNow = storage }
     }
     // The owner's lock (docs/plans/mobile.md §12): -1 (the link closed meanwhile) keeps what was said.
-    let lockRequired = status == 0 ? await onLinkQueue { mv_link_lock_required(link.raw) } : Int32(-1)
+    // The sample library has no service to say it: its pairing's word stands (code LOCKED).
+    let isSample = lock.withLock { record?.isSample == true }
+    let lockRequired = status == 0 && !isSample ? await onLinkQueue { mv_link_lock_required(link.raw) } : Int32(-1)
     if lockRequired >= 0 { noteLock(required: lockRequired == 1, from: link) }
     // §8.2: the NAS's "expired" shows the end and deletes the copy; the phone's own clock past
     // the end the NAS gave only says so, and only when no route answered at all.

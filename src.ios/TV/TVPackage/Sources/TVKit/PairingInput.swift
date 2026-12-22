@@ -12,7 +12,7 @@ public enum PairingInput {
   /// itself. nil when the text holds neither.
   public static func code(in text: String) -> String? {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    if ["SAMPLE", "GUEST"].contains(trimmed.uppercased()) { return trimmed.uppercased() }
+    if ["SAMPLE", "GUEST", "LOCKED"].contains(trimmed.uppercased()) { return trimmed.uppercased() }
     let lower = trimmed.lowercased()
     for prefix in ["mediaviewer://pair", "mediaviewer://sample"] {
       guard let range = lower.range(of: prefix) else { continue }
