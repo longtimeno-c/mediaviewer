@@ -207,7 +207,7 @@ struct service_fixture {
     o.service_key = identity_public;
     o.id = "aaaaaaaaaaaaaaaa";
     o.name = "Phone";
-    o.ops = serve::kAllOps | serve::kWriteOp | serve::kChangeOps;
+    o.ops = serve::kAllOps | serve::kWriteOp | serve::kChangeOps | serve::kRestoreOp;
     return o;
   }
 
@@ -285,7 +285,7 @@ TEST_CASE("serve: a paired client lists, range-reads and seeks in a large file",
   fs::resize_file(big, big_size);
 
   auto c = s.open_client();
-  CHECK(c->caps().ops == (serve::kAllOps | serve::kWriteOp | serve::kChangeOps));
+  CHECK(c->caps().ops == (serve::kAllOps | serve::kWriteOp | serve::kChangeOps | serve::kRestoreOp));
   CHECK(c->caps().chunk <= serve::kInteractiveChunk);
 
   auto roots = c->roots();
@@ -2957,6 +2957,41 @@ TEST_CASE("serve change: a change device makes folders, adds, moves and deletes 
   CHECK_FALSE(fs::exists(s.library / "Archive"));
   CHECK(slurp(trash / fs::path(gone->rel) / "Old" / "2026" / "beach.jpg") == one);
   CHECK_FALSE(listed(*c, kRootA, "", "Archive"));
+  CHECK(leftovers_under(s.library) == 0);
+}
+
+TEST_CASE("serve change: a delete is restored from the trash, never over a file there now",
+          "[driftwire-serve][serve-change][clearout]") {
+  service_fixture s;
+  auto c = s.open_client();
+  CHECK(c->restores_files());
+  serve::client::change_refused why;
+  const std::string one = marker(3, 5000), two = marker(4, 5000);
+  REQUIRE(c->add(kRootA, "Shots/x.png", one.size(), hash_of(one), 0, reader_of(one), {}, nullptr, &why));
+  auto gone = c->remove(kRootA, "Shots/x.png", &why);
+  REQUIRE(gone);
+  // Its folder went too (emptied by hand on the host): made again.
+  fs::remove_all(s.library / "Shots");
+  auto back = c->restore(kRootA, gone->rel, "Shots/x.png", &why);
+  REQUIRE(back);
+  CHECK(back->rel == "Shots/x.png");
+  CHECK(slurp(s.library / "Shots" / "x.png") == one);
+  CHECK_FALSE(fs::exists(s.library / serve::kTrashFolder / fs::path(gone->rel)));
+  // Gone from the trash (emptied, or put back already): not found.
+  CHECK_FALSE(c->restore(kRootA, gone->rel, "Shots/x.png", &why));
+  // A file of that name came meanwhile: refused, both kept.
+  gone = c->remove(kRootA, "Shots/x.png", &why);
+  REQUIRE(gone);
+  REQUIRE(c->add(kRootA, "Shots/x.png", two.size(), hash_of(two), 0, reader_of(two), {}, nullptr, &why));
+  CHECK_FALSE(c->restore(kRootA, gone->rel, "Shots/x.png", &why));
+  CHECK(why.why == why_t::exists);
+  CHECK(slurp(s.library / "Shots" / "x.png") == two);
+  CHECK(slurp(s.library / serve::kTrashFolder / fs::path(gone->rel)) == one);
+  // Never out of the trash or the folder.
+  CHECK_FALSE(c->restore(kRootA, "../Shots/x.png", "y.png", &why));
+  CHECK_FALSE(c->restore(kRootA, gone->rel, "../escaped.png", &why));
+  CHECK(why.why == why_t::path);
+  CHECK_FALSE(fs::exists(s.library.parent_path() / "escaped.png"));
   CHECK(leftovers_under(s.library) == 0);
 }
 

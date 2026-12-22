@@ -312,6 +312,80 @@ bool vector_store::vector_of(std::int64_t asset, std::int64_t pts_ms, std::vecto
   return true;
 }
 
+std::unordered_map<std::int64_t, std::vector<float>> vector_store::first_vectors(
+    const std::unordered_set<std::int64_t>& want) const {
+  std::unordered_map<std::int64_t, std::vector<float>> out;
+  if (want.empty()) return out;
+  std::shared_lock lock(m_);
+  std::unordered_map<std::int64_t, std::size_t> first;
+  for (std::size_t r = 0; r < asset_.size(); ++r) {
+    if (!alive_[r] || !want.count(asset_[r])) continue;
+    auto [it, fresh] = first.emplace(asset_[r], r);
+    if (!fresh && pts_[r] < pts_[it->second]) it->second = r;
+  }
+  for (const auto& [asset, r] : first) {
+    std::vector<float> v(dim_);
+    float n = 0;
+    for (std::uint32_t i = 0; i < dim_; ++i) {
+      v[i] = data_[r * dim_ + i] * scale_[r];
+      n += v[i] * v[i];
+    }
+    n = std::sqrt(n);
+    if (n > 0) {
+      for (float& x : v) x /= n;
+    }
+    out.emplace(asset, std::move(v));
+  }
+  return out;
+}
+
+std::unordered_map<std::int64_t, vector_store::moments_summary> vector_store::moment_summaries(
+    const std::unordered_set<std::int64_t>& want) const {
+  std::unordered_map<std::int64_t, moments_summary> out;
+  if (want.empty()) return out;
+  std::shared_lock lock(m_);
+  std::unordered_map<std::int64_t, std::vector<std::size_t>> rows;
+  for (std::size_t r = 0; r < asset_.size(); ++r) {
+    if (alive_[r] && want.count(asset_[r])) rows[asset_[r]].push_back(r);
+  }
+  std::vector<float> v(dim_), first(dim_);
+  const auto unit = [&](std::size_t r, std::vector<float>& into) {
+    float n = 0;
+    for (std::uint32_t i = 0; i < dim_; ++i) {
+      into[i] = data_[r * dim_ + i] * scale_[r];
+      n += into[i] * into[i];
+    }
+    n = std::sqrt(n);
+    if (n > 0) {
+      for (float& x : into) x /= n;
+    }
+  };
+  for (auto& [asset, rs] : rows) {
+    std::sort(rs.begin(), rs.end(), [&](std::size_t a, std::size_t b) { return pts_[a] < pts_[b]; });
+    moments_summary m;
+    m.count = rs.size();
+    m.mean.assign(dim_, 0.0f);
+    unit(rs.front(), first);
+    for (std::size_t r : rs) {
+      unit(r, v);
+      float d = 0;
+      for (std::uint32_t i = 0; i < dim_; ++i) {
+        d += v[i] * first[i];
+        m.mean[i] += v[i];
+      }
+      m.least_alike = std::min(m.least_alike, d);
+    }
+    float n = 0;
+    for (float x : m.mean) n += x * x;
+    n = std::sqrt(n);
+    if (n > 0) {
+      for (float& x : m.mean) x /= n;
+    }
+    out.emplace(asset, std::move(m));
+  }
+  return out;
+}
+
 namespace {
 // Acklam's rational approximation of the standard normal quantile (|error|
 // below 1.2e-9), enough for a threshold.

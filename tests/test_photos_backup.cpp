@@ -58,6 +58,8 @@ class fake_library final : public bk::source {
   std::shared_ptr<std::vector<std::string>> handled = std::make_shared<std::vector<std::string>>();
 
   std::vector<std::string> deleted() override { return gone; }
+  std::vector<std::string> journal;  // #832 S4: Clear out's deletions on purpose
+  std::vector<std::string> deliberate() override { return journal; }
   void deleted_handled(const std::vector<std::string>& ids) override { *handled = ids; }
 
   mv::result<std::vector<bk::asset_file>> enumerate(const std::atomic<bool>*) override {
@@ -488,6 +490,11 @@ TEST_CASE("a photo deleted from Photos has its copy moved to the trash, as on th
   const bk::progress q = run(std::move(again));
   CHECK(q.done == 0);
   CHECK(q.trashed == 0);
+  // #832 S4: recovered from Recently Deleted after a clear-out, B is sent again.
+  const bk::progress back = run(all());
+  CHECK(back.done == 2);
+  CHECK(fs::exists(day / "IMG_0002.HEIC"));
+  CHECK(fs::exists(day / "IMG_0002.MOV"));
 }
 
 TEST_CASE("more photos deleted at once than a person deletes leaves every copy where it is",
@@ -518,6 +525,56 @@ TEST_CASE("more photos deleted at once than a person deletes leaves every copy w
   CHECK_FALSE(fs::exists(dest.root() / ".mediaviewer-trash"));
   CHECK(files_under(dest.root()).size() == n);
   CHECK(handled->size() == n);  // done with, never mirrored later either
+}
+
+// #832 S4: 300 screenshots Clear out deleted on purpose (its journal) are moved to the
+// trash, past the 100-at-once guard; the guard still holds for the rest.
+TEST_CASE("a clear-out's deletions move their copies to the trash however many there are",
+          "[shell][photos_backup][backup][clearout]") {
+  scratch_dir lib("pb_lib_journal");
+  scratch_dir dest("pb_dest_journal");
+  scratch_dir scratch("pb_scratch_journal");
+  const std::size_t n = 300;
+  const auto library = [&] {
+    auto s = std::make_unique<fake_library>();
+    for (std::size_t i = 0; i < 2 * n; ++i) {
+      const std::string id = "S" + std::to_string(i);
+      const std::string name = "IMG_" + std::to_string(4000 + i) + ".PNG";
+      s->files.push_back(make(lib, id.c_str(), bk::file_kind::original, name.c_str(), kDay1, 1'000,
+                              static_cast<std::uint8_t>(i), true));
+    }
+    return s;
+  };
+  {
+    bk::engine e;
+    REQUIRE(e.start(library(), {utf8(dest.root()), utf8(scratch / "tmp")}));
+    REQUIRE(run_to_end(e).done == 2 * n);
+  }
+  // 300 binned by Clear out, and 300 more gone without a journal entry (a reset, say).
+  auto after = std::make_unique<fake_library>();
+  for (std::size_t i = 0; i < 2 * n; ++i) after->gone.push_back("S" + std::to_string(i));
+  for (std::size_t i = 0; i < n; ++i) after->journal.push_back("S" + std::to_string(i));
+  const auto handled = after->handled;
+  bk::engine e;
+  REQUIRE(e.start(std::move(after), {utf8(dest.root()), utf8(scratch / "tmp")}));
+  const bk::progress p = run_to_end(e);
+  CHECK(p.trashed == n);  // the journalled ones only
+  CHECK(files_under(dest.root() / ".mediaviewer-trash").size() == n);
+  CHECK(handled->size() == 2 * n);
+
+  // Unjournalled alone, as many: every copy stays (the guard is unchanged).
+  scratch_dir dest2("pb_dest_journal2");
+  {
+    bk::engine e2;
+    REQUIRE(e2.start(library(), {utf8(dest2.root()), utf8(scratch / "tmp2")}));
+    REQUIRE(run_to_end(e2).done == 2 * n);
+  }
+  auto reset = std::make_unique<fake_library>();
+  for (std::size_t i = 0; i < n; ++i) reset->gone.push_back("S" + std::to_string(i));
+  bk::engine e3;
+  REQUIRE(e3.start(std::move(reset), {utf8(dest2.root()), utf8(scratch / "tmp2")}));
+  CHECK(run_to_end(e3).trashed == 0);
+  CHECK_FALSE(fs::exists(dest2.root() / ".mediaviewer-trash"));
 }
 
 TEST_CASE("Leave deleted is remembered by hash, whatever asset the bytes come back as", "[shell][photos_backup]") {

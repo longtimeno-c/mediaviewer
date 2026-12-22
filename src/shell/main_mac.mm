@@ -127,6 +127,7 @@
 #include "meta/tag_index.h"
 #include "shell/present_busy.h"
 #include "shell/os_integration.h"
+#include "shell/meta_trust.h"
 #include "shell/meta_writer.h"
 #include "io/sort_order.h"
 #include "shell/settings.h"
@@ -214,6 +215,7 @@ static bool MvCommandSupported(mv::shell::command_id c) {
     case search_prev_match:
     case search_this_person:
     case timeline_open:
+    case clearout_open:
       return mv::shell::addon_commands_available(mv::shell::addon_family::ai);
     default:
       return true;
@@ -1066,6 +1068,10 @@ struct MvListMemory {
 - (void)metaSetTag:(const char*)key value:(const char*)value;  // value NULL removes
 - (void)metaSetDate:(const char*)value;                        // NULL removes
 - (void)metaSetLocation:(const char*)text;                     // #352: as typed; blank removes
+- (std::string)metaPrivacyTable;                               // #604: meta/privacy.h privacy_table
+- (void)metaPrivacyRemove:(int)kind;                           // #604: one kind, or -1 for every removable one
+- (void)metaPrivacyCopy;                                       // #604: Save a copy without these
+- (BOOL)metaPrivacyCopyBusy;
 - (uint64_t)metaFocusSeq;
 - (BOOL)metaFocusTags;
 - (void)metaBlur;
@@ -1185,6 +1191,7 @@ struct MvListMemory {
 - (void)quitFromBackground;
 - (void)backgroundChanged;
 - (BOOL)listOpen;
+- (void)setClearoutReview:(BOOL)on;
 - (BOOL)liveClipIsShown;
 - (std::string)listTitle;
 - (std::string)currentItemPath;
@@ -1762,6 +1769,11 @@ bool MvViewerSeekShownClip(int64_t position_ms) {
 extern "C" void mv_chrome_close_list(void) {
   if (g_chrome_app) [g_chrome_app closeList];
 }
+// #832 S2: the list the AI chrome opens (or just opened) is a Clear-out review:
+// mode::review while it is open. Any later list, or Back to folder, ends it.
+extern "C" void mv_chrome_set_clearout_review(bool on) {
+  if (g_chrome_app) [g_chrome_app setClearoutReview:on ? YES : NO];
+}
 extern "C" void mv_chrome_set_scrub_markers(const char* clip_path_utf8, const int64_t* ms,
                                             int32_t count, int32_t current) {
   if (!g_chrome_app) return;
@@ -2066,6 +2078,21 @@ extern "C" void mv_chrome_meta_set_location(const char* utf8) {
 extern "C" void mv_chrome_meta_set_date(const char* value) {
   (void)mv::shell::crash::note_native_call();
   if (g_chrome_app) [g_chrome_app metaSetDate:value];
+}
+// #604: What this file reveals.
+extern "C" int32_t mv_chrome_meta_privacy(char* buf, int32_t size) {
+  return MvCopyOut(g_chrome_app ? [g_chrome_app metaPrivacyTable] : std::string{}, buf, size);
+}
+extern "C" void mv_chrome_meta_privacy_remove(int32_t kind) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app metaPrivacyRemove:kind];
+}
+extern "C" void mv_chrome_meta_privacy_copy(void) {
+  (void)mv::shell::crash::note_native_call();
+  if (g_chrome_app) [g_chrome_app metaPrivacyCopy];
+}
+extern "C" bool mv_chrome_meta_privacy_copy_busy(void) {
+  return g_chrome_app ? [g_chrome_app metaPrivacyCopyBusy] == YES : false;
 }
 extern "C" void mv_chrome_hint_learned(void) {
   (void)mv::shell::crash::note_native_call();
@@ -4450,6 +4477,12 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   mv::shell::meta_writer _metaWriter;
   NSTimer* _metaWriteDebounce;
   std::set<std::string> _metaWritten;
+  // #604: the pane's second pass (shell/meta_trust.h) over `_metaTrustFor`, the
+  // record it was run for; a newer record runs it again. One copy at a time.
+  mv::shell::meta_trust _metaTrust;
+  std::shared_ptr<const mv::meta::metadata> _metaTrustFor;
+  std::uint64_t _metaTrustSeq;
+  BOOL _privacyCopyBusy;
   // Issue #185: each ask for the pane's keyboard bumps the sequence; `I` asks
   // for the pane (its tabs), ⌘I for the All tags search (_metaFocusTags).
   std::uint64_t _metaFocusSeq;
@@ -4675,6 +4708,8 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // none) and `_listNames` holds display names made unique within the list
   // (two folders' IMG_0001.JPG), which also key Swift's thumbnail slots.
   BOOL _listOpen;
+  // #832 S2: the open list is the AI chrome's Clear-out review (mode::review).
+  BOOL _clearoutReview;
   std::string _listTitle;
   std::string _listReturnDir;
   std::vector<std::int64_t> _moments;
@@ -6168,6 +6203,9 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   if (_listOpen) {
     [self photosListEnding];
     _listOpen = NO;
+    // #832 S2: a review ends with its list; the chrome puts its panel away.
+    if (_clearoutReview) (void)MvAddonsRunCommand("clearout_leave");
+    _clearoutReview = NO;
     _listTitle.clear();
     _listReturnDir.clear();
     _moments.clear();
@@ -8834,6 +8872,11 @@ static void MvRemoteListParts(const mv::remote::listing& l, const std::string& w
     }
     // S3: a tool layers over browse.
     if (under_mode == mv::shell::mode::tool) modes |= mv::shell::kBrowse;
+    // #832 S2: the review layers over the item's own mode.
+    if (under_mode == mv::shell::mode::review) {
+      under.review = false;
+      modes |= static_cast<std::int32_t>(mv::shell::mask_of(mv::shell::resolve_mode(under)));
+    }
     [MVChromeHost reloadHelpWithModes:modes];
   }
   self.helpHost.hidden = !visible;
@@ -8905,6 +8948,7 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuCompare: return compare_two_up;
     case kMenuComparePin: return compare_pin;
     case kMenuViewMode: return view_mode_cycle;
+    case kMenuClearOut: return clearout_open;
     default: return none;
   }
 }
@@ -9103,6 +9147,9 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuCompare: (void)[self runCommand:mv::shell::command_id::compare_two_up back:mv::shell::back_target::none]; break;
     case kMenuComparePin: (void)[self runCommand:mv::shell::command_id::compare_pin back:mv::shell::back_target::none]; break;
     case kMenuViewMode: (void)[self runCommand:mv::shell::command_id::view_mode_cycle back:mv::shell::back_target::none]; break;
+    case kMenuClearOut:
+      if (![self runCommand:mv::shell::command_id::clearout_open back:mv::shell::back_target::none]) NSBeep();
+      break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
     case kMenuMetadata: [self runCommand:mv::shell::command_id::metadata_pane back:mv::shell::back_target::none]; break;
@@ -9160,6 +9207,7 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   const mv::shell::mode m = mv::shell::resolve_mode(vs);
   // S3: what tool mode refuses on a key it refuses from the menu too.
   if (m == mv::shell::mode::tool) return mv::shell::blocked_in_tool(command, vs.tool_pending) ? YES : NO;
+  if (m == mv::shell::mode::review) return mv::shell::blocked_in_review(command) ? YES : NO;
   if (m != mv::shell::mode::crop) return NO;
   return !mv::shell::command_live_in(command, mv::shell::kCrop);
 }
@@ -9254,6 +9302,8 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
       return YES;
     case kMenuAddToAlbum: return !_collectionsVisible && !_slideshowActive && ![self markedOrCurrentEntries].empty();
     case kMenuAlbumFromFolder: return !_collectionsVisible && ![self albumFolder].empty();
+    case kMenuClearOut:
+      return mv::shell::addon_commands_available(mv::shell::addon_family::ai);
     case kMenuNewFolder:
     case kMenuPasteFiles: {
       const std::string here = [self changeFolder];
@@ -9426,6 +9476,8 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
                 key:[NSString stringWithFormat:@"%C", static_cast<unichar>(NSBackspaceCharacter)]
                mods:NSEventModifierFlagCommand
              toMenu:file];
+  // #832 S2: the review of likely junk (unbound; a key can be given in Settings).
+  [self addMenuItem:@"Clear Out…" cmd:kMenuClearOut key:@"" mods:0 toMenu:file];
   [file addItem:[NSMenuItem separatorItem]];
   // PR 15. No key equivalents here: the keys are rows in the remappable table.
   [self addMenuItem:@"Share…" cmd:kMenuShare key:@"" mods:0 toMenu:file];
@@ -10030,6 +10082,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   s.filmstrip_visible = [self filmstripVisible];
   // Milestone H: Esc from a result list is the path bar's "Back to folder".
   s.list_open = _listOpen;
+  s.review = _clearoutReview && _listOpen;
   s.text_selected = _text.has_selection();
   // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
   s.tool = [self toolArmed] == YES;
@@ -10181,6 +10234,12 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
         case mv::shell::back_target::compare:
           _snap.compare = false;
           [self pokeSnapshot];
+          break;
+        case mv::shell::back_target::review:
+          // #832 S2: the chrome saves nothing more (each decision was saved
+          // as it was made); it shows the pile summary again.
+          _clearoutReview = NO;
+          (void)MvAddonsRunCommand("clearout_leave");
           break;
         case mv::shell::back_target::pane:
           if (_ws.open) {
@@ -10623,7 +10682,13 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case search_next_match:
     case search_prev_match:
     case search_this_person:
-    case timeline_open: {
+    case timeline_open:
+    case clearout_open:
+    case clearout_bin:
+    case clearout_keep:
+    case clearout_skip:
+    case clearout_undo:
+    case clearout_keep_like: {
       if (!mv::shell::addon_command_available(command)) {
         // #814: ⌘⇧T starts a pack waiting since launch, and its Timeline opens on attach.
         if (command == timeline_open) return MvAddonsTimelineOnDemand() ? YES : NO;
@@ -10638,8 +10703,9 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
                          : command == search_similar     ? "search_similar"
                          : command == search_next_match  ? "search_next_match"
                          : command == search_prev_match  ? "search_prev_match"
+                         : command == search_this_person ? "search_this_person"
                          : command == timeline_open      ? "timeline_open"
-                                                         : "search_this_person";
+                                                         : mv::shell::command_slug(command).data();
       return MvAddonsRunCommand(name) ? YES : NO;
     }
     case metadata_pane:
@@ -15905,6 +15971,104 @@ static double mv_wall_seconds() {
   // leaves out: a clip's software tag, a HEIF's XMP).
   [self aiBadgeRefresh];
   if (_afFocusPending) [self afFocusFire];
+  [self metaTrustRequest];  // #604
+}
+
+// ---- #604: What this file reveals ---------------------------------------------------
+//
+// shell/meta_trust.h: once the pane's record is in, one pass on the pool lists
+// what the file gives away (meta/privacy.h). Remove goes through the PR 29 writer
+// like any tag; Save a copy writes a new file beside the original.
+
+// The file the record was read from (a Photos item's resolved file).
+- (std::string)metaRecordPath {
+  if (_items.empty() || _index.current() >= _items.size()) return {};
+  const std::string& path = _items[_index.current()].path_utf8;
+  if (!mv::shell::photos::is_key(path)) return path;
+  const auto hit = _photosResolved.find(path);
+  return hit == _photosResolved.end() ? std::string{} : hit->second.path;
+}
+
+- (void)metaTrustRequest {
+  if (!_metaPaneVisible || !_metaRecord || _metaTrustFor == _metaRecord) return;
+  const std::string path = [self metaRecordPath];
+  if (path.empty()) return;
+  _metaTrustFor = _metaRecord;
+  _metaTrust = {};
+  const std::uint64_t seq = ++_metaTrustSeq;
+  const std::shared_ptr<const mv::meta::metadata> rec = _metaRecord;
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [path, rec, seq, weakSelf](const mv::job_context&) -> mv::status {
+    mv::shell::meta_trust t = mv::shell::run_meta_trust(path, *rec);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf metaTrustArrived:t seq:seq];
+    });
+    return mv::status::ok;
+  });
+}
+
+- (void)metaTrustArrived:(const mv::shell::meta_trust&)t seq:(std::uint64_t)seq {
+  if (seq != _metaTrustSeq || _metaTrustFor != _metaRecord) return;  // navigated on, or re-read
+  _metaTrust = t;
+  ++_metaGeneration;
+}
+
+- (std::string)metaPrivacyTable {
+  if (!_metaRecord || _metaTrustFor != _metaRecord) return {};
+  return mv::meta::privacy_table(_metaTrust.privacy);
+}
+
+- (void)metaPrivacyRemove:(int)kind {
+  const mv::io::dir_entry* entry = [self currentEntry];
+  const auto rec = [self metaRecord];
+  if (!entry || !rec || _metaTrustFor != rec || [self refuseWriteTo:entry->path_utf8]) return;
+  const mv::meta::write_fields f = mv::shell::privacy_remove_fields(*rec, _metaTrust.privacy, kind);
+  if (f.empty()) {
+    NSBeep();
+    [self noticeShow:std::string("Only a copy can leave that out: this file is never rewritten for it")];
+    return;
+  }
+  _metaWriter.submit(entry->path_utf8, f);
+  [self scheduleMetaWrite:0.05];
+}
+
+- (BOOL)metaPrivacyCopyBusy { return _privacyCopyBusy; }
+
+- (void)metaPrivacyCopy {
+  const mv::io::dir_entry* entry = [self currentEntry];
+  const auto rec = [self metaRecord];
+  if (!entry || !rec || _metaTrustFor != rec || _privacyCopyBusy) return;
+  if (mv::shell::photos::is_key(entry->path_utf8)) {
+    NSBeep();
+    [self noticeShow:std::string("Export it from Photos first: a copy is saved beside the file")];
+    return;
+  }
+  // The copy is a new file in the folder: a Photos library folder takes none.
+  if ([self refuseWriteTo:entry->path_utf8]) return;
+  const std::string path = entry->path_utf8;
+  const std::vector<mv::meta::privacy_finding> findings = _metaTrust.privacy;
+  _privacyCopyBusy = YES;
+  ++_metaGeneration;
+  [self noticeShow:std::string("Saving a copy…")];
+  __weak MvLabApp* weakSelf = self;
+  _jobs.submit_at(mv::background_generation, [path, rec, findings, weakSelf](const mv::job_context&) -> mv::status {
+    auto made = mv::meta::save_private_copy(path, *rec, findings);
+    const std::string line = made ? mv::meta::describe_private_copy(*made) : mv::shell::private_copy_error(made.error());
+    const bool ok = made.has_value();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MvLabApp* app = weakSelf;
+      if (!app) return;
+      [app privacyCopyFinished:line ok:ok];
+    });
+    return ok ? mv::status::ok : made.error();
+  });
+}
+
+- (void)privacyCopyFinished:(const std::string&)line ok:(BOOL)ok {
+  _privacyCopyBusy = NO;
+  ++_metaGeneration;
+  if (!ok) NSBeep();
+  [self noticeShow:line];
 }
 
 - (BOOL)metaPaneVisible { return _metaPaneVisible; }
@@ -16406,6 +16570,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   ++_metaGeneration;
   if (!visible) [self workspacePaneClosed:mv::shell::edit_tab::info];
   if (visible) [self requestMetadataNow];
+  if (visible) [self metaTrustRequest];  // #604: a record read while the pane was closed
   if (visible && focus) {
     _metaFocusTags = NO;
     ++_metaFocusSeq;
@@ -16678,6 +16843,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   [self photosListEnding];
   if (!_listOpen) _listReturnDir = _currentDir;
   _listOpen = YES;
+  _clearoutReview = NO;  // #832 S2: openList: turns it on again after a review list opens
   _listTitle = title;
   _listNames.clear();
   // #814: a list is dated only when its opener says so (-setListDays:, after this).
@@ -16799,6 +16965,8 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 // welcome card lists the recent folders again.
 - (void)returnToWelcome {
   _listOpen = NO;
+  if (_clearoutReview) (void)MvAddonsRunCommand("clearout_leave");  // #832 S2
+  _clearoutReview = NO;
   _listTitle.clear();
   _listReturnDir.clear();
   _moments.clear();
@@ -16853,6 +17021,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 }
 
 - (BOOL)listOpen { return _listOpen; }
+- (void)setClearoutReview:(BOOL)on { _clearoutReview = on && _listOpen; }
 
 // The bar's Home (owner 2026-11-18): whatever is open closes -- the Edit
 // workspace, a slideshow, Settings, the folder or list -- and the welcome card

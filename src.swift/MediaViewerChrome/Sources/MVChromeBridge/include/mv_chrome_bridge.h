@@ -62,6 +62,8 @@ enum MvMenuCmd : int32_t {
   // The culling set, one appended block. Issue #578: View > Compare with
   // Previous (|) and Pin Compare Reference (P).
   kMenuCompare, kMenuComparePin, kMenuViewMode,
+  // #832 S2: File > Clear Out… (the AI pack's, while it is loaded).
+  kMenuClearOut,
 };
 typedef enum MvMenuCmd MvMenuCmd;
 
@@ -563,6 +565,20 @@ void mv_chrome_meta_set_tag(const char* key, const char* value);
 // "YYYY-MM-DD HH:MM:SS" into every capture-time tag the file carries; NULL
 // removes them all.
 void mv_chrome_meta_set_date(const char* value);
+
+// #604 "What this file reveals" (meta/privacy.h). The findings for the record
+// on screen, once the pane's second pass is in (empty until then), one per line:
+//   kind \t title \t value \t source \t flags
+// kind is meta::privacy_kind's number; flags holds 'r' (Remove can take it out
+// of this file) and/or 'c' (a copy leaves it out). [main-thread]
+int32_t mv_chrome_meta_privacy(char* buf, int32_t size);
+// Remove one kind from this file through the tag writer (as set_tag does), or
+// every removable kind with -1. A kind only a copy can drop beeps and says so.
+void mv_chrome_meta_privacy_remove(int32_t kind);
+// Save a copy without every finding a copy can drop: a new file beside the
+// original, " (shareable)" before the extension. The result is a notice.
+void mv_chrome_meta_privacy_copy(void);
+bool mv_chrome_meta_privacy_copy_busy(void);
 
 // #352 (owner, 2026-10-12): the Summary's Location editor. parse_location reads
 // what was typed exactly as the write will (meta::parse_location: decimal, N/S/E/W,
@@ -1136,6 +1152,8 @@ bool mv_chrome_open_collection(const char* title_utf8, const char* const* paths_
 int32_t mv_chrome_list_title(char* buf, int32_t size);
 // Back to the folder the list replaced (the path row's "Back to folder").
 void mv_chrome_close_list(void);
+// #832 S2: the open list is the AI chrome's Clear-out review (its keys live).
+void mv_chrome_set_clearout_review(bool on);
 // The full path of the item on the canvas ("" none). Length needed.
 int32_t mv_chrome_current_item_path(char* buf, int32_t size);
 // Match markers over the scrub bar for the clip at `clip_path_utf8` (the AI

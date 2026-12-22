@@ -212,11 +212,23 @@ typedef struct mv_addon_tag_facts {
    * 0 for a still, or when the header does not say. A host that knows it
    * returns a struct_size of MV_ADDON_TAG_FACTS_V3_SIZE. */
   int64_t duration_ms;
+  /* #832 (appended, Clear-out): the picture's size as shown (after a still's
+   * EXIF orientation or a clip's display matrix), 0 when the head does not
+   * say; whether a clip has a sound track (1) or none (0), -1 for a still or
+   * when nothing says; the software or encoder that wrote the file ("Lavf60.3.100",
+   * "Instagram"), empty when none. Never part of fields_utf8. A host that
+   * knows them returns a struct_size of MV_ADDON_TAG_FACTS_V4_SIZE. */
+  uint32_t width;
+  uint32_t height;
+  int32_t audio;
+  uint32_t reserved2;
+  char software_utf8[128];
 } mv_addon_tag_facts;
 /* The size before #405's fields: what an older host or add-on passes. */
 #define MV_ADDON_TAG_FACTS_V1_SIZE ((uint32_t)offsetof(mv_addon_tag_facts, rating))
 #define MV_ADDON_TAG_FACTS_V2_SIZE ((uint32_t)offsetof(mv_addon_tag_facts, duration_ms))
-#define MV_ADDON_TAG_FACTS_V3_SIZE ((uint32_t)sizeof(mv_addon_tag_facts))
+#define MV_ADDON_TAG_FACTS_V3_SIZE ((uint32_t)offsetof(mv_addon_tag_facts, width))
+#define MV_ADDON_TAG_FACTS_V4_SIZE ((uint32_t)sizeof(mv_addon_tag_facts))
 
 /* A face the camera marked in a still's metadata (host face_hints). */
 typedef struct mv_addon_face_hint {
@@ -1188,6 +1200,35 @@ typedef struct mv_host_api {
    * `struct_size` covers it and the pointer is non-NULL. */
   mv_status(MV_CALL* jpeg_sensitive_blur)(void* host, const uint8_t* jpeg, uint64_t jpeg_size, uint8_t* out,
                                           uint64_t capacity, uint64_t* out_size);
+  /* ---- Clear-out (#832 S3) ---------------------------------------------------- */
+  /* [worker-thread] One item to its own place's bin, never a permanent
+   * delete: a file to the Trash (the Recycle Bin on Windows), a paired
+   * server's file (a remote key) to that folder's hidden trash on the server.
+   * `*out_refused` = 1 when the place has none (a network share, some
+   * removable drives) and nothing was removed. `out_at` gets where it went (a
+   * path in the Trash, or the server trash's own name) for put_back_item:
+   * `*out_size` is always the bytes needed with its NUL, and when `cap` is
+   * smaller the item is still binned and the answer MV_ERR_INVALID_ARG; ask
+   * with room (4096). A Photos item is MV_ERR_UNSUPPORTED_FORMAT: only
+   * PhotoKit, with the system's own prompt, deletes from Photos. The add-on
+   * has already asked the person. Appended after jpeg_sensitive_blur (#833): read only when
+   * `struct_size` covers it and the pointer is non-NULL. */
+  mv_status(MV_CALL* trash_item)(void* host, const char* key_utf8, uint32_t* out_refused, char* out_at, uint32_t cap,
+                                 uint32_t* out_size);
+  /* [worker-thread] trash_item undone: the item from `at_utf8` back to its
+   * key, its folders made again, never replacing: `*out_taken` = 1 when a
+   * file of that name is there now (both kept). MV_ERR_NOT_FOUND when the bin
+   * no longer has it (emptied, or put back already). Appended with trash_item. */
+  mv_status(MV_CALL* put_back_item)(void* host, const char* key_utf8, const char* at_utf8, uint32_t* out_taken);
+  /* [worker-thread] #832 S4, the clear-out journal: Photos keys ("photos:<id>")
+   * about to be deleted on purpose, noted before PhotoKit is asked. The
+   * host's backup moves their copies to its trash however many there are
+   * (its library-reset guard counts only the others). A key never deleted
+   * expires from the journal by itself. `withdraw` = 1 takes keys out again
+   * (the person declined the system's prompt for them). MV_ERR_IO when the
+   * journal could not be saved; MV_ERR_UNSUPPORTED_FORMAT on a host with no
+   * Photos library. Appended after put_back_item. */
+  mv_status(MV_CALL* note_deleted_photos)(void* host, const char* const* keys_utf8, uint32_t count, uint32_t withdraw);
 } mv_host_api;
 
 #define MV_ADDON_TREE_SUBTREE 1u

@@ -29,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -297,6 +298,9 @@ class engine {
   // removed from the phone (iCloud Photos turned off, signed out), not for deleting: nothing is
   // moved and the keys are done with. A file another photo's row still names is never moved.
   void set_deleted(std::vector<std::string> keys);
+  // #832 S4: keys the person deleted on purpose (Clear out's journal on the phone). They go
+  // however many there are; kMaxDeletedAtOnce counts only the others.
+  void set_deliberate(std::vector<std::string> keys);
   [[nodiscard]] std::vector<std::string> deleted_done() const;
   // One run, to the end or the first state that stops it. `report` is called
   // from this thread as things change.
@@ -324,6 +328,7 @@ class engine {
   mutable std::mutex m_;
   std::vector<std::string> remaining_;  // under m_
   std::vector<std::string> deleted_;
+  std::set<std::string> deliberate_;
   std::vector<std::string> deleted_done_;  // under m_
   status_report st_;
   bool restored_ = false;  // rows came from the NAS's copy this run: send ours back

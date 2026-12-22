@@ -249,6 +249,16 @@ extension AITable {
     return json { a.person_suggest_json?(ctx, person, limit, $0, $1, $2) ?? MV_ERR_INVALID_ARG }
   }
 
+  /// #832: Clear out's piles, decisions and undo (clearout_json), appended
+  /// late: an older pack's table does not reach it. [worker-thread]: a summary
+  /// judges every item in the index (0.5 s for 25 k).
+  var canClearOut: Bool { has(\mv_ai_api.clearout_json) && a.clearout_json != nil }
+
+  func clearOutJSON(_ request: String) -> String? {
+    guard canClearOut else { return nil }
+    return json { a.clearout_json?(ctx, request, $0, $1, $2) ?? MV_ERR_INVALID_ARG }
+  }
+
   /// Refine and Merge duplicates in detail (2026-11-02): a look first
   /// (MV_AI_DRY_RUN), then the real run. A pack without them keeps
   /// person_refine / people_dedupe.

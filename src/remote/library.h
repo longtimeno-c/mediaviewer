@@ -300,6 +300,10 @@ class library {
                                          change_refused* why = nullptr);
   // Into the folder's trash on the server (only its owner empties it): where it went there.
   [[nodiscard]] result<std::string> remove(std::string_view key, change_refused* why = nullptr);
+  // #832 S3: remove undone. `trash_rel` is remove's answer for `key`; the file goes back
+  // under its old name, never replacing: false when a file of that name is there now.
+  [[nodiscard]] result<bool> restore(std::string_view key, const std::string& trash_rel,
+                                     change_refused* why = nullptr);
   // BLOCKS: one stat. Whether something is at `key` now.
   [[nodiscard]] result<bool> exists(std::string_view key);
   // The server's albums (docs/plans/albums.md §3.2): merges `put` there and returns what changed

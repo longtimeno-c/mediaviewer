@@ -274,6 +274,10 @@ class link_session final : public remote_file {
       driftwire::serve::client::change_refused* why = nullptr);
   [[nodiscard]] result<driftwire::serve::client::change_done> remove(
       const std::string& root, const std::string& rel, driftwire::serve::client::change_refused* why = nullptr);
+  // #832 S3: remove undone (serve_client.h restore).
+  [[nodiscard]] result<driftwire::serve::client::change_done> restore(
+      const std::string& root, const std::string& trash_rel, const std::string& to_rel,
+      driftwire::serve::client::change_refused* why = nullptr);
   [[nodiscard]] result<std::vector<driftwire::serve::list_entry>> list_meta(const std::string& root, const std::string& rel);
   // The whole listing or an error: status::io when the service cut it short, so a caller that
   // drops what is not listed never drops what was merely past the cut.

@@ -674,6 +674,47 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     var token: Data?
     var pending: [String] = []
     var keys: [String: String] = [:]  // Photos local identifier -> ledger key, as of the last listing
+    /// #832 S7: Clear out's journal, the Photos local identifiers the person binned there, written
+    /// before Photos deletes them. Their backup copies go to the trash however many there are.
+    var deliberate: [String]?
+    /// Of `deliberate`, those Photos was seen to delete for Clear out (the app lived through the
+    /// prompt). Only these become deliberate keys: one journalled then deleted some other way (the
+    /// app killed at the prompt, then the photo removed elsewhere) stays under the bulk guard.
+    var confirmed: [String]?
+    /// The ledger key of each journal entry, from the first listing that named it: a later run's
+    /// listing no longer does once Photos has deleted it.
+    var journalKeys: [String: String]?
+    /// Gone from Photos but not yet confirmed at the last run: the confirm may land just after a
+    /// run reads the journal, so an entry gets one more run before it is dropped.
+    var unconfirmedGone: [String]?
+    /// The ledger keys of those, once a run has read them: what the core is told is deliberate.
+    var deliberateKeys: [String]?
+  }
+  /// One read-modify-write of `deletions.json` at a time: the run and Clear out both write it.
+  static let deletionsLock = NSLock()
+
+  /// #832 S7: Clear out notes the photos it is about to delete (`withdraw` false), and takes back
+  /// the ones Photos did not delete (the person declined, or it failed). false: not written, and
+  /// Clear out must not delete them.
+  public static func journalDeliberate(_ localIDs: [String], withdraw: Bool) -> Bool {
+    deletionsLock.withLock {
+      var d = loadDeletions()
+      var set = Set(d.deliberate ?? [])
+      if withdraw { set.subtract(localIDs) } else { set.formUnion(localIDs) }
+      d.deliberate = set.sorted()
+      if withdraw, let confirmed = d.confirmed { d.confirmed = confirmed.filter { !localIDs.contains($0) } }
+      return save(d)
+    }
+  }
+
+  /// #832 S7: Photos deleted these for Clear out: the journal's entries for them now count.
+  public static func confirmDeliberate(_ localIDs: [String]) {
+    guard !localIDs.isEmpty else { return }
+    deletionsLock.withLock {
+      var d = loadDeletions()
+      d.confirmed = Array(Set(d.confirmed ?? []).union(localIDs)).sorted()
+      save(d)
+    }
   }
   static var deletionsFile: URL { root.appendingPathComponent("deletions.json") }
 
@@ -681,13 +722,17 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     (try? Data(contentsOf: deletionsFile)).flatMap { try? JSONDecoder().decode(Deletions.self, from: $0) } ?? Deletions()
   }
 
-  static func save(_ d: Deletions) {
-    guard let data = try? JSONEncoder().encode(d) else { return }
-    try? data.write(to: deletionsFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+  @discardableResult
+  static func save(_ d: Deletions) -> Bool {
+    guard let data = try? JSONEncoder().encode(d) else { return false }
+    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    return (try? data.write(to: deletionsFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil
   }
 
   /// Reads what Photos deleted since the last run and hands the core every key still waiting.
   private func noteDeletions(into b: OpaquePointer) {
+    Self.deletionsLock.lock()
+    defer { Self.deletionsLock.unlock() }
     var d = Self.loadDeletions()
     let library = PHPhotoLibrary.shared()
     if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized {
@@ -718,9 +763,78 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     }
     var keys: [String: String] = [:]
     for (key, local) in lock.withLock({ localIDs }) { keys[local] = key }
+    // Clear out's journal (#832 S7), by ledger key, once Photos itself no longer has the photo (not
+    // the listing, which may be older than the delete). One never backed up has no copy to follow
+    // it. Only with full access: a limited selection hides photos that are still there.
+    let full = PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized
+    // A deliberate key lasts only while its deletion is waiting: one that never became pending
+    // (its history unread) is dropped, so it can never later slip past the bulk guard.
+    let pendingNow = Set(d.pending)
+    var deliberateKeys = Set(d.deliberateKeys ?? []).intersection(pendingNow)
+    var waiting: [String] = []
+    let journal = d.deliberate ?? []
+    let confirmed = Set(d.confirmed ?? [])
+    let seenUnconfirmed = Set(d.unconfirmedGone ?? [])
+    var unconfirmedGone: [String] = []
+    var journalKeys = d.journalKeys ?? [:]
+    let journalStill = full ? Self.inPhotos(journal) : Set(journal)
+    for local in journal {
+      if let key = keys[local] ?? d.keys[local], journalKeys[local] == nil { journalKeys[local] = key }
+      if journalStill.contains(local) {
+        waiting.append(local)
+      } else if confirmed.contains(local) {
+        if let key = journalKeys[local] { deliberateKeys.insert(key) }  // never backed up: no copy to follow
+      } else if !seenUnconfirmed.contains(local) {
+        waiting.append(local)
+        unconfirmedGone.append(local)
+      }
+      // Gone and still not confirmed a run later: not Clear out's to vouch for.
+    }
+    d.deliberate = waiting.isEmpty ? nil : waiting
+    d.unconfirmedGone = unconfirmedGone.isEmpty ? nil : unconfirmedGone
+    journalKeys = journalKeys.filter { waiting.contains($0.key) }
+    d.journalKeys = journalKeys.isEmpty ? nil : journalKeys
+    let stillConfirmed = confirmed.intersection(waiting)
+    d.confirmed = stillConfirmed.isEmpty ? nil : stillConfirmed.sorted()
+    d.deliberateKeys = deliberateKeys.isEmpty ? nil : deliberateKeys.sorted()
+    // A deletion whose photo this run's listing (taken before it) still names, though Photos no
+    // longer has it: the core would take it for "in Photos again" and finish with it. Held for the
+    // next run, whose listing will not name it.
+    var listedLocal: [String: String] = [:]
+    for (local, key) in keys { listedLocal[key] = local }
+    let listedPending = d.pending.compactMap { listedLocal[$0] }
+    let stillThere = full ? Self.inPhotos(listedPending) : Set(listedPending)
+    let held = Set(d.pending.filter { key in listedLocal[key].map { !stillThere.contains($0) } ?? false })
     d.keys = keys
     Self.save(d)
-    for key in d.pending { _ = key.withCString { mv_backup_add_deleted(b, $0) } }
+    for key in d.pending where !held.contains(key) {
+      _ = key.withCString { mv_backup_add_deleted(b, $0) }
+      if deliberateKeys.contains(key) { _ = key.withCString { mv_backup_add_deliberate(b, $0) } }
+    }
+  }
+
+  /// Which of these local identifiers Photos has now, hidden ones too.
+  static func inPhotos(_ ids: [String]) -> Set<String> {
+    guard !ids.isEmpty else { return [] }
+    let options = PHFetchOptions()
+    options.includeHiddenAssets = true
+    var out = Set<String>()
+    PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options).enumerateObjects { a, _, _ in out.insert(a.localIdentifier) }
+    return out
+  }
+
+  /// #832 S7: Clear out starts with a journal of only what Photos did delete: an id still in Photos
+  /// is left from a bin the app did not see through (killed between the journal and the prompt).
+  public static func withdrawUndeleted() {
+    deletionsLock.withLock {
+      var d = loadDeletions()
+      guard let journal = d.deliberate, !journal.isEmpty,
+            PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { return }
+      let still = inPhotos(journal)
+      let left = journal.filter { !still.contains($0) }
+      d.deliberate = left.isEmpty ? nil : left
+      save(d)
+    }
   }
 
   /// Drops the keys the run finished with: in the trash now, never backed up there, or in Photos again.
@@ -732,9 +846,13 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       Unmanaged<Box>.fromOpaque(ctx).takeUnretainedValue().keys.insert(String(cString: key))
     }, Unmanaged.passUnretained(box).toOpaque())
     guard !box.keys.isEmpty else { return }
-    var d = Self.loadDeletions()
-    d.pending.removeAll { box.keys.contains($0) }
-    Self.save(d)
+    Self.deletionsLock.withLock {
+      var d = Self.loadDeletions()
+      d.pending.removeAll { box.keys.contains($0) }
+      // Clear out's journal keeps a photo only until its deletion is handled.
+      if let done = d.deliberateKeys?.filter({ !box.keys.contains($0) }) { d.deliberateKeys = done.isEmpty ? nil : done }
+      Self.save(d)
+    }
   }
 
   /// The originals as shot (§10b): the photo or video, a Live Photo's video, a RAW. Not Photos' edits.

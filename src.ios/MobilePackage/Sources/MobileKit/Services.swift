@@ -269,6 +269,8 @@ public struct Services: Sendable {
 
   /// The library's lock PIN (docs/plans/mobile.md §12), checked by the core: none by default.
   public var lockPin: LockPinCheck = NoLockPin()
+  /// Clear out (#832 S7): likely junk from this phone's Photos and the server's folders. None by default.
+  public var clearOut: ClearOutService = NoClearOut()
 
   /// The same services with this VPN.
   public func with(vpn: VPNService) -> Services {

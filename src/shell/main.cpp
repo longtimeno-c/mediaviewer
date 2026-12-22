@@ -115,6 +115,7 @@
 #include "shell/share_menu.h"
 #include "shell/media_kind.h"
 #include "shell/meta_store.h"
+#include "shell/meta_trust.h"
 #include "shell/meta_writer.h"
 #include "shell/open_request.h"
 #include "shell/os_integration.h"
@@ -242,6 +243,10 @@ constexpr UINT kRatingDebounceMs = 250;
 constexpr UINT kCommentDebounceMs = 50;
 constexpr UINT kMetaRetryMs = 200;  // a lossless rotation owns the file until it lands
 constexpr UINT kMsgMetaWriteDone = WM_APP + 0x75;
+// #604: the pane's second pass (shell/meta_trust.h) and a shareable copy finished
+// (the pool posts; LPARAM owns a heap result).
+constexpr UINT kMsgMetaTrustDone = WM_APP + 0xA0;
+constexpr UINT kMsgPrivacyCopyDone = WM_APP + 0xA1;
 constexpr ULONGLONG kNoticeMs = 3000;  // how long "★★★★☆" stays in the status line
 constexpr UINT_PTR kRevealTimerId = 0x6B01;
 constexpr UINT kRevealMs = 3000;
@@ -305,6 +310,9 @@ struct app_state {
   // breadcrumb; Up, Ctrl+Up and Esc from its gallery go back to current_dir
   // on the item that was open before (list_return_select).
   std::string list_title;
+  // #832 S2: the open list is the AI chrome's Clear-out review (mode::review).
+  // Island argument command clearout_review; a closed list ends it.
+  bool clearout_review = false;
   std::string list_return_select;
   // PR 26: breadcrumb trail, gallery folder-tile cursor, auto-open for a
   // folder of folders. trail is string arithmetic, no I/O.
@@ -512,6 +520,12 @@ struct app_state {
   bool main_active = true;  // the viewer's own WM_ACTIVATE (input.window_active also counts the editor)
   mv::shell::meta_store meta;
   std::shared_ptr<const mv::meta::metadata> meta_record;
+  // #604: what this file reveals (shell/meta_trust.h), for `meta_trust_for`; a
+  // newer record runs the pass again. One shareable copy at a time.
+  mv::shell::meta_trust meta_trust;
+  std::shared_ptr<const mv::meta::metadata> meta_trust_for;
+  std::uint64_t meta_trust_seq = 0;
+  bool privacy_copy_busy = false;
   // The item meta_record (and a read on its way) is for: a listing that lands
   // on another file drops it (metadata_follow_selection).
   std::string meta_path;
@@ -748,6 +762,14 @@ struct app_state {
   // slideshow runs. Set on the UI thread only: the request is per thread.
   bool keep_awake = false;
 };
+
+// #832 S2: a Clear-out review ends with its list, whichever way the list
+// closes; the AI chrome puts its panel away (SearchCommand.ClearOutLeave).
+void end_clearout_review(app_state* app) {
+  if (!app->clearout_review) return;
+  app->clearout_review = false;
+  (void)app->chrome.show_addon(static_cast<std::int32_t>(mv::shell::addon_family::ai), 13, "{}");  // SearchCommand.ClearOutLeave
+}
 
 // PR 8 updater (shell/update_guard.h). Set once at startup on the UI thread.
 mv::shell::update::install_layout g_install;
@@ -1184,6 +1206,7 @@ void open_folder(app_state* app, std::wstring_view wide_dir, std::wstring_view w
     app->reveal_child = app->history_move ? app->history_reveal : std::string();
     app->folder_find = false;
     app->folder_query.clear();
+    end_clearout_review(app);
     app->list_title.clear();
     app->list_return_select.clear();
     app->early_open_dir.clear();
@@ -1220,6 +1243,7 @@ void open_folder(app_state* app, std::wstring_view wide_dir, std::wstring_view w
   app->folder_find = false;
   app->folder_query.clear();
   // A directory ends a result list (mediaviewer.h 0.14).
+  end_clearout_review(app);
   app->list_title.clear();
   app->list_return_select.clear();
   const bool opened_early =
@@ -1710,6 +1734,7 @@ bool metadata_wanted(const app_state* app) noexcept {
 }
 
 void notice_show(app_state* app, const std::string& utf8) noexcept;
+void meta_trust_request(app_state* app) noexcept;  // #604
 
 // Issue #209 (Shift+Z): the record is here, so the overlay quads published
 // with it are the item's. The render thread picks the point and moves the
@@ -1780,6 +1805,7 @@ void adopt_metadata(app_state* app, std::shared_ptr<const mv::meta::metadata> re
   ++app->input.activity_seq;
   publish(app);
   push_meta_pane(app);
+  meta_trust_request(app);  // #604
   ai_badge_refresh(app);  // #345: the full record is the badge's best answer
   if (app->af_focus_pending) af_focus_fire(app);
 }
@@ -1920,8 +1946,14 @@ void push_meta_pane(app_state* app) noexcept {
     app->chrome.set_meta_data(false, mv::meta::summary_table(*app->meta_record),
                               mv::meta::editable_properties_table(*app->meta_record),
                               mv::meta::streams_table(*app->meta_record), &app->meta_record->s, location);
+    // #604: empty until the second pass for this record is in.
+    app->chrome.set_meta_privacy(app->meta_trust_for == app->meta_record
+                                     ? mv::meta::privacy_table(app->meta_trust.privacy)
+                                     : std::string{},
+                                 app->privacy_copy_busy);
     return;
   }
+  app->chrome.set_meta_privacy({}, app->privacy_copy_busy);
   std::uint32_t count = 0;
   const bool have = app->session && mv_folder_count(app->session, &count) == MV_OK && count > 0;
   app->chrome.set_meta_data(have, {}, {}, {});
@@ -1941,6 +1973,7 @@ void set_meta_pane(app_state* app, bool on) noexcept {
   if (on) {
     request_metadata_now(app);
     push_meta_pane(app);
+    meta_trust_request(app);  // #604: a record read while the pane was closed
   } else if (app->window) {
     focus_canvas(app);
   }
@@ -2359,6 +2392,106 @@ void on_meta_write_done(app_state* app, std::unique_ptr<meta_write_result> r) {
     if (!text.empty()) notice_show(app, text);
   }
   if (app->meta_writer.has_pending()) schedule_meta_write(app, 0);
+}
+
+// ---- #604: What this file reveals ---------------------------------------------
+// shell/meta_trust.h: once the pane's record is in, one pass on the pool lists
+// what the file gives away (meta/privacy.h). Remove goes through the PR 29
+// writer like any tag; the copy is a new file beside the original. The Mac
+// host's twins are main_mac.mm metaTrustRequest / metaPrivacyRemove / metaPrivacyCopy.
+
+struct meta_trust_result {
+  std::uint64_t seq = 0;
+  mv::shell::meta_trust trust;
+};
+struct privacy_copy_result {
+  std::string line;
+  bool ok = false;
+};
+
+void meta_trust_request(app_state* app) noexcept {
+  try {
+    if (!app || !app->window || !app->chrome.meta_pane_visible() || !app->meta_record ||
+        app->meta_trust_for == app->meta_record) {
+      return;
+    }
+    const std::string path = current_item_path(app);
+    if (path.empty()) return;
+    app->meta_trust_for = app->meta_record;
+    app->meta_trust = {};
+    const std::uint64_t seq = ++app->meta_trust_seq;
+    const std::shared_ptr<const mv::meta::metadata> rec = app->meta_record;
+    const HWND hwnd = app->window;
+    app->jobs.submit_at(mv::background_generation, [hwnd, path, rec, seq](const mv::job_context&) -> mv::status {
+      auto r = std::unique_ptr<meta_trust_result>(new (std::nothrow) meta_trust_result{});
+      if (!r) return mv::status::out_of_memory;
+      r->seq = seq;
+      r->trust = mv::shell::run_meta_trust(path, *rec);
+      if (::PostMessageW(hwnd, kMsgMetaTrustDone, 0, reinterpret_cast<LPARAM>(r.get()))) (void)r.release();
+      return mv::status::ok;
+    });
+  } catch (...) {
+  }
+}
+
+void on_meta_trust_done(app_state* app, std::unique_ptr<meta_trust_result> r) {
+  if (!r || r->seq != app->meta_trust_seq || app->meta_trust_for != app->meta_record) return;
+  app->meta_trust = std::move(r->trust);
+  push_meta_pane(app);
+}
+
+// The island's Remove: arg is a meta::privacy_kind, or -1 for every removable one.
+void privacy_remove_from_pane(app_state* app, int kind) noexcept {
+  try {
+    const std::string path = current_item_path(app);
+    if (path.empty() || !app->meta_record || app->meta_trust_for != app->meta_record) return;
+    const mv::meta::write_fields f =
+        mv::shell::privacy_remove_fields(*app->meta_record, app->meta_trust.privacy, kind);
+    if (f.empty()) {
+      ::MessageBeep(MB_ICONWARNING);
+      notice_show(app, "Only a copy can leave that out: this file is never rewritten for it");
+      return;
+    }
+    app->meta_writer.submit(path, f);
+    schedule_meta_write(app, 0);
+  } catch (...) {
+  }
+}
+
+void privacy_copy_from_pane(app_state* app) noexcept {
+  try {
+    const std::string path = current_item_path(app);
+    if (path.empty() || !app->window || !app->meta_record || app->meta_trust_for != app->meta_record ||
+        app->privacy_copy_busy) {
+      return;
+    }
+    const std::shared_ptr<const mv::meta::metadata> rec = app->meta_record;
+    const std::vector<mv::meta::privacy_finding> findings = app->meta_trust.privacy;
+    const HWND hwnd = app->window;
+    app->privacy_copy_busy = true;
+    notice_show(app, "Saving a copy\xE2\x80\xA6");
+    push_meta_pane(app);
+    app->jobs.submit_at(mv::background_generation, [hwnd, path, rec, findings](const mv::job_context&) -> mv::status {
+      auto r = std::unique_ptr<privacy_copy_result>(new (std::nothrow) privacy_copy_result{});
+      if (!r) return mv::status::out_of_memory;
+      auto made = mv::meta::save_private_copy(path, *rec, findings);
+      r->ok = made.has_value();
+      r->line = made ? mv::meta::describe_private_copy(*made) : mv::shell::private_copy_error(made.error());
+      const mv::status s = made ? mv::status::ok : made.error();
+      if (::PostMessageW(hwnd, kMsgPrivacyCopyDone, 0, reinterpret_cast<LPARAM>(r.get()))) (void)r.release();
+      return s;
+    });
+  } catch (...) {
+    app->privacy_copy_busy = false;
+  }
+}
+
+void on_privacy_copy_done(app_state* app, std::unique_ptr<privacy_copy_result> r) {
+  app->privacy_copy_busy = false;
+  if (!r) return;
+  if (!r->ok) ::MessageBeep(MB_ICONWARNING);
+  notice_show(app, r->line);
+  push_meta_pane(app);
 }
 
 // PR 9 sort. The session owns the order (the filmstrip, the gallery and the arrow
@@ -6351,6 +6484,7 @@ void push_browse_state(app_state* app) {
 // the clip and the listing (mv_folder_close tells the island the list is
 // empty) and the canvas drops the picture it held.
 void return_to_welcome(app_state* app) {
+  end_clearout_review(app);
   (void)mv_video_close(app->session);
   (void)mv_folder_close(app->session);
   app->list_title.clear();
@@ -7950,6 +8084,12 @@ chrome_dispatch chrome_canvas_command(app_state* app, int command, float arg) {
       app->input.zoom_preset = arg;
       ++app->input.zoom_preset_seq;
       return chrome_dispatch::bump;
+    case static_cast<int>(mv::shell::command_id::clearout_review):
+      // #832 S2: arg 1 a review is on the canvas, 0 it is over, 2 it is over
+      // and its list goes back to the folder (Done, the pile's end).
+      app->clearout_review = arg == 1.0f;
+      if (arg >= 2.0f) (void)leave_result_list(app);
+      return chrome_dispatch::done;
     case mv::shell::chrome_cmd_overlay:     ++app->input.toggle_overlay_seq; return chrome_dispatch::bump;
     case mv::shell::chrome_cmd_select_item:
       folder_select(app, static_cast<std::uint32_t>(arg));
@@ -8338,6 +8478,13 @@ bool chrome_edit_command(app_state* app, int command, float arg) {
     case mv::shell::chrome_cmd_meta_date:
       set_date_from_pane(app, arg != 0.0f);
       if (app->window && app->island_focus == mv::shell::focus_kind::text) focus_canvas(app);
+      return true;
+    // #604: What this file reveals.
+    case mv::shell::chrome_cmd_privacy_remove:
+      privacy_remove_from_pane(app, static_cast<int>(arg));
+      return true;
+    case mv::shell::chrome_cmd_privacy_copy:
+      privacy_copy_from_pane(app);
       return true;
     // PR 11: the adjust pane's sliders carry their value; Reset carries none.
     case static_cast<int>(mv::shell::command_id::adjust_exposure):
@@ -8744,6 +8891,7 @@ mv::shell::view_state view_state_of(app_state* app) noexcept {
   // Milestone H: Esc from a result list is the path bar's "Back to folder"
   // (leave_result_list's own condition, so the key is never swallowed).
   s.list_open = !app->list_title.empty();
+  s.review = app->clearout_review && s.list_open;
   s.text_selected = app->text.has_selection();
   // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
   s.tool = tool_armed(app);
@@ -9444,6 +9592,10 @@ void walk_back(app_state* app, mv::shell::back_target target) noexcept {
     case back_target::compare:
       app->input.compare = false;
       (void)set_level(app);
+      return;
+    case back_target::review:  // #832 S2: the chrome shows the pile summary again
+      app->clearout_review = false;
+      (void)app->chrome.show_addon(static_cast<std::int32_t>(mv::shell::addon_family::ai), 13, "{}");  // SearchCommand.ClearOutLeave
       return;
     case back_target::game:
       app->game_on = false;
@@ -11868,7 +12020,13 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
     case search_next_match:
     case search_prev_match:
     case search_this_person:
-    case timeline_open: {
+    case timeline_open:
+    case clearout_open:
+    case clearout_bin:
+    case clearout_keep:
+    case clearout_skip:
+    case clearout_undo:
+    case clearout_keep_like: {
       if (!mv::shell::addon_command_available(command)) {
         // #814: Ctrl+Shift+T starts a pack waiting since launch; its Timeline opens on attach.
         if (command == timeline_open) {
@@ -11892,8 +12050,14 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
                                 : command == search_similar     ? 1
                                 : command == search_next_match  ? 2
                                 : command == search_prev_match  ? 3
+                                : command == search_this_person ? 5
                                 : command == timeline_open      ? 6
-                                                                : 5;
+                                : command == clearout_open      ? 7
+                                : command == clearout_bin       ? 8
+                                : command == clearout_keep      ? 9
+                                : command == clearout_skip      ? 10
+                                : command == clearout_undo      ? 11
+                                                                : 12;  // clearout_keep_like
       const bool video = video_mode(app);
       std::uint32_t state = MV_PLAY_STOPPED;
       if (video) (void)mv_video_state(app->session, &state);
@@ -11954,6 +12118,11 @@ bool run_session_command(app_state* app, mv::shell::command_id command) noexcept
       }
       // docs/plans/edit-refresh.md S3: a canvas tool layers over browse (the Mac's twin).
       if (under_mode == mv::shell::mode::tool) modes |= mv::shell::kBrowse;
+      // #832 S2: the review layers over the item's own mode.
+      if (under_mode == mv::shell::mode::review) {
+        underneath.review = false;
+        modes |= static_cast<std::int32_t>(mv::shell::mask_of(mv::shell::resolve_mode(underneath)));
+      }
       app->popup_open = true;
       if (app->fullscreen) layout_chrome(app);  // the flyouts hang off the bar
       app->chrome.show_popup(kind, modes);
@@ -12061,6 +12230,8 @@ bool run_command(app_state* app, mv::shell::command_id command) noexcept {
     tool_blocked(app);
     return true;
   }
+  // #832 S2: the review walks its own list and moves nothing before the summary.
+  if (app->clearout_review && !app->list_title.empty() && mv::shell::blocked_in_review(command)) return true;
   // S4a: strokes kept with the tool put down refuse a turn or a flip too.
   if (!app->brush.empty() && mv::shell::blocked_by_strokes(command)) {
     notice_show(app, "Remove or clear the strokes first");
@@ -14377,6 +14548,14 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
     case kMsgMetaWriteDone:
       on_meta_write_done(app, std::unique_ptr<meta_write_result>(
                                   reinterpret_cast<meta_write_result*>(lparam)));
+      return 0;
+
+    case kMsgMetaTrustDone:  // #604
+      on_meta_trust_done(app, std::unique_ptr<meta_trust_result>(reinterpret_cast<meta_trust_result*>(lparam)));
+      return 0;
+
+    case kMsgPrivacyCopyDone:  // #604
+      on_privacy_copy_done(app, std::unique_ptr<privacy_copy_result>(reinterpret_cast<privacy_copy_result*>(lparam)));
       return 0;
 
     case WM_ERASEBKGND:

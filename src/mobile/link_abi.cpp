@@ -15,6 +15,7 @@
 
 #include "core/json.h"
 #include "mobile/backup.h"
+#include "mobile/clearout.h"
 #include "wire/wire.h"
 #include "mobile/files.h"
 #include "mobile/link.h"
@@ -1183,6 +1184,18 @@ int32_t mv_files_delete(mv_mobile_link* l, const char* root, const char* rel, mv
   });
 }
 
+int32_t mv_files_restore(mv_mobile_link* l, const char* root, const char* trash_rel, const char* to_rel,
+                         mv_change_result* out) {
+  return catch_all([&]() -> int32_t {
+    if (!l || !root || !rel_ok(trash_rel) || !rel_ok(to_rel) || !out) return MV_LINK_INVALID;
+    *out = mv_change_result{};
+    if (!l->session) return MV_LINK_UNSUPPORTED;
+    driftwire::serve::client::change_refused why;
+    auto done = l->session->restore(root, trash_rel, to_rel, &why);
+    return change_answer(done, why, out);
+  });
+}
+
 // ---- convert (docs/plans/phone-clip-convert.md) ---------------------------------------------------
 
 namespace {
@@ -1391,6 +1404,7 @@ struct mv_backup {
   std::vector<std::string> remaining;       // under m
   std::vector<std::string> deleted;         // under m: keys Photos says were deleted
   std::vector<std::string> deleted_done;    // under m: of those, the last run's finished ones
+  std::vector<std::string> deliberate;      // under m: #832 S7, Clear out's journal
 };
 
 mv_backup* mv_backup_open(mv_mobile_link* l, const mv_backup_config* c) {
@@ -1488,6 +1502,7 @@ int32_t mv_backup_clear_items(mv_backup* b) {
   std::lock_guard lock(b->m);
   b->items.clear();
   b->deleted.clear();
+  b->deliberate.clear();
   return MV_LINK_OK;
 }
 
@@ -1496,6 +1511,22 @@ int32_t mv_backup_add_deleted(mv_backup* b, const char* key) {
   std::lock_guard lock(b->m);
   b->deleted.emplace_back(key);
   return MV_LINK_OK;
+}
+
+int32_t mv_backup_add_deliberate(mv_backup* b, const char* key) {
+  if (!b || !key || !*key) return MV_LINK_INVALID;
+  std::lock_guard lock(b->m);
+  b->deliberate.emplace_back(key);
+  return MV_LINK_OK;
+}
+
+int32_t mv_clearout_judge(const char* request_json, mv_text_fn fn, void* ctx) {
+  return catch_all([&]() -> int32_t {
+    if (!request_json || !fn) return MV_LINK_INVALID;
+    const std::string answer = clearout::judge_json(request_json);
+    fn(ctx, answer.c_str());
+    return MV_LINK_OK;
+  });
 }
 
 int32_t mv_backup_add_item(mv_backup* b, const char* key, const char* local_id, int32_t year, int32_t month, int32_t day,
@@ -1548,6 +1579,7 @@ int32_t mv_backup_run(mv_backup* b, const char* folder_id, int32_t layout, mv_ca
       std::lock_guard lock(b->m);
       e.set_items(b->items);
       e.set_deleted(b->deleted);
+      e.set_deliberate(b->deliberate);
     }
     backup::status_report last;
     const auto st = e.run(src.flag.get(), [&](const backup::status_report& r) {
