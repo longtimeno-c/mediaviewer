@@ -1119,6 +1119,54 @@ else does (never the viewer, never the phone).
   address. Never the real duckdns.org. Not run: the real `https_get` against DuckDNS, Windows and
   Linux.
 
+### In a container (2026-12-22)
+
+`packaging/linux/container/`: the Linux package in a slim Debian with `driftwire host` as what
+runs, for a NAS whose own system takes no packages (TrueNAS SCALE and HexOS: a read-only root, apps
+are containers). The same program and the same commands as on a PC; nothing in `src/` knows it is
+in a container. Serving only: nothing is indexed there, so a phone searches only once a desktop's
+Local search has published a catalogue into the shared folder's `.mediaviewer/`. **No image is
+published**: the compose file and the install script name a placeholder
+(`registry.invalid/…`); whether one is published, and where, is the owner's call. Building and
+running it: [DEVELOPMENT](../DEVELOPMENT.md#the-driftwire-host-image).
+
+- **User**: 568:568 (TrueNAS's `apps`), no capabilities. `driftwire host` refuses root, and so does
+  the entrypoint, with the reason.
+- **Two mounts.** `/library`: the dataset with the photos, as a host path; the NAS goes on sharing
+  the same dataset over SMB, which is how a desktop claims the service (`.mediaviewer/claim.token`
+  written through the share, read here from the dataset). The container never mounts the share
+  itself. `/state` (`XDG_STATE_HOME`, and `HOME`: the user has no passwd entry): the host's folder
+  ends up at `/state/driftwire/host`, 0700 and this user's (`secrets::owner_only_folder`), so it is
+  a folder of its own and never inside the shared dataset.
+- **Host networking**, for three reasons: a claim is taken only from the service's own network
+  (`on_own_network`, which on a bridge is Docker's and never the home's); the router keeper speaks
+  PCP, NAT-PMP and UPnP to the home's router; and the service answers UDP on its TCP port's number.
+  Ports: 7878 TCP and UDP, 47614 TCP (the relay). The web-site look's 443 cannot be bound without a
+  capability, so `host vpn on --tls-port 8443` (or higher) is the one to use there.
+- **The entrypoint** (`entrypoint.sh`) adds one thing: on the first start (no `serve.json` yet) it
+  runs `driftwire host share /library --label $DRIFTWIRE_LABEL`, so an install from an app screen
+  serves a folder with no shell opened. Later starts only run `driftwire host`; a folder taken back
+  with `host unshare` is not shared again. Given arguments, it passes them to `driftwire`.
+- **Finding it.** The Linux build advertises nothing (`advert_none.cpp`), so the desktop card's
+  "found on your network" step never finds it and the server's address is typed (its LAN address
+  and port 7878). On TrueNAS the host's own mDNS daemon holds port 5353 in any case.
+- **Updates** are a new image: the program's own update check is off (`DRIFTWIRE_NO_UPDATE_CHECK`),
+  and the supervisor's "my program changed" restart never fires in an image that does not change.
+- **HexOS**: `hexos-install.json`, a version-6 custom script for Custom Install (the `Photos`
+  location as `/library`, a state folder under `ApplicationsPerformance` owned by `apps`, host
+  network, 568). Held to HexOS's catalogue rules by `tools/package/test_driftwire_container.py`,
+  which copies them by hand; its `metadata.icon` names a file that would exist only in their
+  catalogue.
+- **Tests**: `test_driftwire_container.py` (no Docker: the entrypoint against a stand-in, the
+  script, the compose file and the Dockerfile agreeing); `smoke.sh` in CI's `driftwire-cli-linux`
+  job on x64 (the image built from that run's `.deb`, run as the compose file runs it: starts as
+  568, shares once, listens on 7878, stops on SIGTERM with 0, keeps its folder across a new
+  container, refuses root).
+- **Not done**: run on a TrueNAS or HexOS server (dataset ACLs against the 0700 rule, HexOS adding
+  `apps` to the Photos folder, the install script taken by a real server); a claim from a desktop
+  over a real SMB share; a published image and its pinned tag; an arm64 image run; the phone's
+  clip conversion (no helper in the image) and the LAN share's users (the NAS's own job there).
+
 ## The Tunnel (2026-11-12; the VPN add-on since 2026-11-19)
 
 Reach the web through one's own relay server on a filtering network. Plan
@@ -1330,7 +1378,7 @@ The protocol is `src/wire` (`mv_wire`, `cmake/wire.cmake`), linked by the app's 
 | The Tunnel, the VPN add-on | `src/addons/vpn/` (`tunnel.*`, `sysproxy*`, `netstack.*`, `vpn*`, `mac_tunnel/`, `service.*`, `tree.cpp`, `prefs.*`, `addon_entry.cpp`, `manifest.json`), `cmake/vpn.cmake`, `src/wire/tls.*`, `src/wire/relay_field.*`; tests `test_vpn.cpp`, `test_vpn_addon.cpp`, the `[vpn]` part of `test_driftwire_relay.cpp` |
 | Add-on entry and manifest | `addon_entry.cpp`, `manifest.json`, `cmake/driftwire.cmake` |
 | The command line | `src/addons/driftwire/cli/` (`term*`, `keys`, `line_editor`, `paths_arg`, `complete`, `theme.h`, `text`, `render`, `inline_view`, `args`, `host`, `session`, `data_dir*`, `update*`, `serve_cmd`, `serve_tty*`, `nas_update`, `main.cpp`); targets `mv_driftwire_cli_core`, `mv_driftwire_cli` (`OUTPUT_NAME driftwire`), `mv_driftwire_cli_test`, `mv_driftwire_cli_gallery` |
-| Packaging | `cmake/driftwire-cli/` (`needed.cmake`), `packaging/linux/` (`driftwire.1`, `completions/`, `firewalld/driftwire.xml`, `copyright`, `repo/`), `packaging/windows/install.ps1`, `packaging/macos/driftwire.rb.in`, `tools/package/driftwire_repo.py`, `driftwire-windows.ps1`, `homebrew_formula.py`, `github-release.py`, `tools/mac/macpack.py cli`, `.github/actions/driftwire-cli-linux` |
+| Packaging | `cmake/driftwire-cli/` (`needed.cmake`), `packaging/linux/` (`driftwire.1`, `completions/`, `firewalld/driftwire.xml`, `copyright`, `repo/`, `container/` for the `driftwire host` image), `packaging/windows/install.ps1`, `packaging/macos/driftwire.rb.in`, `tools/package/driftwire_repo.py`, `driftwire-windows.ps1`, `homebrew_formula.py`, `github-release.py`, `tools/mac/macpack.py cli`, `.github/actions/driftwire-cli-linux` |
 | Mac chrome | `Driftwire.swift`, `SlotItems.swift`, `ScreenView.swift`, `GalleryView.swift`, `FolderStore.swift`, `AddonNotices.swift` |
 | Windows chrome | `IslandHost.Driftwire.cs`, `IslandHost.GalleryRange.cs`, `IslandHost.Slots.cs`, `IslandHost.Screens.cs`, `IslandHost.Notices.cs` |
 | Phone access (the `phone-access` add-on) | `src/addons/phone/` (`desk.*`, `link.*`, `service.*`, `screens.*`, `qr.*`, `bundled.*`, `self_host.*`, `host_tray.*`), `wire/advert_{mac,win,none}.cpp` |

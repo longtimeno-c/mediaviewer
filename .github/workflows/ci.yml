@@ -450,6 +450,24 @@ jobs:
           python3 tools/package/driftwire_repo.py smoke --site "$RUNNER_TEMP/site"
           gpgconf --kill all
 
+      # `driftwire host` in a container (docs/design/28 "In a container",
+      # packaging/linux/container): its tests that need no Docker (the
+      # entrypoint against a stand-in, the HexOS install script against
+      # HexOS's catalogue rules, the compose file and the Dockerfile agreeing),
+      # then on x64, which is what TrueNAS and HexOS run, the image built from
+      # this run's .deb and run as the compose file runs it (smoke.sh: user
+      # 568, no capabilities, the host's network, a library and a state folder
+      # mounted). The image is built and thrown away: nothing is pushed.
+      - name: Container image (driftwire host)
+        run: |
+          shellcheck packaging/linux/container/entrypoint.sh packaging/linux/container/build.sh \
+            packaging/linux/container/smoke.sh
+          python3 tools/package/test_driftwire_container.py -v
+          if [ "${{ matrix.arch }}" = x64 ]; then
+            packaging/linux/container/build.sh dist/driftwire_*_amd64.deb driftwire-host:ci
+            packaging/linux/container/smoke.sh driftwire-host:ci
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: driftwire-linux-${{ matrix.arch }}

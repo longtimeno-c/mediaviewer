@@ -2192,6 +2192,60 @@ themselves are not signed; people get them from the signed package repository be
 also how they are updated. The tarball is relative (`bin/`, `share/`), so it runs where it is
 unpacked.
 
+### The driftwire host image
+
+`driftwire host` in a container, for a NAS that takes apps as containers and no packages (TrueNAS
+SCALE, HexOS): `packaging/linux/container/`, the reasons in
+[docs/design/28](design/28-driftwire.md#in-a-container-2026-12-22). It serves; it does not index.
+**No image is published anywhere**, so it is built from a package first:
+
+```sh
+packaging/linux/container/build.sh dist/driftwire_<ver>_amd64.deb     # -> driftwire-host:<ver>, on this machine only
+packaging/linux/container/smoke.sh driftwire-host:<ver>               # Linux: runs it as 568 on the host network and checks it
+python3 tools/package/test_driftwire_container.py -v                  # no Docker: entrypoint, HexOS script, compose, Dockerfile
+```
+
+`build.sh` needs Docker (`DOCKER=podman` for another); `smoke.sh` also needs Linux, `sudo` and
+ports 7878 and 47614 free. CI's `driftwire-cli-linux` job runs all three on x64 with the `.deb` it
+just built. To get the image onto a server with no registry: `docker save driftwire-host:<ver> |
+ssh server docker load`.
+
+Running it, by hand or from `compose.yaml` (TrueNAS: Apps → Discover Apps → Install via YAML, after
+changing its three marked lines):
+
+```sh
+docker run -d --name driftwire-host --init --restart unless-stopped \
+  --user 568:568 --network host --cap-drop ALL --security-opt no-new-privileges \
+  -v /mnt/POOL/Photos:/library \
+  -v /mnt/POOL/apps/driftwire-host/state:/state \
+  driftwire-host:<ver>
+docker exec driftwire-host driftwire host status         # service port 7878, folder Photos
+docker exec -it driftwire-host driftwire host pair        # a phone's QR, in this terminal (widen it to ~100 columns)
+docker exec driftwire-host driftwire host share /backup --label Backup --backup    # with another -v …:/backup
+```
+
+- `/library` is the dataset that holds the photos, the one the NAS already shares over SMB. Do not
+  mount the SMB share inside the container.
+- `/state` is a folder of its own, owned by 568:568, **not** inside the shared dataset: the host's
+  keys and pairings. Lose it and every phone pairs again. The host makes `/state/driftwire/host`
+  with mode 700 and refuses a folder that is not its own, so on TrueNAS give it a dataset with
+  POSIX permissions (the Apps preset), not an SMB dataset's ACL.
+- The first start shares `/library` as `Photos` (`-e DRIFTWIRE_LABEL=…` for another name). Every
+  other change is a `driftwire host …` command through `docker exec`.
+- **The server's address is typed.** The Linux build advertises nothing on the network, so in
+  MediaViewer's Phone access card (Set up the service… → Something else) the card does not find
+  it: type the server's LAN address and port 7878 under "Address on your network", choose the folder as this computer sees it over
+  SMB, and claim it. A desktop that only wants the folders pairs with the code `host pair` prints
+  (File → Connect to a Server…).
+- From outside the home it is reached as any `driftwire host` is: `docker exec -it driftwire-host
+  driftwire host name duckdns`, and the router keeper asks the router for 7878 (TCP and UDP).
+
+HexOS: `hexos-install.json` is the same thing as a Custom Install script (Apps → Custom Install,
+with the experimental script editor turned on in Settings → Preferences): the Photos location as
+`/library`, a state folder under the applications location. Its image is the placeholder too, so it
+installs nothing until the image line names one the server can pull or has loaded. Not tried on a
+HexOS server.
+
 ### Publishing the command line
 
 How a person installs `driftwire` with no MediaViewer
