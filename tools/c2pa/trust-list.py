@@ -1,75 +1,125 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 longtimeno-c
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Turns the C2PA trust list into src/meta/c2pa_trust_list.inc (#605).
+"""Turns the C2PA trust lists into src/meta/c2pa_trust_list.inc and c2pa_interim_list.inc (#605).
 
-The list is the C2PA's own (c2pa-org/conformance-public, trust-list/C2PA-TRUST-LIST.pem,
-CC BY 4.0). The app never fetches it: refresh it here before a release.
+Two lists are bundled (owner, 2026-12-22; docs/design/12). The app never fetches either:
+refresh them here before a release.
 
-  1. Download trust-list/C2PA-TRUST-LIST.pem from https://github.com/c2pa-org/conformance-public
-  2. python3 tools/c2pa/trust-list.py C2PA-TRUST-LIST.pem --commit <the repo commit it came from>
-  3. Fails unless its SHA-256 is PINNED below: read the diff of the .inc, then set PINNED
-     (and the date) to the new file's and run again.
+  official  The C2PA's own: trust-list/C2PA-TRUST-LIST.pem in
+            https://github.com/c2pa-org/conformance-public (CC BY 4.0). Certificate authorities.
+            python3 tools/c2pa/trust-list.py official C2PA-TRUST-LIST.pem --commit <its commit>
+  interim   The Content Authenticity Initiative's interim list, frozen since 2026-01-01:
+            static/trust/anchors.pem (authorities) and allowed.pem (individual signing
+            certificates) in https://github.com/contentauth/verify-site (Apache-2.0).
+            python3 tools/c2pa/trust-list.py interim anchors.pem allowed.pem --commit <its commit>
 
-Only the certificates are kept, unedited; the list's "Subject" lines become comments.
+Each fails unless the files' SHA-256 are PINNED below: read the diff of the .inc, then pin the
+new files' and run again. Only the certificates are kept, unedited; the name before each
+certificate becomes its comment, else the SHA-256 of its DER.
 """
 import argparse
 import base64
-import datetime
 import hashlib
 import re
 from pathlib import Path
 
-PINNED = "95df1be27ad4a45f498855baadd2050de1e3e0aa04ed2a23fc3ff79c60fa4ca3"  # 2026-12-21 list
-OUT = Path(__file__).resolve().parents[2] / "src" / "meta" / "c2pa_trust_list.inc"
+PINNED = {
+    "C2PA-TRUST-LIST.pem": "95df1be27ad4a45f498855baadd2050de1e3e0aa04ed2a23fc3ff79c60fa4ca3",  # 2026-12-21
+    "anchors.pem": "db57e50b9bd4e4c786cbb91f38fd85e2af6a9d5412438a8cddcc42688df07ae5",  # 2026-01-08
+    "allowed.pem": "dfe328032e56f98b83f27f48a3642314124568b9f71ff471dffabf9b307c65d5",  # 2026-04-21
+}
+META = Path(__file__).resolve().parents[2] / "src" / "meta"
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("pem")
-    p.add_argument("--commit", required=True, help="conformance-public commit the file is from")
-    a = p.parse_args()
-    raw = Path(a.pem).read_bytes()
+def read(path, kind):
+    raw = Path(path).read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
-    if digest != PINNED:
-        raise SystemExit(f"{a.pem}: SHA-256 {digest}, pinned {PINNED}. Check the new list, then pin it.")
-    text = raw.decode("ascii")
-    certs, subject = [], ""
-    for m in re.finditer(r"^Subject\t([^\r\n]*)|-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----",
-                         text, re.M | re.S):
-        if m.group(1) is not None:
-            subject = m.group(1).strip()
-            continue
-        der = base64.b64decode("".join(m.group(2).split()), validate=True)
-        if der[0] != 0x30:
-            raise SystemExit("not a DER certificate")
-        certs.append((re.sub(r"[^ -~]", "?", subject), der))
-        subject = ""
+    if digest != PINNED[kind]:
+        raise SystemExit(f"{path}: SHA-256 {digest}, pinned {PINNED[kind]} for {kind}. Check it, then pin it.")
+    certs, label, body = [], "", None
+    for line in re.split(r"\r?\n", raw.decode("ascii")):
+        s = line.strip()
+        if s == "-----BEGIN CERTIFICATE-----":
+            body = []
+        elif s == "-----END CERTIFICATE-----":
+            if body is None:
+                raise SystemExit(f"{path}: END without BEGIN")
+            der = base64.b64decode("".join(body), validate=True)
+            if not der or der[0] != 0x30:
+                raise SystemExit(f"{path}: not a DER certificate")
+            certs.append((re.sub(r"[^ -~]", "?", label) or "SHA-256 " + hashlib.sha256(der).hexdigest(), der))
+            label, body = "", None
+        elif body is not None:
+            body.append(s)
+        elif s and not s.startswith("#"):
+            label = re.sub(r"^Subject\t", "", s).strip()
     if not certs:
-        raise SystemExit("no certificates")
-    lines = [
-        "// The C2PA trust list: Coalition for Content Provenance and Authenticity,",
-        "// c2pa-org/conformance-public, trust-list/C2PA-TRUST-LIST.pem",
-        f"// (commit {a.commit}), licensed under CC BY 4.0",
-        "// (https://creativecommons.org/licenses/by/4.0/). The certificates are",
-        "// unchanged, converted from PEM to DER.",
-        "// SPDX-License-Identifier: CC-BY-4.0",
-        f"// {len(certs)} certificates, SHA-256 of the PEM {digest}.",
-        "// Generated by tools/c2pa/trust-list.py; do not edit.",
-        "",
-    ]
-    for i, (subject, der) in enumerate(certs):
-        lines.append(f"// {subject}" if subject else "// (no subject line)")
-        lines.append(f"inline constexpr std::uint8_t kAnchor{i}[] = {{")
+        raise SystemExit(f"{path}: no certificates")
+    return certs, digest
+
+
+def arrays(certs, name, plural):
+    lines = []
+    for i, (label, der) in enumerate(certs):
+        lines.append(f"// {label}")
+        lines.append(f"inline constexpr std::uint8_t k{name}{i}[] = {{")
         for at in range(0, len(der), 16):
             lines.append("    " + ", ".join(f"0x{b:02X}" for b in der[at:at + 16]) + ",")
         lines.append("};")
     lines.append("")
-    lines.append("inline constexpr std::span<const std::uint8_t> kAnchors[] = {")
-    lines += [f"    kAnchor{i}," for i in range(len(certs))]
+    lines.append(f"inline constexpr std::span<const std::uint8_t> k{plural}[] = {{")
+    lines += [f"    k{name}{i}," for i in range(len(certs))]
     lines.append("};")
-    OUT.write_text("\n".join(lines) + "\n")
-    print(f"{OUT}: {len(certs)} certificates")
+    return lines
+
+
+def write(name, lines):
+    out = META / name
+    out.write_text("\n".join(lines) + "\n")
+    print(out)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="which", required=True)
+    o = sub.add_parser("official")
+    o.add_argument("pem")
+    o.add_argument("--commit", required=True)
+    i = sub.add_parser("interim")
+    i.add_argument("anchors")
+    i.add_argument("allowed")
+    i.add_argument("--commit", required=True)
+    a = p.parse_args()
+    if a.which == "official":
+        certs, digest = read(a.pem, "C2PA-TRUST-LIST.pem")
+        write("c2pa_trust_list.inc", [
+            "// The C2PA trust list: Coalition for Content Provenance and Authenticity,",
+            "// c2pa-org/conformance-public, trust-list/C2PA-TRUST-LIST.pem",
+            f"// (commit {a.commit}), licensed under CC BY 4.0",
+            "// (https://creativecommons.org/licenses/by/4.0/). The certificates are",
+            "// unchanged, converted from PEM to DER.",
+            "// SPDX-License-Identifier: CC-BY-4.0",
+            f"// {len(certs)} certificates, SHA-256 of the PEM {digest}.",
+            "// Generated by tools/c2pa/trust-list.py; do not edit.",
+            "",
+        ] + arrays(certs, "Anchor", "Anchors"))
+    else:
+        anchors, da = read(a.anchors, "anchors.pem")
+        allowed, dl = read(a.allowed, "allowed.pem")
+        write("c2pa_interim_list.inc", [
+            "// The Content Credentials interim trust list (frozen 2026-01-01): Content",
+            "// Authenticity Initiative, contentauth/verify-site, static/trust/anchors.pem and",
+            f"// allowed.pem (commit {a.commit}), by the verify-site authors, under the Apache",
+            "// License 2.0 (https://www.apache.org/licenses/LICENSE-2.0). The certificates are",
+            "// unchanged, converted from PEM to DER.",
+            "// SPDX-License-Identifier: Apache-2.0",
+            f"// {len(anchors)} authorities (SHA-256 of the PEM {da})",
+            f"// and {len(allowed)} signing certificates (SHA-256 {dl}).",
+            "// Generated by tools/c2pa/trust-list.py; do not edit.",
+            "",
+        ] + arrays(anchors, "InterimAnchor", "InterimAnchors") + [""] +
+            arrays(allowed, "InterimSigner", "InterimSigners"))
 
 
 if __name__ == "__main__":

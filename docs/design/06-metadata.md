@@ -191,15 +191,18 @@ the file. Offline, always: no OCSP, no timestamp server, no remote manifest.
 | Changed since signing: … | The signature, an assertion's hash or the file's bytes do not agree |
 | Not checked: … | Something this does not support or cannot confirm, with the reason |
 
-**The issuer** is judged against the C2PA's own trust list, compiled in
-([`c2pa_trust_list.inc`](../../src/meta/c2pa_trust_list.inc), CC BY 4.0, refreshed by
-`tools/c2pa/trust-list.py` with each release; owner, [12](12-decision-log.md) 2026-12-22). It
-is never fetched. The older interim list is not bundled, so its signers (Truepic, which signs
-ChatGPT's images) read "issuer unknown". "Known" means only that a listed authority issued the
+**The issuer** is judged against two lists, compiled in and refreshed by
+`tools/c2pa/trust-list.py` with each release (owner, [12](12-decision-log.md) 2026-12-22): the
+C2PA's own ([`c2pa_trust_list.inc`](../../src/meta/c2pa_trust_list.inc), CC BY 4.0) and the
+frozen interim list the Verify site still uses
+([`c2pa_interim_list.inc`](../../src/meta/c2pa_interim_list.inc), Apache-2.0), whose signing
+certificates are also trusted on their own when matched whole. Neither is ever fetched. "Known"
+means only that a listed authority issued the certificate, or that it is a listed signing
 certificate; the name is still what the certificate says, and with an unknown issuer anyone can
 write any name there. So it comes last, in quotes, on one line, cut at 64 characters, with
 control and text-direction characters removed. The leaf must carry a claim-signing extended key
-usage and must not be an authority; each authority must allow certificate signing, its path
+usage (email protection, document signing, C2PA's or Microsoft's C2PA signing) and must not be
+an authority; each authority must allow certificate signing, its path
 length and dates hold, and a critical extension this does not know makes it "not checked".
 
 [`meta/c2pa_verify.h`](../../src/meta/c2pa_verify.h) checks the active manifest: the claim's

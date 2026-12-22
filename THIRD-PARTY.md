@@ -92,6 +92,7 @@ Compiled into the app ([docs/design/06](docs/design/06-metadata.md#checking-cont
 | Data | Version | Licence | Use |
 |---|---|---|---|
 | [C2PA trust list](https://github.com/c2pa-org/conformance-public/tree/main/trust-list), Coalition for Content Provenance and Authenticity, `trust-list/C2PA-TRUST-LIST.pem` | Commit `0b7dcb2b5cfa` (2026-12-21), 38 certificates, SHA-256 pinned in `tools/c2pa/trust-list.py` | **CC BY 4.0** | The certificate authorities whose Content Credentials signers the Metadata pane calls "issuer known". **Attribution: C2PA trust list by the Coalition for Content Provenance and Authenticity, licensed under CC BY 4.0** (https://creativecommons.org/licenses/by/4.0/). The certificates are converted from PEM to DER, not edited (`src/meta/c2pa_trust_list.inc`). |
+| [Content Credentials interim trust list](https://github.com/contentauth/verify-site/tree/main/static/trust), Content Authenticity Initiative, `static/trust/anchors.pem` and `allowed.pem` | Commit `a09c33de417c` (frozen list; files last changed 2026-01-08 and 2026-04-21), 27 authorities and 115 signing certificates, SHA-256 pinned in `tools/c2pa/trust-list.py` | **Apache-2.0** | Signers this earlier list knows also read "issuer known". **Credit: the interim trust list from contentauth/verify-site by the Content Authenticity Initiative, licensed under the Apache License 2.0** (https://www.apache.org/licenses/LICENSE-2.0). The certificates are converted from PEM to DER, not edited (`src/meta/c2pa_interim_list.inc`). |
 
 ## Data (the Places add-on)
 

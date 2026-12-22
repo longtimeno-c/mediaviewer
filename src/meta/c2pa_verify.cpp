@@ -283,7 +283,8 @@ void read_extensions(bytes list, certificate& c) noexcept {
       for (int g = 0; g < 32 && der_next(body.content, w, item); ++g) {
         if (oid_is(item.content, {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04}) ||              // email protection
             oid_is(item.content, {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x24}) ||              // document signing
-            oid_is(item.content, {0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xE8, 0x5E, 0x02, 0x01})) {  // C2PA claims
+            oid_is(item.content, {0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xE8, 0x5E, 0x02, 0x01}) ||  // C2PA claims
+            oid_is(item.content, {0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x4C, 0x3B, 0x01, 0x09})) {  // Microsoft C2PA signing
           c.signs_claims = true;
         }
       }
@@ -351,7 +352,7 @@ io::signature_result signed_by(const certificate& c, const certificate& issuer, 
 }
 
 issuer_state judge_issuer(const std::vector<certificate>& chain, const verify_env& env) {
-  if (env.anchors.empty() || chain.empty()) return issuer_state::not_checked;
+  if ((env.anchors.empty() && env.signers.empty()) || chain.empty()) return issuer_state::not_checked;
   const auto in_date = [&](const certificate& c) {
     return c.not_before != 0 && c.not_after != 0 && env.now >= c.not_before && env.now <= c.not_after;
   };
@@ -359,6 +360,11 @@ issuer_state judge_issuer(const std::vector<certificate>& chain, const verify_en
   // certificate that has run out since: that is "not checked", not "known".
   bool dated = true, blocked = false;
   if (!chain[0].signs_claims || chain[0].ca || !chain[0].may_sign) return issuer_state::unknown;
+  for (const bytes s : env.signers) {
+    if (!same(s, chain[0].whole)) continue;
+    if (chain[0].not_understood) return issuer_state::not_checked;
+    return in_date(chain[0]) ? issuer_state::known : issuer_state::not_checked;
+  }
   for (std::size_t i = 0; i < chain.size(); ++i) {
     const certificate& c = chain[i];
     if (c.not_understood) return issuer_state::not_checked;
@@ -779,6 +785,20 @@ verdict verify_credentials(std::span<const std::uint8_t> file, const verify_env&
     v.reason = "out of memory";  // short enough not to allocate
   }
   return v;
+}
+
+issuer_state judge_chain(std::span<const std::span<const std::uint8_t>> chain, const verify_env& env) noexcept {
+  try {
+    std::vector<certificate> certs;
+    for (const bytes b : chain) {
+      auto c = read_cert(b);
+      if (!c) return issuer_state::unknown;
+      certs.push_back(std::move(*c));
+    }
+    return judge_issuer(certs, env);
+  } catch (...) {
+    return issuer_state::not_checked;
+  }
 }
 
 bool usable_anchor(std::span<const std::uint8_t> der) noexcept {

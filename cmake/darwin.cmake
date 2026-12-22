@@ -374,6 +374,7 @@ add_library(mv_meta_parse STATIC
   src/meta/c2pa_verify.h
   src/meta/c2pa_trust_list.cpp
   src/meta/c2pa_trust_list.inc
+  src/meta/c2pa_interim_list.inc
   src/meta/containers.cpp
   src/meta/xmp_raw.cpp
   src/meta/generators.cpp

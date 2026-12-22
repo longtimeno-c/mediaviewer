@@ -1507,9 +1507,11 @@ cmake --build build-fuzz --config Release --target mv_fuzzers
 #     src/codec/xml.cpp -lz -o fuzz_meta_png
 #   ASAN_OPTIONS=detect_leaks=0 ./fuzz_meta_png -max_total_time=600 corpus tests/data/seeds/png tests/data/seeds/c2pa
 # meta_c2pa (#605) also needs src/meta/c2pa_verify.cpp; give it tests/data/c2pa as a seed folder too.
-# The bundled C2PA trust list is refreshed before a release (download trust-list/C2PA-TRUST-LIST.pem
-# from github.com/c2pa-org/conformance-public; read the diff, then pin its SHA-256 in the script):
-#   python3 tools/c2pa/trust-list.py C2PA-TRUST-LIST.pem --commit <its conformance-public commit>
+# The two bundled C2PA trust lists are refreshed before a release. Download trust-list/C2PA-TRUST-LIST.pem
+# from github.com/c2pa-org/conformance-public, and static/trust/anchors.pem and allowed.pem from
+# github.com/contentauth/verify-site (frozen, rarely changes); read the diff, then pin the SHA-256s in the script:
+#   python3 tools/c2pa/trust-list.py official C2PA-TRUST-LIST.pem --commit <its conformance-public commit>
+#   python3 tools/c2pa/trust-list.py interim anchors.pem allowed.pem --commit <its verify-site commit>
 # Those signed fixtures come from (needs Python's cryptography package; new throwaway keys each run):
 #   python3 tests/data/c2pa/make.py tests/data/seeds/jpeg/baseline.jpg tests/data/seeds/png/rgba8.png
 # Their seeds (tests/data/seeds/{c2pa,xmp,icc}) come from the test builders:

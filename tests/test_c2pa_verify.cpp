@@ -274,19 +274,66 @@ TEST_CASE("c2pa verify: issuers that may not issue are not known", "[c2pa-verify
   CHECK(check(load("no_digital_signature.png"), trusted).issuer == c2pa::issuer_state::unknown);
 }
 
-TEST_CASE("c2pa verify: the bundled trust list is the C2PA's, and every anchor can vouch", "[c2pa-verify]") {
+TEST_CASE("c2pa verify: the bundled lists are the C2PA's and the interim one, and their anchors can vouch",
+          "[c2pa-verify]") {
   const auto anchors = c2pa::trust_anchors();
-  CHECK(anchors.size() >= 30);
-  std::size_t google = 0;
+  CHECK(anchors.size() >= 60);  // 38 official + 27 interim (2026-12)
+  std::size_t google = 0, truepic = 0, unusable = 0;
   for (const view a : anchors) {
-    INFO(a.size());
-    CHECK(c2pa::usable_anchor(a));  // a certificate authority with a key and algorithm this checks
+    // A certificate authority with a key and algorithm this checks. The one
+    // exception today: the interim list's expired Ed25519 root (Trufo).
+    if (!c2pa::usable_anchor(a)) ++unusable;
     const std::string_view text(reinterpret_cast<const char*>(a.data()), a.size());
     if (text.find("Google C2PA") != std::string_view::npos) ++google;
+    if (text.find("Truepic") != std::string_view::npos) ++truepic;
   }
+  CHECK(unusable <= 1);
   CHECK(google >= 1);
+  CHECK(truepic >= 1);
+  CHECK(c2pa::trusted_signers().size() >= 100);  // the interim list's allowed.pem
   CHECK_FALSE(c2pa::usable_anchor(load("not_a_ca.der")));
   CHECK(c2pa::usable_anchor(load("root.der")));
+}
+
+TEST_CASE("c2pa verify: a real chain under an interim-list authority reads known while in date", "[c2pa-verify]") {
+  // ChatGPT's 2025 chain: OpenAI's leaf (2025-01-13 to 2026-01-13) under
+  // Truepic's WebClaimSigningCA (to 2026-12-08) under "Truepic Root".
+  const bytes leaf = load("truepic_leaf.der"), ca = load("truepic_ca.der");
+  const view chain[] = {leaf, ca};
+  const auto judge = [&](std::span<const view> anchors, std::span<const view> signers, std::int64_t now) {
+    return c2pa::judge_chain(chain, {.check = &mv::io::check_signature, .anchors = anchors, .signers = signers,
+                                     .now = now, .stop = {}});
+  };
+  const auto anchors = c2pa::trust_anchors();
+  CHECK(judge(anchors, {}, 20250601000000) == c2pa::issuer_state::known);
+  // The signing time is not verified, so a lapsed chain is "not checked".
+  CHECK(judge(anchors, {}, 20261222000000) == c2pa::issuer_state::not_checked);
+  const bytes other = load("other_root.der");
+  const view others[] = {other};
+  CHECK(judge(others, {}, 20250601000000) == c2pa::issuer_state::unknown);
+  // Without its authority above it the leaf alone is unknown, unless it is a
+  // trusted signing certificate in its own right.
+  const view alone[] = {leaf};
+  const auto judge_alone = [&](std::span<const view> signers) {
+    return c2pa::judge_chain(alone, {.check = &mv::io::check_signature, .anchors = others, .signers = signers,
+                                     .now = 20250601000000, .stop = {}});
+  };
+  CHECK(judge_alone({}) == c2pa::issuer_state::unknown);
+  CHECK(judge_alone(alone) == c2pa::issuer_state::known);
+}
+
+TEST_CASE("c2pa verify: the interim list's signing certificates read known by themselves", "[c2pa-verify]") {
+  std::size_t known = 0, unknown = 0;
+  for (const view s : c2pa::trusted_signers()) {
+    const view one[] = {s};
+    const auto r = c2pa::judge_chain(
+        one, {.check = &mv::io::check_signature, .anchors = {}, .signers = c2pa::trusted_signers(),
+              .now = 20250601000000, .stop = {}});
+    if (r == c2pa::issuer_state::known) ++known;
+    if (r == c2pa::issuer_state::unknown) ++unknown;
+  }
+  INFO(known << " known, " << unknown << " unknown");
+  CHECK(known >= 50);  // the rest had lapsed by mid-2025, or were not yet valid
 }
 
 TEST_CASE("c2pa verify: cut and garbled stores are walked safely", "[c2pa-verify]") {

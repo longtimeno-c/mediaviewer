@@ -12,6 +12,9 @@ trust:
   root.der          the test trust anchor (P-384)
   other_root.der    an anchor that signed neither
   not_a_ca.der      an anchor that is no authority
+Not made here: truepic_leaf.der and truepic_ca.der are the public signing chain ChatGPT's
+images carried in 2025 (OpenAI's leaf, issued by Truepic's WebClaimSigningCA under
+"Truepic Root" on the interim list), taken from such an image's credentials.
 The other PNGs are named for what is unusual about them; the tests say what each
 must come to.
 """

@@ -834,6 +834,22 @@ or few. Cost: a signer added after a release reads "issuer unknown" until the ne
 if that proves common, or to add the interim list. The timestamp-authority list is not bundled,
 because timestamps are not verified.
 
+**The interim trust list is bundled as well (owner, 2026-12-22, later the same day).** The owner
+reopened the entry above so that signers only the older list knows (Truepic, under which ChatGPT
+signs; Adobe, Leica, Nikon, Sony and Canon's earlier roots; TikTok and others as single
+certificates) read "issuer known". It is the Content Authenticity Initiative's list that the
+Verify site still uses, `contentauth/verify-site` `static/trust/`, Apache-2.0: 27 authorities
+(`anchors.pem`) and 115 signing certificates trusted as they are (`allowed.pem`, matched whole),
+compiled in as `meta/c2pa_interim_list.inc` by the same script, pinned the same way. Its
+`store.cfg` adds one claim-signing purpose, Microsoft's C2PA signing (1.3.6.1.4.1.311.76.59.1.9),
+which the leaf check now accepts; its time-stamping and OCSP purposes are not accepted for a
+signer. Both lists give the same wording: the list's own note asks validators to tell its
+signers apart from the official list's, which the pane does not do yet (open, owner). Known
+limit: the signature time is not verified, so a chain that has since lapsed reads "issuer not
+checked"; ChatGPT's 2025 chain lapsed in 2026 (leaf 2026-01-13, Truepic's issuing CA
+2026-12-08), so images it signed read "not checked" today. Verifying the RFC 3161 time-stamp
+(the interim list carries the time-stamp authorities for it) would let them read "known".
+
 ---
 
 ## Photo editing

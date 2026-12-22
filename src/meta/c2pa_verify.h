@@ -47,6 +47,9 @@ struct verdict {
 struct verify_env {
   io::check_signature_fn check = nullptr;
   std::span<const std::span<const std::uint8_t>> anchors;  // DER certificates
+  // Signing certificates trusted as they are, matched whole (the interim
+  // list's allowed.pem): no authority needed above them.
+  std::span<const std::span<const std::uint8_t>> signers = {};
   std::int64_t now = 0;                                    // UTC as yyyymmddhhmmss
   std::function<bool()> stop;                              // asked between megabytes; true: give up, unchecked
 };
@@ -61,8 +64,17 @@ struct verify_env {
 // key and signature algorithm this verifier handles. For the list's own test.
 [[nodiscard]] bool usable_anchor(std::span<const std::uint8_t> der) noexcept;
 
-// The bundled trust list: the C2PA's own (c2pa_trust_list.inc, CC BY 4.0;
-// docs/design/12 2026-12-22). Refreshed with the app, never fetched.
+// The issuer verdict for a signing certificate chain, leaf first (DER), as
+// verify_credentials judges it. For tests on real chains.
+[[nodiscard]] issuer_state judge_chain(std::span<const std::span<const std::uint8_t>> chain,
+                                       const verify_env& env) noexcept;
+
+// The bundled trust lists (owner, docs/design/12 2026-12-22), refreshed with
+// the app and never fetched: the authorities of the C2PA's own list
+// (c2pa_trust_list.inc, CC BY 4.0) and of the frozen interim list
+// (c2pa_interim_list.inc, Apache-2.0), and the interim list's signing
+// certificates trusted as they are.
 [[nodiscard]] std::span<const std::span<const std::uint8_t>> trust_anchors() noexcept;
+[[nodiscard]] std::span<const std::span<const std::uint8_t>> trusted_signers() noexcept;
 
 }  // namespace mv::meta::c2pa

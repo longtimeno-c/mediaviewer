@@ -48,8 +48,11 @@ std::shared_ptr<const meta::metadata> check_credentials(const std::string& path,
   if (m.s.file_size > kMaxCheckedFile) {
     v.reason = "the file is too large";
   } else if (auto file = io::read_all(path)) {
-    v = meta::c2pa::verify_credentials(
-        *file, {.check = &io::check_signature, .anchors = meta::c2pa::trust_anchors(), .now = utc_now(), .stop = superseded});
+    v = meta::c2pa::verify_credentials(*file, {.check = &io::check_signature,
+                                               .anchors = meta::c2pa::trust_anchors(),
+                                               .signers = meta::c2pa::trusted_signers(),
+                                               .now = utc_now(),
+                                               .stop = superseded});
     const auto after = io::stat_path(path);
     if (superseded() || !after || after->size != before->size || after->mtime_ns != before->mtime_ns) return nullptr;
   } else {
