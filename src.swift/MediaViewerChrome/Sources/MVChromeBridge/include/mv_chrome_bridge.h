@@ -62,6 +62,8 @@ enum MvMenuCmd : int32_t {
   // The culling set, one appended block. Issue #578: View > Compare with
   // Previous (|) and Pin Compare Reference (P).
   kMenuCompare, kMenuComparePin, kMenuViewMode,
+  // #832 S2: File > Clear Out… (the AI pack's, while it is loaded).
+  kMenuClearOut,
   // #813: File > Geotag from GPX Track… (Cmd+Shift+G).
   kMenuGeotag,
 };
@@ -141,6 +143,26 @@ int32_t mv_chrome_item_path(int32_t index, char* buf, int32_t size);
 // file before and after a rewrite, never share one (issue #177). Returns the
 // byte length needed, as mv_chrome_item_path; 0 when `index` is out of range.
 int32_t mv_chrome_item_thumb_key(int32_t index, char* buf, int32_t size);
+
+// #833 sensitive content (Settings -> Local search -> Sensitive content, off by
+// default; the AI pack decides). An item that is blurred now has a thumb key
+// of its own and its thumbnail is the blurred copy; mv_chrome_thumb_generation
+// moves when the set or a reveal changes, so the cells re-read. State: 0 not
+// sensitive, 1 blurred now, 2 sensitive but shown this run. Reveal "Show" (1)
+// shows it until the app quits; 0 blurs it again. Mark is a person's choice
+// the pack remembers: 0 "This isn't sensitive", 1 "Blur this one", -1 forget;
+// false when Local search is not running. The path forms are for a tile that
+// is no folder item (a People cover). [main-thread]
+bool mv_chrome_sensitive_enabled(void);  // the setting is on (Local search running)
+int32_t mv_chrome_item_sensitive(int32_t index);
+void mv_chrome_item_reveal(int32_t index, bool reveal);
+bool mv_chrome_item_sensitive_mark(int32_t index, int32_t mark);
+int32_t mv_chrome_path_sensitive(const char* path_utf8);
+void mv_chrome_path_reveal(const char* path_utf8, bool reveal);
+// Moves whenever the set, the setting or a Show / Hide again changes: tiles by
+// path (Collections, add-on screens) are asked for again, and Collections re-reads
+// its covers (a blurred picture is a cover only when chosen or alone). [any-thread]
+uint64_t mv_chrome_sensitive_generation(void);
 
 // Issue #226: the whole listing in one call, so a relist costs one bridge call
 // rather than three per item. For each of the mv_chrome_item_count() items in
@@ -1133,6 +1155,8 @@ bool mv_chrome_open_collection(const char* title_utf8, const char* const* paths_
 int32_t mv_chrome_list_title(char* buf, int32_t size);
 // Back to the folder the list replaced (the path row's "Back to folder").
 void mv_chrome_close_list(void);
+// #832 S2: the open list is the AI chrome's Clear-out review (its keys live).
+void mv_chrome_set_clearout_review(bool on);
 // The full path of the item on the canvas ("" none). Length needed.
 int32_t mv_chrome_current_item_path(char* buf, int32_t size);
 // Match markers over the scrub bar for the clip at `clip_path_utf8` (the AI

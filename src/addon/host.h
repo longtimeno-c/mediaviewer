@@ -67,6 +67,19 @@ struct host_services {
   // removed. Never a permanent delete. Empty leaves the table's recycle_file
   // NULL, and an add-on offers no delete.
   std::function<result<bool>(const std::string& path)> recycle;
+  // #832 S3, Clear-out: one item (a file path or a remote key) to its place's
+  // bin, `refused` when it has none (nothing removed), `at` where it went;
+  // and that undone (false: a file of the name is there now, both kept).
+  // Empty leaves the table's trash_item / put_back_item NULL.
+  struct trashed {
+    bool refused = false;
+    std::string at;
+  };
+  std::function<result<trashed>(const std::string& key)> trash_item;
+  std::function<result<bool>(const std::string& key, const std::string& at)> put_back_item;
+  // #832 S4: the clear-out journal (Photos keys deleted on purpose). Empty:
+  // the table's note_deleted_photos stays NULL.
+  std::function<bool(const std::vector<std::string>& keys, bool withdraw)> note_deleted_photos;
   // The verified folder of an installed piece of the add-on's family.
   // loaded_addon::load fills it from the store when left empty.
   std::function<result<std::string>(const std::string& piece_id)> piece_dir;
@@ -152,6 +165,9 @@ struct host_services {
   // The faces a camera marked in a still's XMP (meta::read_face_regions),
   // oriented as shown. Empty leaves face_hints NULL.
   std::function<std::vector<mv_addon_face_hint>(const std::string& path)> face_hints;
+  // #833: a JPEG tile blurred past recognition (image::blur_thumb_jpeg).
+  // Empty leaves jpeg_sensitive_blur NULL.
+  std::function<result<std::vector<std::uint8_t>>(std::span<const std::uint8_t> jpeg)> jpeg_sensitive_blur;
   // A JPEG-512 made now and not stored (media::make_thumbnail_jpeg).
   std::function<result<std::vector<std::uint8_t>>(const std::string& path, std::int64_t pts_ms)> thumbnail_make;
   // Settings → Local search: attach the AI pack without opening the towers

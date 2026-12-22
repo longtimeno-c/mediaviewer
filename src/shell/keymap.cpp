@@ -244,6 +244,13 @@ constexpr slug_row kSlugs[] = {
     {album_from_folder, "album_from_folder"},
     {compare_pin, "compare_pin"},  // #578
     {view_mode_cycle, "view_mode_cycle"},  // #581
+    {clearout_open, "clearout_open"},
+    {clearout_bin, "clearout_bin"},
+    {clearout_keep, "clearout_keep"},
+    {clearout_skip, "clearout_skip"},
+    {clearout_undo, "clearout_undo"},
+    {clearout_keep_like, "clearout_keep_like"},
+    {clearout_review, "clearout_review"},
     {geotag_gpx, "geotag_gpx"},
 };
 

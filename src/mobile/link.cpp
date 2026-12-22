@@ -67,7 +67,7 @@ serve::client::options options_for(const service_config& c) {
   // Changing the shared folders (docs/design/28 "Changing files"): asked for always; a
   // service older than them, or a "view" device, leaves them out or refuses each request.
   o.ops = serve::kAllOps | serve::kWriteOp | serve::kWritesAtOnceOp | serve::kConvertOp | serve::kChangeOps |
-          serve::kClaimsOp | serve::kAlbumsOp | serve::kThumbOp;
+          serve::kClaimsOp | serve::kAlbumsOp | serve::kThumbOp | serve::kRestoreOp;
   if (c.upgrade) o.ops |= serve::kUpgradeOp;  // granted only on a relayed link
   if (c.admin) o.ops |= serve::kAdminOp;  // granted to a device paired for good, behind the passphrase
   return o;
@@ -1387,6 +1387,18 @@ result<serve::client::change_done> link_session::remove(const std::string& root,
   auto c = client(nullptr);
   if (!c) return err(c.error());
   auto r = (*c)->remove(root, rel, why);
+  if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
+  return r;
+}
+
+result<serve::client::change_done> link_session::restore(const std::string& root, const std::string& trash_rel,
+                                                        const std::string& to_rel,
+                                                        serve::client::change_refused* why) {
+  stream_slot slot(*this, nullptr);
+  if (!slot.held()) return err(status::cancelled);
+  auto c = client(nullptr);
+  if (!c) return err(c.error());
+  auto r = (*c)->restore(root, trash_rel, to_rel, why);
   if (!r && (r.error() == status::io || r.error() == status::timeout)) dropped(*c);
   return r;
 }

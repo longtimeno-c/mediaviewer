@@ -90,6 +90,21 @@ class slideshow {
     return order_[0];
   }
 
+  // #833: next(), passing over the items `skip` names (a picture in the
+  // sensitive set: the slideshow never lands on one by itself, shown this
+  // run or not). Nothing when every other item is skipped.
+  template <class Skip>
+  [[nodiscard]] std::optional<std::uint32_t> next_shown(std::uint32_t current, bool wrap, Skip&& skip) {
+    std::uint32_t at = current;
+    for (std::uint32_t tries = 0; tries < count_; ++tries) {
+      const auto n = next(at, wrap);
+      if (!n || *n == current) return std::nullopt;
+      if (!skip(*n)) return n;
+      at = *n;
+    }
+    return std::nullopt;
+  }
+
   // Where the current item's media is, as far as the slideshow cares.
   enum class media : std::uint8_t {
     none,      // a still, or an animation that loops forever: interval only

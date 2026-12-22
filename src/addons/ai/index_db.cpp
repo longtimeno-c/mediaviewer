@@ -66,6 +66,11 @@ class stmt {
   sqlite3_stmt* s_ = nullptr;
 };
 
+bool has_table(sqlite3* db, const char* table) {
+  stmt s(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1");
+  return s.bind(1, std::string(table)).step_row();
+}
+
 asset_row asset_from(const stmt& s, int c0) {
   asset_row a;
   a.id = s.i64(c0);
@@ -425,9 +430,46 @@ result<std::unique_ptr<index_db>> index_db::open(const std::string& path) {
   if (v != std::to_string(kSchemaVersion)) {
     return err(status::unsupported_format);  // a newer add-on's index
   }
+  // #832 (Clear-out), not a schema step either, so a phone that reads schema
+  // 12 reads a catalogue that has them: the picture's size as shown, a clip's
+  // sound track, the writing software, a Photos asset's name and flags (tags
+  // level 5 fills them; level 4 rows are read again for them), and a still's
+  // pixel statistics. Columns already there are not added again.
+  if (d->meta("clearout_signals") != "1") {
+    if (!d->exec("BEGIN")) return err(status::corrupt);
+    bool ok = true;
+    static constexpr std::pair<const char*, const char*> kColumns[] = {
+        {"width", "ALTER TABLE assets ADD COLUMN width INTEGER;"},
+        {"height", "ALTER TABLE assets ADD COLUMN height INTEGER;"},
+        {"audio", "ALTER TABLE assets ADD COLUMN audio INTEGER;"},
+        {"software", "ALTER TABLE assets ADD COLUMN software TEXT;"},
+        {"name", "ALTER TABLE assets ADD COLUMN name TEXT;"},
+        {"photos_flags", "ALTER TABLE assets ADD COLUMN photos_flags INTEGER;"},
+    };
+    for (const auto& [column, sql] : kColumns) {
+      if (ok && !has_column(d->db_, "assets", column)) ok = d->exec(sql);
+    }
+    ok = ok &&
+         d->exec("CREATE TABLE IF NOT EXISTS pixel_stats(asset_id INTEGER PRIMARY KEY REFERENCES assets(id)"
+                 " ON DELETE CASCADE, mtime INTEGER NOT NULL, size INTEGER NOT NULL, edge INTEGER NOT NULL,"
+                 " mean REAL NOT NULL, spread REAL NOT NULL, sharp REAL NOT NULL, dark REAL NOT NULL,"
+                 " bright REAL NOT NULL);") &&
+         static_cast<bool>(d->set_meta("clearout_signals", "1"));
+    if (!ok || !d->exec("COMMIT")) {
+      d->exec("ROLLBACK");
+      return err(status::corrupt);
+    }
+  }
   // Not a schema step either (#814): the Timeline's index on the capture time. A reader
   // without it still answers (dated_assets sorts instead), so nothing needs to know.
   if (!d->exec("CREATE INDEX IF NOT EXISTS assets_taken ON assets(taken_at, kind);")) return err(status::corrupt);
+  // #832 S6: a clip's loudness, measured where the sound pass reads it whole
+  // (valid for its stamp). A table a phone never reads, so no schema step.
+  if (!d->exec("CREATE TABLE IF NOT EXISTS clip_sound(asset_id INTEGER PRIMARY KEY REFERENCES assets(id)"
+               " ON DELETE CASCADE, mtime INTEGER NOT NULL, size INTEGER NOT NULL, peak_db REAL NOT NULL,"
+               " rms_db REAL NOT NULL);")) {
+    return err(status::corrupt);
+  }
   // Once per index, not a schema step (a phone reads schema 12 as it is): the
   // tag read took a HEIC / AVIF longer than its 512 KB prefix for corrupt and
   // stored it with nothing, so an iPhone photo had no date, camera or place
@@ -442,6 +484,25 @@ result<std::unique_ptr<index_db>> index_db::open(const std::string& path) {
       d->exec("ROLLBACK");
       return err(status::corrupt);
     }
+  }
+  // #833 sensitive content: tables of their own, made when missing. Not a
+  // schema step (a reader refuses any schema but 12 and 11, so a step would
+  // make every phone on an older app say "needs an update"); a reader that
+  // predates them never asks for them.
+  // One row per asset and tower: during a tower migration the answering
+  // tower's rows keep blurring while the new tower's are scored beside them.
+  // A table from an early build keyed by asset alone is dropped (scores are
+  // made again; marks are in their own table).
+  {
+    stmt pk(d->db_, "SELECT COUNT(*) FROM pragma_table_info('sensitive') WHERE pk > 0");
+    if (pk.step_row() && pk.i64(0) == 1 && !d->exec("DROP TABLE sensitive;")) return err(status::corrupt);
+  }
+  if (!d->exec("CREATE TABLE IF NOT EXISTS sensitive(asset_id INTEGER NOT NULL REFERENCES assets(id)"
+               " ON DELETE CASCADE, spec TEXT NOT NULL, score REAL NOT NULL, pts_ms INTEGER NOT NULL,"
+               " frames INTEGER NOT NULL, PRIMARY KEY(asset_id, spec));"
+               "CREATE TABLE IF NOT EXISTS sensitive_mark(name TEXT NOT NULL, mtime INTEGER NOT NULL,"
+               " size INTEGER NOT NULL, state INTEGER NOT NULL, PRIMARY KEY(name, mtime, size));")) {
+    return err(status::corrupt);
   }
   return d;
 }
@@ -501,6 +562,17 @@ std::string index_db::content_stamp(const std::string& spec, std::span<const std
     stmt s(db_, q.c_str());
     if (q.find("?1") != std::string::npos) s.bind(1, spec);
     if (s.step_row()) out += "," + std::to_string(s.i64(0));
+  }
+  {
+    // #833: a new score or mark changes what a phone blurs.
+    std::lock_guard lock(m_);
+    if (has_table(db_, "sensitive")) {
+      stmt s(db_, ("SELECT COUNT(*), TOTAL(score), (SELECT COUNT(*) || ':' || TOTAL(state * 2 - 1) || ':' ||"
+                   " TOTAL(mtime) FROM sensitive_mark) FROM sensitive WHERE spec = ?1 AND " + of_roots).c_str());
+      if (s.bind(1, spec).step_row()) {
+        out += ";s" + std::to_string(s.i64(0)) + "," + std::to_string(s.real(1)) + "," + s.text(2);
+      }
+    }
   }
   return out;
 }
@@ -949,7 +1021,9 @@ expected index_db::commit_frames(std::int64_t asset, const std::string& spec,
     exec("ROLLBACK");
     return err(status::io);
   }
-  return exec("COMMIT") ? expected{} : err(status::io);
+  if (!exec("COMMIT")) return err(status::io);
+  frames_version_.fetch_add(1);
+  return {};
 }
 
 expected index_db::commit_pages(std::int64_t asset, const std::string& frame_spec, const std::string& progress_spec,
@@ -1622,6 +1696,110 @@ expected index_db::each_frame_of(std::int64_t asset, const std::string& spec,
   return {};
 }
 
+// ---- sensitive content (#833) ----------------------------------------------------
+
+std::string index_db::mark_name(std::string_view path) {
+  const std::size_t cut = path.find_last_of("/\\");
+  return std::string(cut == std::string_view::npos ? path : path.substr(cut + 1));
+}
+
+std::vector<index_db::sensitive_todo> index_db::sensitive_pending(const std::string& spec, std::size_t limit) {
+  std::lock_guard lock(m_);
+  std::vector<sensitive_todo> out;
+  if (!has_table(db_, "sensitive")) return out;
+  // Pages are a document's (kFramePage): documents and audio are never scored.
+  stmt s(db_, "SELECT f.asset_id, COUNT(*) AS n FROM frames f JOIN assets a ON a.id = f.asset_id"
+              " WHERE f.spec = ?1 AND a.kind IN (1, 2) AND (f.flags & ?3) = 0 GROUP BY f.asset_id"
+              " HAVING n != COALESCE((SELECT frames FROM sensitive x WHERE x.asset_id = f.asset_id"
+              " AND x.spec = ?1), -1) ORDER BY f.asset_id LIMIT ?2");
+  s.bind(1, spec).bind(2, static_cast<std::int64_t>(limit)).bind(3, std::int64_t{kFramePage});
+  while (s.step_row()) out.push_back({s.i64(0), s.i64(1)});
+  return out;
+}
+
+expected index_db::put_sensitive(const std::string& spec, std::span<const sensitive_score_in> rows) {
+  std::lock_guard lock(m_);
+  if (!exec("BEGIN")) return err(status::io);
+  {
+    stmt ins(db_, "INSERT INTO sensitive(asset_id, spec, score, pts_ms, frames) VALUES(?1, ?2, ?3, ?4, ?5)"
+                  " ON CONFLICT(asset_id, spec) DO UPDATE SET score = excluded.score,"
+                  " pts_ms = excluded.pts_ms, frames = excluded.frames");
+    for (const sensitive_score_in& r : rows) {
+      ins.reset();
+      ins.bind(1, r.asset).bind(2, spec).bind_real(3, r.score).bind(4, r.pts_ms).bind(5, r.frames);
+      // An asset removed since it was read: its foreign key fails; skip it.
+      (void)ins.run();
+    }
+  }
+  return exec("COMMIT") ? expected{} : err(status::io);
+}
+
+std::vector<index_db::sensitive_row> index_db::sensitive_rows(const std::string& spec) {
+  std::lock_guard lock(m_);
+  std::vector<sensitive_row> out;
+  if (!has_table(db_, "sensitive")) return out;
+  std::map<std::string, std::int32_t> marks;  // name \x1f mtime \x1f size -> state
+  const auto key = [](const std::string& name, std::int64_t mtime, std::int64_t size) {
+    return name + '\x1f' + std::to_string(mtime) + '\x1f' + std::to_string(size);
+  };
+  {
+    stmt m(db_, "SELECT name, mtime, size, state FROM sensitive_mark");
+    while (m.step_row()) marks[key(m.text(0), m.i64(1), m.i64(2))] = static_cast<std::int32_t>(m.i64(3));
+  }
+  stmt s(db_, "SELECT a.id, a.path, a.mtime, a.size, x.score, x.pts_ms FROM assets a"
+              " LEFT JOIN sensitive x ON x.asset_id = a.id AND x.spec = ?1 WHERE a.kind IN (1, 2)");
+  s.bind(1, spec);
+  while (s.step_row()) {
+    sensitive_row r;
+    r.asset = s.i64(0);
+    r.path = s.text(1);
+    const bool scored = !s.is_null(4);
+    if (!marks.empty()) {
+      if (auto it = marks.find(key(mark_name(r.path), s.i64(2), s.i64(3))); it != marks.end()) r.mark = it->second;
+    }
+    if (!scored && r.mark < 0) continue;
+    if (scored) {
+      r.score = static_cast<float>(s.real(4));
+      r.pts_ms = s.i64(5);
+    }
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+expected index_db::set_sensitive_mark(const std::string& path, std::int32_t state) {
+  std::lock_guard lock(m_);
+  stmt a(db_, "SELECT mtime, size FROM assets WHERE path = ?1");
+  if (!a.bind(1, path).step_row()) return err(status::not_found);
+  const std::int64_t mtime = a.i64(0), size = a.i64(1);
+  if (state < 0) {
+    stmt d(db_, "DELETE FROM sensitive_mark WHERE name = ?1 AND mtime = ?2 AND size = ?3");
+    return d.bind(1, mark_name(path)).bind(2, mtime).bind(3, size).run() ? expected{} : err(status::io);
+  }
+  stmt s(db_, "INSERT INTO sensitive_mark(name, mtime, size, state) VALUES(?1, ?2, ?3, ?4)"
+              " ON CONFLICT(name, mtime, size) DO UPDATE SET state = excluded.state");
+  return s.bind(1, mark_name(path)).bind(2, mtime).bind(3, size).bind(4, std::int64_t{state > 0 ? 1 : 0}).run()
+             ? expected{}
+             : err(status::io);
+}
+
+expected index_db::clear_sensitive_marks() {
+  std::lock_guard lock(m_);
+  return exec("DELETE FROM sensitive_mark;") ? expected{} : err(status::io);
+}
+
+expected index_db::clear_sensitive_scores() {
+  std::lock_guard lock(m_);
+  return exec("DELETE FROM sensitive;") ? expected{} : err(status::io);
+}
+
+std::uint64_t index_db::sensitive_scored(const std::string& spec) {
+  std::lock_guard lock(m_);
+  if (!has_table(db_, "sensitive")) return 0;
+  stmt s(db_, "SELECT COUNT(*) FROM sensitive WHERE spec = ?1");
+  return s.bind(1, spec).step_row() ? static_cast<std::uint64_t>(s.i64(0)) : 0;
+}
+
 std::vector<std::int64_t> index_db::moment_times(std::int64_t asset, const std::string& spec) {
   std::lock_guard lock(m_);
   std::vector<std::int64_t> out;
@@ -1682,6 +1860,7 @@ expected index_db::clear() {
   speech_totals_valid_ = false;  // may remove or add speech lines (cascades included)
   if (!exec("DELETE FROM speech; DELETE FROM cues; DELETE FROM passage_vecs; DELETE FROM passages;"
             " DELETE FROM passage_text; DELETE FROM tracks;"
+            " DELETE FROM sensitive; DELETE FROM sensitive_mark;"
             " DELETE FROM frames; DELETE FROM progress; DELETE FROM asset_text; DELETE FROM assets; DELETE FROM roots;")) {
     return err(status::io);
   }
@@ -1694,22 +1873,37 @@ expected index_db::clear() {
 
 // ---- tags (#291, schema 4) -----------------------------------------------------------
 
-std::vector<asset_row> index_db::assets_needing_tags(std::size_t limit, int level) {
+namespace {
+// " AND r.id NOT IN (…)" for the non-zero ids in `skip` (numbers, so written in).
+std::string roots_left_out(std::span<const std::int64_t> skip) {
+  std::string ids;
+  for (std::int64_t id : skip) {
+    if (id == 0) continue;
+    ids += (ids.empty() ? "" : ", ") + std::to_string(id);
+  }
+  return ids.empty() ? std::string() : " AND r.id NOT IN (" + ids + ")";
+}
+}  // namespace
+
+std::vector<asset_row> index_db::assets_needing_tags(std::size_t limit, int level, std::span<const std::int64_t> skip) {
   std::lock_guard lock(m_);
   std::vector<asset_row> out;
   const std::string sql = std::string("SELECT ") + kAssetCols +
                           " FROM assets a JOIN roots r ON r.id = a.root_id"
-                          " WHERE a.tags < ?2 AND a.cloud = 0 AND r.enabled = 1 ORDER BY a.id LIMIT ?1";
+                          " WHERE a.tags < ?2 AND a.cloud = 0 AND r.enabled = 1" +
+                          roots_left_out(skip) + " ORDER BY a.id LIMIT ?1";
   stmt s(db_, sql.c_str());
   s.bind(1, static_cast<std::int64_t>(limit)).bind(2, std::int64_t{level});
   while (s.step_row()) out.push_back(asset_from(s, 0));
   return out;
 }
 
-std::uint64_t index_db::tags_pending(int level) {
+std::uint64_t index_db::tags_pending(int level, std::span<const std::int64_t> skip) {
   std::lock_guard lock(m_);
-  stmt s(db_, "SELECT COUNT(*) FROM assets a JOIN roots r ON r.id = a.root_id"
-              " WHERE a.tags < ?1 AND a.cloud = 0 AND r.enabled = 1");
+  stmt s(db_, (std::string("SELECT COUNT(*) FROM assets a JOIN roots r ON r.id = a.root_id"
+                           " WHERE a.tags < ?1 AND a.cloud = 0 AND r.enabled = 1") +
+               roots_left_out(skip))
+                  .c_str());
   s.bind(1, std::int64_t{level});
   return s.step_row() ? static_cast<std::uint64_t>(s.i64(0)) : 0;
 }
@@ -1725,7 +1919,13 @@ expected index_db::commit_tags(std::span<const asset_tags> rows) {
     stmt up(db_, "UPDATE assets SET tags = ?11, taken_at = ?4, lat = ?5, lon = ?6, camera = ?7, lens = ?8,"
                  " made_with = ?9, ai = ?10, rating = ?12, label = ?13, iso = ?14, aperture_x100 = ?15,"
                  " focal_mm = ?16, shutter_den = ?17, shutter_us = ?18,"
-                 " duration_ms = CASE WHEN ?19 > 0 THEN ?19 ELSE duration_ms END"
+                 " duration_ms = CASE WHEN ?19 > 0 THEN ?19 ELSE duration_ms END,"
+                 " width = CASE WHEN ?11 >= 5 THEN ?20 ELSE width END,"
+                 " height = CASE WHEN ?11 >= 5 THEN ?21 ELSE height END,"
+                 " audio = CASE WHEN ?11 >= 5 THEN ?22 ELSE audio END,"
+                 " software = CASE WHEN ?11 >= 5 THEN ?23 ELSE software END,"
+                 " name = CASE WHEN ?11 >= 5 THEN ?24 ELSE name END,"
+                 " photos_flags = CASE WHEN ?11 >= 5 THEN ?25 ELSE photos_flags END"
                  " WHERE id = ?1 AND mtime = ?2 AND size = ?3");
     stmt del(db_, "DELETE FROM asset_text WHERE rowid = ?1");
     stmt ins(db_, "INSERT INTO asset_text(rowid, text) VALUES(?1, ?2)");
@@ -1750,6 +1950,14 @@ expected index_db::commit_tags(std::span<const asset_tags> rows) {
         if (t.shutter_us > 0) up.bind(18, t.shutter_us);
       }
       up.bind(19, t.level >= 4 ? t.duration_ms : std::int64_t{0});
+      // #832 (level 5): NULL for what is not known.
+      if (t.level >= 5) {
+        if (t.width > 0 && t.height > 0) up.bind(20, std::int64_t{t.width}).bind(21, std::int64_t{t.height});
+        if (t.audio >= 0) up.bind(22, std::int64_t{t.audio > 0 ? 1 : 0});
+        if (!t.software.empty()) up.bind(23, t.software);
+        if (!t.name.empty()) up.bind(24, t.name);
+        if (t.photos_flags) up.bind(25, std::int64_t{*t.photos_flags});
+      }
       if (!up.run()) {
         ok = false;
         break;
@@ -1788,6 +1996,204 @@ expected index_db::commit_tags(std::span<const asset_tags> rows) {
     return err(status::io);
   }
   return {};
+}
+
+result<std::uint64_t> index_db::update_photos_flags(
+    std::span<const std::pair<std::string, std::uint32_t>> key_flags) {
+  if (key_flags.empty()) return std::uint64_t{0};
+  std::lock_guard lock(m_);
+  if (!exec("BEGIN")) return err(status::io);
+  std::uint64_t changed = 0;
+  bool ok = true;
+  {
+    stmt up(db_, "UPDATE assets SET photos_flags = ?2 WHERE path = ?1 AND tags >= 5 AND photos_flags IS NOT ?2");
+    for (const auto& [key, flags] : key_flags) {
+      up.reset();
+      if (!up.bind(1, key).bind(2, std::int64_t{flags}).run()) {
+        ok = false;
+        break;
+      }
+      changed += static_cast<std::uint64_t>(sqlite3_changes(db_));
+    }
+  }
+  if (!ok || !exec("COMMIT")) {
+    exec("ROLLBACK");
+    return err(status::io);
+  }
+  return changed;
+}
+
+result<index_db::clearout_facts> index_db::clearout_facts_of(std::int64_t asset) {
+  std::lock_guard lock(m_);
+  stmt s(db_, "SELECT width, height, audio, software, name, photos_flags FROM assets WHERE id = ?1");
+  s.bind(1, asset);
+  if (!s.step_row()) return err(status::not_found);
+  clearout_facts f;
+  f.width = static_cast<std::uint32_t>(std::max<std::int64_t>(s.i64(0), 0));
+  f.height = static_cast<std::uint32_t>(std::max<std::int64_t>(s.i64(1), 0));
+  f.audio = s.is_null(2) ? -1 : static_cast<int>(s.i64(2));
+  f.software = s.text(3);
+  f.name = s.text(4);
+  if (!s.is_null(5)) f.photos_flags = static_cast<std::uint32_t>(s.i64(5));
+  return f;
+}
+
+// ---- pixel statistics (#832) -----------------------------------------------------------
+
+namespace {
+// The stills owed statistics, roots in `skip` left out (ids are numbers, so
+// they are written into the statement).
+std::string stats_owed(std::span<const std::int64_t> skip) {
+  std::string sql =
+      " FROM assets a JOIN roots r ON r.id = a.root_id"
+      " WHERE a.kind = 1 AND a.cloud = 0 AND r.enabled = 1 AND NOT EXISTS (SELECT 1 FROM"
+      " pixel_stats p WHERE p.asset_id = a.id AND p.mtime = a.mtime AND p.size = a.size)"
+      // Only in iCloud (the picture pass marked it unavailable): nothing here to
+      // measure. The picture pass measures it once Photos brings it down.
+      " AND NOT EXISTS (SELECT 1 FROM progress g WHERE g.asset_id = a.id AND g.state = 4)";
+  return sql + roots_left_out(skip);
+}
+}  // namespace
+
+std::vector<asset_row> index_db::assets_needing_pixel_stats(std::size_t limit, std::span<const std::int64_t> skip) {
+  std::lock_guard lock(m_);
+  std::vector<asset_row> out;
+  const std::string sql = std::string("SELECT ") + kAssetCols + stats_owed(skip) + " ORDER BY a.id LIMIT ?1";
+  stmt s(db_, sql.c_str());
+  s.bind(1, static_cast<std::int64_t>(limit));
+  while (s.step_row()) out.push_back(asset_from(s, 0));
+  return out;
+}
+
+std::uint64_t index_db::pixel_stats_pending(std::span<const std::int64_t> skip) {
+  std::lock_guard lock(m_);
+  stmt s(db_, (std::string("SELECT COUNT(*)") + stats_owed(skip)).c_str());
+  return s.step_row() ? static_cast<std::uint64_t>(s.i64(0)) : 0;
+}
+
+std::vector<index_db::clearout_source> index_db::clearout_sources() {
+  std::lock_guard lock(m_);
+  std::vector<clearout_source> out;
+  // asset_text answers a rowid the same way as FTS5 or as a plain table.
+  const std::string sql = std::string(
+      "SELECT a.id, a.path, a.root_id, r.path, a.kind, a.size, a.mtime, a.duration_ms, a.taken_at, a.tags,"
+      " (COALESCE(a.camera, '') <> '' OR COALESCE(a.lens, '') <> ''), COALESCE(a.rating, 0),"
+      " COALESCE(a.label, '') <> '', COALESCE(a.width, 0), COALESCE(a.height, 0), COALESCE(a.audio, -1),"
+      " COALESCE(a.software, ''), COALESCE(a.name, ''), a.photos_flags, COALESCE(a.motion, '') <> '', a.cloud,"
+      " p.edge, p.mean, p.spread, p.sharp, p.dark, p.bright,"
+      " (SELECT substr(t.text, 1, 16384) FROM asset_text t WHERE t.rowid = a.id),"
+      " cs.peak_db"
+      " FROM assets a JOIN roots r ON r.id = a.root_id"
+      " LEFT JOIN pixel_stats p ON p.asset_id = a.id AND p.mtime = a.mtime AND p.size = a.size"
+      " LEFT JOIN clip_sound cs ON cs.asset_id = a.id AND cs.mtime = a.mtime AND cs.size = a.size"
+      " WHERE r.enabled = 1 AND a.kind IN (1, 2) ORDER BY a.id");
+  stmt s(db_, sql.c_str());
+  while (s.step_row()) {
+    clearout_source c;
+    c.id = s.i64(0);
+    c.path = s.text(1);
+    c.root = s.i64(2);
+    c.root_path = s.text(3);
+    c.kind = static_cast<asset_kind>(s.i64(4));
+    c.size = s.i64(5);
+    c.mtime = s.i64(6);
+    c.duration_ms = s.i64(7);
+    if (!s.is_null(8)) c.taken_at = s.i64(8);
+    c.tags = static_cast<int>(s.i64(9));
+    c.camera = s.i64(10) != 0;
+    c.rating = static_cast<int>(s.i64(11));
+    c.labelled = s.i64(12) != 0;
+    c.width = static_cast<std::uint32_t>(s.i64(13));
+    c.height = static_cast<std::uint32_t>(s.i64(14));
+    c.audio = static_cast<int>(s.i64(15));
+    c.software = s.text(16);
+    c.name = s.text(17);
+    if (!s.is_null(18)) c.photos_flags = static_cast<std::uint32_t>(s.i64(18));
+    c.live = s.i64(19) != 0;
+    c.cloud = s.i64(20) != 0;
+    if (!s.is_null(21)) {
+      pixel_stats_row p;
+      p.asset = c.id;
+      p.mtime = c.mtime;
+      p.size = static_cast<std::uint64_t>(c.size);
+      p.edge = static_cast<std::uint32_t>(s.i64(21));
+      p.mean = static_cast<float>(s.real(22));
+      p.spread = static_cast<float>(s.real(23));
+      p.sharp = static_cast<float>(s.real(24));
+      p.dark = static_cast<float>(s.real(25));
+      p.bright = static_cast<float>(s.real(26));
+      c.pixels = p;
+    }
+    c.text = s.text(27);
+    if (!s.is_null(28)) c.peak_db = static_cast<float>(s.real(28));
+    out.push_back(std::move(c));
+  }
+  return out;
+}
+
+expected index_db::commit_pixel_stats(std::span<const pixel_stats_row> rows) {
+  if (rows.empty()) return {};
+  std::lock_guard lock(m_);
+  if (!exec("BEGIN")) return err(status::io);
+  bool ok = true;
+  {
+    // Only while the asset is the file that was measured.
+    stmt up(db_, "INSERT OR REPLACE INTO pixel_stats(asset_id, mtime, size, edge, mean, spread, sharp, dark, bright)"
+                 " SELECT id, mtime, size, ?4, ?5, ?6, ?7, ?8, ?9 FROM assets WHERE id = ?1 AND mtime = ?2 AND size = ?3");
+    for (const pixel_stats_row& r : rows) {
+      up.reset();
+      up.bind(1, r.asset).bind(2, r.mtime).bind(3, static_cast<std::int64_t>(r.size));
+      up.bind(4, std::int64_t{r.edge});
+      up.bind_real(5, r.mean).bind_real(6, r.spread).bind_real(7, r.sharp).bind_real(8, r.dark).bind_real(9, r.bright);
+      if (!up.run()) {
+        ok = false;
+        break;
+      }
+    }
+  }
+  if (!ok || !exec("COMMIT")) {
+    exec("ROLLBACK");
+    return err(status::io);
+  }
+  return {};
+}
+
+std::unordered_set<std::int64_t> index_db::clips_read(const std::string& spec) {
+  std::lock_guard lock(m_);
+  std::unordered_set<std::int64_t> out;
+  stmt s(db_, "SELECT p.asset_id FROM progress p JOIN assets a ON a.id = p.asset_id"
+              " WHERE p.spec = ?1 AND p.state = 2 AND a.kind = 2");
+  s.bind(1, spec);
+  while (s.step_row()) out.insert(s.i64(0));
+  return out;
+}
+
+expected index_db::commit_clip_sound(std::int64_t asset, std::int64_t mtime, std::int64_t size, float peak_db,
+                                     float rms_db) {
+  std::lock_guard lock(m_);
+  stmt s(db_, "INSERT OR REPLACE INTO clip_sound(asset_id, mtime, size, peak_db, rms_db) VALUES(?1, ?2, ?3, ?4, ?5)");
+  s.bind(1, asset).bind(2, mtime).bind(3, size);
+  s.bind_real(4, static_cast<double>(peak_db)).bind_real(5, static_cast<double>(rms_db));
+  if (!s.run()) return err(status::io);
+  return {};
+}
+
+result<pixel_stats_row> index_db::pixel_stats_of(std::int64_t asset) {
+  std::lock_guard lock(m_);
+  stmt s(db_, "SELECT mtime, size, edge, mean, spread, sharp, dark, bright FROM pixel_stats WHERE asset_id = ?1");
+  s.bind(1, asset);
+  if (!s.step_row()) return err(status::not_found);
+  pixel_stats_row r;
+  r.asset = asset;
+  r.mtime = s.i64(0);
+  r.size = static_cast<std::uint64_t>(s.i64(1));
+  r.edge = static_cast<std::uint32_t>(s.i64(2));
+  r.mean = static_cast<float>(s.real(3));
+  r.spread = static_cast<float>(s.real(4));
+  r.sharp = static_cast<float>(s.real(5));
+  r.dark = static_cast<float>(s.real(6));
+  r.bright = static_cast<float>(s.real(7));
+  return r;
 }
 
 expected index_db::each_tags(const std::function<void(const asset_tags&)>& visit) {

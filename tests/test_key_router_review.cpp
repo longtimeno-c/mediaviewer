@@ -43,7 +43,7 @@ TEST_CASE("table rows are well-formed", "[shell][commands][review]") {
                b.command == command_id::pane_narrower ||
                b.command == command_id::auto_enhance || b.command == command_id::tool_red_eye ||
                b.command == command_id::tool_extend || b.command == command_id::tool_faces ||
-               b.command == command_id::album_from_folder));
+               b.command == command_id::album_from_folder || b.command == command_id::clearout_open));
       continue;
     }
     REQUIRE(static_cast<int>(b.k) > 0);

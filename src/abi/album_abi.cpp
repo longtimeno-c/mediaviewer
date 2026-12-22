@@ -5,6 +5,7 @@
 // file in io::albums_dir().
 #include <mediaviewer/mediaviewer.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <set>
 
 #include "addon/index_locations.h"
+#include "addon/sensitive_set.h"
 #include "album/album.h"
 #include "album/store.h"
 #include "core/json.h"
@@ -367,15 +369,20 @@ std::optional<album::suggestion> suggestion_of(const mv::json::value* v, bool wi
 }
 
 void list_into(mv::json::writer& w, const album::state& s, const std::string& server) {
+  // #833: a picture blurred for sensitive content is a cover only when the owner chose it or
+  // the album has nothing else, as a folder's covers leave it out (the tile blurs it then).
+  const auto sensitive = [](const std::string& path) { return mv::addon::in_sensitive_set(path); };
   for (const album::collection* a : album::live(s)) {
-    const album::entry* c = album::cover_of(*a);
+    const album::entry* c =
+        album::cover_of(*a, [&](const album::item_ref& r) { return sensitive(openable(r)); });
     std::int64_t count = static_cast<std::int64_t>(album::ordered(*a).size());
     std::string cover = c ? openable(c->ref) : std::string();
     if (a->follows_folder()) {
       // Live: what is in the folder now (the stored entries are only a fallback).
       if (auto files = folder_files(a->folder.v, a->subfolders.v)) {
         count = static_cast<std::int64_t>(files->size());
-        cover = files->empty() ? std::string() : files->front();
+        const auto shown = std::find_if_not(files->begin(), files->end(), sensitive);
+        cover = files->empty() ? std::string() : shown != files->end() ? *shown : files->front();
       }
     }
     w.begin_object()

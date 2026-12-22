@@ -215,6 +215,16 @@ runtime, provider, model, piece).
   open it. Schema 12's step moves level-3 rows with nothing to add (not a clip or audio, or a
   length already known) to 4, so an upgrade reads only clips without one. The publish stamp
   (`content_stamp`) includes `TOTAL(duration_ms)`.
+  Level 5 (#832 Clear-out S0; `MV_ADDON_TAG_FACTS_V4_SIZE`; no schema step) takes the picture's
+  size as shown (after EXIF orientation or a clip's display matrix), whether a clip has a sound
+  track, and the writing software (`Exif.Image.Software`, `xmp:CreatorTool`, QuickTime's
+  software key, the container's `encoder`) into `assets.width` / `height` / `audio` /
+  `software`; for a Photos asset, PhotoKit's pixel size, its name as shot (`assets.name`, from
+  `originalFilename` fetched with the walk) and `assets.photos_flags` (`photos_flag`:
+  screenshot, screen recording, favourite, edited, burst, Live, in an album the person made).
+  The flags are written again at each listing where they changed (`update_photos_flags`), since
+  favouriting or filing a photo moves no stamp the walk sees. Every level-4 row is read once
+  more for them (one bounded head read per file). A host from before V4 stops at level 4.
   `wait_idle` waits for it. Exports carry no tags.
 - **`tracks.points`:** ≤ 128 (`kTrackPoints`) evenly spaced, ends kept, int32 microdegree (lat, lon)
   LE. Served by `located_assets` / mv.ai.1 `each_location` as `MV_ADDON_LOCATION_ROUTE_POINT` rows
@@ -249,6 +259,172 @@ runtime, provider, model, piece).
     canvas corner, no focus. Resume loads the pack and sends `resume_root` 0; Dismiss loads nothing.
   - Settings shows a held root as "N of M · paused since last time" with **Resume**.
 - A root whose walk fails keeps its rows (`"error":"unreadable"`).
+
+### Clear-out signals (#832, S0)
+
+The columns above and `pixel_stats` are added once by a marked step (`meta('clearout_signals')`),
+not a schema number: the phone reads schema 12, so a catalogue built from this index stays
+readable by a phone on an older build (the new columns ride along unread).
+
+- **`pixel_stats(asset_id, mtime, size, edge, mean, spread, sharp, dark, bright)`**: a still's
+  luma mean and standard deviation, the variance of its 4-neighbour Laplacian (focus), and the
+  fractions at or under 16/255 and at or over 250/255, measured on the picture fitted to
+  `kStatsEdge` (448) whatever pass decoded it (`pixel_stats.h`). The picture pass measures the
+  decode it already has; photos indexed before are measured by `backfill_pixel_stats` on a
+  448 px decode, only while the picture pass is idle, ≤ 1 s a control-loop turn, yielding to the
+  viewer. Valid for its stamp; `edge` 0 means it could not be read here (only in iCloud, damaged)
+  and is not asked again until the asset changes. Clips are not measured here (S6).
+- Both backfills (tags and statistics) leave out roots that cannot be read now — held, the
+  Photos library without access, a root whose last walk failed (a drive unplugged) — so a
+  re-read for a new level never overwrites a row with nothing; a Photos asset the library's walk
+  has not listed this session waits for it. A still the statistics backfill cannot read for any
+  other reason than damage (`corrupt`, `unsupported_format`) is passed over until the next walk,
+  not stored.
+- **Open for later slices:** a Photos library clip gets no `audio` or `software` (PhotoKit's
+  listing does not say; S6 reads the clip); `sharp` from the picture pass's 1,024 px decode
+  box-fitted to 448 and from the backfill's 448 px decode are close but not identical, so S1's
+  blur threshold is set on both.
+- Nothing here suggests or moves anything: the piles and the review are later slices
+  (issue #832).
+
+### Clear-out piles (#832, S1)
+
+`clearout_json` (`mv_ai_api`, appended) answers one JSON request: the pile summary, a pile's
+items, and the person's decisions. It reads the index in one statement
+(`index_db::clearout_sources`) and judges every photo and clip with `clearout::judge`
+(`src/addons/ai/clearout.h`): pure rules a person can read, no trained score, no decode and no
+file read. Scoring 25,000 items, looks included, takes about 0.5 s on an M-series Mac (the gate
+is 2 s).
+
+- **Piles:** Likely junk, Screenshots older than a year, Recent screenshots, Screen recordings,
+  Downloaded clips (TikTok, Reels, Shorts: vertical, no camera, written by FFmpeg, or named so),
+  Clips under 3 s, Black / blank / pocket shots, Saved from messages and apps, Memes and app
+  screens, Things you rejected, Silent, still clips (S6), and Old receipts and documents (opt-in,
+  never pre-selected). Each item carries its reasons (`"screenshot"`, `"png"`, `"screen_size"` with the device,
+  `"no_camera"`, …) for the review's chips.
+- **Score:** a fixed weighted sum orders each pile. "Likely junk" needs a score of 0.8 *and* a
+  strong sign (Photos' screenshot or screen-recording flag, a screenshot or recording name,
+  black or blank, a clip under 1 s, a downloaded clip, a reject). The "saved from apps" signs
+  are weighted so they never reach it alone. A document is never in it. Blur is a reason, never
+  a pile.
+- **Looks:** the answering picture tower embeds 38 fixed descriptions once (`looks_prompts`).
+  A softmax at CLIP's scale over the stored vector, summed per kind, says whether it looks like
+  a camera photo, an app, a chat, a meme, a receipt, an identity document, a ticket, a document
+  or a pocket. It is computed only where it can change the answer: anything already in a pile
+  (a document protects it), anything with no camera, anything dark.
+- **Never suggested**, before any pile: a Photos favourite, edited, or in an album the person
+  made; rated or colour-labelled in MediaViewer; a person People knows by name in it; an
+  identity document (always: the tower or words such as "passport", or a passport's
+  machine-readable zone); a receipt, invoice, ticket or document younger than 7 years; anything
+  younger than 30 days; anything kept. The summary counts them as `protected` by reason, but
+  only those that would otherwise have been in a pile. The leakage gate (`test_ai_clearout.cpp`)
+  plants every protection in every pile's rule; none may show.
+- **Fail closed:** what protects an item must have been read before it is suggested
+  (`not_read`): a file's rating and label (tags level 2), a Photos item's favourite, album and
+  edit flags, a still's check for an identity document (the tower's look, or words read off
+  it), and, once anything is kept "like this", the candidate's own vector. Until then it waits.
+  The looks and the examples kept are compared in one pass over the vector store
+  (`first_vectors`), never a scan per item.
+- **Camera unknown is not "no camera":** the Photos library's listing gives no camera, so Photos
+  items are never called camera-less. A Photos clip is "downloaded" only by its name, or by
+  being vertical with an app's handle read off it, until S6 reads the clip.
+- **Decisions** live in `clearout.db` beside `index.db`, never in it, so a shared or exported
+  index carries none:
+  - keep is never asked again;
+  - a bin is staged, with the stamp it was decided on, so the final summary can refuse a file
+    changed since (`"changed"`);
+  - a skip is asked again in the next review (`session`).
+  Every decision is journalled with what it replaced, so Undo walks back any number of steps.
+  A step another review has since decided over is dropped, not undone. The `staged` list judges
+  each bin again and names any protection it has gained since (a favourite added meanwhile):
+  S3 refuses those.
+  "Keep all like this" keeps a pile in the item's place (its root: a folder, or `photos:`), or
+  keeps an example: anything within cosine 0.92 of it is kept too.
+- A caller whose buffer was short asks again with the same request and gets the answer made
+  for it, so a decision is never made twice (`write_out_once`). The read-only door answers reads
+  only.
+
+### Clear-out review (#832, S2)
+
+**Clear out…** (Mac: File → Clear Out…; Windows: the Open flyout; unbound, rebindable,
+`clearout_open`) opens the pile summary: a small window listing each pile with its count, the
+space it would free, six samples and one sentence of why, with **Review** and **Skip this pile**,
+the protected count, the "keep all like this" rules (each removable), and the staged total. A
+scope toggle limits it to the open folder.
+
+**Review** opens the pile as the viewer's result list on its own canvas (`openList:` with
+`"review": true` on the Mac, `IClearOutHost.StartClearoutReview` on Windows). The host keeps a
+`review` bit in `view_state`, so the key router is in **mode::review**, layered over the item's own
+mode (docs/design/16 "Modes"): `X` / `←` bin, `K` / `→` keep, `↓` / `S` skip, `Ctrl+Z` undo,
+`Shift+K` keep all like this, `Esc` leaves after the overlays. The keys reach the chrome as the
+AI family's commands (Mac `runCommand:` names, Windows `SearchCommand` kinds 7–12). A panel over the
+canvas that never takes focus shows the reasons as chips ("Screenshot · At iPhone 15 size · No
+camera · 2 years old"), "34 of 212 in Screenshots older than a year · 1.2 GB to free so far" and
+the same actions as buttons. Clips play on the canvas as any clip does (Space, Shift+M).
+
+Each decision is written as it is made (`decide`), then the next item comes up; the item decided
+is the one on the canvas, so a filmstrip click is honoured. Undo walks back through the session's
+decisions of this pile and returns to the item, taking back a "keep all like this" rule with
+its keep. *Keep all like this* offers the two scopes (an alert on the Mac, a small activated
+window on Windows: the panel never takes the keys), and keeps the item only once its rule is
+saved; then it reads the pile again. A decision applies only to an item of the pile on the canvas;
+while the review's own step to the next item has not landed, the review's index wins. The pile's
+last item stays after its decision (so `Ctrl+Z` still reaches it) until **Done** or `Esc`, which
+return to the summary (Done also leaves the list for the folder). A list closed any other way
+(Back to folder, opening a folder, another search) ends the review: the host tells the chrome
+(`clearout_leave`), and an answer for an ended review is dropped. Review mode also refuses move,
+rename, paste and new folder, so nothing leaves its place or changes key before the summary.
+
+**Final summary:** every staged item per place, unticking one forgets its bin; items gone,
+changed since or protected now (`staged`'s `"protected"`) are dimmed and will be refused.
+
+### Clear-out: Move to the Trash and Put back (#832, S3)
+
+**Move N items to the Trash** (the Recycle Bin on Windows) asks once, saying what happens in each
+place, then sends the ticked items to `clearout_json` `commit` in chunks of 25 (one `run`). The
+pack judges each again exactly as `staged` does, and only a bin still staged, there, unchanged
+(the index's mtime and size are the decision's) and not protected now goes; the rest are answered
+with a `why` (`not_staged`, `gone`, `changed`, `protected`). Each place's own bin, never a
+permanent delete:
+
+| Place | How | Put back |
+|---|---|---|
+| A file | the host's `trash_item` (`mv_host_api`, appended): `trashItemAtURL` on the Mac, keeping the resulting URL; `io::recycle_file` on Windows, keeping the `$R…` file the shell reports (`PostDeleteItem`). A volume with none is `no_trash`: nothing removed. | `put_back_item`: a rename back on that volume (`rename_no_replace`), the folders made again, and on Windows the `$I…` record removed. A file of that name there now is `taken`: both kept. Finder's Put Back and the Recycle Bin's Restore work too. |
+| A paired server's file | the Driftwire `delete` op, into `<root>/.mediaviewer-trash/YYYY-MM-DD/<rel>`. | The new `restore` op (`kRestoreOp`, apart from `kChangeOps` so older services still change files): a rename back, never replacing. |
+| A Mac's Photos library | answered back (`"photos": true`); the Mac chrome deletes them with one `PHAssetChangeRequest deleteAssets` (PhotoKit asks the person itself) into Recently Deleted, then tells the pack (`photos_binned`). `write_guard` is unchanged: no other path writes to the library. Limited access deletes only what the app may see. | Photos → Recently Deleted → Recover (PhotoKit has none): the window offers **Open Photos**. |
+
+`clearout.db`'s `binned` table keeps every run's items with where each went, forgetting the
+decision in the same transaction; the Photos ids in it are the clear-out journal the backups
+read (S4). **Put back last clear-out** (`last_run`, `put_back`) returns the last run's files; a
+run of Photos items alone holds nothing open.
+
+### Clear-out: clips (#832, S6)
+
+Three clip signals, from passes that already run; nothing new is decoded, and nothing on the UI
+or render thread:
+
+- **Loudness.** The sound pass reads a clip's whole track at 48 kHz to embed it; it now also keeps
+  the peak and RMS (dBFS, -120 for digital silence) in `clip_sound`, valid for the clip's stamp.
+  Only a read from the start to the clip's end is kept: a resumed read saw part of it, and a read
+  that stopped on an error is no end (a quiet start would pass for a silent clip). A clip is
+  *silent* with nothing louder than -60 dBFS, or with no sound track and no camera tags: a drone or
+  an action camera with its sound off records no track by design, so its clips are not silent
+  until a track is measured so.
+- **Stillness.** The picture pass keeps a moment only when it differs from the last one kept
+  (cosine 0.97), so a clip where nothing happens keeps one or two. A clip is *still* when its
+  frames were read to the end, it is at least 4 s long, it kept at most 3 moments, and every one
+  is within cosine 0.93 of the first. One pass over the vector store (`moment_summaries`) gives
+  every clip's count, least-alike moment and mean.
+- **Looks over the clip's length.** A clip's looks come from the mean of its moments, not its
+  first frame. Moments that look like an app or a screen (≥ 0.6), at a screen's exact size, with
+  no camera and not re-encoded by FFmpeg, make a screen recording without the flag or the name.
+
+**Silent, still clips** is a pile of its own: still *and* silent, never a Live Photo's motion, never
+a screen recording (that pile is its own). It scores 0.8, as sure as a black frame, so it is in
+Likely junk. A still scene filmed for its sound keeps it; a silent clip that moves keeps it. A
+short clip that is also silent is marked *started by accident* and scores higher in Clips under 3 s.
+Downloaded clips (TikTok, Reels, Shorts) stay S1's pile, with its app handle read from the words
+read off the clip.
 
 ## Cloud files in indexed folders
 
@@ -1008,6 +1184,65 @@ CC0 / public-domain files (B/32, CPU) and publishes under a fixed id and the sam
   `static_base`.
 - **Forget:** `mv_link_shut_down` stops reads and returns once core writers are done and refuse
   more; app writers run under `LinkConnection.whileLive`.
+
+## Sensitive content
+
+Issue #833. Owner calls of 2026-12-14 are in the issue.
+
+**Off by default.** It is turned on only in Settings → Local search → Sensitive content, and
+nothing offers it anywhere else. While it is off, `sensitive_generation()` is 0 and nothing is
+blurred.
+
+**Scoring.**
+- The score comes from LAION's safety head (MIT, pinned) on the CLIP vectors the index already
+  holds. No new model runs on the pictures.
+  - `tools/package/sensitive-export.py` converts each tower's head to `sensitive.bin`
+    (`MVSHEAD1`: norm, dense, relu, then sigmoid; H/14 ends with a clamp, as clip-retrieval does).
+  - Model.json names the head and three levels (Low, Standard, High). The levels are from
+    `tools/ai-eval/sensitive-eval.py` on LAION's labelled test set only; the results are in
+    `docs/perf/sensitive-eval.md`.
+- `score_sensitive` runs in the control loop after tags, in 2 s slices that yield to the viewer.
+  It writes table `sensitive(asset_id, spec, score, pts_ms, frames)`.
+- A clip takes `combine_moments`: with three or more moments, `min(best, second + 0.15)`, so one
+  odd frame does not flag a whole clip.
+
+**Marks and Show.**
+- Right-click "This isn't sensitive" and "Blur this one" are marks in table `sensitive_mark`,
+  keyed by (file name, mtime, size), so they survive moves and re-indexing. They are the only
+  thing remembered.
+- "Show" lasts until quit (`addon/sensitive_set`), or on the phone until it leaves the screen.
+- Neither table is in a `.mvindex` transfer. "Forget my choices" clears the marks.
+
+**Where it shows.**
+- Desktop:
+  - Tiles and filmstrip show the blurred copy (`image/sensitive_blur`: area average to 10 cells,
+    then smoothed). The copy is cached as thumb key `path + "\x1fsensitive"`.
+  - The viewer opens a blurred item as that copy, with a Show bar (Mac) or a hint card and Enter
+    (Windows).
+  - Slideshows skip flagged items. People covers skip them.
+  - Covers chosen by the app skip them too while there is anything else: the gallery's date
+    groups and Memories (On this day, trips: `timeline::kSensitivePreference` on the desktop and
+    the phone), suggested albums (`suggest::photo::sensitive`; never a Highlight), and an album's
+    cover unless the owner chose it (`album::cover_of` with an avoid test). A cover that is
+    flagged anyway (all of it is) is blurred and badged as its tile is.
+  - Tiles by path are blurred by the host's `thumbnail` (`addon_abi.cpp`, `addons_mac.mm`):
+    Local search's result tiles, Collections' covers and items, add-on screens' grids. Clips are
+    scored too (their frames), so a hit at a clip's moment is a flagged file's tile: the host's
+    `moment_thumbnail` (`addon_media.cpp`) gives that moment's blurred copy (key
+    `path + "\x1fsensitive@" + ms`).
+- Phone:
+  - The catalogue carries the set as asset ids only (score 1), and only while the setting is on
+    on the Mac. `tiny.pack` holds the blurred tile, and `thumbs.idx` leaves out the item's
+    JPEG-512, so the phone never has the real picture before Show, which fetches the original.
+  - `SensitiveImages` (MobileKit) blurs tiles, the timeline's and Memories' covers and
+    Collections' covers, and holds the viewer until Show. A search hit at a clip's moment shows
+    the clip's own tile, blurred the same way. An album's cover on the phone is blurred but not
+    yet skipped for another item as the desktop's is. Settings offers
+    "Require Face ID to show".
+- Explorer and Finder previews are not blurred: see [the spike](../plans/sensitive-shell-previews.md).
+
+**Privacy.** Nothing is counted or labelled anywhere a person looking over a shoulder could read
+it. Telemetry has no field for it.
 
 ## Photos library source (macOS)
 

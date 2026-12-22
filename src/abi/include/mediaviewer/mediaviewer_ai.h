@@ -862,6 +862,53 @@ typedef struct mv_ai_api {
    * {"state":"ready|computing","suggestions":[{"kind","first","last","place","people":[..],
    *  "name","reason","items":[openable paths],"cover":index}]}. [worker-thread][no-block] */
   mv_status(MV_CALL* album_suggestions_json)(void* ctx, char* out, uint32_t cap, uint32_t* needed);
+
+
+  /* ---- sensitive content (#833) ----------------------------------------------------- */
+  /* The pictures to blur now (Settings "sensitive" on; the answering tower's
+   * scores under "sensitive_level"; a person's marks over both): each index
+   * path once, sorted, then MV_OK. Nothing while the setting is off. Copies
+   * a set the pack keeps in memory: no file, no SQL, no lock held while
+   * `visit` runs. `visit` returning 0 stops it: MV_ERR_CANCELLED.
+   * `*out_generation` (optional) is the set's generation, which
+   * sensitive_generation also gives: it moves whenever the set may have
+   * changed, and the pack posts MV_ADDON_EVENT_AI_SENSITIVE then. It is 0
+   * while the setting is off (the app offers no sensitive commands then). The set
+   * never leaves the machine and is never counted on screen. Marks go
+   * through set_setting: "sensitive_mark" {"path", "state": 1 blur, 0 not
+   * sensitive, -1 forget} and "sensitive_forget" (every mark). Appended after album_suggestions_json:
+   * read each only when `struct_size` covers it and it is non-NULL.
+   * [any-thread][no-block] */
+  mv_status(MV_CALL* each_sensitive)(void* ctx, mv_addon_path_fn visit, void* user, uint64_t* out_generation);
+  uint64_t(MV_CALL* sensitive_generation)(void* ctx);
+
+  /* ---- Clear-out (#832, docs/design/17 "Clear-out") -------------------------------- */
+  /* Likely junk in named piles, and the person's yes / no. One JSON request,
+   * one JSON answer; nothing here moves, bins or writes a file (the bin is
+   * the final summary's, S3). Requests ("session" is the chrome's id for one
+   * review; "dir" / "scope" as search_text's, none = every indexed folder):
+   *   {"do":"summary","dir":"","scope":2,"session":"s"} ->
+   *     {"piles":[{"id":"likely_junk","count":N,"bytes":N,"sample":[key x6]}],
+   *      "protected":N,"protected_by":{"favourite":N,...},"staged":N,"staged_bytes":N,
+   *      "looks":bool (the picture tower answered the looks prompts)}
+   *   {"do":"pile","pile":"old_screenshots","offset":0,"limit":100,...} ->
+   *     {"pile":"..","total":N,"items":[{"id","key","kind":"photo"|"video","bytes","w","h",
+   *      "ms","when","score":0..1,"screen":"iPhone 15","reasons":[..],"piles":[..]}]}
+   *     (best first; decided items and this session's skips left out)
+   *   {"do":"decide","key":"..","decision":"keep"|"bin"|"skip","pile":"..","session":"s"}
+   *   {"do":"undo","session":"s"} -> {"key":".."|null}  (any number of times)
+   *   {"do":"keep_pile","key":"..","pile":"..","keep":true}  (this pile in the item's place)
+   *   {"do":"keep_like","key":"..","keep":true}  (ones that look like it)
+   *   {"do":"rules"} -> {"piles":[{"place","pile"}],"like":[key]}
+   *   {"do":"staged"} -> {"items":[{"key","pile","place","bytes","gone","changed"}],"bytes":N}
+   *   {"do":"forget","keys":[..]}
+   * A request it does not understand answers {"error":".."} with MV_OK. A
+   * call answered MV_ERR_INVALID_ARG for a short buffer, asked again at once
+   * with the same request, gets the answer made for it (a decision is never
+   * made twice). The read-only door answers reads only. Appended after
+   * sensitive_generation (#833): read it only when `struct_size` covers it and it is non-NULL. [worker-thread] */
+  mv_status(MV_CALL* clearout_json)(void* ctx, const char* request_json, char* out, uint32_t cap,
+                                    uint32_t* needed);
 } mv_ai_api;
 
 #ifdef __cplusplus

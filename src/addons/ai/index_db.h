@@ -97,6 +97,7 @@
 // serialised; every call is a worker-thread call.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -106,6 +107,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "core/result.h"
@@ -239,8 +241,38 @@ struct asset_row {
 // What the tag backfill has read of an asset (assets.tags): 0 nothing, 1 the
 // schema 4 facts, 2 (#405, schema 5) rating, label and exposure too, 3 (#606,
 // schema 11) a clip's telemetry route too, 4 (schema 12) a clip's or an audio
-// file's length from its header too.
-inline constexpr int kTagsLevel = 4;
+// file's length from its header too, 5 (#832, Clear-out; no schema step) the
+// picture's size as shown, a clip's sound track, the writing software, and a
+// Photos asset's own name and flags.
+inline constexpr int kTagsLevel = 5;
+
+// #832 (Clear-out): what PhotoKit says of a Photos library asset
+// (assets.photos_flags; NULL for a file). Read at each listing, so a
+// favourite or an album added in Photos is current by the next walk.
+enum photos_flag : std::uint32_t {
+  kPhotosScreenshot = 1u << 0,       // PHAssetMediaSubtypePhotoScreenshot
+  kPhotosScreenRecording = 1u << 1,  // PHAssetMediaSubtypeVideoScreenRecording
+  kPhotosFavorite = 1u << 2,         // isFavorite
+  kPhotosEdited = 1u << 3,           // hasAdjustments
+  kPhotosBurst = 1u << 4,            // one of a burst (burstIdentifier)
+  kPhotosLive = 1u << 5,             // a Live Photo
+  kPhotosInAlbum = 1u << 6,          // in an album the person made (not a smart album)
+};
+
+// #832 (Clear-out): a still's pixel statistics, measured once on its picture
+// fitted to kStatsEdge on the long side (pixel_stats.h). `edge` 0: it could
+// not be read here (only in iCloud, a damaged file), and the values are 0.
+struct pixel_stats_row {
+  std::int64_t asset = 0;
+  std::int64_t mtime = 0;  // the stamp it was measured at
+  std::uint64_t size = 0;
+  std::uint32_t edge = 0;
+  float mean = 0;    // luma 0..1
+  float spread = 0;  // luma standard deviation 0..1
+  float sharp = 0;   // variance of the Laplacian of luma (0..255 scale)
+  float dark = 0;    // fraction of pixels with luma <= 16/255
+  float bright = 0;  // fraction of pixels with luma >= 250/255
+};
 // #606: the most route points a track keeps (about one a kilometre on a
 // two-hour drive), and the place search reads.
 inline constexpr std::size_t kTrackPoints = 128;
@@ -279,6 +311,17 @@ struct asset_tags {
   // so the phone's catalogue has it before the content pass opens the clip.
   // 0 (a still, or a header that does not say) leaves assets.duration_ms be.
   std::int64_t duration_ms = 0;
+  // #832 (level 5): the size as shown (0 unknown), a clip's sound track (1
+  // yes, 0 none, -1 a still or unknown), the software or encoder that wrote
+  // the file. For a Photos asset: PhotoKit's pixel size, its original file
+  // name ("IMG_0001.HEIC", which a file has in its path) and photos_flag
+  // bits (nullopt for a file).
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  int audio = -1;
+  std::string software;
+  std::string name;
+  std::optional<std::uint32_t> photos_flags;
 };
 
 // One embedding to store. `emb` is float and L2-normalised; the store
@@ -564,11 +607,71 @@ class index_db {
   // Assets of enabled roots whose tags are read below `level` (tags < level;
   // cloud-only ones wait for their bytes), oldest first: the backfill's next
   // batch.
-  [[nodiscard]] std::vector<asset_row> assets_needing_tags(std::size_t limit, int level = kTagsLevel);
-  [[nodiscard]] std::uint64_t tags_pending(int level = kTagsLevel);
+  // Roots in `skip` are left out (#832 review): a held root, the Photos library
+  // while it cannot be read, a root whose walk failed (a drive unplugged), whose
+  // rows a read now would overwrite with nothing.
+  [[nodiscard]] std::vector<asset_row> assets_needing_tags(std::size_t limit, int level = kTagsLevel,
+                                                           std::span<const std::int64_t> skip = {});
+  [[nodiscard]] std::uint64_t tags_pending(int level = kTagsLevel, std::span<const std::int64_t> skip = {});
   // Stores a batch in one transaction; a row whose asset's stamp moved since
   // the read is dropped (its tags are read again).
   [[nodiscard]] expected commit_tags(std::span<const asset_tags> rows);
+  // #832: a Photos listing's flags, written where they changed, for assets
+  // whose level-5 tags are read (the backfill writes the rest). Returns how
+  // many rows changed.
+  [[nodiscard]] result<std::uint64_t> update_photos_flags(
+      std::span<const std::pair<std::string, std::uint32_t>> key_flags);
+  // #832: what the tags wrote for Clear-out, by asset (tests and S1's piles).
+  struct clearout_facts {
+    std::uint32_t width = 0, height = 0;
+    int audio = -1;
+    std::string software, name;
+    std::optional<std::uint32_t> photos_flags;
+  };
+  [[nodiscard]] result<clearout_facts> clearout_facts_of(std::int64_t asset);
+  // ---- pixel statistics (#832, Clear-out) ----------------------------------------
+  // Photos (stills) of enabled roots with no statistics for their current
+  // stamp, local ones only, in id order: the backfill's next batch. Roots in
+  // `skip` are left out: the Photos library while it cannot be read, roots the
+  // person held until they resume them.
+  [[nodiscard]] std::vector<asset_row> assets_needing_pixel_stats(std::size_t limit,
+                                                                  std::span<const std::int64_t> skip = {});
+  [[nodiscard]] std::uint64_t pixel_stats_pending(std::span<const std::int64_t> skip = {});
+  // Stores a batch in one transaction; a row whose asset's stamp moved since
+  // the measurement is dropped.
+  [[nodiscard]] expected commit_pixel_stats(std::span<const pixel_stats_row> rows);
+  [[nodiscard]] result<pixel_stats_row> pixel_stats_of(std::int64_t asset);
+  // #832 S6: the clips whose frames `spec` read to the end (progress done).
+  [[nodiscard]] std::unordered_set<std::int64_t> clips_read(const std::string& spec);
+  // #832 S6: a clip's loudness (dBFS, -120 for digital silence), read whole by the sound pass.
+  [[nodiscard]] expected commit_clip_sound(std::int64_t asset, std::int64_t mtime, std::int64_t size, float peak_db,
+                                           float rms_db);
+
+  // #832 Clear-out (S1): what the pile rules read of every photo and clip in
+  // an enabled root, in id order, in one statement (no decode, no file read).
+  struct clearout_source {
+    std::int64_t id = 0;
+    std::string path;       // the key: a file path or "photos:<id>"
+    std::int64_t root = 0;
+    std::string root_path;  // "photos:" for the library
+    asset_kind kind = asset_kind::photo;
+    std::int64_t size = 0, mtime = 0, duration_ms = 0;
+    std::optional<std::int64_t> taken_at;
+    int tags = 0;           // the tags level read (0: none yet)
+    bool camera = false;    // a camera make, model or lens in the file
+    int rating = 0;
+    bool labelled = false;
+    std::uint32_t width = 0, height = 0;
+    int audio = -1;
+    std::string software, name;
+    std::optional<std::uint32_t> photos_flags;
+    bool live = false;      // a Live Photo still (its paired movie)
+    bool cloud = false;     // only in iCloud / online-only
+    std::optional<pixel_stats_row> pixels;  // for its current stamp
+    std::string text;       // the words read off it (at most 16 KB)
+    std::optional<float> peak_db;  // #832 S6: a clip's loudest sample, dBFS, for its stamp
+  };
+  [[nodiscard]] std::vector<clearout_source> clearout_sources();
   // Every asset with tags read (any level), for the engine's memory at start.
   [[nodiscard]] expected each_tags(const std::function<void(const asset_tags&)>& visit);
   // #398: the assets with coordinates (lat and lon both set), id above
@@ -623,6 +726,48 @@ class index_db {
   // Specs that have rows (a half-migrated index has two).
   [[nodiscard]] std::vector<std::string> specs();
 
+  // ---- sensitive content (#833) --------------------------------------------------
+  // Tables made by open() when missing, never a schema step: schema 12 stays
+  // 12, so a phone or reader that predates them opens the index as before.
+  //   sensitive(asset_id, spec, score, pts_ms, frames)   the model's, per spec
+  //   sensitive_mark(name, mtime, size, state)            a person's: 1 blur, 0 not sensitive
+  // A mark is kept by file name, mtime and size, so it holds when the
+  // picture is moved or indexed again; it is never written to the file.
+  struct sensitive_todo {
+    std::int64_t asset = 0;
+    std::int64_t frames = 0;  // the picture rows it has now under the spec
+  };
+  // Photos and clips whose picture rows under `spec` changed since they were
+  // scored (or never were); documents and audio are never scored.
+  [[nodiscard]] std::vector<sensitive_todo> sensitive_pending(const std::string& spec, std::size_t limit);
+  struct sensitive_score_in {
+    std::int64_t asset = 0;
+    float score = 0;
+    std::int64_t pts_ms = -1;
+    std::int64_t frames = 0;
+  };
+  [[nodiscard]] expected put_sensitive(const std::string& spec, std::span<const sensitive_score_in> rows);
+  struct sensitive_row {
+    std::int64_t asset = 0;
+    std::string path;
+    float score = -1;          // -1: not scored under the spec
+    std::int64_t pts_ms = -1;
+    std::int32_t mark = -1;    // -1 none, 0 not sensitive, 1 blur
+  };
+  // Every asset with a score under `spec` or a mark, with both.
+  [[nodiscard]] std::vector<sensitive_row> sensitive_rows(const std::string& spec);
+  // `state` -1 forgets the mark. not_found: no such asset.
+  [[nodiscard]] expected set_sensitive_mark(const std::string& path, std::int32_t state);
+  [[nodiscard]] expected clear_sensitive_marks();
+  [[nodiscard]] expected clear_sensitive_scores();
+  // The scored count and the marks, for content_stamp and status.
+  [[nodiscard]] std::uint64_t sensitive_scored(const std::string& spec);
+  // Moves on every commit_frames on this connection: the scoring pass asks
+  // for pending work only when it has (a GROUP BY over every frame).
+  [[nodiscard]] std::uint64_t frames_version() const noexcept { return frames_version_.load(); }
+  // A file name as marks key it: after the last slash or backslash.
+  [[nodiscard]] static std::string mark_name(std::string_view path);
+
   // ---- housekeeping ---------------------------------------------------------------
   [[nodiscard]] std::string meta(const std::string& key);
   [[nodiscard]] expected set_meta(const std::string& key, const std::string& value);
@@ -648,6 +793,7 @@ class index_db {
   std::int64_t speech_totals_version_ = -1;
   [[nodiscard]] const std::map<std::string, std::int64_t>& speech_totals_locked();
   std::string path_;
+  std::atomic<std::uint64_t> frames_version_{1};
 };
 
 }  // namespace mv::ai

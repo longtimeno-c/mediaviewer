@@ -607,7 +607,8 @@ public static partial class IslandHost
     }
 
     /// <summary>The base chrome's services for an add-on (docs/design/18 IAddonHost; Milestone H IAddonHost2).</summary>
-    private sealed class AddonHost(AddonSlot slot) : IAddonHost3, IAddonThemeShape, IAddonPieces, IAddonDatedList
+    private sealed class AddonHost(AddonSlot slot) : IAddonHost3, IAddonThemeShape, IAddonPieces, IAddonDatedList,
+                                                     IClearOutHost
     {
         public void Post(Action action) => DispatcherQueueControllerTryEnqueue(action);
 
@@ -683,6 +684,11 @@ public static partial class IslandHost
             int[] d = days.ToArray();
             OnUi(() => HostOpenDatedList(title, p, d, group, memoriesJson));
         }
+
+        // ---- IClearOutHost (#832 S2): mode::review while the pile is on the canvas ----
+        public void StartClearoutReview() => OnUi(() => Send(Command.ClearoutReview, 1));
+        public void EndClearoutReview(bool leaveList) => OnUi(() => Send(Command.ClearoutReview, leaveList ? 2 : 0));
+        public void SelectListItem(int index) => OnUi(() => { if (_listOpen) Send(Command.SelectItem, index); });
 
         // ---- IAddonPieces (#482): the model picker's Download ----
         public void InstallPieces(IReadOnlyList<string> pieceIds)
@@ -854,6 +860,17 @@ public static partial class IslandHost
     /// kind: 1–7 are Import's, 20 and up the AI pack's.</summary>
     private static void OnAddonCompletion(AddonCompletion e)
     {
+        if (e.Event == MvAddonEvent.AiSensitive)
+        {
+            // #833: the folder's tiles and the viewer's cover re-read (the core
+            // makes the blurred copies and pushes FOLDER_CHANGED).
+            _folderSession?.SensitiveRefresh();
+            // Tiles by path (Collections' covers and items, add-on screens) are made again:
+            // mv_slots_thumbnail_path gives a blurred one's blurred copy.
+            SlotThumbCache.Clear();
+            if (_collections is { Closed: false } sheet) CollectionsReload(sheet);  // covers chosen again too
+            return;
+        }
         if ((uint)e.Event >= (uint)MvAddonEvent.AiStatus)
         {
             if (AiSlot.Chrome is null) return;

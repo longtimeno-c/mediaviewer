@@ -53,6 +53,7 @@
 #include "canvas/document_scroll.h"
 #include "core/boot_timeline.h"
 #include "core/job_system.h"
+#include "addon/sensitive_set.h"
 #include "core/json.h"
 #include "core/trace.h"
 #include "edit/auto_adjust.h"
@@ -214,6 +215,7 @@ static bool MvCommandSupported(mv::shell::command_id c) {
     case search_prev_match:
     case search_this_person:
     case timeline_open:
+    case clearout_open:
       return mv::shell::addon_commands_available(mv::shell::addon_family::ai);
     default:
       return true;
@@ -955,6 +957,7 @@ struct MvListMemory {
 - (uint64_t)thumbGeneration;
 // #612: the thumbnail cache's sweep, now (Settings set a cap).
 - (void)startThumbSweep;
+- (std::string)itemKeyAtIndex:(NSInteger)index;
 - (std::string)thumbKeyAtIndex:(NSInteger)index;
 - (std::string)listingSnapshot;
 - (BOOL)isIndexMarked:(NSInteger)index;
@@ -1195,6 +1198,7 @@ struct MvListMemory {
 - (void)quitFromBackground;
 - (void)backgroundChanged;
 - (BOOL)listOpen;
+- (void)setClearoutReview:(BOOL)on;
 - (BOOL)liveClipIsShown;
 - (std::string)listTitle;
 - (std::string)currentItemPath;
@@ -1471,7 +1475,8 @@ extern "C" uint64_t mv_chrome_listing_generation(void) {
   return g_chrome_app ? [g_chrome_app listingGeneration] : 0;
 }
 extern "C" uint64_t mv_chrome_thumb_generation(void) {
-  return g_chrome_app ? [g_chrome_app thumbGeneration] : 0;
+  // #833: a change of the sensitive set or a reveal re-reads the keys too.
+  return g_chrome_app ? [g_chrome_app thumbGeneration] + mv::addon::sensitive_generation() : 0;
 }
 extern "C" uint64_t mv_chrome_marks_generation(void) {
   return g_chrome_app ? [g_chrome_app marksGeneration] : 0;
@@ -1771,6 +1776,11 @@ bool MvViewerSeekShownClip(int64_t position_ms) {
 extern "C" void mv_chrome_close_list(void) {
   if (g_chrome_app) [g_chrome_app closeList];
 }
+// #832 S2: the list the AI chrome opens (or just opened) is a Clear-out review:
+// mode::review while it is open. Any later list, or Back to folder, ends it.
+extern "C" void mv_chrome_set_clearout_review(bool on) {
+  if (g_chrome_app) [g_chrome_app setClearoutReview:on ? YES : NO];
+}
 extern "C" void mv_chrome_set_scrub_markers(const char* clip_path_utf8, const int64_t* ms,
                                             int32_t count, int32_t current) {
   if (!g_chrome_app) return;
@@ -1860,6 +1870,29 @@ extern "C" int32_t mv_chrome_item_path(int32_t index, char* buf, int32_t size) {
 extern "C" int32_t mv_chrome_item_thumb_key(int32_t index, char* buf, int32_t size) {
   return MvCopyOut(g_chrome_app ? [g_chrome_app thumbKeyAtIndex:index] : std::string{}, buf, size);
 }
+// #833 sensitive content: the item's state, Show / Hide again, and a mark.
+extern "C" bool mv_chrome_sensitive_enabled(void) { return mv::addon::sensitive_enabled(); }
+extern "C" int32_t mv_chrome_item_sensitive(int32_t index) {
+  const std::string path = g_chrome_app ? [g_chrome_app itemKeyAtIndex:index] : std::string{};
+  if (path.empty() || !mv::addon::in_sensitive_set(path)) return 0;
+  return mv::addon::is_revealed(path) ? 2 : 1;
+}
+extern "C" void mv_chrome_item_reveal(int32_t index, bool reveal) {
+  const std::string path = g_chrome_app ? [g_chrome_app itemKeyAtIndex:index] : std::string{};
+  if (!path.empty()) mv::addon::reveal_sensitive(path, reveal);
+}
+extern "C" bool mv_chrome_item_sensitive_mark(int32_t index, int32_t mark) {
+  const std::string path = g_chrome_app ? [g_chrome_app itemKeyAtIndex:index] : std::string{};
+  return !path.empty() && MvAddonsSensitiveMark(path, mark);
+}
+extern "C" int32_t mv_chrome_path_sensitive(const char* path_utf8) {
+  if (!path_utf8 || !mv::addon::in_sensitive_set(path_utf8)) return 0;
+  return mv::addon::is_revealed(path_utf8) ? 2 : 1;
+}
+extern "C" void mv_chrome_path_reveal(const char* path_utf8, bool reveal) {
+  if (path_utf8 && *path_utf8) mv::addon::reveal_sensitive(path_utf8, reveal);
+}
+extern "C" uint64_t mv_chrome_sensitive_generation(void) { return mv::addon::sensitive_generation(); }
 // Issue #226: name, clip flag and thumb key of every item in one call.
 extern "C" int32_t mv_chrome_listing(char* buf, int32_t size) {
   return MvCopyOut(g_chrome_app ? [g_chrome_app listingSnapshot] : std::string{}, buf, size);
@@ -4709,6 +4742,8 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   // none) and `_listNames` holds display names made unique within the list
   // (two folders' IMG_0001.JPG), which also key Swift's thumbnail slots.
   BOOL _listOpen;
+  // #832 S2: the open list is the AI chrome's Clear-out review (mode::review).
+  BOOL _clearoutReview;
   std::string _listTitle;
   std::string _listReturnDir;
   std::vector<std::int64_t> _moments;
@@ -5018,6 +5053,17 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
     [self.canvasGuide.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
   ]];
   [self.filmstripHost.trailingAnchor constraintEqualToAnchor:self.canvasGuide.trailingAnchor].active = YES;
+  // #833: the cover over a sensitive item, on the canvas and under the
+  // filmstrip and the transport (so the next item is a click or a key away).
+  // Hidden, taking no clicks, until the item on screen is one.
+  NSView* sensitiveGate = [MVChromeHost makeSensitiveGateView];
+  [container addSubview:sensitiveGate positioned:NSWindowBelow relativeTo:self.filmstripHost];
+  [NSLayoutConstraint activateConstraints:@[
+    [sensitiveGate.leadingAnchor constraintEqualToAnchor:self.canvasGuide.leadingAnchor],
+    [sensitiveGate.trailingAnchor constraintEqualToAnchor:self.canvasGuide.trailingAnchor],
+    [sensitiveGate.topAnchor constraintEqualToAnchor:self.canvasGuide.topAnchor],
+    [sensitiveGate.bottomAnchor constraintEqualToAnchor:self.canvasGuide.bottomAnchor],
+  ]];
   [NSLayoutConstraint activateConstraints:@[
     [self.transportHost.centerXAnchor constraintEqualToAnchor:self.canvasGuide.centerXAnchor],
     [self.transportHost.widthAnchor constraintLessThanOrEqualToConstant:720.0],
@@ -6191,6 +6237,9 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
   if (_listOpen) {
     [self photosListEnding];
     _listOpen = NO;
+    // #832 S2: a review ends with its list; the chrome puts its panel away.
+    if (_clearoutReview) (void)MvAddonsRunCommand("clearout_leave");
+    _clearoutReview = NO;
     _listTitle.clear();
     _listReturnDir.clear();
     _moments.clear();
@@ -7367,13 +7416,22 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
 // once `R` turned it on (every item once per round, wrapping as browse does).
 - (void)slideshowAdvance {
   if (_items.empty()) return;
-  if (!_slideshowOrder.shuffled()) {
-    [self navigateNext];
-    return;
-  }
+  // #833: the slideshow never lands on a picture in the sensitive set (shown
+  // this run or not): folder order and shuffle both pass over it.
   const auto current = static_cast<std::uint32_t>(_index.current());
   _slideshowOrder.set_count(static_cast<std::uint32_t>(_items.size()), current);
-  if (const auto next = _slideshowOrder.next(current, _index.wrap())) [self selectIndex:*next];
+  const auto skip = [self](std::uint32_t i) {
+    return i < _items.size() && mv::addon::in_sensitive_set(_items[i].path_utf8);
+  };
+  if (!_slideshowOrder.shuffled()) {
+    bool any = false;
+    for (std::uint32_t i = 0; i < _items.size() && !any; ++i) any = skip(i);
+    if (!any) {
+      [self navigateNext];
+      return;
+    }
+  }
+  if (const auto next = _slideshowOrder.next_shown(current, _index.wrap(), skip)) [self selectIndex:*next];
 }
 
 - (void)armSlideshowTimer {
@@ -8135,6 +8193,15 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
         int32_t flags = 0;
         if (summary.photos_inside) flags |= 1;
         if (summary.search_incomplete) flags |= 2;
+        // #833: a picture in the sensitive set is never a folder's cover, shown
+        // this run or not (as abi.cpp's covers).
+        std::erase_if(summary.covers,
+                      [](const mv::io::dir_entry& e) { return mv::addon::in_sensitive_set(e.path_utf8); });
+        if (summary.covers.empty()) {
+          summary.has_cover = false;
+        } else {
+          summary.cover = summary.covers.front();
+        }
         if (summary.has_other_files) flags |= 4;
         if (!summary.has_cover) {
           deliver(dir_path, true, summary.media_count, summary.subdir_count, flags, {});
@@ -8839,6 +8906,11 @@ static void MvRemoteListParts(const mv::remote::listing& l, const std::string& w
     }
     // S3: a tool layers over browse.
     if (under_mode == mv::shell::mode::tool) modes |= mv::shell::kBrowse;
+    // #832 S2: the review layers over the item's own mode.
+    if (under_mode == mv::shell::mode::review) {
+      under.review = false;
+      modes |= static_cast<std::int32_t>(mv::shell::mask_of(mv::shell::resolve_mode(under)));
+    }
     [MVChromeHost reloadHelpWithModes:modes];
   }
   self.helpHost.hidden = !visible;
@@ -8910,6 +8982,7 @@ static mv::shell::command_id MvMenuCommand(NSInteger cmd) {
     case kMenuCompare: return compare_two_up;
     case kMenuComparePin: return compare_pin;
     case kMenuViewMode: return view_mode_cycle;
+    case kMenuClearOut: return clearout_open;
     case kMenuGeotag: return geotag_gpx;
     default: return none;
   }
@@ -9110,6 +9183,9 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
     case kMenuCompare: (void)[self runCommand:mv::shell::command_id::compare_two_up back:mv::shell::back_target::none]; break;
     case kMenuComparePin: (void)[self runCommand:mv::shell::command_id::compare_pin back:mv::shell::back_target::none]; break;
     case kMenuViewMode: (void)[self runCommand:mv::shell::command_id::view_mode_cycle back:mv::shell::back_target::none]; break;
+    case kMenuClearOut:
+      if (![self runCommand:mv::shell::command_id::clearout_open back:mv::shell::back_target::none]) NSBeep();
+      break;
     case kMenuGeotag: if (![self openGeotag]) NSBeep(); break;
     case kMenuOverlay: [self runCommand:mv::shell::command_id::overlay back:mv::shell::back_target::none]; break;
     case kMenuReveal: [self runCommand:mv::shell::command_id::reveal_in_explorer back:mv::shell::back_target::none]; break;
@@ -9168,6 +9244,7 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
   const mv::shell::mode m = mv::shell::resolve_mode(vs);
   // S3: what tool mode refuses on a key it refuses from the menu too.
   if (m == mv::shell::mode::tool) return mv::shell::blocked_in_tool(command, vs.tool_pending) ? YES : NO;
+  if (m == mv::shell::mode::review) return mv::shell::blocked_in_review(command) ? YES : NO;
   if (m != mv::shell::mode::crop) return NO;
   return !mv::shell::command_live_in(command, mv::shell::kCrop);
 }
@@ -9262,6 +9339,8 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
       return YES;
     case kMenuAddToAlbum: return !_collectionsVisible && !_slideshowActive && ![self markedOrCurrentEntries].empty();
     case kMenuAlbumFromFolder: return !_collectionsVisible && ![self albumFolder].empty();
+    case kMenuClearOut:
+      return mv::shell::addon_commands_available(mv::shell::addon_family::ai);
     case kMenuGeotag:
       return !_items.empty() && !_collectionsVisible && !_slideshowActive && !_editorOpen && !_edits.crop_active();
     case kMenuNewFolder:
@@ -9438,6 +9517,8 @@ static void MvSyncKeyEquivalents(NSMenu* menu, NSMenu* bar) {
                 key:[NSString stringWithFormat:@"%C", static_cast<unichar>(NSBackspaceCharacter)]
                mods:NSEventModifierFlagCommand
              toMenu:file];
+  // #832 S2: the review of likely junk (unbound; a key can be given in Settings).
+  [self addMenuItem:@"Clear Out…" cmd:kMenuClearOut key:@"" mods:0 toMenu:file];
   [file addItem:[NSMenuItem separatorItem]];
   // PR 15. No key equivalents here: the keys are rows in the remappable table.
   [self addMenuItem:@"Share…" cmd:kMenuShare key:@"" mods:0 toMenu:file];
@@ -10042,6 +10123,7 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
   s.filmstrip_visible = [self filmstripVisible];
   // Milestone H: Esc from a result list is the path bar's "Back to folder".
   s.list_open = _listOpen;
+  s.review = _clearoutReview && _listOpen;
   s.text_selected = _text.has_selection();
   // docs/plans/edit-refresh.md S3: a canvas tool layers over browse.
   s.tool = [self toolArmed] == YES;
@@ -10193,6 +10275,12 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
         case mv::shell::back_target::compare:
           _snap.compare = false;
           [self pokeSnapshot];
+          break;
+        case mv::shell::back_target::review:
+          // #832 S2: the chrome saves nothing more (each decision was saved
+          // as it was made); it shows the pile summary again.
+          _clearoutReview = NO;
+          (void)MvAddonsRunCommand("clearout_leave");
           break;
         case mv::shell::back_target::pane:
           if (_ws.open) {
@@ -10636,7 +10724,13 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
     case search_next_match:
     case search_prev_match:
     case search_this_person:
-    case timeline_open: {
+    case timeline_open:
+    case clearout_open:
+    case clearout_bin:
+    case clearout_keep:
+    case clearout_skip:
+    case clearout_undo:
+    case clearout_keep_like: {
       if (!mv::shell::addon_command_available(command)) {
         // #814: ⌘⇧T starts a pack waiting since launch, and its Timeline opens on attach.
         if (command == timeline_open) return MvAddonsTimelineOnDemand() ? YES : NO;
@@ -10651,8 +10745,9 @@ static NSString* MvNewestAppcastURL(NSData* listing) {
                          : command == search_similar     ? "search_similar"
                          : command == search_next_match  ? "search_next_match"
                          : command == search_prev_match  ? "search_prev_match"
+                         : command == search_this_person ? "search_this_person"
                          : command == timeline_open      ? "timeline_open"
-                                                         : "search_this_person";
+                                                         : mv::shell::command_slug(command).data();
       return MvAddonsRunCommand(name) ? YES : NO;
     }
     case metadata_pane:
@@ -16755,6 +16850,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
   [self photosListEnding];
   if (!_listOpen) _listReturnDir = _currentDir;
   _listOpen = YES;
+  _clearoutReview = NO;  // #832 S2: openList: turns it on again after a review list opens
   _listTitle = title;
   _listNames.clear();
   // #814: a list is dated only when its opener says so (-setListDays:, after this).
@@ -16876,6 +16972,8 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 // welcome card lists the recent folders again.
 - (void)returnToWelcome {
   _listOpen = NO;
+  if (_clearoutReview) (void)MvAddonsRunCommand("clearout_leave");  // #832 S2
+  _clearoutReview = NO;
   _listTitle.clear();
   _listReturnDir.clear();
   _moments.clear();
@@ -16930,6 +17028,7 @@ static std::string MvBadgeKey(const mv::io::dir_entry& e) {
 }
 
 - (BOOL)listOpen { return _listOpen; }
+- (void)setClearoutReview:(BOOL)on { _clearoutReview = on && _listOpen; }
 
 // The bar's Home (owner 2026-11-18): whatever is open closes -- the Edit
 // workspace, a slideshow, Settings, the folder or list -- and the welcome card
@@ -18031,11 +18130,19 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
 // content identity the thumb cache already uses (path + size + mtime), plus a
 // result list's moment, so a same-named file in another folder or a rewritten
 // file never matches an old thumbnail (issue #177).
+// #833: the item's own key (a file's path, a Photos asset's photos: key), as
+// the index and the sensitive set name it.
+- (std::string)itemKeyAtIndex:(NSInteger)index {
+  if (index < 0 || static_cast<std::size_t>(index) >= _items.size()) return {};
+  return _items[static_cast<std::size_t>(index)].path_utf8;
+}
 - (std::string)thumbKeyAtIndex:(NSInteger)index {
   if (index < 0 || static_cast<std::size_t>(index) >= _items.size()) return {};
   const auto at = static_cast<std::size_t>(index);
   const mv::io::dir_entry& entry = _items[at];
   std::string key = entry.path_utf8;
+  // #833: blurred and shown are two tiles; the cell asks again when it flips.
+  if (mv::addon::is_sensitive(entry.path_utf8)) key += "\n#sensitive";
   key += '\n';
   key += std::to_string(entry.size);
   key += '\n';

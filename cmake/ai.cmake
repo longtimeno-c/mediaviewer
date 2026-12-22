@@ -320,6 +320,8 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/vectors.h
   ${R}/src/addons/ai/vocabulary.cpp
   ${R}/src/addons/ai/vocabulary.h
+  ${R}/src/addons/ai/sensitive.cpp
+  ${R}/src/addons/ai/sensitive.h
   ${R}/src/addons/ai/face_refine.cpp
   ${R}/src/addons/ai/face_refine.h
   ${R}/src/addons/ai/query.cpp
@@ -348,6 +350,12 @@ add_library(mv_ai_engine STATIC
   ${R}/src/addons/ai/passages.h
   ${R}/src/addons/ai/suggest.cpp
   ${R}/src/addons/ai/suggest.h
+  ${R}/src/addons/ai/pixel_stats.cpp
+  ${R}/src/addons/ai/pixel_stats.h
+  ${R}/src/addons/ai/clearout.cpp
+  ${R}/src/addons/ai/clearout.h
+  ${R}/src/addons/ai/clearout_db.cpp
+  ${R}/src/addons/ai/clearout_db.h
   ${R}/src/addons/ai/pdf_reader.h
   ${MV_AI_PDF}
   ${MV_AI_PLATFORM}

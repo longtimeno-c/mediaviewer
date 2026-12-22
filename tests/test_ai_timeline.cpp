@@ -174,6 +174,37 @@ TEST_CASE("timeline: buckets, covers and roll-ups", "[timeline]") {
   CHECK(years[1].count == 1);
 }
 
+// #833: a picture blurred for sensitive content stands for its day (and so its month, year and
+// memory) only when nothing else is there, whatever else it has going for it.
+TEST_CASE("timeline: a sensitive picture is a cover only when its day has nothing else", "[timeline][sensitive]") {
+  std::vector<tl::item> items;
+  // 31 January: the middle one, rated, is blurred: the next best stands for the day.
+  items.push_back(at(10, wall(2024, 1, 31, 8)));
+  items.push_back(at(11, wall(2024, 1, 31, 12), 10 + tl::kSensitivePreference));
+  items.push_back(at(12, wall(2024, 1, 31, 16)));
+  // 1 February: only a blurred one: it is the cover (the tile blurs it).
+  items.push_back(at(20, wall(2024, 2, 1, 7), tl::kSensitivePreference));
+  // No date: a blurred one and a plain one.
+  items.push_back(tl::item{30, std::nullopt, 0, 1 + tl::kSensitivePreference});
+  items.push_back(undated(31));
+  const tl::buckets b = tl::bucket_days(items);
+  REQUIRE(b.days.size() == 2);
+  CHECK(b.days[0].key == 20240201);
+  CHECK(b.days[0].cover == 20);
+  CHECK(b.days[1].key == 20240131);
+  CHECK(b.days[1].cover != 11);
+  CHECK((b.days[1].cover == 10 || b.days[1].cover == 12));
+  CHECK(b.undated.cover == 31);
+  // A month's cover is its busiest day's: the plain one.
+  const auto months = tl::months_of(b.days);
+  REQUIRE(months.size() == 2);
+  CHECK(months[1].cover == b.days[1].cover);
+  // On this day takes the day's cover too.
+  const auto otd = tl::on_this_day(b.days, 20250131);
+  REQUIRE(otd.size() == 1);
+  CHECK(otd[0].cover != 11);
+}
+
 TEST_CASE("timeline: buckets stay fast and exact over a large library", "[timeline]") {
   std::vector<tl::item> items;
   const std::int64_t start = wall(2014, 1, 1, 0);
