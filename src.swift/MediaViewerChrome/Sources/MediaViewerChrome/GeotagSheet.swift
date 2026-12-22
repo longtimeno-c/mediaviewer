@@ -377,7 +377,8 @@ struct GeotagSheet: View {
         }
         .labelsHidden().frame(width: 190)
         Text(zoneNote).font(MVTheme.font(11)).foregroundStyle(MVTheme.body).lineLimit(2)
-        Spacer()
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
       }
       HStack(spacing: MVTheme.space(8)) {
         Text("Furthest from a fix").font(MVTheme.font(12)).foregroundStyle(MVTheme.body).frame(width: 120, alignment: .leading)
