@@ -22,6 +22,7 @@ public enum SampleChanges {
                            clips: services.clips, saver: services.saver, backup: services.backup)
     wrapped.changes = SampleFolderChanges(library: library, other: services.changes)
     wrapped.collections = services.collections
+    wrapped.sensitive = services.sensitive
     return wrapped.with(vpn: services.vpn)
   }
 }

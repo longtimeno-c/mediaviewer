@@ -262,6 +262,8 @@ public static partial class IslandHost
                 PairPath = rec.PairKind == MvPairKind.None ? "" : MediaViewerSession.EntryString(strings, e.PairOffset),
                 Badge = moment >= 0 ? MomentLabel(moment) : BadgeFor(rec),
                 IsClip = (rec.Flags & MvFolderItem.FlagClip) != 0,
+                Sensitive = (rec.Flags & MvFolderItem.FlagSensitive) != 0 ? 1
+                          : (rec.Flags & MvFolderItem.FlagRevealed) != 0 ? 2 : 0,
                 ThumbPath = MediaViewerSession.EntryString(strings, e.ThumbOffset),
                 Selected = (rec.Flags & MvFolderItem.FlagSelected) != 0,
             });
@@ -477,7 +479,7 @@ public static partial class IslandHost
             // Mac's 88 high; the name is the accessible one.
             var image = new Image { Stretch = Stretch.Uniform };
             Border placeholder = TilePlaceholder();
-            Grid box = ThumbBox(FilmstripCell, 4, WithPlayBadge(WithBadge(image, vm.Badge), vm.IsClip, 28),
+            Grid box = ThumbBox(FilmstripCell, 4, WithPlayBadge(WithBadge(image, vm.Badge), vm.IsClip, 28, vm.Sensitive == 1),
                                 placeholder, out Border outline);
             SetOutline(outline, vm.Selected);
             var border = new Border { Child = box };  // the cell fills the native strip (FilmstripDip): geometry, not density
@@ -538,6 +540,8 @@ internal sealed class FolderItemVm : INotifyPropertyChanged
     // A video: gallery and filmstrip tiles carry a play badge so clips read apart
     // from stills at a glance. False on a core older than ABI 0.15.
     public bool IsClip { get; set; }
+    /// <summary>#833: 0 not sensitive, 1 blurred now, 2 shown this run.</summary>
+    public int Sensitive { get; set; }
     public bool Selected
     {
         get => _selected;

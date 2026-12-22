@@ -53,6 +53,7 @@
 #include "canvas/document_scroll.h"
 #include "core/boot_timeline.h"
 #include "core/job_system.h"
+#include "addon/sensitive_set.h"
 #include "core/json.h"
 #include "core/trace.h"
 #include "edit/auto_adjust.h"
@@ -947,6 +948,7 @@ struct MvListMemory {
 - (uint64_t)thumbGeneration;
 // #612: the thumbnail cache's sweep, now (Settings set a cap).
 - (void)startThumbSweep;
+- (std::string)itemKeyAtIndex:(NSInteger)index;
 - (std::string)thumbKeyAtIndex:(NSInteger)index;
 - (std::string)listingSnapshot;
 - (BOOL)isIndexMarked:(NSInteger)index;
@@ -1464,7 +1466,8 @@ extern "C" uint64_t mv_chrome_listing_generation(void) {
   return g_chrome_app ? [g_chrome_app listingGeneration] : 0;
 }
 extern "C" uint64_t mv_chrome_thumb_generation(void) {
-  return g_chrome_app ? [g_chrome_app thumbGeneration] : 0;
+  // #833: a change of the sensitive set or a reveal re-reads the keys too.
+  return g_chrome_app ? [g_chrome_app thumbGeneration] + mv::addon::sensitive_generation() : 0;
 }
 extern "C" uint64_t mv_chrome_marks_generation(void) {
   return g_chrome_app ? [g_chrome_app marksGeneration] : 0;
@@ -1853,6 +1856,29 @@ extern "C" int32_t mv_chrome_item_path(int32_t index, char* buf, int32_t size) {
 extern "C" int32_t mv_chrome_item_thumb_key(int32_t index, char* buf, int32_t size) {
   return MvCopyOut(g_chrome_app ? [g_chrome_app thumbKeyAtIndex:index] : std::string{}, buf, size);
 }
+// #833 sensitive content: the item's state, Show / Hide again, and a mark.
+extern "C" bool mv_chrome_sensitive_enabled(void) { return mv::addon::sensitive_enabled(); }
+extern "C" int32_t mv_chrome_item_sensitive(int32_t index) {
+  const std::string path = g_chrome_app ? [g_chrome_app itemKeyAtIndex:index] : std::string{};
+  if (path.empty() || !mv::addon::in_sensitive_set(path)) return 0;
+  return mv::addon::is_revealed(path) ? 2 : 1;
+}
+extern "C" void mv_chrome_item_reveal(int32_t index, bool reveal) {
+  const std::string path = g_chrome_app ? [g_chrome_app itemKeyAtIndex:index] : std::string{};
+  if (!path.empty()) mv::addon::reveal_sensitive(path, reveal);
+}
+extern "C" bool mv_chrome_item_sensitive_mark(int32_t index, int32_t mark) {
+  const std::string path = g_chrome_app ? [g_chrome_app itemKeyAtIndex:index] : std::string{};
+  return !path.empty() && MvAddonsSensitiveMark(path, mark);
+}
+extern "C" int32_t mv_chrome_path_sensitive(const char* path_utf8) {
+  if (!path_utf8 || !mv::addon::in_sensitive_set(path_utf8)) return 0;
+  return mv::addon::is_revealed(path_utf8) ? 2 : 1;
+}
+extern "C" void mv_chrome_path_reveal(const char* path_utf8, bool reveal) {
+  if (path_utf8 && *path_utf8) mv::addon::reveal_sensitive(path_utf8, reveal);
+}
+extern "C" uint64_t mv_chrome_sensitive_generation(void) { return mv::addon::sensitive_generation(); }
 // Issue #226: name, clip flag and thumb key of every item in one call.
 extern "C" int32_t mv_chrome_listing(char* buf, int32_t size) {
   return MvCopyOut(g_chrome_app ? [g_chrome_app listingSnapshot] : std::string{}, buf, size);
@@ -4984,6 +5010,17 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
     [self.canvasGuide.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
   ]];
   [self.filmstripHost.trailingAnchor constraintEqualToAnchor:self.canvasGuide.trailingAnchor].active = YES;
+  // #833: the cover over a sensitive item, on the canvas and under the
+  // filmstrip and the transport (so the next item is a click or a key away).
+  // Hidden, taking no clicks, until the item on screen is one.
+  NSView* sensitiveGate = [MVChromeHost makeSensitiveGateView];
+  [container addSubview:sensitiveGate positioned:NSWindowBelow relativeTo:self.filmstripHost];
+  [NSLayoutConstraint activateConstraints:@[
+    [sensitiveGate.leadingAnchor constraintEqualToAnchor:self.canvasGuide.leadingAnchor],
+    [sensitiveGate.trailingAnchor constraintEqualToAnchor:self.canvasGuide.trailingAnchor],
+    [sensitiveGate.topAnchor constraintEqualToAnchor:self.canvasGuide.topAnchor],
+    [sensitiveGate.bottomAnchor constraintEqualToAnchor:self.canvasGuide.bottomAnchor],
+  ]];
   [NSLayoutConstraint activateConstraints:@[
     [self.transportHost.centerXAnchor constraintEqualToAnchor:self.canvasGuide.centerXAnchor],
     [self.transportHost.widthAnchor constraintLessThanOrEqualToConstant:720.0],
@@ -7333,13 +7370,22 @@ static mv::shell::print_page MvPrintPage(NSPrintInfo* info) {
 // once `R` turned it on (every item once per round, wrapping as browse does).
 - (void)slideshowAdvance {
   if (_items.empty()) return;
-  if (!_slideshowOrder.shuffled()) {
-    [self navigateNext];
-    return;
-  }
+  // #833: the slideshow never lands on a picture in the sensitive set (shown
+  // this run or not): folder order and shuffle both pass over it.
   const auto current = static_cast<std::uint32_t>(_index.current());
   _slideshowOrder.set_count(static_cast<std::uint32_t>(_items.size()), current);
-  if (const auto next = _slideshowOrder.next(current, _index.wrap())) [self selectIndex:*next];
+  const auto skip = [self](std::uint32_t i) {
+    return i < _items.size() && mv::addon::in_sensitive_set(_items[i].path_utf8);
+  };
+  if (!_slideshowOrder.shuffled()) {
+    bool any = false;
+    for (std::uint32_t i = 0; i < _items.size() && !any; ++i) any = skip(i);
+    if (!any) {
+      [self navigateNext];
+      return;
+    }
+  }
+  if (const auto next = _slideshowOrder.next_shown(current, _index.wrap(), skip)) [self selectIndex:*next];
 }
 
 - (void)armSlideshowTimer {
@@ -8101,6 +8147,15 @@ static BOOL MvCopyUtf8(const std::string& text, char* buf, int32_t size) {
         int32_t flags = 0;
         if (summary.photos_inside) flags |= 1;
         if (summary.search_incomplete) flags |= 2;
+        // #833: a picture in the sensitive set is never a folder's cover, shown
+        // this run or not (as abi.cpp's covers).
+        std::erase_if(summary.covers,
+                      [](const mv::io::dir_entry& e) { return mv::addon::in_sensitive_set(e.path_utf8); });
+        if (summary.covers.empty()) {
+          summary.has_cover = false;
+        } else {
+          summary.cover = summary.covers.front();
+        }
         if (summary.has_other_files) flags |= 4;
         if (!summary.has_cover) {
           deliver(dir_path, true, summary.media_count, summary.subdir_count, flags, {});
@@ -18024,11 +18079,19 @@ static void MvFillBackup(mv_chrome_photos_backup* out, const mv::shell::backup::
 // content identity the thumb cache already uses (path + size + mtime), plus a
 // result list's moment, so a same-named file in another folder or a rewritten
 // file never matches an old thumbnail (issue #177).
+// #833: the item's own key (a file's path, a Photos asset's photos: key), as
+// the index and the sensitive set name it.
+- (std::string)itemKeyAtIndex:(NSInteger)index {
+  if (index < 0 || static_cast<std::size_t>(index) >= _items.size()) return {};
+  return _items[static_cast<std::size_t>(index)].path_utf8;
+}
 - (std::string)thumbKeyAtIndex:(NSInteger)index {
   if (index < 0 || static_cast<std::size_t>(index) >= _items.size()) return {};
   const auto at = static_cast<std::size_t>(index);
   const mv::io::dir_entry& entry = _items[at];
   std::string key = entry.path_utf8;
+  // #833: blurred and shown are two tiles; the cell asks again when it flips.
+  if (mv::addon::is_sensitive(entry.path_utf8)) key += "\n#sensitive";
   key += '\n';
   key += std::to_string(entry.size);
   key += '\n';

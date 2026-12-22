@@ -432,6 +432,11 @@ public unsafe struct MvAiApi
     // (album_abi.cpp); the chrome reads none, but the struct's size must match the pack's.
     public delegate* unmanaged[Cdecl]<IntPtr, ulong, byte*, uint, uint*, MvStatus> AssetsOfSizeJson;
     public delegate* unmanaged[Cdecl]<IntPtr, byte*, uint, uint*, MvStatus> AlbumSuggestionsJson;
+
+    // Sensitive content (#833): appended after the albums'. The core reads them (the add-on
+    // host's sensitive set); the chrome reads none, but the struct's size must match the pack's.
+    public delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, ulong*, MvStatus> EachSensitive;
+    public delegate* unmanaged[Cdecl]<IntPtr, ulong> SensitiveGeneration;
 }
 
 /// <summary>Mirrors <c>MV_AI_DRY_RUN</c>: person_refine_json / people_dedupe_json look first.</summary>

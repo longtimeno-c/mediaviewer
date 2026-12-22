@@ -35,6 +35,9 @@ result<std::vector<engine::dated_item>> engine::dated_in_scope(const std::string
   std::vector<dated_item> out;
   out.reserve(std::min(rows.size(), allowed->size()));
   std::vector<std::size_t> photos_undated;  // Photos items whose tags are not read yet
+  // #833: the pictures blurred now (sorted; empty while Sensitive content is off) stand for a
+  // day, a month or a memory only when nothing else is there.
+  const std::vector<std::string> sensitive = sensitive_paths(nullptr);
   {
     std::lock_guard lock(assets_m_);
     for (const index_db::dated& r : rows) {
@@ -47,6 +50,12 @@ result<std::vector<engine::dated_item>> engine::dated_in_scope(const std::string
       d.preference = (r.rating > 0 ? r.rating * 2 : r.rating < 0 ? -10 : 0) + (r.kind == 1 ? 1 : 0);
       d.lat = r.lat;
       d.lon = r.lon;
+      if (!sensitive.empty()) {
+        if (auto it = assets_.find(r.id);
+            it != assets_.end() && std::binary_search(sensitive.begin(), sensitive.end(), it->second.path)) {
+          d.preference += timeline::kSensitivePreference;
+        }
+      }
       if (paths || !r.taken_at) {
         if (auto it = assets_.find(r.id); it != assets_.end()) {
           if (paths) d.path = it->second.path;
