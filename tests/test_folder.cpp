@@ -455,6 +455,58 @@ TEST_CASE("mv_folder_open lists the folder's other files (ABI 0.50)", "[abi][fol
   mv::io::set_thumb_cache_dir_override({});
 }
 
+TEST_CASE("a listing that ends after mv_folder_close publishes nothing", "[abi][folder]") {
+  // The order is forced by size: a few thousand files are still being listed
+  // when mv_folder_close returns, an instant after mv_folder_open did. The
+  // listing then ran on and wrote the closed folder's other files and stops
+  // back (files == 2 after close, msvc-asan Debug, PR #846, 2026-12-19).
+  const auto dir = temp_dir();
+  for (int i = 0; i < 3000; ++i) {
+    std::ofstream f(dir + L"\\notes" + std::to_wstring(i) + L".txt", std::ios::binary);
+    f << "x";
+  }
+  write_bmp(dir, L"a.bmp");
+  const auto thumbs = temp_dir();  // outside the folder: its writes wake no watcher
+  mv::io::set_thumb_cache_dir_override(utf8(thumbs));
+
+  session_guard session;
+  HANDLE wait = static_cast<HANDLE>(mv_completion_wait_handle(session.handle));
+  for (int round = 0; round < 5; ++round) {
+    uint64_t job = 0;
+    REQUIRE(mv_folder_open(session.handle, utf8(dir).c_str(), nullptr, &job) == MV_OK);
+    REQUIRE(mv_folder_close(session.handle) == MV_OK);
+    // Every job the open started has run: a worker counts a job only after it
+    // returns, so whatever the listing published is in by now.
+    mv_job_stats stats{};
+    bool idle = false;
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!idle && std::chrono::steady_clock::now() < deadline) {
+      REQUIRE(mv_session_job_stats(session.handle, &stats) == MV_OK);
+      idle = stats.queue_depth == 0 && stats.submitted == stats.completed + stats.cancelled;
+      if (!idle) std::this_thread::sleep_for(10ms);
+    }
+    REQUIRE(idle);
+    uint32_t files = 99, items = 99, subs = 99;
+    REQUIRE(mv_folder_file_count(session.handle, &files) == MV_OK);
+    REQUIRE(mv_folder_count(session.handle, &items) == MV_OK);
+    REQUIRE(mv_folder_subfolder_count(session.handle, &subs) == MV_OK);
+    CHECK(files == 0);
+    CHECK(items == 0);
+    CHECK(subs == 0);
+    // Only the close's own empty FOLDER_READY: no listing of the closed folder.
+    mv_completion buf[16]{};
+    while (::WaitForSingleObject(wait, 0) == WAIT_OBJECT_0) {
+      const uint32_t n = mv_completion_drain(session.handle, buf, 16);
+      if (n == 0) break;
+      for (uint32_t i = 0; i < n; ++i) {
+        CHECK(buf[i].kind != static_cast<uint32_t>(MV_COMPLETION_FOLDER_CHANGED));
+        if (buf[i].kind == static_cast<uint32_t>(MV_COMPLETION_FOLDER_READY)) CHECK(buf[i].payload == 0);
+      }
+    }
+  }
+  mv::io::set_thumb_cache_dir_override({});
+}
+
 namespace {
 
 std::string item_string(mv_session_t s, uint32_t index,
