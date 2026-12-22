@@ -148,6 +148,7 @@ internal sealed class ClearOutModel
         Session = Guid.NewGuid().ToString();
         _steps.Clear();
         SkippedPiles.Clear();
+        ShowDemoted = false;
         StagedScreen = false;
         if (string.IsNullOrEmpty(_chrome.Folder)) ScopeFolder = false;
         Refresh();
@@ -621,7 +622,7 @@ internal static class ClearOutText
     internal static string RateLine(ClearOutModel.Rate r)
     {
         string line = $"{Pile(r.Id)}: binned {r.BinPercent}% of {r.Decided}";
-        return r.Demoted ? line + " (shown last)" : line;
+        return r.Demoted ? line + " (hidden)" : line;
     }
 
     internal static string Pile(string id) => id switch
@@ -884,7 +885,7 @@ internal sealed class ClearOutWindow : Window
         var body = new StackPanel { Spacing = 10, Padding = new Thickness(0, 0, 12, 0) };
         if (_model.Loading && _model.Piles.Count == 0) body.Children.Add(_look.Text("Reading the index…", 13));
         else if (_model.Failed) body.Children.Add(_look.Text("Clear out could not read the index. Try again when indexing is done.", 13));
-        else if (!_model.ShownPiles.Any()) body.Children.Add(_look.Text("Nothing to clear out here. Protected items are never suggested.", 13));
+        else if (!_model.ShownPiles.Any() && _model.HiddenDemoted == 0) body.Children.Add(_look.Text("Nothing to clear out here. Protected items are never suggested.", 13));
         foreach (ClearOutModel.Pile pile in _model.ShownPiles) body.Children.Add(PileCard(pile));
         if (_model.HiddenDemoted > 0)
         {

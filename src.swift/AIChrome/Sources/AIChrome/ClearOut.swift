@@ -95,7 +95,7 @@ enum ClearOutText {
 
   static func rate(_ r: ClearOutRate) -> String {
     let base = "\(pile(r.id)): binned \(r.binPercent)% of \(r.decided)"
-    return r.demoted ? base + " (shown last)" : base
+    return r.demoted ? base + " (hidden)" : base
   }
 
   static func pile(_ id: String) -> String {
@@ -311,6 +311,7 @@ final class ClearOutModel: ObservableObject {
     session = UUID().uuidString
     steps.removeAll()
     skippedPiles.removeAll()
+    showDemoted = false
     screen = .summary
     refresh()
   }
@@ -818,7 +819,7 @@ struct ClearOutSummaryView: View {
         LazyVStack(alignment: .leading, spacing: 12) {
           if model.failed {
             note("Clear out could not read the index. Try again when indexing is done.")
-          } else if model.shownPiles.isEmpty && !model.loading {
+          } else if model.shownPiles.isEmpty && model.hiddenDemoted == 0 && !model.loading {
             note("Nothing to clear out here. Protected items are never suggested.")
           }
           ForEach(model.shownPiles) { pile in PileRow(model: model, pile: pile) }

@@ -113,7 +113,7 @@ final class ClearOutTests: XCTestCase {
     """) as? [String: Any]))
     XCTAssertEqual(rates.map(\.id), ["saved_from_apps"])  // never answered: not listed
     XCTAssertEqual(rates[0].binPercent, 40)
-    XCTAssertEqual(ClearOutText.rate(rates[0]), "Saved from messages and apps: binned 40% of 20 (shown last)")
+    XCTAssertEqual(ClearOutText.rate(rates[0]), "Saved from messages and apps: binned 40% of 20 (hidden)")
   }
 
   func testAgeWords() {

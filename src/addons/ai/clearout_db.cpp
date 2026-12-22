@@ -101,16 +101,27 @@ result<std::unique_ptr<clearout_db>> clearout_db::open(const std::string& path) 
   if (!d->exec(kSchema)) return err(status::corrupt);
   // S8: the pile each decision was counted under in pile_rates ("": none, as
   // for a decision made before S8 or before "Start again"), so a change of
-  // mind or an undo takes back only what was counted.
+  // mind or an undo takes back only what was counted. Checked and added in one
+  // write transaction, so two processes opening an older file together never
+  // both add it. Tallies kept before the column (which no decision names) start
+  // again with it.
+  if (!d->exec("BEGIN IMMEDIATE")) return err(status::io);
+  bool ok = true, added = false;
   for (const char* table : {"decisions", "journal"}) {
     bool has = false;
     {
       stmt c(d->db_, (std::string("PRAGMA table_info(") + table + ")").c_str());
       while (c.step_row()) has = has || c.text(1) == "tally";
     }
-    if (!has && !d->exec((std::string("ALTER TABLE ") + table + " ADD COLUMN tally TEXT NOT NULL DEFAULT '';").c_str())) {
-      return err(status::corrupt);
+    if (!has) {
+      ok = ok && d->exec((std::string("ALTER TABLE ") + table + " ADD COLUMN tally TEXT NOT NULL DEFAULT '';").c_str());
+      added = true;
     }
+  }
+  if (ok && added) ok = d->exec("DELETE FROM pile_rates");
+  if (!ok || !d->exec("COMMIT")) {
+    d->exec("ROLLBACK");
+    return err(status::corrupt);
   }
   return d;
 }

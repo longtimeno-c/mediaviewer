@@ -24,7 +24,7 @@ import shutil
 import subprocess
 import time
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 # Exact screen sizes (src/addons/ai/clearout.cpp kScreens): a phone's, a tablet's, a Mac's.
 SCREENS = [(1179, 2556), (1170, 2532), (1290, 2796), (750, 1334), (2048, 2732), (2880, 1800), (1920, 1080)]
@@ -131,10 +131,11 @@ def main():
         save_rated_screen(ui(rng, (pw, ph)), add(f"Screenshot 2025-02-{i + 1:02d} at 09.00.00.jpg", "keep", "protected"), 5)
         pas = ui(rng, (pw, ph))
         dp = ImageDraw.Draw(pas)
+        font = ImageFont.load_default(size=56)  # large enough for the OCR to read (Pillow >= 10.1)
         dp.rectangle([pw // 10, ph // 3, pw * 9 // 10, ph * 2 // 3], fill=(235, 225, 200))
         for n, line in enumerate(["PASSPORT", "PASSEPORT", "United Kingdom of Great Britain", "Surname / Nom",
                                   "Date of birth", "P<GBRSPECIMEN<<ANNA<<<<<<<<<<<<<<<<<<<<<<<<<"]):
-            dp.text((pw // 8, ph // 3 + 40 + n * 60), line, fill=(20, 20, 60))
+            dp.text((pw // 8, ph // 3 + 40 + n * 80), line, fill=(20, 20, 60), font=font)
         pas.save(add(f"Screenshot 2025-03-{i + 1:02d} at 08.00.00.png", "keep", "protected"))
         save_camera_jpeg(scene(rng, CAMERA), add(f"IMG_{1000 + i}.JPG", "keep", "camera"))
         scene(rng, (1600, 1200)).save(add(f"IMG-2025010{i % 9 + 1}-WA{i:04d}.jpg", "saved_from_apps", "junk"), "JPEG")
