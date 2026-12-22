@@ -69,8 +69,8 @@ enum SampleClearOut {
       }
       switch d.draw {
       case .chat:
-        box(CGRect(x: 0, y: 0, width: w, height: h), .systemBackground, radius: 0)
-        box(CGRect(x: 0, y: 0, width: w, height: 110), .secondarySystemBackground, radius: 0)
+        box(CGRect(x: 0, y: 0, width: w, height: h), .demoBackground, radius: 0)
+        box(CGRect(x: 0, y: 0, width: w, height: 110), .demoSecondaryBackground, radius: 0)
         text("Sam", CGPoint(x: w / 2 - 18, y: 64), size: 18, weight: .semibold)
         let lines: [(String, Bool)] = [("Are we still on for Friday?", false), ("Yes! 7pm?", true),
                                        ("Perfect, see you there", false), ("Bring the board game", false),
@@ -79,7 +79,7 @@ enum SampleClearOut {
           let y = 140 + CGFloat(n) * 70
           let width = CGFloat(line.0.count) * 8.5 + 28
           box(CGRect(x: line.1 ? w - width - 16 : 16, y: y, width: width, height: 44),
-              line.1 ? .systemBlue : .tertiarySystemFill, radius: 20)
+              line.1 ? .systemBlue : .demoFill, radius: 20)
           text(line.0, CGPoint(x: (line.1 ? w - width - 16 : 16) + 14, y: y + 12), size: 15, line.1 ? .white : .label)
         }
       case .map:
@@ -93,15 +93,15 @@ enum SampleClearOut {
           p.stroke()
         }
         box(CGRect(x: w / 2 - 12, y: h / 2 - 12, width: 24, height: 24), .systemRed, radius: 12)
-        box(CGRect(x: 16, y: h - 170, width: w - 32, height: 130), .systemBackground, radius: 18)
+        box(CGRect(x: 16, y: h - 170, width: w - 32, height: 130), .demoBackground, radius: 18)
         text("Parking, level 3", CGPoint(x: 32, y: h - 150), size: 20, weight: .semibold)
         text("Saved 2 hours ago", CGPoint(x: 32, y: h - 118), size: 15, .secondaryLabel)
       case .settings, .app:
-        box(CGRect(x: 0, y: 0, width: w, height: h), .systemGroupedBackground, radius: 0)
+        box(CGRect(x: 0, y: 0, width: w, height: h), .demoGroupedBackground, radius: 0)
         text(d.draw == .app ? "Today" : "Wi-Fi", CGPoint(x: 20, y: 60), size: 32, weight: .bold)
         for n in 0..<8 {
           let y = 120 + CGFloat(n) * 64
-          box(CGRect(x: 16, y: y, width: w - 32, height: 54), .secondarySystemGroupedBackground)
+          box(CGRect(x: 16, y: y, width: w - 32, height: 54), .demoSecondaryGroupedBackground)
           box(CGRect(x: 28, y: y + 12, width: 30, height: 30), [.systemBlue, .systemOrange, .systemGreen, .systemPink][n % 4], radius: 7)
           text(["Network", "Updates", "Steps", "Battery", "Focus", "Screen Time", "Sounds", "Privacy"][n],
                CGPoint(x: 72, y: y + 16), size: 17)
@@ -119,4 +119,22 @@ enum SampleClearOut {
       }
     }
   }
+}
+
+/// The demo screenshots' colours: the phone's own on iPhone and iPad. tvOS has none of these (the
+/// Apple TV app compiles MobileLink too), so there they are the light-mode values.
+private extension UIColor {
+  #if os(tvOS)
+  static let demoBackground = UIColor.white
+  static let demoSecondaryBackground = UIColor(red: 0.95, green: 0.95, blue: 0.97, alpha: 1)
+  static let demoFill = UIColor(red: 0.46, green: 0.46, blue: 0.5, alpha: 0.12)
+  static let demoGroupedBackground = UIColor(red: 0.95, green: 0.95, blue: 0.97, alpha: 1)
+  static let demoSecondaryGroupedBackground = UIColor.white
+  #else
+  static var demoBackground: UIColor { .systemBackground }
+  static var demoSecondaryBackground: UIColor { .secondarySystemBackground }
+  static var demoFill: UIColor { .tertiarySystemFill }
+  static var demoGroupedBackground: UIColor { .systemGroupedBackground }
+  static var demoSecondaryGroupedBackground: UIColor { .secondarySystemGroupedBackground }
+  #endif
 }
