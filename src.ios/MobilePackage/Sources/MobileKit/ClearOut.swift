@@ -53,6 +53,17 @@ public struct ClearOutCandidate: Sendable, Hashable, Identifiable {
   }
 }
 
+/// "Keep all like this": a pile, in one place (the phone's Photos and the server keep their own).
+public struct ClearOutKeptPile: Sendable, Hashable {
+  public let place: ClearOutPlace
+  public let pile: String
+
+  public init(place: ClearOutPlace, pile: String) {
+    self.place = place
+    self.pile = pile
+  }
+}
+
 /// What one look over the phone and the server found.
 public struct ClearOutFind: Sendable {
   /// Most obviously junk first.
@@ -77,29 +88,34 @@ public struct ClearOutBinned: Sendable, Equatable {
   public var declined: Int
   /// Could not be moved (the server refused, or was out of reach): kept, untouched.
   public var failed: Int
+  /// Favourited, edited or put in an album since the look: protected now, kept, untouched.
+  public var protectedNow: Int
 
-  public init(binned: Int = 0, bytes: Int64 = 0, declined: Int = 0, failed: Int = 0) {
+  public init(binned: Int = 0, bytes: Int64 = 0, declined: Int = 0, failed: Int = 0, protectedNow: Int = 0) {
     self.binned = binned
     self.bytes = bytes
     self.declined = declined
     self.failed = failed
+    self.protectedNow = protectedNow
   }
 }
 
 public enum ClearOutUnavailable: Error, Sendable, Equatable {
-  /// Photos access was not given and there is no server catalogue to look at.
+  /// Full Photos access was not given and there is no server catalogue to look at.
   case noAccess
 }
 
 public protocol ClearOutService: Sendable {
-  /// Asks for Photos access if it was never asked; true once it is given (all or some).
+  /// Asks for Photos access if it was never asked; true once full access is given (a limited
+  /// selection hides albums, so what is protected cannot be told).
   func requestPhotosAccess() async -> Bool
   /// Judges this phone's Photos and the server's folders. Kept items and kept piles are left out.
   func find() async throws -> ClearOutFind
   func thumbnail(of candidate: ClearOutCandidate, side: CGFloat) async -> UIImage?
   /// Remembers keeps on this phone, so they are never suggested again; `piles`: "keep all like
-  /// this", never suggested again from that pile.
-  func remember(kept: [ClearOutCandidate], piles: Set<String>) async
+  /// this", never suggested again from that pile in that place. Called once a review ends, with
+  /// its final answers (an undone keep is never remembered).
+  func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>) async
   /// Moves these to the trash: Photos' after its prompt, the server's to its trash.
   func bin(_ candidates: [ClearOutCandidate]) async -> ClearOutBinned
   /// Forgets every keep and kept pile: everything may be suggested again.
@@ -111,7 +127,7 @@ public struct NoClearOut: ClearOutService {
   public func requestPhotosAccess() async -> Bool { false }
   public func find() async throws -> ClearOutFind { ClearOutFind(candidates: []) }
   public func thumbnail(of candidate: ClearOutCandidate, side: CGFloat) async -> UIImage? { nil }
-  public func remember(kept: [ClearOutCandidate], piles: Set<String>) async {}
+  public func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>) async {}
   public func bin(_ candidates: [ClearOutCandidate]) async -> ClearOutBinned { ClearOutBinned() }
   public func forgetKeeps() async {}
 }
@@ -125,7 +141,7 @@ public struct ClearOutReview: Sendable, Equatable {
   public private(set) var queue: [ClearOutCandidate]
   public private(set) var answers: [String: ClearOutDecision] = [:]
   /// "Keep all like this": piles whose remaining cards were kept in one go.
-  public private(set) var keptPiles: Set<String> = []
+  public private(set) var keptPiles: Set<ClearOutKeptPile> = []
   private var position = 0
   private var history: [Step] = []
 
@@ -133,7 +149,7 @@ public struct ClearOutReview: Sendable, Equatable {
     let position: Int
     /// The answers before the step, of the cards it changed.
     let before: [String: ClearOutDecision?]
-    let keptPile: String?
+    let keptPile: ClearOutKeptPile?
   }
 
   public init(_ candidates: [ClearOutCandidate]) {
@@ -158,12 +174,13 @@ public struct ClearOutReview: Sendable, Equatable {
     advance()
   }
 
-  /// Keeps this card and every card after it from the same pile, and remembers the pile.
+  /// Keeps this card and every card after it from the same pile in the same place, and remembers
+  /// the pile.
   public mutating func keepAllLikeThis() {
     guard let card = current else { return }
-    let pile = card.pile
+    let pile = ClearOutKeptPile(place: card.place, pile: card.pile)
     var before: [String: ClearOutDecision?] = [:]
-    for c in queue[position...] where c.pile == pile {
+    for c in queue[position...] where c.pile == pile.pile && c.place == pile.place {
       before[c.id] = answers[c.id]
       answers[c.id] = .keep
     }

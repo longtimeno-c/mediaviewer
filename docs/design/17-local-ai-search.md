@@ -435,27 +435,34 @@ The phone reviews two places with the desktop's rules, in one swipe review (Sett
   edited, burst, Live Photo, in an album the person made, and the file's name and size. A first
   pass (every still taken as read) finds what could be a candidate at all; only those get their
   name and size read, and their words read by Vision on the phone (at most 300 a look, the rest
-  wait for the next). A still that was not read is never suggested (`kNotRead`, as on the desktop).
-  There is no camera make in PhotoKit, so `camera` is left unknown.
+  wait for the next). A still that was not read is never suggested (`kNotRead`, as on the desktop):
+  a degraded or iCloud-only picture, or one under 1000 px for a larger original, counts as unread.
+  There is no camera make in PhotoKit, so `camera` is left unknown. Full Photos access only: a
+  limited selection hides the person's albums, so "in an album" could not be told.
 - **The server's folders.** The catalogue's engine answers `{"do":"summary"}` and `{"do":"pile"}`
   read only (`mv_mobile_clearout`; any other op is `read_only`). Items in the server's own Photos
-  library are left out (changed only on that computer), as are piles the phone was told are
-  demoted and Old receipts and documents. Each item is offered only if this phone may delete it
+  library are left out (changed only on that computer), as is Old receipts and documents. Each item is offered only if this phone may delete it
   (`FolderChanges.canDelete`), at most 300 a look.
 
 The review is pure state (`ClearOutReview`, MobileKit): left bins, right keeps, up skips; Undo; a
 long press keeps every card ahead from the same pile and remembers the pile. Nothing moves until the
 summary's Move to the trash:
 
-- Photos: the ids are written to the backup's journal first (`LinkBackup.journalDeliberate`, in
+- Photos: protections are checked again first (favourited, edited or put in an album since the
+  look: kept). The ids are written to the backup's journal (`LinkBackup.journalDeliberate`, in
   `deletions.json`), then `PHAssetChangeRequest.deleteAssets` asks with Photos' own prompt and they
   go to Recently Deleted. Whatever is still in Photos afterwards (declined, failed) is taken out of
-  the journal. The next backup run turns the journal into ledger keys and hands them to the core
-  with `mv_backup_add_deliberate`, so their copies on the server follow however many there are.
+  the journal, and each look starts by withdrawing any id Photos still has. A backup run turns a
+  journal entry into its ledger key only once Photos itself no longer has the photo, and hands it
+  to the core with `mv_backup_add_deliberate`, so their copies on the server follow however many
+  there are. A deletion whose photo the run's own listing (taken before it) still names is held for
+  the next run, so the core never takes it for "in Photos again".
 - Server: `FolderChanges.delete`, to the server's trash, where its owner can put it back
   (`mv_files_restore` is the phone's door to the wire's restore op).
 
-Keeps and kept piles are remembered in `clear-out.json` on the phone and never sent. The sample
+Keeps and kept piles are remembered in `clear-out.json` on the phone and never sent, once a review
+ends (an undone keep is never remembered); a kept pile is kept in its place only (Photos or the
+server), and the sample's demo keeps its own. The sample
 library shows a demo pile drawn in the app (`SampleClearOut`): the signed sample has no junk, and
 binning the demo only hides it on the phone, so a demo never touches the person's Photos.
 

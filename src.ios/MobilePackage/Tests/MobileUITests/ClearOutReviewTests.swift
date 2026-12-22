@@ -44,7 +44,7 @@ final class ClearOutReviewTests: XCTestCase {
     XCTAssertEqual(r.current?.pile, "old_screenshots")
     r.keepAllLikeThis()
     XCTAssertEqual(Set(r.kept.map(\.id)), ["a", "c"])
-    XCTAssertEqual(r.keptPiles, ["old_screenshots"])
+    XCTAssertEqual(r.keptPiles, [ClearOutKeptPile(place: .photos, pile: "old_screenshots")])
     XCTAssertEqual(r.current?.id, "b")
     r.answer(.bin)  // b; c is already kept, so d is next
     XCTAssertEqual(r.current?.id, "d")
@@ -55,6 +55,14 @@ final class ClearOutReviewTests: XCTestCase {
     XCTAssertTrue(r.kept.isEmpty)
     XCTAssertTrue(r.keptPiles.isEmpty)
     XCTAssertFalse(r.canUndo)
+  }
+
+  func testKeepAllLikeThisStaysInItsPlace() {
+    let server = ClearOutCandidate(id: "s", place: .server, piles: ["old_screenshots"], reasons: [])
+    var r = ClearOutReview([cards[0], server, cards[2]])
+    r.keepAllLikeThis()
+    XCTAssertEqual(Set(r.kept.map(\.id)), ["a", "c"])
+    XCTAssertEqual(r.current?.id, "s")
   }
 
   func testTheSummaryCanChangeAnAnswer() {
@@ -75,9 +83,10 @@ final class ClearOutReviewTests: XCTestCase {
   func testCopy() {
     XCTAssertEqual(ClearOutPiles.chips(cards[0]), ["Screenshot", "At iPhone 15 size"])
     XCTAssertEqual(ClearOutPiles.title("old_screenshots"), "Screenshots older than a year")
-    let result = ClearOutCopy.result(ClearOutBinned(binned: 3, bytes: 0, declined: 2, failed: 1))
+    let result = ClearOutCopy.result(ClearOutBinned(binned: 3, bytes: 0, declined: 2, failed: 1, protectedNow: 1))
     XCTAssertEqual(result, "3 moved to the trash. 2 kept: Photos was not allowed to delete them. "
-                   + "1 could not be moved and were left as they were.")
+                   + "1 could not be moved and were left as they were. "
+                   + "1 kept: favourited, edited or put in an album since.")
     XCTAssertTrue(ClearOutCopy.toBin(1, 2048).hasPrefix("1 to move to the trash"))
   }
 }

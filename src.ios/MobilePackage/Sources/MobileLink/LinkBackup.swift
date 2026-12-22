@@ -734,21 +734,56 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     }
     var keys: [String: String] = [:]
     for (key, local) in lock.withLock({ localIDs }) { keys[local] = key }
-    // Clear out's journal, by ledger key, from the listing the deletions were read against: a
-    // photo still listed stays a local identifier (its deletion may yet come); one never backed up
-    // has no copy to follow it.
+    // Clear out's journal (#832 S7), by ledger key, once Photos itself no longer has the photo (not
+    // the listing, which may be older than the delete). One never backed up has no copy to follow
+    // it. Only with full access: a limited selection hides photos that are still there.
+    let full = PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized
     var deliberateKeys = Set(d.deliberateKeys ?? [])
     var waiting: [String] = []
-    for local in d.deliberate ?? [] {
-      if keys[local] != nil { waiting.append(local) } else if let key = d.keys[local] { deliberateKeys.insert(key) }
+    let journal = d.deliberate ?? []
+    let journalStill = full ? Self.inPhotos(journal) : Set(journal)
+    for local in journal {
+      if journalStill.contains(local) { waiting.append(local) } else if let key = keys[local] ?? d.keys[local] { deliberateKeys.insert(key) }
     }
     d.deliberate = waiting.isEmpty ? nil : waiting
     d.deliberateKeys = deliberateKeys.isEmpty ? nil : deliberateKeys.sorted()
+    // A deletion whose photo this run's listing (taken before it) still names, though Photos no
+    // longer has it: the core would take it for "in Photos again" and finish with it. Held for the
+    // next run, whose listing will not name it.
+    var listedLocal: [String: String] = [:]
+    for (local, key) in keys { listedLocal[key] = local }
+    let listedPending = d.pending.compactMap { listedLocal[$0] }
+    let stillThere = full ? Self.inPhotos(listedPending) : Set(listedPending)
+    let held = Set(d.pending.filter { key in listedLocal[key].map { !stillThere.contains($0) } ?? false })
     d.keys = keys
     Self.save(d)
-    for key in d.pending {
+    for key in d.pending where !held.contains(key) {
       _ = key.withCString { mv_backup_add_deleted(b, $0) }
       if deliberateKeys.contains(key) { _ = key.withCString { mv_backup_add_deliberate(b, $0) } }
+    }
+  }
+
+  /// Which of these local identifiers Photos has now, hidden ones too.
+  static func inPhotos(_ ids: [String]) -> Set<String> {
+    guard !ids.isEmpty else { return [] }
+    let options = PHFetchOptions()
+    options.includeHiddenAssets = true
+    var out = Set<String>()
+    PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options).enumerateObjects { a, _, _ in out.insert(a.localIdentifier) }
+    return out
+  }
+
+  /// #832 S7: Clear out starts with a journal of only what Photos did delete: an id still in Photos
+  /// is left from a bin the app did not see through (killed between the journal and the prompt).
+  public static func withdrawUndeleted() {
+    deletionsLock.withLock {
+      var d = loadDeletions()
+      guard let journal = d.deliberate, !journal.isEmpty,
+            PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { return }
+      let still = inPhotos(journal)
+      let left = journal.filter { !still.contains($0) }
+      d.deliberate = left.isEmpty ? nil : left
+      save(d)
     }
   }
 

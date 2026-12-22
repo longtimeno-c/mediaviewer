@@ -26,7 +26,8 @@ enum ClearOutCopy {
     + "album or that looks like an ID, a ticket or a receipt."
   static let howTo = "Swipe left to bin, right to keep, up to skip. Nothing moves until you say so at the end."
   static let nothing = "Nothing to clear out. Things you kept are never suggested again."
-  static let noAccess = "Clear out needs access to Photos, or a server library with folders this phone may change."
+  static let noAccess = "Clear out needs full access to Photos (Settings → Privacy → Photos), or a server library "
+    + "with folders this phone may change."
   static let photosTrash = "Photos asks before deleting, and keeps them in Recently Deleted for 30 days."
   static let serverTrash = "Files from your server go to its trash, where they can be put back."
 
@@ -41,6 +42,9 @@ enum ClearOutCopy {
     if r.bytes > 0 { parts[0] += ", \(bytes(r.bytes)) freed" }
     if r.declined > 0 { parts.append("\(r.declined) kept: Photos was not allowed to delete them") }
     if r.failed > 0 { parts.append("\(r.failed) could not be moved and were left as they were") }
+    if r.protectedNow > 0 {
+      parts.append("\(r.protectedNow) kept: favourited, edited or put in an album since")
+    }
     return parts.joined(separator: ". ") + "."
   }
 
@@ -81,6 +85,8 @@ struct ClearOutScreen: View {
     .background(Theme.ground)
     .navigationTitle("Clear out")
     .navigationBarTitleDisplayMode(.inline)
+    // Leaving mid-review keeps what was answered so far (an undone keep is not among it).
+    .onDisappear { if case .done = stage {} else { saveKeeps() } }
   }
 
   // MARK: Stages
@@ -155,7 +161,7 @@ struct ClearOutScreen: View {
                 Text(ClearOutPiles.title(c.pile)).font(.subheadline).foregroundStyle(Theme.title)
                 Spacer()
                 Text(ClearOutCopy.bytes(c.bytes)).font(.footnote.monospacedDigit()).foregroundStyle(Theme.body)
-                Button("Keep") { review.change(c.id, to: .keep) }.font(.footnote)
+                Button("Keep") { review.change(c.id, to: .keep) }.font(.footnote).disabled(stage == .moving)
               }
             }
           }
@@ -235,26 +241,28 @@ struct ClearOutScreen: View {
   }
 
   private func answer(_ decision: ClearOutDecision) {
-    guard let card = review.current else { return }
     review.answer(decision)
-    if decision == .keep { Task { await service.remember(kept: [card], piles: []) } }
     if review.isDone { stage = .summary }
   }
 
   private func keepAllLikeThis() {
-    let before = Set(review.kept.map(\.id))
     review.keepAllLikeThis()
-    let kept = review.kept.filter { !before.contains($0.id) }
-    let piles = review.keptPiles
-    Task { await service.remember(kept: kept, piles: piles) }
     if review.isDone { stage = .summary }
+  }
+
+  /// The review's final keeps (a change of mind in the summary included), never suggested again.
+  private func saveKeeps() {
+    let kept = review.kept, piles = review.keptPiles
+    guard !kept.isEmpty || !piles.isEmpty else { return }
+    let service = service
+    Task { await service.remember(kept: kept, piles: piles) }
   }
 
   private func moveToTrash() async {
     stage = .moving
-    let result = await service.bin(review.toBin)
-    // A change of mind in the summary is a keep too: never suggested again.
-    await service.remember(kept: review.kept, piles: [])
+    let bins = review.toBin
+    saveKeeps()
+    let result = await service.bin(bins)
     stage = .done(result)
   }
 }

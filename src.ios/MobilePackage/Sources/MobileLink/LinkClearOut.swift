@@ -44,14 +44,13 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
 
   private var isSample: Bool { connection.current.isSample }
 
+  /// Full access only: a limited selection hides the person's albums, so "in an album" (a
+  /// protection) could not be told.
   public func requestPhotosAccess() async -> Bool {
     if isSample { return true }
-    let now = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    if now == .notDetermined {
-      let given = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-      return given == .authorized || given == .limited
-    }
-    return now == .authorized || now == .limited
+    var now = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    if now == .notDetermined { now = await PHPhotoLibrary.requestAuthorization(for: .readWrite) }
+    return now == .authorized
   }
 
   // MARK: Finding
@@ -59,10 +58,10 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
   public func find() async throws -> ClearOutFind {
     let kept = Kept.load()
     if isSample { return ClearOutFind(candidates: SampleClearOut.candidates(hiding: kept), serverLooked: true) }
-    let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    let photos = status == .authorized || status == .limited
+    let photos = PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized
     var found = ClearOutFind(candidates: [])
     if photos {
+      LinkBackup.withdrawUndeleted()
       let p = await Task.detached(priority: .userInitiated) { Self.photosFind(kept: kept) }.value
       found.candidates += p.candidates
       found.protectedCount += p.protectedCount
@@ -93,7 +92,7 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
     fetched.enumerateObjects { asset, _, _ in
       guard asset.mediaType == .image || asset.mediaType == .video else { return }
       let id = asset.localIdentifier
-      if kept.photos.contains(id) { return }
+      if kept.photos.contains(id) || kept.sample.contains(id) { return }
       var flags: UInt32 = 0
       if asset.mediaSubtypes.contains(.photoScreenshot) { flags |= 1 << 0 }
       if asset.mediaSubtypes.contains(.videoScreenRecording) { flags |= 1 << 1 }
@@ -140,7 +139,8 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
                                bytes: f.json["bytes"] as? Int64 ?? 0, isClip: f.asset.mediaType == .video,
                                takenAt: f.asset.creationDate)
     }
-    return ClearOutFind(candidates: candidates, protectedCount: first.protectedCount)
+    // Protected by its flags (first pass), and by its words once read (second).
+    return ClearOutFind(candidates: candidates, protectedCount: first.protectedCount + final.protectedCount)
   }
 
   /// The local identifiers of every photo in an album the person made.
@@ -166,7 +166,7 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
 
   static func judge(_ items: [[String: Any]], kept: Kept, assumeRead: Bool) -> Judged {
     let request: [String: Any] = [
-      "now": Int64(Date().timeIntervalSince1970), "items": items, "kept_piles": Array(kept.piles),
+      "now": Int64(Date().timeIntervalSince1970), "items": items, "kept_piles": kept.piles(in: .photos),
       "assume_read": assumeRead,
     ]
     guard let data = try? JSONSerialization.data(withJSONObject: request),
@@ -190,7 +190,9 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
     return out
   }
 
-  /// The words in a still, read on the phone; nil when it could not be read (it stays unread).
+  /// The words in a still, read on the phone; nil when it could not be read (it stays unread): no
+  /// picture, a small or degraded one, or one only in iCloud. An empty string is a picture read
+  /// with no words in it.
   static func words(of asset: PHAsset) -> String? {
     let options = PHImageRequestOptions()
     options.isSynchronous = true
@@ -199,12 +201,17 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
     options.isNetworkAccessAllowed = false
     var picture: CGImage?
     PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 1600, height: 1600),
-                                          contentMode: .aspectFit, options: options) { image, _ in
-      picture = image?.cgImage
+                                          contentMode: .aspectFit, options: options) { image, info in
+      let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+      let inCloud = (info?[PHImageResultIsInCloudKey] as? Bool) ?? false
+      if !degraded && !inCloud { picture = image?.cgImage }
     }
-    guard let picture else { return nil }
+    guard let picture, max(picture.width, picture.height) >= 1000 || max(asset.pixelWidth, asset.pixelHeight) < 1000 else {
+      return nil
+    }
     let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .fast
+    request.recognitionLevel = .accurate  // at most `readAtMost` a look, and an ID misread is suggested
+    request.automaticallyDetectsLanguage = true
     request.usesLanguageCorrection = false
     do {
       try VNImageRequestHandler(cgImage: picture).perform([request])
@@ -224,7 +231,7 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
     let folders = changes()
     for pile in piles {
       guard let id = pile["id"] as? String, (pile["count"] as? Int ?? 0) > 0,
-            id != "old_documents", !kept.piles.contains(id), pile["demoted"] as? Bool != true else { continue }
+            id != "old_documents", !kept.piles.contains(Kept.pile(.server, id)) else { continue }
       let request = #"{"do":"pile","pile":"\#(id)","offset":0,"limit":\#(Self.serverAtMost)}"#
       guard let text = await catalogue(request),
             let answer = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
@@ -239,7 +246,7 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
         out.candidates.append(ClearOutCandidate(
           id: key, place: .server, piles: i["piles"] as? [String] ?? [id], reasons: i["reasons"] as? [String] ?? [],
           screen: i["screen"] as? String ?? "", bytes: (i["bytes"] as? NSNumber)?.int64Value ?? 0,
-          isClip: i["kind"] as? String == "clip", takenAt: when, item: item))
+          isClip: i["kind"] as? String == "video", takenAt: when, item: item))
       }
     }
     return out
@@ -248,7 +255,7 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
   // MARK: Pictures
 
   public func thumbnail(of candidate: ClearOutCandidate, side: CGFloat) async -> UIImage? {
-    if isSample { return SampleClearOut.picture(candidate.id) }
+    if SampleClearOut.isDemo(candidate.id) { return SampleClearOut.picture(candidate.id) }
     switch candidate.place {
     case .server:
       guard let item = candidate.item else { return nil }
@@ -269,28 +276,46 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
 
   // MARK: Answers
 
-  public func remember(kept: [ClearOutCandidate], piles: Set<String>) async {
+  public func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>) async {
     Kept.change { k in
       for c in kept {
+        if SampleClearOut.isDemo(c.id) {
+          k.sample.insert(c.id)
+          continue
+        }
         switch c.place {
         case .photos: k.photos.insert(c.id)
         case .server: k.server.insert(c.id)
         }
       }
-      k.piles.formUnion(piles)
+      for p in piles {
+        // The sample's demo keeps its own piles: keeping one never hides the person's real pile.
+        if kept.contains(where: { SampleClearOut.isDemo($0.id) && $0.pile == p.pile }) {
+          k.samplePiles.insert(p.pile)
+        } else {
+          k.piles.insert(Kept.pile(p.place, p.pile))
+        }
+      }
     }
   }
 
   public func forgetKeeps() async { Kept.change { $0 = Kept() } }
 
   public func bin(_ candidates: [ClearOutCandidate]) async -> ClearOutBinned {
-    if isSample {
-      Kept.change { k in k.sampleBinned.formUnion(candidates.map(\.id)) }
-      return ClearOutBinned(binned: candidates.count, bytes: candidates.reduce(0) { $0 + $1.bytes })
-    }
-    var out = ClearOutBinned()
+    // The sample's demo, whatever library is open now: hidden on this phone, nothing deleted.
+    let demo = candidates.filter { SampleClearOut.isDemo($0.id) }
+    var out = ClearOutBinned(binned: demo.count, bytes: demo.reduce(0) { $0 + $1.bytes })
+    if !demo.isEmpty { Kept.change { k in k.sampleBinned.formUnion(demo.map(\.id)) } }
+    let candidates = candidates.filter { !SampleClearOut.isDemo($0.id) }
     let photos = candidates.filter { $0.place == .photos }
-    if !photos.isEmpty { out = await binPhotos(photos) }
+    if !photos.isEmpty {
+      let p = await Task.detached(priority: .userInitiated) { await Self.binPhotos(photos) }.value
+      out.binned += p.binned
+      out.bytes += p.bytes
+      out.declined += p.declined
+      out.failed += p.failed
+      out.protectedNow += p.protectedNow
+    }
     let folders = changes()
     for c in candidates where c.place == .server {
       guard let item = c.item else {
@@ -310,10 +335,24 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
 
   /// Journal first (the backup's copies follow a deletion it knows was meant), then Photos' own
   /// prompt; whatever Photos did not delete is taken out of the journal again.
-  private func binPhotos(_ photos: [ClearOutCandidate]) async -> ClearOutBinned {
+  private static func binPhotos(_ photos: [ClearOutCandidate]) async -> ClearOutBinned {
+    // Protections again, as the desktop does before anything is binned: favourited, edited or put
+    // in an album since the look, it is kept.
+    let options = PHFetchOptions()
+    options.includeHiddenAssets = true
+    let inAlbums = albumMembers()
+    var allowed = Set<String>()
+    PHAsset.fetchAssets(withLocalIdentifiers: photos.map(\.id), options: options).enumerateObjects { a, _, _ in
+      if !a.isFavorite && !a.hasAdjustments && !inAlbums.contains(a.localIdentifier) { allowed.insert(a.localIdentifier) }
+    }
+    let protectedNow = photos.count - allowed.count
+    let photos = photos.filter { allowed.contains($0.id) }
+    guard !photos.isEmpty else { return ClearOutBinned(protectedNow: protectedNow) }
     let ids = photos.map(\.id)
-    guard LinkBackup.journalDeliberate(ids, withdraw: false) else { return ClearOutBinned(failed: photos.count) }
-    let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+    guard LinkBackup.journalDeliberate(ids, withdraw: false) else {
+      return ClearOutBinned(failed: photos.count, protectedNow: protectedNow)
+    }
+    let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options)
     var declined = false
     do {
       try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(assets) }
@@ -322,11 +361,12 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
     }
     // What is still in Photos was not deleted, whatever the answer said.
     var still = Set<String>()
-    PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { a, _, _ in still.insert(a.localIdentifier) }
+    PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options).enumerateObjects { a, _, _ in still.insert(a.localIdentifier) }
     if !still.isEmpty { _ = LinkBackup.journalDeliberate(Array(still), withdraw: true) }
     let gone = photos.filter { !still.contains($0.id) }
     return ClearOutBinned(binned: gone.count, bytes: gone.reduce(0) { $0 + $1.bytes },
-                          declined: declined ? still.count : 0, failed: declined ? 0 : still.count)
+                          declined: declined ? still.count : 0, failed: declined ? 0 : still.count,
+                          protectedNow: protectedNow)
   }
 
   // MARK: What the person kept
@@ -335,9 +375,19 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
   struct Kept: Codable {
     var photos = Set<String>()
     var server = Set<String>()
+    /// "photos:<pile>" or "server:<pile>": a kept pile is kept in its place only.
     var piles = Set<String>()
-    /// The sample's demo pile, binned: hidden until "Start again" (`forgetKeeps`).
+    /// The sample's demo, apart from the person's own: kept, binned (hidden until "Start again",
+    /// `forgetKeeps`), and kept piles.
+    var sample = Set<String>()
     var sampleBinned = Set<String>()
+    var samplePiles = Set<String>()
+
+    static func pile(_ place: ClearOutPlace, _ pile: String) -> String { "\(place.rawValue):\(pile)" }
+
+    func piles(in place: ClearOutPlace) -> [String] {
+      piles.compactMap { $0.hasPrefix("\(place.rawValue):") ? String($0.dropFirst(place.rawValue.count + 1)) : nil }
+    }
 
     static let lock = NSLock()
     static var file: URL {
