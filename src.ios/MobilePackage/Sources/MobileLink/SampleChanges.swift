@@ -17,14 +17,10 @@ public enum SampleChanges {
                           stamp: @escaping @Sendable () -> String) -> Services {
     let book = LocalChanges(directory: LinkFolders.library.appendingPathComponent("sample-changes", isDirectory: true))
     let library = SampleChangesLibrary(base: services.library, book: book, isSample: isSample, stamp: stamp)
-    var wrapped = Services(library: library, images: SampleChangesImages(base: services.images, book: book),
-                           search: services.search, connection: services.connection, sync: services.sync,
-                           clips: services.clips, saver: services.saver, backup: services.backup)
-    wrapped.changes = SampleFolderChanges(library: library, other: services.changes)
-    wrapped.collections = services.collections
-    wrapped.sensitive = services.sensitive
-    wrapped.lockPin = services.lockPin
-    return wrapped.with(vpn: services.vpn)
+    // A copy of the services with only these three replaced: every other one (Clear out, the lock
+    // PIN, the VPN, …) carries on, including any added later (ServicesTests).
+    return services.replacing(library: library, images: SampleChangesImages(base: services.images, book: book),
+                              changes: SampleFolderChanges(library: library, other: services.changes))
   }
 }
 
