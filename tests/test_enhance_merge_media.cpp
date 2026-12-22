@@ -118,7 +118,7 @@ std::vector<std::uint8_t> picture(int w, int h, int blur_side) {
 TEST_CASE("merge: through the host table, one new file that names its sources", "[enhance][merge]") {
   mv::addon::host_table table(merge_services());
   REQUIRE(has_merge_rows(table.api()));
-  if (!merge::available()) SKIP("built without OpenCV");
+  if (!merge::available() || !merge::built(merge::kind::focus)) SKIP("built without OpenCV, or without focus stacking");
   scratch_dir s("enhance_merge");
   const fs::path a = s / "IMG_1.JPG", b = s / "IMG_2.JPG";
   mv::test::write_bytes(a, picture(480, 320, 0));
