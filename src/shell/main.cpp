@@ -115,6 +115,7 @@
 #include "shell/share_menu.h"
 #include "shell/media_kind.h"
 #include "shell/meta_store.h"
+#include "shell/meta_trust.h"
 #include "shell/meta_writer.h"
 #include "shell/open_request.h"
 #include "shell/os_integration.h"
@@ -242,6 +243,10 @@ constexpr UINT kRatingDebounceMs = 250;
 constexpr UINT kCommentDebounceMs = 50;
 constexpr UINT kMetaRetryMs = 200;  // a lossless rotation owns the file until it lands
 constexpr UINT kMsgMetaWriteDone = WM_APP + 0x75;
+// #604: the pane's second pass (shell/meta_trust.h) and a shareable copy finished
+// (the pool posts; LPARAM owns a heap result).
+constexpr UINT kMsgMetaTrustDone = WM_APP + 0xA0;
+constexpr UINT kMsgPrivacyCopyDone = WM_APP + 0xA1;
 constexpr ULONGLONG kNoticeMs = 3000;  // how long "★★★★☆" stays in the status line
 constexpr UINT_PTR kRevealTimerId = 0x6B01;
 constexpr UINT kRevealMs = 3000;
@@ -516,6 +521,12 @@ struct app_state {
   bool main_active = true;  // the viewer's own WM_ACTIVATE (input.window_active also counts the editor)
   mv::shell::meta_store meta;
   std::shared_ptr<const mv::meta::metadata> meta_record;
+  // #604: what this file reveals (shell/meta_trust.h), for `meta_trust_for`; a
+  // newer record runs the pass again. One shareable copy at a time.
+  mv::shell::meta_trust meta_trust;
+  std::shared_ptr<const mv::meta::metadata> meta_trust_for;
+  std::uint64_t meta_trust_seq = 0;
+  bool privacy_copy_busy = false;
   // The item meta_record (and a read on its way) is for: a listing that lands
   // on another file drops it (metadata_follow_selection).
   std::string meta_path;
@@ -1725,6 +1736,7 @@ bool metadata_wanted(const app_state* app) noexcept {
 }
 
 void notice_show(app_state* app, const std::string& utf8) noexcept;
+void meta_trust_request(app_state* app) noexcept;  // #604
 
 // Issue #209 (Shift+Z): the record is here, so the overlay quads published
 // with it are the item's. The render thread picks the point and moves the
@@ -1795,6 +1807,7 @@ void adopt_metadata(app_state* app, std::shared_ptr<const mv::meta::metadata> re
   ++app->input.activity_seq;
   publish(app);
   push_meta_pane(app);
+  meta_trust_request(app);  // #604
   ai_badge_refresh(app);  // #345: the full record is the badge's best answer
   if (app->af_focus_pending) af_focus_fire(app);
 }
@@ -1935,8 +1948,14 @@ void push_meta_pane(app_state* app) noexcept {
     app->chrome.set_meta_data(false, mv::meta::summary_table(*app->meta_record),
                               mv::meta::editable_properties_table(*app->meta_record),
                               mv::meta::streams_table(*app->meta_record), &app->meta_record->s, location);
+    // #604: empty until the second pass for this record is in.
+    app->chrome.set_meta_privacy(app->meta_trust_for == app->meta_record
+                                     ? mv::meta::privacy_table(app->meta_trust.privacy)
+                                     : std::string{},
+                                 app->privacy_copy_busy);
     return;
   }
+  app->chrome.set_meta_privacy({}, app->privacy_copy_busy);
   std::uint32_t count = 0;
   const bool have = app->session && mv_folder_count(app->session, &count) == MV_OK && count > 0;
   app->chrome.set_meta_data(have, {}, {}, {});
@@ -1956,6 +1975,7 @@ void set_meta_pane(app_state* app, bool on) noexcept {
   if (on) {
     request_metadata_now(app);
     push_meta_pane(app);
+    meta_trust_request(app);  // #604: a record read while the pane was closed
   } else if (app->window) {
     focus_canvas(app);
   }
@@ -2374,6 +2394,106 @@ void on_meta_write_done(app_state* app, std::unique_ptr<meta_write_result> r) {
     if (!text.empty()) notice_show(app, text);
   }
   if (app->meta_writer.has_pending()) schedule_meta_write(app, 0);
+}
+
+// ---- #604: What this file reveals ---------------------------------------------
+// shell/meta_trust.h: once the pane's record is in, one pass on the pool lists
+// what the file gives away (meta/privacy.h). Remove goes through the PR 29
+// writer like any tag; the copy is a new file beside the original. The Mac
+// host's twins are main_mac.mm metaTrustRequest / metaPrivacyRemove / metaPrivacyCopy.
+
+struct meta_trust_result {
+  std::uint64_t seq = 0;
+  mv::shell::meta_trust trust;
+};
+struct privacy_copy_result {
+  std::string line;
+  bool ok = false;
+};
+
+void meta_trust_request(app_state* app) noexcept {
+  try {
+    if (!app || !app->window || !app->chrome.meta_pane_visible() || !app->meta_record ||
+        app->meta_trust_for == app->meta_record) {
+      return;
+    }
+    const std::string path = current_item_path(app);
+    if (path.empty()) return;
+    app->meta_trust_for = app->meta_record;
+    app->meta_trust = {};
+    const std::uint64_t seq = ++app->meta_trust_seq;
+    const std::shared_ptr<const mv::meta::metadata> rec = app->meta_record;
+    const HWND hwnd = app->window;
+    app->jobs.submit_at(mv::background_generation, [hwnd, path, rec, seq](const mv::job_context&) -> mv::status {
+      auto r = std::unique_ptr<meta_trust_result>(new (std::nothrow) meta_trust_result{});
+      if (!r) return mv::status::out_of_memory;
+      r->seq = seq;
+      r->trust = mv::shell::run_meta_trust(path, *rec);
+      if (::PostMessageW(hwnd, kMsgMetaTrustDone, 0, reinterpret_cast<LPARAM>(r.get()))) (void)r.release();
+      return mv::status::ok;
+    });
+  } catch (...) {
+  }
+}
+
+void on_meta_trust_done(app_state* app, std::unique_ptr<meta_trust_result> r) {
+  if (!r || r->seq != app->meta_trust_seq || app->meta_trust_for != app->meta_record) return;
+  app->meta_trust = std::move(r->trust);
+  push_meta_pane(app);
+}
+
+// The island's Remove: arg is a meta::privacy_kind, or -1 for every removable one.
+void privacy_remove_from_pane(app_state* app, int kind) noexcept {
+  try {
+    const std::string path = current_item_path(app);
+    if (path.empty() || !app->meta_record || app->meta_trust_for != app->meta_record) return;
+    const mv::meta::write_fields f =
+        mv::shell::privacy_remove_fields(*app->meta_record, app->meta_trust.privacy, kind);
+    if (f.empty()) {
+      ::MessageBeep(MB_ICONWARNING);
+      notice_show(app, "Only a copy can leave that out: this file is never rewritten for it");
+      return;
+    }
+    app->meta_writer.submit(path, f);
+    schedule_meta_write(app, 0);
+  } catch (...) {
+  }
+}
+
+void privacy_copy_from_pane(app_state* app) noexcept {
+  try {
+    const std::string path = current_item_path(app);
+    if (path.empty() || !app->window || !app->meta_record || app->meta_trust_for != app->meta_record ||
+        app->privacy_copy_busy) {
+      return;
+    }
+    const std::shared_ptr<const mv::meta::metadata> rec = app->meta_record;
+    const std::vector<mv::meta::privacy_finding> findings = app->meta_trust.privacy;
+    const HWND hwnd = app->window;
+    app->privacy_copy_busy = true;
+    notice_show(app, "Saving a copy\xE2\x80\xA6");
+    push_meta_pane(app);
+    app->jobs.submit_at(mv::background_generation, [hwnd, path, rec, findings](const mv::job_context&) -> mv::status {
+      auto r = std::unique_ptr<privacy_copy_result>(new (std::nothrow) privacy_copy_result{});
+      if (!r) return mv::status::out_of_memory;
+      auto made = mv::meta::save_private_copy(path, *rec, findings);
+      r->ok = made.has_value();
+      r->line = made ? mv::meta::describe_private_copy(*made) : mv::shell::private_copy_error(made.error());
+      const mv::status s = made ? mv::status::ok : made.error();
+      if (::PostMessageW(hwnd, kMsgPrivacyCopyDone, 0, reinterpret_cast<LPARAM>(r.get()))) (void)r.release();
+      return s;
+    });
+  } catch (...) {
+    app->privacy_copy_busy = false;
+  }
+}
+
+void on_privacy_copy_done(app_state* app, std::unique_ptr<privacy_copy_result> r) {
+  app->privacy_copy_busy = false;
+  if (!r) return;
+  if (!r->ok) ::MessageBeep(MB_ICONWARNING);
+  notice_show(app, r->line);
+  push_meta_pane(app);
 }
 
 // PR 9 sort. The session owns the order (the filmstrip, the gallery and the arrow
@@ -8364,6 +8484,13 @@ bool chrome_edit_command(app_state* app, int command, float arg) {
     case mv::shell::chrome_cmd_meta_date:
       set_date_from_pane(app, arg != 0.0f);
       if (app->window && app->island_focus == mv::shell::focus_kind::text) focus_canvas(app);
+      return true;
+    // #604: What this file reveals.
+    case mv::shell::chrome_cmd_privacy_remove:
+      privacy_remove_from_pane(app, static_cast<int>(arg));
+      return true;
+    case mv::shell::chrome_cmd_privacy_copy:
+      privacy_copy_from_pane(app);
       return true;
     // PR 11: the adjust pane's sliders carry their value; Reset carries none.
     case static_cast<int>(mv::shell::command_id::adjust_exposure):
@@ -14427,6 +14554,14 @@ std::optional<LRESULT> window_on_jobs(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
     case kMsgMetaWriteDone:
       on_meta_write_done(app, std::unique_ptr<meta_write_result>(
                                   reinterpret_cast<meta_write_result*>(lparam)));
+      return 0;
+
+    case kMsgMetaTrustDone:  // #604
+      on_meta_trust_done(app, std::unique_ptr<meta_trust_result>(reinterpret_cast<meta_trust_result*>(lparam)));
+      return 0;
+
+    case kMsgPrivacyCopyDone:  // #604
+      on_privacy_copy_done(app, std::unique_ptr<privacy_copy_result>(reinterpret_cast<privacy_copy_result*>(lparam)));
       return 0;
 
     case WM_ERASEBKGND:

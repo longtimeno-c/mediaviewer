@@ -168,7 +168,8 @@ engine and its ports over loopback.
 The default target runs `tools/ios/licence_check.py` on the installed ports, ONNX Runtime's licence file and the
 smoke program. It fails on a GPL-family or non-permissive licence, an undeclared one, a non-system library or a known
 (L)GPL symbol. It does not see the app until the app's build calls it: `build-ios-*/ios-licence-check.sh --binary
-MediaViewer.app`, before the app is stripped. CI's `ios-core` job builds both SDKs and runs the smoke.
+MediaViewer.app`, before the app is stripped. CI's `ios-core` job builds both SDKs and runs the smoke, and does the same for tvOS (the Apple TV
+app: build, run and test recipes in `docs/plans/apple-tv.md` §5).
 
 ONNX Runtime's static build carries Microsoft's telemetry uploader. `src/infer/ort_static_ios.cpp` sets
 `ORT_DISABLE_TELEMETRY` before the runtime starts so the uploader is never made. `tools/ios/ort_telemetry_pin.py`
@@ -1493,7 +1494,7 @@ cmake --build build-fuzz --config Release --target mv_fuzzers
 .\tools\fuzz\run.ps1 -BuildDir build-fuzz -Seconds 60      # -Harness png,gif to pick
 # CI (#384) gates on the eleven single-format image harnesses and runs the rest
 # non-gating, 30 s each: decode animation thumbnail script pdf docx pptx in one step;
-# meta_c2pa meta_jpeg meta_png meta_webp meta_bmff meta_xmp meta_icc meta_location
+# meta_c2pa meta_jpeg meta_png meta_webp meta_bmff meta_xmp meta_icc meta_location meta_strip
 # meta_probe meta_search geo places_map addon_contributions ai_query in another.
 # meta_search (#291, links mv_meta) and ai_query (#291, the Local search query
 # language, seeds tests/data/seeds/query) are in mv_fuzzers like the rest.

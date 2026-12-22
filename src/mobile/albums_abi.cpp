@@ -159,6 +159,7 @@ std::string list_json(const album::state& s, bool read_only) {
         .key("count").integer(static_cast<std::int64_t>(album::ordered(*a).size()))
         .key("cover").string(c ? openable(c->ref) : std::string())
         .key("cover_entry").string(c ? c->id : std::string())
+        .key("cover_chosen").boolean(c && c->id == a->cover.v)
         .key("kind").string(album::kind_name(a->kind))
         .key("origin").string(a->origin == album::origin::app ? "app" : "owner")
         .key("first").integer(a->first)
