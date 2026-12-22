@@ -42,7 +42,7 @@ enum SampleClearOut {
     demos.filter { !kept.sampleBinned.contains($0.id) && !kept.sample.contains($0.id) && !kept.samplePiles.contains(pile(of: $0)) }
       .map { d in
         ClearOutCandidate(id: d.id, place: .photos, piles: d.piles, reasons: d.reasons, screen: d.screen, bytes: d.bytes,
-                          takenAt: Date(timeIntervalSinceNow: -Double(d.daysOld) * 86_400))
+                          takenAt: Date(timeIntervalSinceNow: -Double(d.daysOld) * 86_400), isDemo: true)
       }
   }
 

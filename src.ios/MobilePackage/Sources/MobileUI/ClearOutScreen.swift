@@ -65,6 +65,8 @@ struct ClearOutScreen: View {
   @State private var review = ClearOutReview([])
   @State private var protectedCount = 0
   @State private var drag = CGSize.zero
+  /// The last keeps save: each waits for the one before, so the newest answers are what stays.
+  @State private var saving: Task<Void, Never>?
 
   var body: some View {
     ScrollView {
@@ -85,8 +87,6 @@ struct ClearOutScreen: View {
     .background(Theme.ground)
     .navigationTitle("Clear out")
     .navigationBarTitleDisplayMode(.inline)
-    // Leaving mid-review keeps what was answered so far (an undone keep is not among it).
-    .onDisappear { if case .done = stage {} else { saveKeeps() } }
   }
 
   // MARK: Stages
@@ -131,7 +131,10 @@ struct ClearOutScreen: View {
           action("Keep", "checkmark", Theme.accent, ClearOutIDs.keep) { answer(.keep) }
         }
         HStack {
-          Button("Undo") { review.undo() }
+          Button("Undo") {
+            review.undo()
+            saveKeeps()
+          }
             .disabled(!review.canUndo)
             .accessibilityIdentifier(ClearOutIDs.undo)
           Spacer()
@@ -161,7 +164,11 @@ struct ClearOutScreen: View {
                 Text(ClearOutPiles.title(c.pile)).font(.subheadline).foregroundStyle(Theme.title)
                 Spacer()
                 Text(ClearOutCopy.bytes(c.bytes)).font(.footnote.monospacedDigit()).foregroundStyle(Theme.body)
-                Button("Keep") { review.change(c.id, to: .keep) }.font(.footnote).disabled(stage == .moving)
+                Button("Keep") {
+                  review.change(c.id, to: .keep)
+                  saveKeeps()
+                }
+                .font(.footnote).disabled(stage == .moving)
               }
             }
           }
@@ -177,6 +184,7 @@ struct ClearOutScreen: View {
       if review.canUndo && stage != .moving {
         Button("Back to the cards") {
           review.undo()
+          saveKeeps()
           stage = .reviewing
         }
         .font(.subheadline)
@@ -242,20 +250,25 @@ struct ClearOutScreen: View {
 
   private func answer(_ decision: ClearOutDecision) {
     review.answer(decision)
+    if decision == .keep { saveKeeps() }
     if review.isDone { stage = .summary }
   }
 
   private func keepAllLikeThis() {
     review.keepAllLikeThis()
+    saveKeeps()
     if review.isDone { stage = .summary }
   }
 
-  /// The review's final keeps (a change of mind in the summary included), never suggested again.
+  /// The review's keeps as they stand (it replaces what this review saved before, so an undone keep
+  /// is forgotten): saved as they change, so a review cut short by the app being closed keeps them.
   private func saveKeeps() {
-    let kept = review.kept, piles = review.keptPiles
-    guard !kept.isEmpty || !piles.isEmpty else { return }
-    let service = service
-    Task { await service.remember(kept: kept, piles: piles) }
+    let kept = review.kept, piles = review.keptPiles, reviewed = review.queue
+    let service = service, before = saving
+    saving = Task {
+      await before?.value
+      await service.remember(kept: kept, piles: piles, reviewed: reviewed)
+    }
   }
 
   private func moveToTrash() async {

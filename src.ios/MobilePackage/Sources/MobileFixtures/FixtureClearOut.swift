@@ -39,7 +39,7 @@ final class FixtureClearOut: ClearOutService, @unchecked Sendable {
     return await images.thumbnail(for: item)
   }
 
-  func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>) async {
+  func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>, reviewed: [ClearOutCandidate]) async {
     lock.withLock { self.kept.formUnion(kept.map(\.id)) }
   }
 

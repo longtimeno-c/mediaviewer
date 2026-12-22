@@ -434,7 +434,7 @@ The phone reviews two places with the desktop's rules, in one swipe review (Sett
   the phone core): the screenshot and screen-recording subtypes, pixel size, length, favourite,
   edited, burst, Live Photo, in an album the person made, and the file's name and size. A first
   pass (every still taken as read) finds what could be a candidate at all; only those get their
-  name and size read, and their words read by Vision on the phone (at most 300 a look, the rest
+  name and size read, and their words read by Vision on the phone (at most 200 a look, the rest
   wait for the next). A still that was not read is never suggested (`kNotRead`, as on the desktop):
   a degraded or iCloud-only picture, or one under 1000 px for a larger original, counts as unread.
   There is no camera make in PhotoKit, so `camera` is left unknown. Full Photos access only: a
@@ -460,9 +460,12 @@ summary's Move to the trash:
 - Server: `FolderChanges.delete`, to the server's trash, where its owner can put it back
   (`mv_files_restore` is the phone's door to the wire's restore op).
 
-Keeps and kept piles are remembered in `clear-out.json` on the phone and never sent, once a review
-ends (an undone keep is never remembered); a kept pile is kept in its place only (Photos or the
-server), and the sample's demo keeps its own. The sample
+Keeps and kept piles are remembered in `clear-out.json` on the phone and never sent. They are saved
+as the review goes, each save replacing what the same review saved before, so an undone keep is
+forgotten and a review cut short keeps what was answered. A kept pile is kept in its place only
+(Photos or the server), binning one of its cards in the summary takes the pile back, and the
+sample's demo keeps its own. Journal entries become deliberate only once the delete is seen
+through (`confirmDeliberate`); a deliberate key lasts only while its deletion is pending. The sample
 library shows a demo pile drawn in the app (`SampleClearOut`): the signed sample has no junk, and
 binning the demo only hides it on the phone, so a demo never touches the person's Photos.
 

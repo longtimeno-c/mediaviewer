@@ -65,6 +65,15 @@ final class ClearOutReviewTests: XCTestCase {
     XCTAssertEqual(r.current?.id, "s")
   }
 
+  func testBinningAKeptPilesCardInTheSummaryUnkeepsThePile() {
+    var r = ClearOutReview(cards)
+    r.keepAllLikeThis()
+    XCTAssertFalse(r.keptPiles.isEmpty)
+    r.change("c", to: .bin)
+    XCTAssertTrue(r.keptPiles.isEmpty)
+    XCTAssertEqual(r.kept.map(\.id), ["a"])
+  }
+
   func testTheSummaryCanChangeAnAnswer() {
     var r = ClearOutReview(cards)
     for _ in cards { r.answer(.bin) }

@@ -669,6 +669,10 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     /// #832 S7: Clear out's journal, the Photos local identifiers the person binned there, written
     /// before Photos deletes them. Their backup copies go to the trash however many there are.
     var deliberate: [String]?
+    /// Of `deliberate`, those Photos was seen to delete for Clear out (the app lived through the
+    /// prompt). Only these become deliberate keys: one journalled then deleted some other way (the
+    /// app killed at the prompt, then the photo removed elsewhere) stays under the bulk guard.
+    var confirmed: [String]?
     /// The ledger keys of those, once a run has read them: what the core is told is deliberate.
     var deliberateKeys: [String]?
   }
@@ -684,7 +688,18 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
       var set = Set(d.deliberate ?? [])
       if withdraw { set.subtract(localIDs) } else { set.formUnion(localIDs) }
       d.deliberate = set.sorted()
+      if withdraw, let confirmed = d.confirmed { d.confirmed = confirmed.filter { !localIDs.contains($0) } }
       return save(d)
+    }
+  }
+
+  /// #832 S7: Photos deleted these for Clear out: the journal's entries for them now count.
+  public static func confirmDeliberate(_ localIDs: [String]) {
+    guard !localIDs.isEmpty else { return }
+    deletionsLock.withLock {
+      var d = loadDeletions()
+      d.confirmed = Array(Set(d.confirmed ?? []).union(localIDs)).sorted()
+      save(d)
     }
   }
   static var deletionsFile: URL { root.appendingPathComponent("deletions.json") }
@@ -738,14 +753,25 @@ public final class LinkBackup: BackupService, @unchecked Sendable {
     // the listing, which may be older than the delete). One never backed up has no copy to follow
     // it. Only with full access: a limited selection hides photos that are still there.
     let full = PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized
-    var deliberateKeys = Set(d.deliberateKeys ?? [])
+    // A deliberate key lasts only while its deletion is waiting: one that never became pending
+    // (its history unread) is dropped, so it can never later slip past the bulk guard.
+    let pendingNow = Set(d.pending)
+    var deliberateKeys = Set(d.deliberateKeys ?? []).intersection(pendingNow)
     var waiting: [String] = []
     let journal = d.deliberate ?? []
+    let confirmed = Set(d.confirmed ?? [])
     let journalStill = full ? Self.inPhotos(journal) : Set(journal)
     for local in journal {
-      if journalStill.contains(local) { waiting.append(local) } else if let key = keys[local] ?? d.keys[local] { deliberateKeys.insert(key) }
+      if journalStill.contains(local) {
+        waiting.append(local)
+      } else if confirmed.contains(local), let key = keys[local] ?? d.keys[local] {
+        deliberateKeys.insert(key)
+      }
+      // Gone and never confirmed, or never backed up: not Clear out's to vouch for.
     }
     d.deliberate = waiting.isEmpty ? nil : waiting
+    let stillConfirmed = confirmed.intersection(waiting)
+    d.confirmed = stillConfirmed.isEmpty ? nil : stillConfirmed.sorted()
     d.deliberateKeys = deliberateKeys.isEmpty ? nil : deliberateKeys.sorted()
     // A deletion whose photo this run's listing (taken before it) still names, though Photos no
     // longer has it: the core would take it for "in Photos again" and finish with it. Held for the

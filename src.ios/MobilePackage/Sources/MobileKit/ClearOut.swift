@@ -29,9 +29,13 @@ public struct ClearOutCandidate: Sendable, Hashable, Identifiable {
   public let takenAt: Date?
   /// A server item, for its picture through the library's images; nil for Photos.
   public let item: MediaItem?
+  /// The sample library's demo: nothing real behind it, and its keeps are its own.
+  public let isDemo: Bool
 
   public init(id: String, place: ClearOutPlace, piles: [String], reasons: [String], screen: String = "",
-              bytes: Int64 = 0, isClip: Bool = false, takenAt: Date? = nil, item: MediaItem? = nil) {
+              bytes: Int64 = 0, isClip: Bool = false, takenAt: Date? = nil, item: MediaItem? = nil,
+              isDemo: Bool = false) {
+    self.isDemo = isDemo
     self.id = id
     self.place = place
     self.piles = piles
@@ -57,10 +61,13 @@ public struct ClearOutCandidate: Sendable, Hashable, Identifiable {
 public struct ClearOutKeptPile: Sendable, Hashable {
   public let place: ClearOutPlace
   public let pile: String
+  /// Kept in the sample's demo: never hides the person's own pile.
+  public let isDemo: Bool
 
-  public init(place: ClearOutPlace, pile: String) {
+  public init(place: ClearOutPlace, pile: String, isDemo: Bool = false) {
     self.place = place
     self.pile = pile
+    self.isDemo = isDemo
   }
 }
 
@@ -112,10 +119,11 @@ public protocol ClearOutService: Sendable {
   /// Judges this phone's Photos and the server's folders. Kept items and kept piles are left out.
   func find() async throws -> ClearOutFind
   func thumbnail(of candidate: ClearOutCandidate, side: CGFloat) async -> UIImage?
-  /// Remembers keeps on this phone, so they are never suggested again; `piles`: "keep all like
-  /// this", never suggested again from that pile in that place. Called once a review ends, with
-  /// its final answers (an undone keep is never remembered).
-  func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>) async
+  /// Remembers one review's keeps on this phone, so they are never suggested again; `piles`: "keep
+  /// all like this", never suggested again from that pile in that place. It replaces what the same
+  /// review (`reviewed`, every card it showed) was remembered with before, so it may be called
+  /// again as the review goes on and an undone keep is forgotten.
+  func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>, reviewed: [ClearOutCandidate]) async
   /// Moves these to the trash: Photos' after its prompt, the server's to its trash.
   func bin(_ candidates: [ClearOutCandidate]) async -> ClearOutBinned
   /// Forgets every keep and kept pile: everything may be suggested again.
@@ -127,7 +135,7 @@ public struct NoClearOut: ClearOutService {
   public func requestPhotosAccess() async -> Bool { false }
   public func find() async throws -> ClearOutFind { ClearOutFind(candidates: []) }
   public func thumbnail(of candidate: ClearOutCandidate, side: CGFloat) async -> UIImage? { nil }
-  public func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>) async {}
+  public func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>, reviewed: [ClearOutCandidate]) async {}
   public func bin(_ candidates: [ClearOutCandidate]) async -> ClearOutBinned { ClearOutBinned() }
   public func forgetKeeps() async {}
 }
@@ -178,7 +186,7 @@ public struct ClearOutReview: Sendable, Equatable {
   /// the pile.
   public mutating func keepAllLikeThis() {
     guard let card = current else { return }
-    let pile = ClearOutKeptPile(place: card.place, pile: card.pile)
+    let pile = ClearOutKeptPile(place: card.place, pile: card.pile, isDemo: card.isDemo)
     var before: [String: ClearOutDecision?] = [:]
     for c in queue[position...] where c.pile == pile.pile && c.place == pile.place {
       before[c.id] = answers[c.id]
@@ -197,10 +205,12 @@ public struct ClearOutReview: Sendable, Equatable {
     position = step.position
   }
 
-  /// A change of mind in the summary: bin a kept card or keep a binned one.
+  /// A change of mind in the summary: bin a kept card or keep a binned one. A card of a kept pile
+  /// that is no longer kept takes the pile out of "keep all like this".
   public mutating func change(_ id: String, to decision: ClearOutDecision) {
-    guard queue.contains(where: { $0.id == id }) else { return }
+    guard let card = queue.first(where: { $0.id == id }) else { return }
     answers[id] = decision
+    if decision != .keep { keptPiles = keptPiles.filter { !($0.pile == card.pile && $0.place == card.place) } }
   }
 
   /// Past the cards already answered (keep all like this answers those ahead).

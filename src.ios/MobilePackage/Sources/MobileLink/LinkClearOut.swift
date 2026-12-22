@@ -28,7 +28,7 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
   let catalogueItem: @Sendable (Int64) async -> MediaItem?
 
   /// At most this many Photos stills are read for words per look: the rest wait for the next one.
-  static let readAtMost = 300
+  static let readAtMost = 200
   /// At most this many server items per look (each is found on the server before it is offered).
   static let serverAtMost = 300
 
@@ -147,8 +147,10 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
   static func albumMembers() -> Set<String> {
     var out = Set<String>()
     let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
+    let options = PHFetchOptions()
+    options.includeHiddenAssets = true
     albums.enumerateObjects { album, _, _ in
-      PHAsset.fetchAssets(in: album, options: nil).enumerateObjects { asset, _, _ in out.insert(asset.localIdentifier) }
+      PHAsset.fetchAssets(in: album, options: options).enumerateObjects { asset, _, _ in out.insert(asset.localIdentifier) }
     }
     return out
   }
@@ -276,10 +278,24 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
 
   // MARK: Answers
 
-  public func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>) async {
+  public func remember(kept: [ClearOutCandidate], piles: Set<ClearOutKeptPile>, reviewed: [ClearOutCandidate]) async {
     Kept.change { k in
+      // What this review was remembered with before: every card it showed, and their piles (a pile
+      // kept in an earlier review shows no cards, so none of its is taken back).
+      for c in reviewed {
+        if c.isDemo {
+          k.sample.remove(c.id)
+          k.samplePiles.remove(c.pile)
+          continue
+        }
+        switch c.place {
+        case .photos: k.photos.remove(c.id)
+        case .server: k.server.remove(c.id)
+        }
+        k.piles.remove(Kept.pile(c.place, c.pile))
+      }
       for c in kept {
-        if SampleClearOut.isDemo(c.id) {
+        if c.isDemo {
           k.sample.insert(c.id)
           continue
         }
@@ -290,7 +306,7 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
       }
       for p in piles {
         // The sample's demo keeps its own piles: keeping one never hides the person's real pile.
-        if kept.contains(where: { SampleClearOut.isDemo($0.id) && $0.pile == p.pile }) {
+        if p.isDemo {
           k.samplePiles.insert(p.pile)
         } else {
           k.piles.insert(Kept.pile(p.place, p.pile))
@@ -342,10 +358,15 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
     options.includeHiddenAssets = true
     let inAlbums = albumMembers()
     var allowed = Set<String>()
+    var protectedNow = 0
     PHAsset.fetchAssets(withLocalIdentifiers: photos.map(\.id), options: options).enumerateObjects { a, _, _ in
-      if !a.isFavorite && !a.hasAdjustments && !inAlbums.contains(a.localIdentifier) { allowed.insert(a.localIdentifier) }
+      if !a.isFavorite && !a.hasAdjustments && !inAlbums.contains(a.localIdentifier) {
+        allowed.insert(a.localIdentifier)
+      } else {
+        protectedNow += 1
+      }
     }
-    let protectedNow = photos.count - allowed.count
+    // One already gone from Photos (deleted elsewhere since the look) is neither binned nor kept.
     let photos = photos.filter { allowed.contains($0.id) }
     guard !photos.isEmpty else { return ClearOutBinned(protectedNow: protectedNow) }
     let ids = photos.map(\.id)
@@ -364,6 +385,8 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
     PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options).enumerateObjects { a, _, _ in still.insert(a.localIdentifier) }
     if !still.isEmpty { _ = LinkBackup.journalDeliberate(Array(still), withdraw: true) }
     let gone = photos.filter { !still.contains($0.id) }
+    // Only now, with the delete seen through, are they deliberate for the backup.
+    LinkBackup.confirmDeliberate(gone.map(\.id))
     return ClearOutBinned(binned: gone.count, bytes: gone.reduce(0) { $0 + $1.bytes },
                           declined: declined ? still.count : 0, failed: declined ? 0 : still.count,
                           protectedNow: protectedNow)
@@ -384,6 +407,19 @@ public final class LinkClearOut: ClearOutService, @unchecked Sendable {
     var samplePiles = Set<String>()
 
     static func pile(_ place: ClearOutPlace, _ pile: String) -> String { "\(place.rawValue):\(pile)" }
+
+    init() {}
+
+    /// A file from an older build lacks some fields: what it has is kept.
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      photos = try c.decodeIfPresent(Set<String>.self, forKey: .photos) ?? []
+      server = try c.decodeIfPresent(Set<String>.self, forKey: .server) ?? []
+      piles = try c.decodeIfPresent(Set<String>.self, forKey: .piles) ?? []
+      sample = try c.decodeIfPresent(Set<String>.self, forKey: .sample) ?? []
+      sampleBinned = try c.decodeIfPresent(Set<String>.self, forKey: .sampleBinned) ?? []
+      samplePiles = try c.decodeIfPresent(Set<String>.self, forKey: .samplePiles) ?? []
+    }
 
     func piles(in place: ClearOutPlace) -> [String] {
       piles.compactMap { $0.hasPrefix("\(place.rawValue):") ? String($0.dropFirst(place.rawValue.count + 1)) : nil }
