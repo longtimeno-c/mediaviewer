@@ -44,7 +44,7 @@ void verify(view file) {
     const auto v = mv::meta::c2pa::verify_credentials(
         file, {.check = &stand_in,
                .anchors = trusted ? std::span<const view>(anchors) : std::span<const view>(),
-               .now = 20270101000000});
+               .now = 20270101000000, .stop = {}});
     using mv::meta::c2pa::outcome;
     if (v.what != outcome::matches && v.issuer != mv::meta::c2pa::issuer_state::not_checked) {
       mv::fuzz::meta_fail("verify: an issuer without a match");

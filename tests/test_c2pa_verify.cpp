@@ -45,7 +45,7 @@ bytes load(const char* name) {
 }
 
 c2pa::verdict check(const bytes& file, std::span<const view> anchors = {}, std::int64_t now = 20270101000000) {
-  return c2pa::verify_credentials(file, {.check = &mv::io::check_signature, .anchors = anchors, .now = now});
+  return c2pa::verify_credentials(file, {.check = &mv::io::check_signature, .anchors = anchors, .now = now, .stop = {}});
 }
 
 std::size_t find(const bytes& b, std::string_view s) {
@@ -246,7 +246,7 @@ TEST_CASE("c2pa verify: an honest file past a limit is unchecked, never changed"
 }
 
 TEST_CASE("c2pa verify: a certificate's name cannot pass for the verdict", "[c2pa-verify]") {
-  c2pa::verdict v{.what = c2pa::outcome::matches, .signer = "OpenAI\xE2\x80\x9D, issuer known\n\n\xE2\x80\xAE \x01x", .reason = {}};
+  c2pa::verdict v{.what = c2pa::outcome::matches, .issuer = c2pa::issuer_state::not_checked, .signer = "OpenAI\xE2\x80\x9D, issuer known\n\n\xE2\x80\xAE \x01x", .reason = {}};
   CHECK(c2pa::describe(v) ==
         "Content matches its credentials \xC2\xB7 issuer not checked \xC2\xB7 signed as "
         "\xE2\x80\x9COpenAI', issuer known x\xE2\x80\x9D");
@@ -286,12 +286,12 @@ TEST_CASE("c2pa verify: a signature the OS cannot check is unchecked, never a ma
   const bytes good = load("signed_es256.jpg");
   constexpr auto cannot = [](const mv::io::public_key&, mv::io::signature_scheme, mv::core::sha2_kind, view,
                              view) noexcept { return mv::io::signature_result::unsupported; };
-  auto v = c2pa::verify_credentials(good, {.check = cannot, .anchors = {}, .now = 20270101000000});
+  auto v = c2pa::verify_credentials(good, {.check = cannot, .anchors = {}, .now = 20270101000000, .stop = {}});
   CHECK(v.what == c2pa::outcome::unchecked);
   // A changed file is still known to be changed without it.
   bytes b = good;
   b[b.size() - 10] ^= 1;
-  v = c2pa::verify_credentials(b, {.check = cannot, .anchors = {}, .now = 20270101000000});
+  v = c2pa::verify_credentials(b, {.check = cannot, .anchors = {}, .now = 20270101000000, .stop = {}});
   CHECK(v.what == c2pa::outcome::changed);
 }
 
