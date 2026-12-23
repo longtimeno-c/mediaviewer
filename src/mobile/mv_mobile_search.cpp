@@ -389,6 +389,17 @@ mv_mobile_status mv_mobile_search_run(mv_mobile_library* l, const char* query, u
   });
 }
 
+mv_mobile_status mv_mobile_clearout(mv_mobile_library* l, const char* request, mv_mobile_string_fn visit, void* user) {
+  return guard([&]() -> mv_mobile_status {
+    if (!l || !request || !visit) return MV_MOBILE_ERR_INVALID_ARG;
+    const auto engine = l->current_engine();
+    if (!engine) return MV_MOBILE_ERR_NOT_FOUND;
+    const std::string answer = engine->clearout(request);
+    visit(user, answer.c_str());
+    return MV_MOBILE_OK;
+  });
+}
+
 void mv_mobile_search_cancel(mv_mobile_library* l) {
   if (!l) return;
   try {

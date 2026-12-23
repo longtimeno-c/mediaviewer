@@ -47,9 +47,9 @@ public final class LinkCollections: CollectionsService, @unchecked Sendable {
 
   // MARK: The store
 
-  /// Application Support/albums: kept out of the library folder Forget's core removal clears, and
+  /// Application Support/albums (Caches on an Apple TV): kept out of the library folder Forget's core removal clears, and
   /// removed by Forget all the same (forgetAll).
-  static let folder: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+  static let folder: URL = LibraryStorage.root
     .appendingPathComponent("albums", isDirectory: true)
 
   /// One library's store: Application Support/albums/albums-<library id>.json.

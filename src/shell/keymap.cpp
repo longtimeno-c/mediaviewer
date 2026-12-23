@@ -251,6 +251,10 @@ constexpr slug_row kSlugs[] = {
     {clearout_undo, "clearout_undo"},
     {clearout_keep_like, "clearout_keep_like"},
     {clearout_review, "clearout_review"},
+    {survey_toggle, "survey_toggle"},  // #579
+    {survey_left, "survey_left"},
+    {survey_right, "survey_right"},
+    {survey_open, "survey_open"},
     {geotag_gpx, "geotag_gpx"},
 };
 

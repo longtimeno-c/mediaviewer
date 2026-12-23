@@ -160,6 +160,25 @@ struct SettingsScreen: View {
             }
             .buttonStyle(TileButtonStyle())
             .accessibilityIdentifier("settings.backup")
+            // #832 S7: likely junk on this phone and the server, one card at a time.
+            if !(model.services.clearOut is NoClearOut) {
+              NavigationLink {
+                ClearOutScreen()
+              } label: {
+                HStack {
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text("Clear out").font(.subheadline).foregroundStyle(Theme.title)
+                    Text("Screenshots, recordings and other likely junk").font(.footnote).foregroundStyle(Theme.body)
+                  }
+                  Spacer()
+                  Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.body)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(TileButtonStyle())
+              .accessibilityIdentifier(ClearOutIDs.settingsRow)
+            }
           }
           section("Look") {
             Picker("Appearance", selection: $appearance) {

@@ -1253,6 +1253,7 @@ if(MV_BUILD_TESTS)
   if(TARGET mv_ai)
     include("${CMAKE_CURRENT_LIST_DIR}/mobile-link.cmake")
     add_executable(mv_mobile_link_tests tests/test_mobile_link.cpp tests/test_mobile_backup.cpp tests/test_mobile_albums.cpp
+      tests/test_mobile_clearout.cpp
       src/addons/driftwire/bt_none.cpp
       # The Mac's Photos backup and the iPhone's into one server folder at once (portable engine).
       tests/test_backup_together.cpp src/shell/photos_backup.cpp)

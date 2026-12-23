@@ -10,6 +10,7 @@ audio, PDF and Office documents in one window, with on-device search, editing an
 | Windows | Shipping | Win32 host + C# WinUI 3 chrome (`src.managed`), Direct3D 11 |
 | macOS | Shipping | AppKit host + SwiftUI chrome (`src.swift`), Metal |
 | iPhone / iPad | TestFlight | `src.ios`: searches the library on the phone, streams from a home server |
+| Apple TV | Early | `src.ios/TV`: browse and slideshow of the same library (`docs/plans/apple-tv.md`) |
 | Linux | Early | The present lab (Wayland, EGL/OpenGL) and the `driftwire` CLI; Qt/QML chrome planned |
 
 ## Stack
@@ -78,7 +79,7 @@ macOS, Linux, iOS, packaging and the performance harnesses are in `docs/DEVELOPM
 ## CI
 
 `.github/workflows/ci.yml`: Windows (MSVC Release and Debug, clang-cl, ASan), macOS, a portable
-Linux core under ASan/UBSan, the Linux present lab, the iPhone engines (`ios-core`; the app in
+Linux core under ASan/UBSan, the Linux present lab, the iPhone and Apple TV engines (`ios-core`; the app in
 `src.ios` is not built or tested in CI), both chromes, fuzzers, and frame-time gates on
 self-hosted GPU runners. The `policy` job runs the scripts in `tools/`:
 

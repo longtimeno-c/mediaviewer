@@ -399,6 +399,14 @@ constexpr binding kBindings[] = {
     row(C('S'), mod_none, kReview, edge, clearout_skip),
     row(C('Z'), mod_ctrl, kReview, edge, clearout_undo),
     row(C('K'), mod_shift, kReview, edge, clearout_keep_like),
+    // Issue #579: survey. Shift+G in and out; the arrows and Enter are its
+    // own; everything else falls through to browse (key_router.cpp).
+    row(C('G'), mod_shift, kBrowse | kSurvey, edge, survey_toggle),
+    row(key::left, mod_none, kSurvey, repeat, survey_left),
+    row(key::right, mod_none, kSurvey, repeat, survey_right),
+    row(key::up, mod_none, kSurvey, repeat, gallery_up),  // a grid's rows, as in the gallery
+    row(key::down, mod_none, kSurvey, repeat, gallery_down),
+    row(key::enter, mod_none, kSurvey, edge, survey_open),
     // #813: Geotag from a GPX track (G for GPX; Ctrl+G is go-to).
     row(C('G'), mod_ctrl | mod_shift, kViewing, edge, geotag_gpx),
 };
@@ -653,6 +661,10 @@ constexpr command_info kCommands[] = {
     {clearout_undo, "Undo decision (Clear out)"},
     {clearout_keep_like, "Keep all like this (Clear out)"},
     {clearout_review, "Clear-out review", true},
+    {survey_toggle, "Survey"},
+    {survey_left, "Survey: focus left"},
+    {survey_right, "Survey: focus right"},
+    {survey_open, "Survey: open focused"},
     {geotag_gpx, "Geotag from GPX track…"},
 };
 

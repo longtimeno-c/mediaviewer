@@ -94,6 +94,7 @@
 #include "shell/gesture.h"
 #include "shell/cull_hud.h"
 #include "gfx/view_aids.h"  // issue #581
+#include "shell/survey.h"  // issue #579
 #include "shell/key_router.h"
 #include "shell/command_coverage.h"
 #include "shell/keymap.h"
@@ -667,6 +668,13 @@ struct app_state {
   // docs/design/16 marks, copy, move. Marks are UI-thread state keyed by path; the
   // file work runs on files' own I/O worker and reports back by message.
   mv::shell::mark_set marks;
+  // Issue #579: survey's stops (folder indices when it began) and their
+  // paths, which stay the truth if a relist moves the indices.
+  struct survey_state {
+    std::vector<std::uint32_t> items;
+    std::vector<std::string> paths;
+    std::uint64_t token = 0;
+  } survey;
   // Issue #413: the gallery's shift-click range: paths in the grid's order,
   // and the cell selected when it was made. Live only while the gallery is up
   // and that cell is still selected (selection_targets), so any other
@@ -1726,6 +1734,11 @@ bool inspector_folded(const app_state& app, int client_width, std::uint32_t dpi)
 int filmstrip_width_px(const app_state& app, int client_width, std::uint32_t dpi) noexcept;
 void layout_panels(app_state* app) noexcept;
 void pane_relayout(app_state* app) noexcept;
+// Issue #579: survey (defined beside folder_select).
+void survey_marks_refresh(app_state* app);
+void survey_selection_changed(app_state* app);
+mv::shell::view_state view_state_of(app_state* app) noexcept;
+bool set_level(app_state* app) noexcept;
 
 // ---- PR 9: metadata for the overlays ---------------------------------------
 
@@ -1827,6 +1840,12 @@ void request_metadata_now(app_state* app) {
 }
 
 void metadata_ready(app_state* app) {
+  // Issue #579: survey's cells' marks arrive by the same message.
+  if (app->input.survey) {
+    survey_marks_refresh(app);
+    ++app->input.activity_seq;
+    publish(app);
+  }
   if (app->meta_record || !metadata_wanted(app)) return;
   mv::io::dir_entry entry;
   if (!current_dir_entry(app, entry)) return;
@@ -1850,6 +1869,7 @@ void metadata_selection_changed(app_state* app) {
   }
   if (metadata_wanted(app)) ::SetTimer(app->window, kMetaTimerId, kMetaDebounceMs, nullptr);
   push_meta_pane(app);
+  survey_selection_changed(app);  // issue #579
 }
 
 // ---- #345: the AI-generated badge -------------------------------------------
@@ -2040,6 +2060,7 @@ void cull_hud_publish(app_state* app, const std::string& path, bool flash) {
   app->input.meta.rating = static_cast<std::int8_t>(meta_rating_now(app, path));
   app->input.meta.label = mv::shell::cull_label_of(meta_label_now(app, path));
   app->input.meta.cull_known = true;
+  survey_marks_refresh(app);  // issue #579: the focused cell's line follows
   if (flash && (app->fullscreen || app->show.active())) {
     app->input.cull_flash_until_ms = mv::shell::steady_ms() + mv::shell::kCullFlashMs;
   }
@@ -4814,6 +4835,193 @@ void folder_select(app_state* app, std::uint32_t index) {
     ++app->input.activity_seq;
     publish(app);
   }
+}
+
+// ---- Issue #579: survey (Shift+G, docs/design/16 "Survey") -------------------------
+// The marked stills, or the still on screen and its neighbours, side by side.
+// The focused cell is the current item (folder_select), so the cull keys,
+// the pane and the HUD all act on it unchanged; the grid's textures are the
+// session's (mv::abi::request_survey), held for survey's life.
+
+// A cell's texture edge: a 3x3 cell is about a third of the screen.
+constexpr std::uint32_t survey_cell_edge(std::size_t n) noexcept { return n <= 4 ? 2048u : 1600u; }
+
+bool survey_item_is_still(app_state* app, std::uint32_t index) {
+  mv_folder_item rec{};
+  if (mv_folder_item_at(app->session, index, &rec) != MV_OK) return false;
+  if ((rec.flags & 0x4u) != 0) return false;  // a clip, by extension
+  const std::string path = item_path_at(app, index);
+  return !path.empty() && !mv::io::is_document_name(path) && !mv::shell::is_video_name(path);
+}
+
+// Where `path` is in the folder now: `hint` first, then a walk (a relist).
+bool survey_index_of(app_state* app, const std::string& path, std::uint32_t hint, std::uint32_t& out) {
+  std::uint32_t count = 0;
+  if (mv_folder_count(app->session, &count) != MV_OK) return false;
+  if (hint < count && item_path_at(app, hint) == path) {
+    out = hint;
+    return true;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    if (item_path_at(app, i) == path) {
+      out = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Each cell's rating / label for the overlay: a write still queued wins, then
+// the focused cell's own record (what the HUD shows), then the cull cache. A
+// cell not read yet is read on the pool; kMsgMetaReady brings it back here.
+void survey_marks_refresh(app_state* app) {
+  if (!app->input.survey) return;
+  const std::size_t n = app->survey.paths.size();
+  std::vector<mv::io::dir_entry> entries(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    entries[i].path_utf8 = app->survey.paths[i];
+    mv_folder_item rec{};
+    if (mv_folder_item_at(app->session, app->survey.items[i], &rec) == MV_OK) {
+      const mv::shell::file_stamp stamp =
+          app->restamped.resolve(entries[i].path_utf8, {rec.size_bytes, rec.mtime_unix});
+      entries[i].size = stamp.size;
+      entries[i].mtime_unix = stamp.mtime_unix;
+    }
+  }
+  const auto cached = app->meta.cull_marks_of(entries);
+  std::vector<mv::io::dir_entry> missing;
+  for (std::size_t i = 0; i < n && i < app->input.survey_marks.size(); ++i) {
+    auto& m = app->input.survey_marks[i];
+    const std::string& path = entries[i].path_utf8;
+    if (i == app->input.survey_focus && app->input.meta.cull_known) {
+      m = {app->input.meta.rating, app->input.meta.label, true};
+      continue;
+    }
+    if (i < cached.size() && cached[i]) {
+      const auto label = static_cast<std::uint8_t>(cached[i]->label);
+      m = {cached[i]->rating, static_cast<std::uint8_t>(label <= 5 ? label : 0), true};
+    } else {
+      missing.push_back(entries[i]);
+    }
+    if (const auto r = app->meta_writer.pending_rating(path)) {
+      m.rating = static_cast<std::int8_t>(*r);
+      m.known = true;
+    }
+    if (auto l = app->meta_writer.pending_label(path)) {
+      m.label = mv::shell::cull_label_of(*l);
+      m.known = true;
+    }
+  }
+  if (!missing.empty()) {
+    const HWND hwnd = app->window;
+    app->meta.resolve_cull_marks(std::move(missing), app->jobs, [hwnd] {
+      if (hwnd) ::PostMessageW(hwnd, kMsgMetaReady, 0, 0);
+    });
+  }
+}
+
+void survey_end(app_state* app) {
+  if (!app->input.survey) return;
+  app->input.survey = false;
+  app->input.survey_count = 0;
+  app->input.survey_focus = 0;
+  app->input.survey_marks = {};
+  app->survey.items.clear();
+  app->survey.paths.clear();
+  ++app->survey.token;
+  app->input.survey_token = app->survey.token;
+  // Drops the cells' textures and stops their jobs.
+  mv::abi::request_survey(app->session, nullptr, 0, 0, app->survey.token);
+  (void)set_level(app);
+}
+
+void survey_begin(app_state* app) {
+  std::uint32_t current = 0;
+  if (!selected_index(app, current) || view_state_of(app).item != mv::shell::item_kind::still) {
+    notice_show(app, "Survey lays out stills: open a photo first");
+    return;
+  }
+  std::uint32_t count = 0;
+  if (mv_folder_count(app->session, &count) != MV_OK) return;
+  // The marked stills when anything is marked, else the stills around this one.
+  std::vector<std::uint32_t> candidates;
+  if (!app->marks.empty()) {
+    for (std::uint32_t i = 0; i < count; ++i) {
+      if (app->marks.contains(item_path_at(app, i)) && survey_item_is_still(app, i)) candidates.push_back(i);
+    }
+  }
+  const bool from_marks = !candidates.empty();
+  if (!from_marks) {
+    std::vector<std::uint32_t> before;
+    for (std::uint32_t i = current; i-- > 0 && before.size() < mv::shell::kSurveyMaxCells - 1;) {
+      if (survey_item_is_still(app, i)) before.push_back(i);
+    }
+    candidates.assign(before.rbegin(), before.rend());
+    for (std::uint32_t i = current; i < count && candidates.size() < before.size() + mv::shell::kSurveyMaxCells; ++i) {
+      if (i == current || survey_item_is_still(app, i)) candidates.push_back(i);
+    }
+  }
+  const mv::shell::survey_pick_result pick = mv::shell::survey_pick(candidates, current);
+  if (pick.items.size() < 2) {
+    notice_show(app, "Survey needs two or more stills: mark them, or open a folder with more");
+    return;
+  }
+  // Survey replaces compare's two-up; a pin would outlive what it compares.
+  if (app->input.compare_pinned) ++app->input.compare_pin_seq;
+  app->input.compare = false;
+  app->input.compare_pinned = false;
+  app->survey.items = pick.items;
+  app->survey.paths.clear();
+  for (std::uint32_t i : pick.items) app->survey.paths.push_back(item_path_at(app, i));
+  ++app->survey.token;
+  app->input.survey = true;
+  app->input.survey_count = static_cast<std::uint8_t>(pick.items.size());
+  app->input.survey_focus = static_cast<std::uint8_t>(pick.focus);
+  app->input.survey_token = app->survey.token;
+  app->input.survey_marks = {};
+  std::vector<const char*> cstrs;
+  for (const std::string& p : app->survey.paths) cstrs.push_back(p.c_str());
+  mv::abi::request_survey(app->session, cstrs.data(), static_cast<std::uint32_t>(cstrs.size()),
+                          survey_cell_edge(cstrs.size()), app->survey.token);
+  if (pick.items[static_cast<std::size_t>(pick.focus)] != current) {
+    folder_select(app, pick.items[static_cast<std::size_t>(pick.focus)]);
+  }
+  survey_marks_refresh(app);
+  notice_show(app, from_marks ? "Survey of the marked stills: arrows move, Enter opens, Esc leaves"
+                              : "Survey: arrows move, Enter opens, Esc leaves");
+  (void)set_level(app);
+}
+
+bool survey_move_focus(app_state* app, mv::shell::survey_dir d) {
+  if (!app->input.survey) return false;
+  const int n = app->input.survey_count;
+  const int from = app->input.survey_focus;
+  const int to = mv::shell::survey_move(from, d, mv::shell::survey_cols(n), n);
+  if (to == from) return true;
+  // The cell left keeps what the HUD last showed for it.
+  if (app->input.meta.cull_known && from < static_cast<int>(app->input.survey_marks.size())) {
+    app->input.survey_marks[static_cast<std::size_t>(from)] = {app->input.meta.rating, app->input.meta.label, true};
+  }
+  std::uint32_t index = 0;
+  if (!survey_index_of(app, app->survey.paths[static_cast<std::size_t>(to)],
+                       app->survey.items[static_cast<std::size_t>(to)], index)) {
+    survey_end(app);  // the file left the folder
+    return true;
+  }
+  app->survey.items[static_cast<std::size_t>(to)] = index;
+  app->input.survey_focus = static_cast<std::uint8_t>(to);
+  folder_select(app, index);
+  survey_marks_refresh(app);
+  return set_level(app);
+}
+
+// A selection made some other way (the filmstrip, the gallery, a relist) that
+// is not the focused cell's file ends survey.
+void survey_selection_changed(app_state* app) {
+  if (!app->input.survey) return;
+  const std::size_t f = app->input.survey_focus;
+  if (f < app->survey.paths.size() && current_item_path(app) == app->survey.paths[f]) return;
+  survey_end(app);
 }
 
 // The "Press T" filmstrip hint (shell/filmstrip_hint.h, docs/design/16): what the
@@ -8902,6 +9110,7 @@ mv::shell::view_state view_state_of(app_state* app) noexcept {
   s.tool_pending = tool_pending(app);
   s.compare = app->input.compare;  // issue #578: Esc unpins, then leaves compare
   s.compare_pinned = app->input.compare_pinned;
+  s.survey = app->input.survey;  // issue #579
   return s;
 }
 
@@ -9600,6 +9809,9 @@ void walk_back(app_state* app, mv::shell::back_target target) noexcept {
     case back_target::review:  // #832 S2: the chrome shows the pile summary again
       app->clearout_review = false;
       (void)app->chrome.show_addon(static_cast<std::int32_t>(mv::shell::addon_family::ai), 13, "{}");  // SearchCommand.ClearOutLeave
+      return;
+    case back_target::survey:
+      survey_end(app);
       return;
     case back_target::game:
       app->game_on = false;
@@ -11547,6 +11759,10 @@ bool run_canvas_command(app_state* app, mv::shell::command_id command) noexcept 
       return true;
     case gallery_up:
     case gallery_down: {
+      // Issue #579: survey's up / down move its focus ring a row.
+      if (app->input.survey && !app->gallery_visible) {
+        return survey_move_focus(app, command == gallery_up ? mv::shell::survey_dir::up : mv::shell::survey_dir::down);
+      }
       if (!app->gallery_visible) return false;
       gallery_move_rows(app, command == gallery_up ? -1 : 1);
       return true;
@@ -11664,6 +11880,18 @@ bool run_canvas_command(app_state* app, mv::shell::command_id command) noexcept 
       // still is up (shell/compare.h), so on a clip this just arms or clears it.
       app->input.compare = !app->input.compare;
       return set_level(app);
+    // Issue #579: survey.
+    case survey_toggle:
+      if (app->input.survey) survey_end(app);
+      else survey_begin(app);
+      return true;
+    case survey_left: return survey_move_focus(app, mv::shell::survey_dir::left);
+    case survey_right: return survey_move_focus(app, mv::shell::survey_dir::right);
+    case survey_open:
+      // The focused still is already current: leave the grid, at fit.
+      survey_end(app);
+      app->zoom_intent_tick = 0;
+      return bump_input(app, app->input.fit_seq);
     case compare_pin:
       // Issue #578: pin the still on screen as compare's left half (turning
       // compare on), or drop the pin. The render thread shares the resident
@@ -12482,7 +12710,8 @@ bool handle_app_key(app_state* app, const MSG& msg) noexcept {
   if (!routed.handled) return false;
   // S3: tool mode refused the key (blocked_in_tool): say why, once.
   if (routed.blocked) {
-    tool_blocked(app);
+    if (app->input.survey) notice_show(app, "Leave survey first (Shift+G or Esc)");  // issue #579
+    else tool_blocked(app);
     return true;
   }
   // Issue #38: a transport key also wakes the controls. The key still runs

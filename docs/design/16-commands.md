@@ -181,6 +181,7 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | *(unbound)* | Viewing | **Wider / Narrower side pane** (`pane_wider` / `pane_narrower`): right column ±40, 280–720 ([20](20-edit-workspace.md) "The right column") |
 | `S` | browse, video, island | Sticky zoom on advance |
 | `C` | Viewing | Clipping: off → blinking → **steady** → off (issue #581). Steady shows the same red and blue without flashing and idles |
+| `Shift+G` | browse, survey | **Survey** (issue #579, below): the marked stills, or this one and its neighbours, side by side; again (or `Esc`) leaves |
 | `Shift+P` | Viewing | **View aids** (issue #581): focus peaking → red → green → blue → luma → normal. A pill at the top of the canvas names what is on; View ▸ Cycle View Aids on the Mac |
 | `O` | Viewing | On-canvas info overlay (filename, index, exposure triangle), an RGB + luma histogram with the clipped / crushed share (top-right), and the cull HUD (below) |
 | `Shift+O` | Viewing | AF-point quads from maker notes already read |
@@ -194,6 +195,24 @@ Windows-style; on macOS read `⌘` for `Ctrl`.
 | `P` | browse | **Pin compare reference** (issue #578): the still on screen becomes the left half, and compare comes up; `P` again unpins. View ▸ Pin Compare Reference on the Mac |
 | `;` | browse, video | Play a Live Photo's motion once with audio; `;`, `Esc` or navigation return early. Mac: not built |
 | `Ctrl+Shift+A` | all | Always on top (`HWND_TOPMOST`) |
+
+**Survey** (issue #579, `shell/survey.h`, a mode layered over browse). `Shift+G` lays out up to
+nine stills on the canvas: the marked ones when anything is marked (the nine around the current
+one when more are), else the still on screen and its neighbours. One cell (two side by side, four
+2×2, more 3×3, a short last row centred) is a blit of its own texture at fit in its own viewport,
+all in one present. The arrows move an accent ring; the focused cell **is the
+current item**, so `X`, `U`, the ratings and labels, the pane and the cull HUD act on it with no
+second code path, and `Enter` leaves the grid with it one-up at fit. `Esc` (or `Shift+G`) leaves
+with it current. Walking off the grid, turning or binning a photo is refused ("Leave survey
+first"); choosing another item some other way (filmstrip, gallery) ends survey. Each cell shows
+its rating and label; a rejected cell is dimmed. **Textures**: the host asks once per survey
+(`mv::abi::request_survey` on Windows, `present_lab_mac::load_survey`): a still in the viewer
+LRU / still cache is shared at once and held for survey's life whatever the cache evicts; any
+other posts its cached JPEG-512 and then a decode at the cell's size (2048 px for up to four
+cells, 1600 for nine; a RAW's embedded preview, a JPEG at the coarsest DCT scale), both on
+background jobs so a focus move's navigation does not cancel them, and neither enters the LRU:
+the 512 MB budget is unchanged. A still grid presents nothing; each cell landing is one frame.
+Linux: the GLSL twin is owed with its halves.
 
 **View aids** (issue #581, `gfx/view_aids.h`, the tokens in `gfx/view_aids_tokens.h` shared by
 `blit.hlsl`, the MSL in `blit_metal.mm` and the C++ tests). One cbuffer value each, `view_mode`

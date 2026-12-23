@@ -5,6 +5,7 @@
 // is on this queue, never the main thread.
 import CMobileLink
 import Foundation
+import MobileKit
 
 let linkNetQueue = DispatchQueue(label: "mediaviewer.link.net", qos: .userInitiated, attributes: .concurrent)
 
@@ -132,7 +133,7 @@ func withLinkCancel<T>(_ body: (LinkCancel) async -> T) async -> T {
 /// The folders the core and caches use, all excluded from iCloud backup (§8.3). Naming them touches
 /// nothing; `prepare()` makes them, and runs on every open, since Forget removes them.
 enum LinkFolders {
-  static let library: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+  static let library: URL = LibraryStorage.root
     .appendingPathComponent("library", isDirectory: true)
   static let thumbs = cache("thumbs")
   static let originals = cache("originals")

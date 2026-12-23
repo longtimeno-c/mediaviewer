@@ -499,6 +499,12 @@ class present_lab {
   // the current one, so the soak measures two full draws with one file).
   void draw_compare_left(const input_snapshot& snapshot, double elapsed,
                          const float theme_rgb[3]) noexcept;
+  // Issue #579: survey's cells, one blit each into its own viewport, and the
+  // fitted picture rects the overlay rings (shell/survey.h).
+  void draw_survey(const input_snapshot& snapshot, double elapsed, const float theme_rgb[3]) noexcept;
+  [[nodiscard]] const image::gpu_image* survey_cell_image(const input_snapshot& snapshot, int i) const noexcept;
+  std::array<mv::abi::gpu_image_ptr, 9> survey_cells_;
+  std::uint64_t survey_token_ = 0;
   // docs/design/20 "Compare": the before/after split. `side_image_` is the
   // session's side still (mv::abi::take_side_still: an Enhance result's
   // source) and the request it answers; `seen_before_` the split last drawn,

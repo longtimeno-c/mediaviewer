@@ -1,0 +1,441 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		BB0000000000000000000011 /* TVUI in Frameworks */ = {isa = PBXBuildFile; productRef = BB0000000000000000000021 /* TVUI */; };
+		BB0000000000000000000012 /* MobileKit in Frameworks */ = {isa = PBXBuildFile; productRef = BB0000000000000000000022 /* MobileKit */; };
+		BB0000000000000000000013 /* MobileCore in Frameworks */ = {isa = PBXBuildFile; productRef = BB0000000000000000000023 /* MobileCore */; };
+		BB0000000000000000000014 /* MobileLink in Frameworks */ = {isa = PBXBuildFile; productRef = BB0000000000000000000024 /* MobileLink */; };
+		BB0000000000000000000015 /* LiveServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000035 /* LiveServices.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		BB0000000000000000000031 /* MediaViewer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MediaViewer.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0000000000000000000035 /* LiveServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveServices.swift; path = ../App/MediaViewer/LiveServices.swift; sourceTree = "<group>"; };
+		BB0000000000000000000036 /* MediaViewerTV.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = MediaViewerTV.xcconfig; path = ../Config/MediaViewerTV.xcconfig; sourceTree = "<group>"; };
+		BB0000000000000000000037 /* MediaViewerTV.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = MediaViewerTV.plist; path = App/Info/MediaViewerTV.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		BB0000000000000000000041 /* App/MediaViewerTV */ = {isa = PBXFileSystemSynchronizedRootGroup; path = App/MediaViewerTV; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		BB0000000000000000000051 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB0000000000000000000011 /* TVUI in Frameworks */,
+				BB0000000000000000000012 /* MobileKit in Frameworks */,
+				BB0000000000000000000013 /* MobileCore in Frameworks */,
+				BB0000000000000000000014 /* MobileLink in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		BB0000000000000000000061 = {
+			isa = PBXGroup;
+			children = (
+				BB0000000000000000000036 /* MediaViewerTV.xcconfig */,
+				BB0000000000000000000037 /* MediaViewerTV.plist */,
+				BB0000000000000000000041 /* App/MediaViewerTV */,
+				BB0000000000000000000063 /* Shared with the iPhone app */,
+				BB0000000000000000000062 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		BB0000000000000000000062 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000000000000000000031 /* MediaViewer.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		BB0000000000000000000063 /* Shared with the iPhone app */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000000000000000000035 /* LiveServices.swift */,
+			);
+			name = "Shared with the iPhone app";
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		BB0000000000000000000071 /* MediaViewerTV */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BB0000000000000000000091 /* Build configuration list for PBXNativeTarget "MediaViewerTV" */;
+			buildPhases = (
+				BB00000000000000000001F2 /* Build the C++ core */,
+				BB0000000000000000000081 /* Sources */,
+				BB0000000000000000000051 /* Frameworks */,
+				BB00000000000000000001F3 /* Licence check */,
+				BB0000000000000000000083 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				BB0000000000000000000041 /* App/MediaViewerTV */,
+			);
+			name = MediaViewerTV;
+			packageProductDependencies = (
+				BB0000000000000000000021 /* TVUI */,
+				BB0000000000000000000022 /* MobileKit */,
+				BB0000000000000000000023 /* MobileCore */,
+				BB0000000000000000000024 /* MobileLink */,
+			);
+			productName = MediaViewerTV;
+			productReference = BB0000000000000000000031 /* MediaViewer.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		BB0000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+			};
+			buildConfigurationList = BB0000000000000000000093 /* Build configuration list for PBXProject "MediaViewerTV" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = BB0000000000000000000061;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				BB0000000000000000000005 /* XCLocalSwiftPackageReference "TVPackage" */,
+				BB0000000000000000000006 /* XCLocalSwiftPackageReference "../MobilePackage" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = BB0000000000000000000062 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				BB0000000000000000000071 /* MediaViewerTV */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		BB0000000000000000000083 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		BB00000000000000000001F2 /* Build the C++ core */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Build the C++ core";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "exec \"$SRCROOT/../../tools/ios/build-core.sh\"\n";
+		};
+		BB00000000000000000001F3 /* Licence check */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Licence check";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# A debug build links the app into a debug dylib the check cannot see through.\n[ \"$CONFIGURATION\" = Release ] || exit 0\nexec \"$SRCROOT/../../build-ios-$PLATFORM_NAME/ios-licence-check.sh\" --binary \"$TARGET_BUILD_DIR/$WRAPPER_NAME\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		BB0000000000000000000081 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB0000000000000000000015 /* LiveServices.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		BB00000000000000000000A1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = appletvos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TVOS_DEPLOYMENT_TARGET = 18.0;
+			};
+			name = Debug;
+		};
+		BB00000000000000000000A2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				SDKROOT = appletvos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				TVOS_DEPLOYMENT_TARGET = 18.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		BB00000000000000000000B1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = BB0000000000000000000036 /* MediaViewerTV.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = App/Info/MediaViewerTV.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = MediaViewer;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				"OTHER_LDFLAGS[sdk=appletvsimulator*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_link.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_albums.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_vpn_code.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_search.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_ai_engine.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_infer.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_model_fetch.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_driftwire_engine.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_wire.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_catalogue.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_sha256.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/vcpkg_installed/arm64-tvos-simulator/lib/libsqlite3.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/vcpkg_installed/arm64-tvos-simulator/lib/libsodium.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/vcpkg_installed/arm64-tvos-simulator/lib/libblake3.a",
+					"-lc++",
+					"-lz",
+					"-framework",
+					Foundation,
+					"-framework",
+					UIKit,
+					"-framework",
+					Network,
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					SystemConfiguration,
+				);
+				"OTHER_LDFLAGS[sdk=appletvos*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_link.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_albums.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_vpn_code.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_search.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_ai_engine.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_infer.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_model_fetch.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_driftwire_engine.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_wire.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_catalogue.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_sha256.a",
+					"$(SRCROOT)/../../build-ios-appletvos/vcpkg_installed/arm64-tvos/lib/libsqlite3.a",
+					"$(SRCROOT)/../../build-ios-appletvos/vcpkg_installed/arm64-tvos/lib/libsodium.a",
+					"$(SRCROOT)/../../build-ios-appletvos/vcpkg_installed/arm64-tvos/lib/libblake3.a",
+					"-lc++",
+					"-lz",
+					"-framework",
+					Foundation,
+					"-framework",
+					UIKit,
+					"-framework",
+					Network,
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					SystemConfiguration,
+				);
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				PRODUCT_NAME = MediaViewer;
+				TARGETED_DEVICE_FAMILY = 3;
+			};
+			name = Debug;
+		};
+		BB00000000000000000000B2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = BB0000000000000000000036 /* MediaViewerTV.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = App/Info/MediaViewerTV.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = MediaViewer;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				"OTHER_LDFLAGS[sdk=appletvsimulator*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_link.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_albums.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_vpn_code.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_mobile_search.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_ai_engine.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_infer.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_model_fetch.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_driftwire_engine.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_wire.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_catalogue.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/libmv_sha256.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/vcpkg_installed/arm64-tvos-simulator/lib/libsqlite3.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/vcpkg_installed/arm64-tvos-simulator/lib/libsodium.a",
+					"$(SRCROOT)/../../build-ios-appletvsimulator/vcpkg_installed/arm64-tvos-simulator/lib/libblake3.a",
+					"-lc++",
+					"-lz",
+					"-framework",
+					Foundation,
+					"-framework",
+					UIKit,
+					"-framework",
+					Network,
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					SystemConfiguration,
+				);
+				"OTHER_LDFLAGS[sdk=appletvos*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_link.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_albums.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_vpn_code.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_mobile_search.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_ai_engine.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_infer.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_model_fetch.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_driftwire_engine.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_wire.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_catalogue.a",
+					"$(SRCROOT)/../../build-ios-appletvos/libmv_sha256.a",
+					"$(SRCROOT)/../../build-ios-appletvos/vcpkg_installed/arm64-tvos/lib/libsqlite3.a",
+					"$(SRCROOT)/../../build-ios-appletvos/vcpkg_installed/arm64-tvos/lib/libsodium.a",
+					"$(SRCROOT)/../../build-ios-appletvos/vcpkg_installed/arm64-tvos/lib/libblake3.a",
+					"-lc++",
+					"-lz",
+					"-framework",
+					Foundation,
+					"-framework",
+					UIKit,
+					"-framework",
+					Network,
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					SystemConfiguration,
+				);
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				PRODUCT_NAME = MediaViewer;
+				TARGETED_DEVICE_FAMILY = 3;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		BB0000000000000000000091 /* Build configuration list for PBXNativeTarget "MediaViewerTV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB00000000000000000000B1 /* Debug */,
+				BB00000000000000000000B2 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		BB0000000000000000000093 /* Build configuration list for PBXProject "MediaViewerTV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB00000000000000000000A1 /* Debug */,
+				BB00000000000000000000A2 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		BB0000000000000000000005 /* XCLocalSwiftPackageReference "TVPackage" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = TVPackage;
+		};
+		BB0000000000000000000006 /* XCLocalSwiftPackageReference "../MobilePackage" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../MobilePackage;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		BB0000000000000000000021 /* TVUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = TVUI;
+		};
+		BB0000000000000000000022 /* MobileKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MobileKit;
+		};
+		BB0000000000000000000023 /* MobileCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MobileCore;
+		};
+		BB0000000000000000000024 /* MobileLink */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MobileLink;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = BB0000000000000000000001 /* Project object */;
+}

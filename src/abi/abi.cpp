@@ -198,6 +198,19 @@ struct mv_session {
     std::uint64_t token = 0;
   };
   std::atomic<side_still*> side_ready{nullptr};
+  // Issue #579: survey's cells, each a texture for one slot of the request
+  // `token` names. Posted by request_survey (an LRU hit at once) and its
+  // background jobs (the disk thumbnail, then a cell-sized decode); the render
+  // thread drains them with take_survey_cell. A newer request (or end) moves
+  // survey_token on, and the jobs of an older one stop at their next check.
+  struct survey_cell {
+    std::unique_ptr<mv::image::gpu_image> gpu;
+    std::uint64_t token = 0;
+    std::uint32_t slot = 0;
+  };
+  std::mutex survey_mutex;
+  std::vector<survey_cell> survey_ready;
+  std::atomic<std::uint64_t> survey_token{0};
   std::shared_ptr<mv::image::display_image> cpu;
   // The CPU pyramid of `cpu` when it is a tiled image, so a device rebuild
   // re-creates the overview without rebuilding the pyramid.
@@ -2241,6 +2254,10 @@ mv_status MV_CALL mv_session_release(mv_session_t session) {
     session->thumbs.close();
     delete session->ready.exchange(nullptr, std::memory_order_acq_rel);
     delete session->side_ready.exchange(nullptr, std::memory_order_acq_rel);
+    {
+      std::lock_guard survey_lock(session->survey_mutex);
+      session->survey_ready.clear();
+    }
     session->tile_service.reset();  // joins; reads jobs' generation until then
     if (session->completion_event) ::CloseHandle(session->completion_event);
     if (session->image_ready_event) ::CloseHandle(session->image_ready_event);
@@ -3941,6 +3958,12 @@ void detach_device(mv_session_t session) {
   session->jobs.bump_generation();
   delete session->ready.exchange(nullptr, std::memory_order_acq_rel);
   delete session->side_ready.exchange(nullptr, std::memory_order_acq_rel);
+  {
+    // Issue #579: survey textures belong to this device; the host asks again.
+    session->survey_token.fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard survey_lock(session->survey_mutex);
+    session->survey_ready.clear();
+  }
   std::lock_guard lock(session->device_mutex);
   session->device.Reset();
 }
@@ -3999,6 +4022,124 @@ void request_side_still(mv_session_t session, const char* utf8_path, std::uint64
   } catch (...) {
     // No memory for the request: the split shows no before.
   }
+}
+
+namespace {
+void post_survey_cell(mv_session* session, std::unique_ptr<mv::image::gpu_image> gpu, std::uint64_t token,
+                      std::uint32_t slot) {
+  if (session->survey_token.load(std::memory_order_acquire) != token) return;
+  try {
+    std::lock_guard lock(session->survey_mutex);
+    session->survey_ready.push_back({std::move(gpu), token, slot});
+  } catch (...) {
+    return;  // no memory: the cell stays as it was
+  }
+  if (session->image_ready_event) ::SetEvent(session->image_ready_event);
+}
+
+// Pixels already decoded (the cached JPEG-512, or the cell-sized decode) up
+// as one texture with its mips, for slot `slot` of request `token`.
+status upload_survey_cell(mv_session* session, mv::image::display_image&& cpu, std::uint64_t token,
+                          std::uint32_t slot, mv::image::gpu_quality quality, const mv::job_context& ctx) {
+  auto dev = session->copy_device();
+  if (!dev) return status::device_lost;
+  auto uploaded = mv::image::upload(dev.Get(), cpu, mv::background_generation, &ctx, 0);
+  if (!uploaded) return uploaded.error();
+  auto gpu = std::make_unique<mv::image::gpu_image>(std::move(uploaded).value());
+  gpu->quality = quality;
+  post_survey_cell(session, std::move(gpu), token, slot);
+  return status::ok;
+}
+}  // namespace
+
+void request_survey(mv_session_t session, const char* const* utf8_paths, std::uint32_t count,
+                    std::uint32_t cell_edge, std::uint64_t token) noexcept {
+  if (!session) return;
+  session->survey_token.store(token, std::memory_order_release);
+  {
+    std::lock_guard lock(session->survey_mutex);
+    session->survey_ready.clear();
+  }
+  if (!utf8_paths || count == 0) return;
+  cell_edge = std::clamp<std::uint32_t>(cell_edge, mv::image::kThumbLongEdge, 4096);
+  try {
+    for (std::uint32_t slot = 0; slot < count && slot < 9; ++slot) {
+      if (!utf8_paths[slot] || !*utf8_paths[slot]) continue;
+      std::string path(utf8_paths[slot]);
+      // Resident in the viewer LRU: the full texture, shared, at once. The
+      // clone holds the texture for survey's life whatever the LRU evicts
+      // (issue #579 "hold refs for the mode's duration"); the LRU's own
+      // budget is unchanged.
+      std::unique_ptr<mv::image::gpu_image> hit;
+      {
+        std::lock_guard lock(session->lru_mutex);
+        for (const auto& s : session->lru) {
+          if (s.path != path || !s.gpu) continue;
+          hit = clone_gpu(*s.gpu);
+          hit->tiles.reset();
+          break;
+        }
+      }
+      if (hit) {
+        hit->quality = mv::image::gpu_quality::full;
+        post_survey_cell(session, std::move(hit), token, slot);
+        continue;
+      }
+      // Else, in the background (a focus move navigates, and must not cancel
+      // the grid): the cached JPEG-512 first, then a decode at the cell's size
+      // (a RAW's embedded preview, a JPEG at the coarsest DCT scale). Neither
+      // goes into the LRU, so prefetch never has to make room for them.
+      (void)session->jobs.submit_front(
+          mv::background_generation,
+          [session, path = std::move(path), token, slot, cell_edge](const mv::job_context& ctx) -> status {
+            auto live = [&] { return session->survey_token.load(std::memory_order_acquire) == token &&
+                                     !session->closing.load(std::memory_order_acquire); };
+            if (!live()) return status::cancelled;
+            if (session->thumbs.is_open()) {
+              if (auto st = mv::io::stat_path(path)) {
+                const mv::image::thumb_key key{path, st.value().mtime_unix, st.value().size};
+                auto hit = session->thumbs.lookup_unverified(key);
+                if (hit && !hit.value().empty()) {
+                  if (auto bytes = mv::io::read_all(hit.value())) {
+                    if (auto decoded = mv::image::decode_bytes(bytes.value(), &ctx, 1)) {
+                      if (!live()) return status::cancelled;
+                      (void)upload_survey_cell(session, std::move(decoded).value(), token, slot,
+                                               mv::image::gpu_quality::preview, ctx);
+                    }
+                  } else {
+                    session->thumbs.forget(key);
+                  }
+                }
+              }
+            }
+            if (!live()) return status::cancelled;
+            auto bytes = mv::io::read_all(path);
+            if (!bytes) return bytes.error();
+            if (!live()) return status::cancelled;
+            auto px = mv::image::make_thumb_rgba(bytes.value(), cell_edge, &ctx);
+            if (!px) return px.error();
+            if (!live()) return status::cancelled;
+            mv::image::display_image cpu;
+            cpu.width = px.value().width;
+            cpu.height = px.value().height;
+            cpu.rgba = std::move(px.value().rgba);
+            return upload_survey_cell(session, std::move(cpu), token, slot, mv::image::gpu_quality::full, ctx);
+          });
+    }
+  } catch (...) {
+    // No memory for the request: the cells that did not post stay empty.
+  }
+}
+
+image::gpu_image* take_survey_cell(mv_session_t session, std::uint64_t* token, std::uint32_t* slot) noexcept {
+  if (!session) return nullptr;
+  std::lock_guard lock(session->survey_mutex);
+  if (session->survey_ready.empty()) return nullptr;
+  auto cell = std::move(session->survey_ready.front());
+  session->survey_ready.erase(session->survey_ready.begin());
+  if (token) *token = cell.token;
+  if (slot) *slot = cell.slot;
+  return cell.gpu.release();
 }
 
 image::gpu_image* take_side_still(mv_session_t session, std::uint64_t* token) noexcept {

@@ -267,6 +267,9 @@ public struct Services: Sendable {
   /// Albums and kept collections (docs/plans/albums.md §7): none by default.
   public var collections: CollectionsService = NoCollections()
 
+  /// Clear out (#832 S7): likely junk from this phone's Photos and the server's folders. None by default.
+  public var clearOut: ClearOutService = NoClearOut()
+
   /// The same services with this VPN.
   public func with(vpn: VPNService) -> Services {
     var copy = self
