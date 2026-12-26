@@ -1,0 +1,38 @@
+# Copyright (C) 2026 longtimeno-c
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# `driftwire host` as a TrueNAS custom app (Apps > Discover Apps > Install via
+# YAML), or anywhere with Docker Compose. docs/DEVELOPMENT.md "The driftwire
+# host image" has the steps; docs/design/28 "In a container" the reasons.
+#
+# Three things to change before using it:
+#   image      a PLACEHOLDER. No image is published; build one with build.sh
+#              and name it here (or load it on the server with `docker load`).
+#   /library   the dataset that holds the photos: the same one the NAS shares
+#              over SMB. The container never mounts the share itself.
+#   /state     a small folder of its own, owned by 568:568, NOT inside the
+#              shared dataset: the host's keys and pairings. It must outlive
+#              the container, or every restart forgets every phone.
+services:
+  driftwire-host:
+    image: registry.invalid/mediaviewer/driftwire-host:0.0.0
+    # TrueNAS's "apps" user. The program refuses to run as root.
+    user: "568:568"
+    # The service takes a claim only from its own network, which on a bridge
+    # is Docker's, never the home's. It also asks the router for its ports and
+    # answers UDP on the service's number. Ports used: 7878 TCP and UDP (the
+    # service), 47614 TCP (the relay).
+    network_mode: host
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # The name phones see for /library. Read on the first start only.
+      DRIFTWIRE_LABEL: Photos
+    volumes:
+      - /mnt/POOL/Photos:/library
+      - /mnt/POOL/apps/driftwire-host/state:/state

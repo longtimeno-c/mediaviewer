@@ -1,0 +1,62 @@
+{
+  "version": 6,
+  "custom": true,
+  "metadata": {
+    "name": "MediaViewer server",
+    "description": "Serves your photo library to the MediaViewer iPhone app and to MediaViewer on your other computers. Pairing is by a code; nothing goes through anyone else's server.",
+    "icon": "mediaviewer-server/icon.svg",
+    "version": "0.0.0",
+    "categories": ["media"],
+    "keywords": ["photos", "mediaviewer", "driftwire", "phone", "library"],
+    "homepage": "https://github.com/longtimeno-c/mediaviewer",
+    "sources": ["https://github.com/longtimeno-c/mediaviewer"],
+    "screenshots": []
+  },
+  "script": {
+    "version": "0.1.0",
+    "changeLog": "Runs driftwire host from a placeholder image. Not for a catalogue until an image is published and pinned."
+  },
+  "requirements": {
+    "locations": ["ApplicationsPerformance", "Photos"],
+    "specifications": ["1CORE", "512MBRAM", "1GB"],
+    "permissions": ["READ_WRITE_LOCATIONS"],
+    "ports": [7878, 47614]
+  },
+  "ensure_directories_exists": [
+    { "path": "$LOCATION(ApplicationsPerformance)" },
+    { "path": "$LOCATION(Photos)", "network_share": true },
+    {
+      "path": "$LOCATION(ApplicationsPerformance)/mediaviewer-server/state",
+      "owner": { "user": "apps" },
+      "snapshot": { "id": "state" }
+    }
+  ],
+  "app_values": {
+    "image": {
+      "repository": "registry.invalid/mediaviewer/driftwire-host",
+      "tag": "0.0.0",
+      "pull_policy": "missing"
+    },
+    "restart_policy": "unless-stopped",
+    "run_as_custom_user": true,
+    "run_as": { "user": 568, "group": 568 },
+    "host_network": true,
+    "envs": [{ "name": "DRIFTWIRE_LABEL", "value": "Photos" }],
+    "storage": [
+      {
+        "type": "host_path",
+        "mount_path": "/library",
+        "host_path_config": { "path": "$LOCATION(Photos)" }
+      },
+      {
+        "type": "host_path",
+        "mount_path": "/state",
+        "host_path_config": { "path": "$LOCATION(ApplicationsPerformance)/mediaviewer-server/state" }
+      }
+    ],
+    "resources": {
+      "enable_resource_limits": true,
+      "limits": { "cpus": "$CPUS(50%, 2)", "memory": "$MEMORY(10%, 1024)" }
+    }
+  }
+}
