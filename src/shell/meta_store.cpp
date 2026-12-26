@@ -66,7 +66,10 @@ struct meta_store::state {
   [[nodiscard]] std::optional<meta::provenance> provenance_locked(const std::string& key) {
     if (const auto it = cache.find(key); it != cache.end() && it->second.value) {
       const meta::summary& s = it->second.value->s;
-      return meta::provenance{s.made_with, s.ai_generated, s.ai_evidence};
+      // #605: once the pane has checked the credentials, the badge says so too.
+      std::string evidence = s.ai_evidence;
+      if (s.ai_generated && !s.credentials.empty()) evidence += (evidence.empty() ? "" : "\n") + s.credentials;
+      return meta::provenance{s.made_with, s.ai_generated, std::move(evidence)};
     }
     if (const auto it = prov.find(key); it != prov.end()) {
       prov_lru.splice(prov_lru.begin(), prov_lru, it->second.lru_it);
@@ -187,6 +190,18 @@ std::optional<meta::provenance> meta_store::provenance(const io::dir_entry& e, j
         return status::ok;
       });
   return std::nullopt;
+}
+
+void meta_store::replace(const std::shared_ptr<const meta::metadata>& held,
+                         std::shared_ptr<const meta::metadata> updated) {
+  if (!held || !updated) return;
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  for (auto& [key, r] : state_->cache) {
+    if (r.value == held) {
+      r.value = std::move(updated);
+      return;
+    }
+  }
 }
 
 std::uint64_t meta_store::probes() const noexcept {

@@ -89,6 +89,10 @@ struct summary {
   // #345: why ai_generated is true, one line for a person (generators.h
   // provenance::evidence); empty when it is false.
   std::string ai_evidence;
+  // #605: whether the file still matches its Content Credentials, one line
+  // (c2pa::describe). Empty from `read`: the hosts add it once the pane's
+  // worker pass has checked (shell/meta_trust.h), and only then.
+  std::string credentials;
   std::string colour_space;
   std::string duration;      // "1:23.4" (clips)
   std::string codec;         // primary video codec

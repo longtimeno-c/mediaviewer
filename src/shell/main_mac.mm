@@ -16052,6 +16052,12 @@ static double mv_wall_seconds() {
 - (void)metaTrustArrived:(const mv::shell::meta_trust&)t seq:(std::uint64_t)seq {
   if (seq != _metaTrustSeq || _metaTrustFor != _metaRecord) return;  // navigated on, or re-read
   _metaTrust = t;
+  if (t.checked) {  // #605: the same record, its credentials checked
+    _meta.replace(_metaRecord, t.checked);
+    _metaRecord = t.checked;
+    _metaTrustFor = t.checked;
+    [self aiBadgeRefresh];
+  }
   ++_metaGeneration;
 }
 

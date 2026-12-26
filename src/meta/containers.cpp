@@ -82,6 +82,7 @@ void read_png(std::span<const std::uint8_t> png, sink& out) {
     static constexpr std::uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
     if (png.size() < 8 || std::memcmp(png.data(), kSig, 8) != 0) return;
     std::size_t at = 8;
+    bool c2pa_seen = false;
     std::size_t inflated_total = 0;
     for (std::size_t n = 0; n < kMaxChunks && util::has(png, at, 12) && !out.full(); ++n) {
       const std::size_t len = util::be32(png, at);
@@ -124,7 +125,8 @@ void read_png(std::span<const std::uint8_t> png, sink& out) {
           text.assign(util::chars(body));
         }
         png_text(out, type, key, text, lang);
-      } else if (type == "caBX") {
+      } else if (type == "caBX" && !c2pa_seen) {  // one store per file: a second could only contradict it
+        c2pa_seen = true;
         read_c2pa(data, out);
       } else if (type == "pHYs" && len >= 9) {
         const std::uint32_t x = util::be32(data, 0), y = util::be32(data, 4);

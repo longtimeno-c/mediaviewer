@@ -382,6 +382,9 @@ add_library(mv_io STATIC
   src/io/file.h
   src/io/replace.h
   src/io/replace_win.cpp
+  # #605: one signature, checked by the OS's crypto.
+  src/io/signature_check.h
+  src/io/signature_check_win.cpp
   src/io/dir_win.cpp
   src/io/dir_tree.cpp
   # docs/plans/index-watcher.md: Local search's roots, through watch_tree.
@@ -637,6 +640,12 @@ add_library(mv::player ALIAS mv_player)
 add_library(mv_meta_parse STATIC
   src/meta/parse_common.cpp
   src/meta/c2pa.cpp
+  src/meta/c2pa_parse.h
+  src/meta/c2pa_verify.cpp
+  src/meta/c2pa_verify.h
+  src/meta/c2pa_trust_list.cpp
+  src/meta/c2pa_trust_list.inc
+  src/meta/c2pa_interim_list.inc
   src/meta/containers.cpp
   src/meta/xmp_raw.cpp
   src/meta/generators.cpp
@@ -1292,6 +1301,8 @@ if(MV_BUILD_TESTS)
     tests/test_meta_provenance.cpp
     # #604: What this file reveals (findings, Remove, the shareable copy).
     tests/test_meta_privacy.cpp
+  # #605: Content Credentials checked against the file (meta/c2pa_verify.h).
+  tests/test_c2pa_verify.cpp
     tests/test_meta_bench.cpp
     tests/test_meta_location.cpp
     # #606: GoPro GPMF and DJI subtitle telemetry, a clip's route.

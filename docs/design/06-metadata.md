@@ -158,7 +158,7 @@ header, D9) whose rows join the tree:
 
 | Origin / group | What | From |
 |---|---|---|
-| `c2pa` "Content Credentials (C2PA)" | Claim generator (`claim_generator_info` name + version, else `claim_generator`), title, actions, digital source type, software agent, signer (leaf certificate subject O / CN), certificate issuer, signing time (RFC 3161 `genTime`), manifest and ingredient counts, and "Validation: not checked" | The JUMBF store: JPEG APP11 (segments reassembled by sequence number, continuation headers dropped, the instance labelled `c2pa` chosen), PNG `caBX`, ISO-BMFF top-level `uuid` (C2PA UUID, purpose `manifest`) or `c2pa` box in HEIF / AVIF / MP4 / MOV |
+| `c2pa` "Content Credentials (C2PA)" | Claim generator (`claim_generator_info` name + version, else `claim_generator`), title, actions, digital source type, software agent, signer (leaf certificate subject O / CN), certificate issuer, signing time (RFC 3161 `genTime`), manifest and ingredient counts, and "Validation" ("not checked" until the pane's second pass, ["Checking Content Credentials"](#checking-content-credentials-605)) | The JUMBF store: JPEG APP11 (segments reassembled by sequence number, continuation headers dropped, the instance labelled `c2pa` chosen), PNG `caBX`, ISO-BMFF top-level `uuid` (C2PA UUID, purpose `manifest`) or `c2pa` box in HEIF / AVIF / MP4 / MOV |
 | `c2pa` "C2PA assertions" | Every assertion of every manifest (active first) and the claim, flattened to `label.path[n].key = value`; byte strings shown as their size | CBOR (bounded decoder) and JSON boxes |
 | `png_text` "PNG text" | Every `tEXt`, `zTXt` and `iTXt` chunk, compressed or not, keyed `PNG.<chunk>.<keyword>`, `iTXt` language in the label; text shown up to 2 048 characters | Latin-1 by the spec, UTF-8 kept when valid; XMP and Exiv2's "Raw profile type" chunks stay Exiv2's |
 | `icc` "ICC profile" | Description, copyright, device manufacturer / model, version, class, colour space, PCS, date, CMM, creator, rendering intent | The profile Exiv2 already reassembled (`desc` / `text` / `mluc`). The description also replaces the summary's "Embedded ICC profile" placeholder |
@@ -168,13 +168,70 @@ header, D9) whose rows join the tree:
 Cost: the readers run over the 8 MB prefix `read` already holds, and the packet and profile
 Exiv2 already parsed; only ISO-BMFF opens the file again, for a top-level header walk and the
 boxes it keeps (meta ≤ 4 MB, C2PA ≤ 32 MB). Every loop, nesting level, decompression (1 MB per
-chunk, 8 MB per file), string and row count is capped. Nothing is validated and nothing goes
-online (rule 6): a C2PA signature, hash or certificate chain is shown as the file states it.
+chunk, 8 MB per file), string and row count is capped. Nothing goes online (rule 6). These
+readers validate nothing: a C2PA signature, hash or certificate is shown as the file states it,
+and checking it is a separate pass, below.
 `read_date_taken` does not run them. Each reader has a libFuzzer harness (`fuzz_meta_*`,
 [09-build-and-test.md](09-build-and-test.md)).
 
 All of these rows are **read-only** (`row_access`, rule 5): only Exiv2's own EXIF / IPTC / XMP
 rows go through `access_of`, and PR 12's writer and sidecar rule are unchanged.
+
+## Checking Content Credentials (#605)
+
+A **Credentials** row in the Summary says whether a signed file is still the file that was
+signed. The same line follows the evidence in the AI badge's tooltip, once the pane has checked
+the file. Offline, always: no OCSP, no timestamp server, no remote manifest.
+
+| The row says | When |
+|---|---|
+| Content matches its credentials · issuer known · signed by “X” | Everything below agrees and the certificate chains to the bundled list |
+| … · issuer unknown · signed as “X” | It agrees, but the chain does not end in the list |
+| … · issuer not checked · signed as “X” | It agrees, but a certificate is outside its dates today, or of a kind the chain check cannot follow |
+| Changed since signing: … | The signature, an assertion's hash or the file's bytes do not agree |
+| Not checked: … | Something this does not support or cannot confirm, with the reason |
+
+**The issuer** is judged against two lists, compiled in and refreshed by
+`tools/c2pa/trust-list.py` with each release (owner, [12](12-decision-log.md) 2026-12-22): the
+C2PA's own ([`c2pa_trust_list.inc`](../../src/meta/c2pa_trust_list.inc), CC BY 4.0) and the
+frozen interim list the Verify site still uses
+([`c2pa_interim_list.inc`](../../src/meta/c2pa_interim_list.inc), Apache-2.0), whose signing
+certificates are also trusted on their own when matched whole. Neither is ever fetched. "Known"
+means only that a listed authority issued the certificate, or that it is a listed signing
+certificate; the name is still what the certificate says, and with an unknown issuer anyone can
+write any name there. So it comes last, in quotes, on one line, cut at 64 characters, with
+control and text-direction characters removed. The leaf must carry a claim-signing extended key
+usage (email protection, document signing, C2PA's or Microsoft's C2PA signing) and must not be
+an authority; each authority must allow certificate signing, its path
+length and dates hold, and a critical extension this does not know makes it "not checked".
+
+[`meta/c2pa_verify.h`](../../src/meta/c2pa_verify.h) checks the active manifest: the claim's
+COSE_Sign1 signature (ES256/384/512, PS256/384/512); every assertion against the hash in the
+signed claim, none missing or added; the file's bytes against `c2pa.hash.data`, whose exclusions
+may cover only the credentials' own segments; earlier manifests in the store against the hash
+the signed ingredient holds; then the certificate chain. The SHA-2 is `core/sha2.h`; the
+signature maths is the operating system's, behind `io/signature_check.h` (Security.framework,
+BCrypt), so the checker is portable and fuzzed without it.
+
+What the signature does not cover must not change the story. The time in the signature's
+unprotected header is anyone's to rewrite, so once checked it reads "(time not checked)"; a
+certificate held there alone makes the file "Not checked"; a PNG with two stores is "Not
+checked", and the reader shows the first. Reaching one of the parser's caps (64 manifests, 512
+boxes, 128-character labels) is "Not checked" too, never "Changed".
+
+It runs on the pool after the record is in (`shell/meta_trust.h`, the pass the privacy rows use),
+only with the pane open, on files up to 256 MB, and stops when a newer item's pass starts. The full read and the badge's probe do not verify.
+
+**Not checked, and said so:** HEIF, AVIF, MP4 and MOV (`c2pa.hash.bmff`) and `c2pa.hash.boxes`,
+for want of a real sample to hold the code to; Ed25519. An earlier manifest's own signature is
+not verified, only that it is the one the signer included. The RFC 3161 timestamp is not
+verified, so an expired certificate gives "issuer not checked". Revocation needs the network
+and is never checked.
+
+Tested in `mv_tests "[c2pa-verify]"` on really signed fixtures (`tests/data/c2pa`, made by
+`make.py`): each byte of two files is flipped in turn, and nothing that is read or shown may
+change and still match; known, unknown and unchecked issuers; damaged and unsupported
+signatures; files attacked where no signature looks; honest files past each cap.
 
 ## Made with and AI provenance (#290)
 

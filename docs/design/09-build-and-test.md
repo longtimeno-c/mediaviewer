@@ -127,6 +127,9 @@ Suites are registered with CTest and run by `ctest` on both platforms; see
    `_bmff`, `_xmp`, `_icc`; [06-metadata.md](06-metadata.md#beyond-exiv2-290)), which link only
    `mv_meta_parse` and abort on a row past the cap or a string that is not valid UTF-8. Their
    seeds are `tests/data/seeds/{c2pa,xmp,icc}` plus the image families.
+   #605: `fuzz_meta_c2pa` also runs the credentials checker on each input, as a file and as a
+   store inside a JPEG, with a stand-in for the platform's signature function and any
+   certificate in the input as the trust list, so mutated chains are walked to the end.
    #604 adds `fuzz_meta_strip` (the shareable copy's surgery, `meta/strip.h`, every remover on):
    a JPEG stays the same size, a PNG never grows, BMFF patches stay inside the file and never
    overlap. Seeds: the image families plus `c2pa` and `video`.

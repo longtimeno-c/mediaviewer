@@ -812,6 +812,44 @@ search panel says Places is needed instead of guessing; the owner asked that `pl
 help line until Places is installed. The core still links no geocoder: the borders stay in the
 add-on.
 
+**Content Credentials are checked by our own C++, not c2pa-rs (2026-12-20, #605).** The checker
+(`meta/c2pa_verify`) sits on the JUMBF / CBOR / DER reader #290 already had, with SHA-2 in core and
+the signature maths left to the OS (Security.framework, BCrypt) behind one function in io. c2pa-rs
+covers the whole specification, but would add a Rust toolchain to CI on every desktop OS, and a
+large dependency tree to audit and license (doc 11), for a pane row. Cost: we carry the format.
+Only JPEG and PNG with `c2pa.hash.data` are checked; everything else says "Not checked" rather
+than guess, because wrongly calling someone's photo changed is the worse mistake. Checked on
+macOS against one real file (a ChatGPT PNG) besides our own fixtures; the Windows backend is
+exercised by the same tests in CI only. Reopen if HEIF and video credentials become common, or
+if a second real-world writer disagrees with us.
+
+**The C2PA's own trust list is bundled (owner, 2026-12-22).** Of the C2PA's list, the older
+Content Credentials interim list, or both, the owner chose the C2PA's: 38 certificate
+authorities (roots and issuing CAs) from `c2pa-org/conformance-public`, CC BY 4.0, compiled in as
+`meta/c2pa_trust_list.inc`. The interim list has been frozen since 2026-01-01 and is left out, so
+signers only it knows (Truepic, which signs ChatGPT's images, among them) read "issuer unknown"
+rather than "known". The app never fetches a list: it is refreshed by
+`tools/c2pa/trust-list.py` with the app, against a pinned SHA-256. Upstream changes it every week
+or few. Cost: a signer added after a release reads "issuer unknown" until the next one. Reopen
+if that proves common, or to add the interim list. The timestamp-authority list is not bundled,
+because timestamps are not verified.
+
+**The interim trust list is bundled as well (owner, 2026-12-22, later the same day).** The owner
+reopened the entry above so that signers only the older list knows (Truepic, under which ChatGPT
+signs; Adobe, Leica, Nikon, Sony and Canon's earlier roots; TikTok and others as single
+certificates) read "issuer known". It is the Content Authenticity Initiative's list that the
+Verify site still uses, `contentauth/verify-site` `static/trust/`, Apache-2.0: 27 authorities
+(`anchors.pem`) and 115 signing certificates trusted as they are (`allowed.pem`, matched whole),
+compiled in as `meta/c2pa_interim_list.inc` by the same script, pinned the same way. Its
+`store.cfg` adds one claim-signing purpose, Microsoft's C2PA signing (1.3.6.1.4.1.311.76.59.1.9),
+which the leaf check now accepts; its time-stamping and OCSP purposes are not accepted for a
+signer. Both lists give the same wording: the list's own note asks validators to tell its
+signers apart from the official list's, which the pane does not do yet (open, owner). Known
+limit: the signature time is not verified, so a chain that has since lapsed reads "issuer not
+checked"; ChatGPT's 2025 chain lapsed in 2026 (leaf 2026-01-13, Truepic's issuing CA
+2026-12-08), so images it signed read "not checked" today. Verifying the RFC 3161 time-stamp
+(the interim list carries the time-stamp authorities for it) would let them read "known".
+
 ---
 
 ## Photo editing

@@ -10,6 +10,7 @@
 // host; nothing here logs a path or a value (rule 6).
 #pragma once
 
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -24,6 +25,9 @@ namespace mv::shell {
 struct meta_trust {
   std::string path;
   std::vector<meta::privacy_finding> privacy;
+  // #605: the record again with its Content Credentials checked (summary
+  // `credentials`, All tags' Validation row); null when there was nothing to add.
+  std::shared_ptr<const meta::metadata> checked;
 };
 
 // Worker only.

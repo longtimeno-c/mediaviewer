@@ -101,6 +101,15 @@ linked code:
 | GeoNames `cities1000`, `countryInfo`, `admin1CodesASCII` (place and region names, populations) | **CC-BY 4.0** | Attribution wherever the names are shown: a line in the About box on both hosts, [THIRD-PARTY.md](../../THIRD-PARTY.md), the add-on's notice, and the blob's own `META` |
 | Natural Earth 1:10m admin-0 / admin-1 (borders) | Public domain | None; credited anyway |
 
+The app itself compiles in two C2PA trust lists (#605, `src/meta/c2pa_trust_list.inc` and
+`c2pa_interim_list.inc`), the certificates whose Content Credentials signers it calls "issuer
+known":
+
+| Data | Licence | Obligation |
+|---|---|---|
+| C2PA trust list (`c2pa-org/conformance-public`, `trust-list/C2PA-TRUST-LIST.pem`), certificates unedited, PEM to DER | **CC BY 4.0** | Attribution in [THIRD-PARTY.md](../../THIRD-PARTY.md), which About shows, and in the generated file's header |
+| Content Credentials interim trust list (`contentauth/verify-site`, `static/trust/anchors.pem` and `allowed.pem`), certificates unedited, PEM to DER | **Apache-2.0** | Credit in THIRD-PARTY.md and the generated file's header, as for the eye-state weights. No NOTICE file upstream. Compatible with GPL-3.0 |
+
 The Driftwire add-on (#472 PR 3) compiles in the BIP 39 English word list (**MIT**, its notice
 kept in `src/addons/driftwire/wordlist.inc` and [THIRD-PARTY.md](../../THIRD-PARTY.md)) for its
 four-word codes. It adds no library: the DHT client, SHA-1, bencoding and the UDP transport are
