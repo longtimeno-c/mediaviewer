@@ -201,9 +201,13 @@ the more specific spelling first; tested in `mv_tests "[provenance]"`.
 - Never from the file name, never from pixels. A file with no provenance is not "not AI":
   missing metadata proves nothing, and nothing in the UI says otherwise.
 
-The hosts get these as POD next to the tables: `chrome_meta_args` (Windows, 80 bytes) and
+The hosts get these as POD next to the tables: `chrome_meta_args` (Windows, 96 bytes) and
 `mv_chrome_meta_facts_get` / `mv_chrome_meta_made_with` (Mac bridge); see
-[14-abi.md](14-abi.md).
+[14-abi.md](14-abi.md). The summary's header, the described file's name with its extension
+(owner, 2026-12-22), rides along the same way: `chrome_meta_args::file_name` on Windows,
+`mv_chrome_meta_file_name` on the Mac, both from `shell::pane_file_name`: the listing's name (a
+server's name for a remote item, never a cache file), nothing for an unsaved clipboard image. It is
+cut in the middle when long, the whole name on hover, and is shown on screen only, never logged.
 
 `summary::ai_evidence` (#345) is the deciding fact as one line for a person, most authoritative
 first: an AI source type ("Content Credentials (C2PA): AI-generated (trainedAlgorithmicMedia)",

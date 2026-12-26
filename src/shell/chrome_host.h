@@ -679,6 +679,12 @@ struct chrome_meta_args {
   std::uint64_t made_with;    // UTF-8 summary.made_with, valid for the call only
   std::int32_t made_with_len;
   std::int32_t facts;         // kMetaFact*
+  // The summary's header (owner, 2026-12-22): UTF-8 shell::pane_file_name of the
+  // item the record describes, valid for the call only; empty with no record and
+  // for an unsaved clipboard image. On screen only, never logged.
+  std::uint64_t file_name;
+  std::int32_t file_name_len;
+  std::int32_t reserved;
 };
 
 inline constexpr std::int32_t kMetaFactWhere = 1 << 0;
@@ -689,7 +695,7 @@ inline constexpr std::int32_t kMetaFactLocationSet = 1 << 3;         // Edit can
 inline constexpr std::int32_t kMetaFactLocationClear = 1 << 4;       // a blank save can remove it
 inline constexpr std::int32_t kMetaFactLocationInOriginal = 1 << 5;  // the original's own: never removed
 
-static_assert(sizeof(chrome_meta_args) == 80, "keep in sync with ChromeMetaArgs");
+static_assert(sizeof(chrome_meta_args) == 96, "keep in sync with ChromeMetaArgs");
 
 // #345 (docs/design/06 "The AI badge"): the canvas's AI-generated badge, a small
 // island of its own in the bottom-right (shell/ai_badge.h decides the text).
@@ -1205,7 +1211,8 @@ class chrome_host {
   // #290: `facts` (null while loading) supplies made_with, ai_generated and where.
   void set_meta_data(bool loading, const std::string& summary, const std::string& properties,
                      const std::string& streams, const meta::summary* facts = nullptr,
-                     std::int32_t extra_facts = 0) noexcept;  // #352: kMetaFactLocation*
+                     std::int32_t extra_facts = 0,  // #352: kMetaFactLocation*
+                     const std::string& file_name = {}) noexcept;
   void set_tree_root(const std::string& utf8_dir) noexcept;
   // The folder the user chose in the tree ("" if none pending).
   [[nodiscard]] std::string take_tree_path() noexcept;

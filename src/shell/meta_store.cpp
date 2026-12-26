@@ -291,4 +291,11 @@ void meta_store::clear() {
   state_->cull_keys.clear();
 }
 
+std::string pane_file_name(std::string_view path_utf8, std::string_view name_utf8) {
+  if (path_utf8.starts_with("clipboard:")) return {};
+  if (!name_utf8.empty()) return std::string(name_utf8);
+  const std::size_t slash = path_utf8.find_last_of("\\/");
+  return std::string(slash == std::string_view::npos ? path_utf8 : path_utf8.substr(slash + 1));
+}
+
 }  // namespace mv::shell

@@ -1963,9 +1963,18 @@ void push_meta_pane(app_state* app) noexcept {
     const std::int32_t location = (rights.can_set ? mv::shell::kMetaFactLocationSet : 0) |
                                   (rights.can_clear ? mv::shell::kMetaFactLocationClear : 0) |
                                   (rights.in_original ? mv::shell::kMetaFactLocationInOriginal : 0);
+    // The summary's header: the name of the stop's primary, the file the record
+    // was read from (current_dir_entry); a remote item's is the server's name.
+    std::uint32_t selected = 0;
+    const std::string name =
+        selected_index(app, selected)
+            ? mv::shell::pane_file_name(item_path_at(app, selected),
+                                        folder_string_at(app, selected, &mv_folder_item_name))
+            : std::string{};
     app->chrome.set_meta_data(false, mv::meta::summary_table(*app->meta_record),
                               mv::meta::editable_properties_table(*app->meta_record),
-                              mv::meta::streams_table(*app->meta_record), &app->meta_record->s, location);
+                              mv::meta::streams_table(*app->meta_record), &app->meta_record->s, location,
+                              name);
     // #604: empty until the second pass for this record is in.
     app->chrome.set_meta_privacy(app->meta_trust_for == app->meta_record
                                      ? mv::meta::privacy_table(app->meta_trust.privacy)
