@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "addon/sensitive_set.h"
 
+#include "addon/sensitive_keys_writer.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -88,6 +90,7 @@ sensitive_source ai_sensitive(const mv_ai_api* api) {
 
 void publish_sensitive(sensitive_source source) {
   state& s = g();
+  const bool attached = static_cast<bool>(source);
   {
     std::unique_lock src(s.source_m);
     s.source = std::move(source);
@@ -98,9 +101,27 @@ void publish_sensitive(sensitive_source source) {
     s.seen = 0;
   }
   s.local.fetch_add(1);
+  // A pack attaching may already have a set (its event can come first).
+  if (attached) note_sensitive_changed();
 }
 
 void retract_sensitive() noexcept { publish_sensitive({}); }
+
+sensitive_state sensitive_snapshot(std::vector<std::string>& out) {
+  refresh();
+  state& s = g();
+  std::uint64_t gen = 0;
+  {
+    std::shared_lock src(s.source_m);
+    if (!s.source) return sensitive_state::none;
+    gen = s.source.generation();
+  }
+  if (gen == 0) return sensitive_state::off;  // mv_ai_api: 0 while the setting is off
+  std::lock_guard lock(s.set_m);
+  if (s.seen == 0) return sensitive_state::none;
+  out = s.paths;
+  return sensitive_state::on;
+}
 
 bool is_sensitive(std::string_view path) {
   refresh();

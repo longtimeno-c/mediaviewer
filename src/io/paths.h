@@ -53,6 +53,15 @@ void set_phone_dir_override(std::string_view utf8_dir);  // tests; empty restore
 [[nodiscard]] result<std::string> albums_dir();
 void set_albums_dir_override(std::string_view utf8_dir);  // tests; empty restores
 
+// #833 S6: where the app leaves `sensitive.keys` for the thumbnail handlers
+// (io/sensitive_keys.h): %LocalAppData%\MediaViewer on Windows, read by the
+// Explorer handler too. The Mac has no default: the app and its Quick Look
+// extension share an app group container, which only the shell can name
+// (shell/sensitive_group_mac.h), so it sets the override; until then
+// status::not_found. NOT created here.
+[[nodiscard]] result<std::string> sensitive_keys_dir();
+void set_sensitive_keys_dir_override(std::string_view utf8_dir);  // the Mac shell, tests; empty restores
+
 // PR 15: where Ctrl+Alt+C / ⌘⌥C writes the flattened copy it puts on the
 // clipboard (%LocalAppData%\MediaViewer\clipboard, ~/Library/Caches/
 // MediaViewer/Clipboard). Never the browsed folder. Created if missing.

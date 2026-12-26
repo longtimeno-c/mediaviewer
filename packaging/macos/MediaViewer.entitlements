@@ -25,6 +25,10 @@
   The keychain refuses an app group alone (-34018): with the Developer ID profile
   embedded, macpack.py claims the same name as keychain-access-groups too
   (docs/design/12, 2026-11-15).
+
+  Nor "<team>.<bundle id>.previews" (#833 S6), the app group shared with the
+  Quick Look extension for sensitive.keys: macpack.py adds it after
+  Driftwire's (the keychain falls back to the first group).
 -->
 <plist version="1.0">
 <dict>

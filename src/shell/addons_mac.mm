@@ -58,6 +58,7 @@
 #include "addon/ai_resume.h"
 #include "addon/host.h"
 #include "addon/index_locations.h"
+#include "addon/sensitive_keys_writer.h"
 #include "addon/sensitive_set.h"
 #include "addon/manifest.h"
 #include "addon/open_json.h"
@@ -80,6 +81,7 @@
 #include "shell/folder_model_mac.h"
 #include "shell/media_kind.h"
 #include "shell/present_busy.h"
+#include "shell/sensitive_group_mac.h"
 #include "shell/write_guard.h"
 
 // The selectors the Import.bundle principal class answers (MVImportChrome in
@@ -862,6 +864,12 @@ bool attach_ai(std::unique_ptr<mv::addon::loaded_addon>& loaded) {
   // both read index.db), its index's coordinates serve every add-on's
   // locations_of_index (Places' place: over the whole index).
   mv::addon::publish_index_locations(mv::addon::ai_index_locations(static_cast<const mv_ai_api*>(table)));
+  // #833 S6: Finder's thumbnails blur what the tiles blur, through the app group the Quick Look
+  // extension shares (a Developer ID build; an ad hoc one has no group and writes nothing).
+  if (const std::string dir = mv::shell::sensitive_previews_dir(); !dir.empty()) {
+    mv::io::set_sensitive_keys_dir_override(dir);
+    mv::addon::set_sensitive_keys_dir(dir);
+  }
   mv::addon::publish_sensitive(mv::addon::ai_sensitive(static_cast<const mv_ai_api*>(table)));  // #833
   mv::addon::publish_ai_eyes(mv::addon::ai_eyes(static_cast<const mv_ai_api*>(table)));  // edit-adjust slice 6
   mv::addon::publish_ai_faces(mv::addon::ai_faces(static_cast<const mv_ai_api*>(table)));  // edit-refresh S10

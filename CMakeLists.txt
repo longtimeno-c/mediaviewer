@@ -403,6 +403,7 @@ add_library(mv_io STATIC
   # Milestone G (docs/design/18): verified copy (also F8 across volumes), the file
   # and volume ports Import reaches through the add-on host table.
   src/io/content_hash.cpp
+  src/io/sensitive_keys.cpp  # #833 S6: the thumbnail handlers' keys
   src/io/content_hash.h
   src/io/file_port.cpp
   src/io/rename_stop.cpp
@@ -1564,6 +1565,7 @@ if(MV_BUILD_TESTS)
     tests/test_verified_copy.cpp
     tests/test_addon_manifest.cpp
     tests/test_sensitive_set.cpp  # #833: mv_addon's set (mv_tests has no mv_addon on Windows)
+    tests/test_sensitive_keys.cpp  # #833 S6: the Explorer / Quick Look handlers' keys
     tests/test_open_addons.cpp
     tests/test_addon_contributions.cpp
     tests/test_addon_screens.cpp

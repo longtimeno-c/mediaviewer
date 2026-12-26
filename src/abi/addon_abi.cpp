@@ -27,6 +27,7 @@
 #include "addon/catalogue_port.h"
 #include "addon/host.h"
 #include "addon/index_locations.h"
+#include "addon/sensitive_keys_writer.h"
 #include "addon/sensitive_set.h"
 #include "addon/manifest.h"
 #include "addon/open_json.h"
@@ -967,6 +968,8 @@ mv::status load_addon(mv_session_t session, const char* id, const char* interfac
     if (std::string_view(id) == "ai") {
       const auto* ai = static_cast<const mv_ai_api*>(it->second.addon->query(MV_AI_INTERFACE));
       mv::addon::publish_index_locations(mv::addon::ai_index_locations(ai));
+      // #833 S6: Explorer's thumbnails blur what the tiles blur (%LocalAppData%\MediaViewer\sensitive.keys).
+      if (auto dir = mv::io::sensitive_keys_dir()) mv::addon::set_sensitive_keys_dir(*dir);
       mv::addon::publish_sensitive(mv::addon::ai_sensitive(ai));  // #833: what the tiles blur
       mv::addon::publish_ai_eyes(mv::addon::ai_eyes(ai));  // edit-adjust slice 6
       mv::addon::publish_ai_faces(mv::addon::ai_faces(ai));  // edit-refresh S10: Restore faces

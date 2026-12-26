@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "codec/format.h"
+#include "image/sensitive_blur.h"
 #include "image/thumb.h"
 #include "shellext/thumb_runner.h"
 
@@ -175,6 +176,25 @@ result<bgra_thumb> run_bounded(std::unique_ptr<thumb_work> work,
 }
 
 }  // namespace detail
+
+void blur_sensitive(bgra_thumb& t) noexcept {
+  if (t.width == 0 || t.height == 0 || t.bgra.size() < static_cast<std::size_t>(t.width) * t.height * 4u) return;
+  image::thumb_pixels p;
+  p.width = t.width;
+  p.height = t.height;
+  p.rgba = std::move(t.bgra);  // channel order does not matter to a box blur
+  image::blur_sensitive(p);  // alpha too, so premultiplied stays premultiplied
+  t.bgra = std::move(p.rgba);
+  if (!t.has_alpha) return;
+  // Rounding may leave a colour a step over its alpha: not in a premultiplied DIB.
+  std::uint8_t* q = t.bgra.data();
+  const std::size_t n = static_cast<std::size_t>(t.width) * t.height;
+  for (std::size_t i = 0; i < n; ++i, q += 4) {
+    q[0] = std::min(q[0], q[3]);
+    q[1] = std::min(q[1], q[3]);
+    q[2] = std::min(q[2], q[3]);
+  }
+}
 
 std::uint32_t decodes_in_flight() noexcept { return g_in_flight.load(std::memory_order_acquire); }
 

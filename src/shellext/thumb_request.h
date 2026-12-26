@@ -75,6 +75,12 @@ struct bgra_thumb {
                                                      std::uint32_t cx,
                                                      std::chrono::milliseconds deadline = kDeadline);
 
+// #833 S6 (docs/plans/sensitive-shell-previews.md): a thumbnail of a picture the
+// app's keys flag (io/sensitive_keys.h), blurred in place with the app's own
+// blur (image/sensitive_blur.h), so Explorer and Finder show what the app's
+// tiles show. Premultiplied or not, each channel is blurred alike.
+void blur_sensitive(bgra_thumb& t) noexcept;
+
 // Decode threads still running, including those whose caller gave up. The
 // Explorer DLL reports "cannot unload" while this is non-zero: an abandoned
 // thread is still executing the DLL's code.

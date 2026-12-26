@@ -86,6 +86,7 @@ endif()
 # ---- io: the POSIX halves of the new ports -------------------------------------
 add_library(mv_io STATIC
   "${MV_ROOT}/src/io/content_hash.cpp"
+  "${MV_ROOT}/src/io/sensitive_keys.cpp"
   "${MV_ROOT}/src/io/file_mac.cpp"
   "${MV_ROOT}/src/io/file_port.cpp"
   "${MV_ROOT}/src/io/file_port_mac.cpp"
@@ -135,6 +136,8 @@ add_executable(mv_import_tests
   "${MV_ROOT}/tests/test_content_hash.cpp"
   "${MV_ROOT}/tests/test_verified_copy.cpp"
   "${MV_ROOT}/tests/test_addon_manifest.cpp"
+  # #833 S6: the Explorer / Quick Look handlers' keys and the app's writer.
+  "${MV_ROOT}/tests/test_sensitive_keys.cpp"
   "${MV_ROOT}/tests/test_open_addons.cpp"
   "${MV_ROOT}/tests/test_ai_resume.cpp"
   # #155: the AI pack's provider.txt rule, plain files (no runtime, no model).

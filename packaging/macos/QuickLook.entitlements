@@ -6,6 +6,12 @@
   App extensions must be sandboxed. Quick Look grants read access to the one
   file being thumbnailed. No network, no other file access: the extension
   decodes a user's photo and nothing about it leaves the process (rule 6).
+
+  Not in this file: com.apple.security.application-groups =
+  "<team>.<app bundle id>.previews" (#833 S6), the container the app leaves
+  sensitive.keys in so a flagged picture's thumbnail is blurred. The team is
+  the signing secret, so macpack.py adds it when it signs with one; an ad hoc
+  build has no group and blurs nothing in Finder.
 -->
 <plist version="1.0">
 <dict>

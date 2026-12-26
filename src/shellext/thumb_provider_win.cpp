@@ -22,6 +22,13 @@
 //     through a seekable reader by FFmpeg (shellext/thumb_poster.h), so a 4 GB
 //     MKV costs a few reads near its head, never 4 GB of memory.
 //
+// #833 S6 (docs/plans/sensitive-shell-previews.md, option A): while Settings ->
+// Local search -> Sensitive content is on, the app leaves salted keys in
+// %LocalAppData%\MediaViewer\sensitive.keys (io/sensitive_keys.h). A file whose
+// content key is there gets the app's blurred thumbnail. No keys file: nothing
+// more is read. The key is the size and both 64 KiB ends, read from the stream
+// here; a still already in memory is not read again.
+//
 // Registered on the MediaViewer.Image and MediaViewer.Video ProgIds only
 // (docs/design/12 2026-09-25, issue #610), so it runs for the types the user
 // made MediaViewer the default for and never replaces another handler.
@@ -39,6 +46,8 @@
 #include <span>
 #include <vector>
 
+#include "io/paths.h"
+#include "io/sensitive_keys.h"
 #include "shellext/thumb_poster.h"
 #include "shellext/thumb_request.h"
 
@@ -76,6 +85,39 @@ long long read_fully(IStream* stream, std::uint8_t* out, std::size_t size) noexc
     got += read;
   }
   return static_cast<long long>(got);
+}
+
+// `out.size()` bytes at `offset`; false when the stream gives fewer.
+bool read_exactly_at(IStream* stream, std::uint64_t offset, std::vector<std::uint8_t>& out) noexcept {
+  LARGE_INTEGER to{};
+  to.QuadPart = static_cast<LONGLONG>(offset);
+  if (FAILED(stream->Seek(to, STREAM_SEEK_SET, nullptr))) return false;
+  return read_fully(stream, out.data(), out.size()) == static_cast<long long>(out.size());
+}
+
+// #833 S6: whether the app's keys flag this file. `whole` is a still read
+// whole (its ends are taken from it); otherwise both ends are read from the
+// stream, which is left at an unknown position. Any failure: not flagged.
+bool flagged_by_keys(IStream* stream, std::uint64_t size, const std::vector<std::uint8_t>* whole) noexcept {
+  namespace keys = mv::io::sensitive_keys;
+  try {
+    auto dir = mv::io::sensitive_keys_dir();
+    if (!dir) return false;
+    auto set = keys::key_set::load(*dir);
+    if (!set || set->empty() || set->which() != keys::kind::content) return false;
+    const std::size_t edge = static_cast<std::size_t>(std::min<std::uint64_t>(size, keys::kEdgeBytes));
+    std::vector<std::uint8_t> head(edge);
+    std::vector<std::uint8_t> tail(edge);
+    if (whole && whole->size() == size) {
+      std::memcpy(head.data(), whole->data(), edge);
+      std::memcpy(tail.data(), whole->data() + (whole->size() - edge), edge);
+    } else if (!read_exactly_at(stream, 0, head) || !read_exactly_at(stream, size - edge, tail)) {
+      return false;
+    }
+    return set->contains(keys::content_key(set->salt_bytes(), size, head, tail));
+  } catch (...) {
+    return false;
+  }
 }
 
 // A clip's bytes, read where FFmpeg asks (issue #610).
@@ -168,6 +210,7 @@ class thumb_provider final : public IInitializeWithStream, public IThumbnailProv
       head.resize(static_cast<std::size_t>(head_got));
 
       if (mv::shellext::classify(head) == mv::shellext::source_kind::clip) {
+        blur_ = flagged_by_keys(stream, size, nullptr);
         stream->AddRef();
         clip_ = stream;
         clip_size_ = size;
@@ -180,6 +223,7 @@ class thumb_provider final : public IInitializeWithStream, public IThumbnailProv
           const long long got = read_fully(stream, bytes_.data() + have, bytes_.size() - have);
           bytes_.resize(have + static_cast<std::size_t>(got < 0 ? 0 : got));
         }
+        blur_ = flagged_by_keys(stream, size, &bytes_);
       }
     } catch (const std::bad_alloc&) {
       bytes_ = {};
@@ -212,6 +256,7 @@ class thumb_provider final : public IInitializeWithStream, public IThumbnailProv
     // refused at the cap (status::busy) started nothing, so it does not pin.
     if (!thumb && thumb.error() == mv::status::cancelled) pin_module();
     if (!thumb) return thumb.error() == mv::status::out_of_memory ? E_OUTOFMEMORY : E_FAIL;
+    if (blur_) mv::shellext::blur_sensitive(*thumb);  // #833 S6
 
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
@@ -240,6 +285,7 @@ class thumb_provider final : public IInitializeWithStream, public IThumbnailProv
 
   std::atomic<long> refs_{1};
   bool initialized_ = false;
+  bool blur_ = false;                // #833 S6: the app's keys flag this file
   std::vector<std::uint8_t> bytes_;  // a still, read whole
   IStream* clip_ = nullptr;          // a clip: the shell's stream, until GetThumbnail
   std::uint64_t clip_size_ = 0;

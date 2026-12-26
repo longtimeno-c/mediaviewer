@@ -1285,7 +1285,23 @@ blurred.
     nothing else shows its blurred one. A suggestion's cover moves the same way before it is
     offered. A picture shown with Show is still skipped, as on the desktop. The server sends nothing new for this: the phone has the whole album and the
     catalogue's set.
-- Explorer and Finder previews are not blurred: see [the spike](../plans/sensitive-shell-previews.md).
+- Explorer and Finder (#833 S6, [option A](../plans/sensitive-shell-previews.md)):
+  - While the setting is on, the app writes `sensitive.keys` (`io/sensitive_keys.h`) for the
+    thumbnail handlers: salted BLAKE3-256 keys and nothing else, beside a per-install 32-byte
+    salt. `addon/sensitive_keys_writer` rewrites it on each `MV_ADDON_EVENT_AI_SENSITIVE` and
+    when the pack attaches, on a thread of its own, and deletes it when the setting goes off. A
+    shown picture stays in it (Show is for the app). Index keys such as `photos:` have no file
+    and are left out.
+  - Windows: `%LocalAppData%\MediaViewer`. The key is the size and both 64 KiB ends, since the
+    handler has only a stream (a still's are taken from the bytes it already read).
+  - Mac: the app group `<team>.<bundle id>.previews`, which `macpack.py` gives the app and the
+    Quick Look extension when it signs with the team (`shell/sensitive_group_mac.h`). The key is
+    the volume, file number, mtime and size. An ad hoc build has no group and blurs nothing.
+  - A match gets `image::blur_sensitive`. No file, a damaged one or one with another salt:
+    thumbnailed as before. A file type whose default is another app keeps that app's handler.
+  - Caches: Explorer's thumbcache and Quick Look's cache keep what they had already made, and the
+    app never touches a file to refresh them. Settings says so ("may keep a picture it had
+    already shown").
 
 **Privacy.** Nothing is counted or labelled anywhere a person looking over a shoulder could read
 it. Telemetry has no field for it.

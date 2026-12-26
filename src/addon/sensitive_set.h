@@ -58,6 +58,13 @@ void retract_sensitive() noexcept;
 // Moves when the set or a reveal changed: a folder's tiles re-read then.
 [[nodiscard]] std::uint64_t sensitive_generation();
 
+// #833 S6: the whole set for the thumbnail handlers' keys
+// (addon/sensitive_keys_writer.h). none: no pack, or its set not read yet
+// (leave the keys as they are); off: the setting is off (delete them); on:
+// `out` is the set, revealed items included (Show is for this app only).
+enum class sensitive_state : std::uint8_t { none, off, on };
+[[nodiscard]] sensitive_state sensitive_snapshot(std::vector<std::string>& out);
+
 // "Show": `path` shows until the app quits. "Hide again" undoes it.
 void reveal_sensitive(std::string_view path, bool revealed = true);
 [[nodiscard]] bool is_revealed(std::string_view path);
