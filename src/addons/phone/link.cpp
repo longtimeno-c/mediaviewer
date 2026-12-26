@@ -26,6 +26,7 @@
 #include "catalogue/catalog_chain.h"
 #include "catalogue/publisher.h"
 #include "core/json.h"
+#include "wire/lock_pin.h"
 #include "wire/serve_wire.h"
 
 namespace mv::phone {
@@ -725,6 +726,7 @@ void link::refresh(bool phones_only) {
         v_.nas_vpn_port = doc->integer("vpn_port").value_or(0);
         v_.nas_vpn_running = doc->boolean("vpn_running").value_or(false);
         v_.nas_phone_lock = doc->boolean("phone_lock").value_or(false);
+        v_.nas_phone_lock_pin = v_.nas_phone_lock && doc->boolean("phone_lock_pin").value_or(false);
         v_.unlocked_s = doc->integer("unlocked_s").value_or(0);
         v_.unlocked_until = std::chrono::steady_clock::now() + std::chrono::seconds(std::max<std::int64_t>(0, v_.unlocked_s));
         v_.locked_until = doc->integer("locked_until").value_or(0);
@@ -1379,6 +1381,7 @@ void link::run(const std::string& request) {
       std::lock_guard lock(m_);
       p.relay = v_.relay;  // the phone tries it after the direct addresses
       p.lock = v_.nas_phone_lock;  // the phone asks for Face ID or its passcode before it pairs
+      p.lock_pin = v_.nas_phone_lock_pin;  // or, without either, opens with the library's PIN
     }
     const std::string url = catalog::pair_url(p);
     refresh();  // who is paired before this code
@@ -1503,9 +1506,18 @@ void link::run(const std::string& request) {
     return;
   }
   if (what == "phone_lock") {
-    // Phones must lock the app (docs/plans/mobile.md §12); off needs the unlock.
+    // Phones must lock the app (docs/plans/mobile.md §12); off needs the unlock. With "pin", the
+    // library's lock PIN: stretched here, so the server and the devices only ever get its
+    // verifier (wire/lock_pin.h); a PIN on a lock already on needs the unlock too.
+    const bool on = doc->boolean("on").value_or(false);
     json::writer w;
-    w.begin_object().key("on").boolean(doc->boolean("on").value_or(false)).end_object();
+    w.begin_object().key("on").boolean(on);
+    if (const std::string* pin = doc->str("pin")) {
+      const auto v = on ? driftwire::lock_pin::make(*pin) : std::nullopt;
+      if (!v) return fail(error_name(status::invalid_arg));
+      w.key("pin").raw(driftwire::lock_pin::to_json(*v));
+    }
+    w.end_object();
     if (auto r = route("set_phone_lock", w.str()); !r) return fail_status(r.error());
     refresh();
     return;
@@ -2153,6 +2165,7 @@ std::string link::state_json() const {
   }
   w.key("nas_vpn_port").integer(v_.nas_vpn_port).key("nas_vpn_running").boolean(v_.nas_vpn_running);
   w.key("nas_phone_lock").boolean(v_.nas_phone_lock);
+  w.key("nas_phone_lock_pin").boolean(v_.nas_phone_lock_pin);
   // This computer's users (names and roles only) and its share's addresses (screen only).
   if (v_.users_read) {
     w.key("users").begin_array();

@@ -5,12 +5,22 @@
 // else the phone's own passcode (iOS offers it when biometrics fail). It covers the app while it is
 // not in front, so the app switcher shows no photos. It is offered only once a library is set up,
 // and Forget turns it off with the library.
+//
+// A library whose owner requires the lock may also have the owner's 6-digit PIN (MobileKit
+// LockPin). A phone without Face ID, Touch ID or Optic ID (none, or the person did not allow
+// MediaViewer to use it) asks for that PIN first, with its own passcode still offered; a phone with
+// them asks for them, with the PIN offered beside. A phone with no passcode at all, which the owner's
+// lock used to keep out, opens such a library with the PIN.
 import LocalAuthentication
+import MobileKit
 import SwiftUI
 
 /// How this phone proves it is its owner.
 public enum OwnerCheckKind: Equatable, Sendable {
   case faceID, touchID, opticID, passcode
+
+  /// Face, finger or eyes: not the passcode.
+  var isBiometric: Bool { self != .passcode }
 
   var name: String {
     switch self {
@@ -63,12 +73,27 @@ enum LockCopy {
     "The owner of this library requires a passcode on this iPhone. Set one in the Settings app, then try again."
   static let turnOnReason = "Turn on the lock for MediaViewer."
   static let pairReason = "This library's owner requires the lock."
-  static func pairing(_ kind: OwnerCheckKind?) -> String {
-    guard let kind else { return requiredNoPasscode }
+  static func pairing(_ kind: OwnerCheckKind?, pin: Bool = false) -> String {
+    guard let kind else { return pin ? pinPairing : requiredNoPasscode }
+    if kind == .passcode && pin {
+      return "The owner of this library requires the lock. You'll be asked for your passcode now, then for the library's 6-digit PIN each time you open MediaViewer: ask its owner for it."
+    }
     let check = kind == .passcode ? "your passcode" : kind.name
     return "The owner of this library requires \(check) on this iPhone. You'll be asked for it now, and each time you open MediaViewer."
   }
   static let unlockReason = "Unlock MediaViewer."
+  static let pinPairing =
+    "The owner of this library requires the lock. This iPhone has no passcode, so you'll open MediaViewer with the library's 6-digit PIN: ask its owner for it."
+  static let enterPin = "Enter the library's PIN."
+  static let usePin = "Enter PIN"
+  static let usePasscode = "Use passcode"
+  static let wrongPin = "That isn't the library's PIN."
+  static func wait(_ seconds: Int) -> String {
+    seconds >= 60 ? "Too many wrong PINs. Try again in \((seconds + 59) / 60) min."
+                  : "Too many wrong PINs. Try again in \(seconds) s."
+  }
+  static let unusablePin = "This library's PIN needs a newer MediaViewer. Update the app."
+  static let samplePin = "The sample library's PIN is 123456."
   static let locked = "MediaViewer is locked"
   static let tryAgain = "Try again"
   static let forget = "Forget this library"
@@ -96,6 +121,14 @@ public final class AppLock {
   public private(set) var isChecking = false
   /// Covered, by the lock or because the app is not in front.
   public var covers: Bool { isLocked || isHidden }
+  /// The library's lock PIN as its verifier, with the owner's lock (nil: none set).
+  public private(set) var pinVerifier: String?
+  /// The PIN can open the app: the owner requires the lock and set a PIN.
+  public var pinAvailable: Bool { isRequired && pinVerifier != nil }
+  /// Typed PINs and their wrong tries.
+  public let pins: PinGate
+  /// A line under the pad that says the PIN: the sample library's (code LOCKED), which is no secret.
+  public var pinHint: String?
 
   /// The check has been offered since the app locked. It is offered once by itself, so a person
   /// who cancels is not asked again and again; the lock screen's button asks after that.
@@ -107,9 +140,11 @@ public final class AppLock {
   /// `hasLibrary` false turns a stored lock off: there is nothing to lock. `required`: the owner's
   /// word as the pairing kept it, so a phone kept offline still locks at launch.
   public init(owner: OwnerCheck = DeviceOwnerCheck(), defaults: UserDefaults = .standard, hasLibrary: Bool,
-              required: Bool = false) {
+              required: Bool = false, pin: String? = nil, pins: PinGate? = nil) {
     self.owner = owner
     self.defaults = defaults
+    self.pins = pins ?? PinGate(check: NoLockPin())
+    pinVerifier = hasLibrary && required ? pin : nil
     if !hasLibrary { defaults.removeObject(forKey: Self.key) }
     // Locals: an @Observable init can't read its own properties before all of them are set.
     let chosen = hasLibrary && defaults.bool(forKey: Self.key)
@@ -125,7 +160,8 @@ public final class AppLock {
   /// The owner's word, as each connect hears it. Newly required, the app locks the next time it
   /// leaves the screen, not under the person using it; no longer required, it opens unless the
   /// person chose the lock themselves.
-  public func setRequired(_ required: Bool) {
+  public func setRequired(_ required: Bool, pin: String? = nil) {
+    pinVerifier = required ? pin : nil
     guard required != isRequired else { return }
     isRequired = required
     if !isOn {
@@ -149,8 +185,12 @@ public final class AppLock {
 
   /// Pairing with a library whose owner requires the lock: the check first, so the person knows
   /// what opening it will take. Nothing changes here; the pairing brings the owner's word.
-  public func checkBeforePairing() async -> Bool {
-    guard !isChecking, owner.kind() != nil else { return false }
+  ///
+  /// `pinSet`: the code says the owner set a PIN. A phone with no passcode then pairs without the
+  /// check, and opens with the PIN the first connect brings.
+  public func checkBeforePairing(pinSet: Bool = false) async -> Bool {
+    if owner.kind() == nil { return pinSet }
+    guard !isChecking else { return false }
     isChecking = true
     let passed = await owner.check(reason: LockCopy.pairReason)
     isChecking = false
@@ -170,7 +210,23 @@ public final class AppLock {
   /// The library is gone (Forget): nothing left to lock, the owner's word with it.
   public func forget() {
     isRequired = false
+    pinVerifier = nil
+    pins.forget()
     turnOff()
+  }
+
+  /// The PIN comes first, before the phone's own check: a PIN is set and the phone has no Face ID,
+  /// Touch ID or Optic ID it may use.
+  public func pinFirst(_ kind: OwnerCheckKind?) -> Bool {
+    pinAvailable && !(kind?.isBiometric ?? false)
+  }
+
+  /// Checks a typed PIN; right, the app opens.
+  public func enterPin(_ pin: String) async -> PinGate.Outcome {
+    guard isLocked, let verifier = pinVerifier else { return .unusable }
+    let outcome = await pins.enter(pin, verifier: verifier)
+    if outcome == .opened { isLocked = false }
+    return outcome
   }
 
   /// Asks the owner, then opens.
@@ -197,7 +253,8 @@ public final class AppLock {
       if !isChecking { isHidden = true }
     case .active:
       isHidden = false
-      if isLocked, !offered, !isChecking {
+      // With the PIN first, the pad is the lock screen: the system's sheet is not raised over it.
+      if isLocked, !offered, !isChecking, !pinFirst(owner.kind()) {
         offered = true
         return Task { await unlock() }
       }
@@ -284,9 +341,13 @@ struct LockScreen: View {
   @AppStorage(Preferences.appearance) private var appearance = "dark"
   @State private var kind: OwnerCheckKind?
   @State private var confirmingForget = false
+  /// The PIN pad is up beside Face ID (the person asked for it).
+  @State private var padAsked = false
 
-  /// The owner requires a lock this phone cannot give: it has no passcode.
-  private var needsPasscode: Bool { lock.isRequired && kind == nil }
+  /// The owner requires a lock this phone cannot give: it has no passcode, and no PIN is set.
+  private var needsPasscode: Bool { lock.isRequired && kind == nil && !lock.pinAvailable }
+  /// The PIN pad is the lock screen.
+  private var showsPad: Bool { lock.pinAvailable && (lock.pinFirst(kind) || padAsked) }
 
   var body: some View {
     ZStack {
@@ -310,16 +371,35 @@ struct LockScreen: View {
               .multilineTextAlignment(.center)
               .fixedSize(horizontal: false, vertical: true)
           }
-          Button(needsPasscode ? LockCopy.tryAgain : LockCopy.unlock(kind)) {
-            kind = lock.kind()
-            Task { await lock.unlock() }
+          if showsPad {
+            PhonePinPad(lock: lock)
+            if kind != nil {
+              // The phone's own check is still there: its passcode, or Face ID asked for again.
+              Button(kind == .passcode ? LockCopy.usePasscode : LockCopy.unlock(kind)) {
+                kind = lock.kind()
+                Task { await lock.unlock() }
+              }
+                .buttonStyle(QuietButtonStyle(color: Theme.accent))
+                .disabled(lock.isChecking)
+                .accessibilityIdentifier("lock.unlock")
+            }
+          } else {
+            Button(needsPasscode ? LockCopy.tryAgain : LockCopy.unlock(kind)) {
+              kind = lock.kind()
+              Task { await lock.unlock() }
+            }
+              .buttonStyle(PrimaryButtonStyle())
+              .disabled(lock.isChecking)
+              .keyboardShortcut(.defaultAction)
+              .accessibilityIdentifier("lock.unlock")
+              .padding(.top, 8)
+            if lock.pinAvailable {
+              Button(LockCopy.usePin) { padAsked = true }
+                .buttonStyle(QuietButtonStyle(color: Theme.accent))
+                .accessibilityIdentifier("lock.usePin")
+            }
           }
-            .buttonStyle(PrimaryButtonStyle())
-            .disabled(lock.isChecking)
-            .keyboardShortcut(.defaultAction)
-            .accessibilityIdentifier("lock.unlock")
-            .padding(.top, 8)
-          if needsPasscode {
+          if needsPasscode || showsPad {
             Button(LockCopy.forget, role: .destructive) { confirmingForget = true }
               .buttonStyle(QuietButtonStyle(color: Theme.danger))
               .confirmationDialog("Forget this library?", isPresented: $confirmingForget, titleVisibility: .visible) {

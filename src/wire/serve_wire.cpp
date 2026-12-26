@@ -208,6 +208,7 @@ std::optional<caps_msg> parse_caps(std::string_view text) {
     c.admin_refused = *a;
   }
   c.lock = doc->boolean(kCapsLock) == true;
+  if (const json::value* p = doc->find(kCapsLockPin); p && c.lock) c.lock_pin = lock_pin::parse_value(*p);
   if (const json::value* a = doc->find(kCapsAddresses); a && a->k == json::kind::object) {
     // Each on its own: one that is not an address is dropped, never the others.
     const auto take = [&](const char* k, std::string& into) {
@@ -700,6 +701,11 @@ result<config> parse_config(std::string_view text, bool any_port, bool no_roots)
     if (l->k != json::kind::boolean) return err(status::invalid_arg);
     c.phone_lock = doc->boolean("phone_lock").value_or(false);
   }
+  if (const json::value* p = doc->find("phone_lock_pin")) {
+    auto v = lock_pin::parse_value(*p);
+    if (!v) return err(status::invalid_arg);
+    if (c.phone_lock) c.phone_lock_pin = *v;  // never a PIN with the lock off
+  }
   if (doc->find("trash_days")) {
     const auto d = doc->integer("trash_days");
     if (!d || *d < 0 || *d > 3650) return err(status::invalid_arg);
@@ -729,6 +735,7 @@ std::string config_json(const config& c) {
   if (!c.public_name.empty()) w.key("public").string(c.public_name);
   if (c.vpn_port != 0) w.key("vpn_port").integer(c.vpn_port);
   if (c.phone_lock) w.key("phone_lock").boolean(true);
+  if (c.phone_lock && c.phone_lock_pin) w.key("phone_lock_pin").raw(lock_pin::to_json(*c.phone_lock_pin));
   if (c.trash_days != 0) w.key("trash_days").integer(c.trash_days);
   w.end_object();
   return w.take();

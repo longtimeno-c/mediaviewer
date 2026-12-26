@@ -73,7 +73,7 @@ struct PairScreen: View {
   @State private var code = ""
 
   private var isSample: Bool {
-    ["SAMPLE", "GUEST"].contains(code.uppercased()) || code.lowercased().hasPrefix("mediaviewer://sample")
+    ["SAMPLE", "GUEST", "LOCKED"].contains(code.uppercased()) || code.lowercased().hasPrefix("mediaviewer://sample")
   }
 
   var body: some View {
@@ -161,6 +161,10 @@ struct PairScreen: View {
     if let guestFor = identity.guestFor {
       Text(TVWords.guestAccess(for: guestFor)).foregroundStyle(.secondary)
     }
+    if identity.lockRequired {
+      Text(TVWords.lockAtPairing).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        .frame(maxWidth: 1200)
+    }
   }
 
   private func submit() async {
@@ -173,7 +177,8 @@ struct PairScreen: View {
     phase = .reading
     do {
       let identity = try await model.services.connection.identify(code: code)
-      phase = identity.lockRequired ? .failed(TVWords.lockRequired) : .check(identity)
+      // A library its owner requires locked opens here only with its PIN: one without stays out.
+      phase = identity.lockRequired && !identity.lockPin ? .failed(TVWords.lockRequired) : .check(identity)
     } catch let failure as PairingFailure {
       phase = .failed(TVWords.line(for: failure, sample: isSample))
     } catch {

@@ -19,6 +19,7 @@
 
 #include "wire/grants.h"
 #include "wire/known.h"
+#include "wire/lock_pin.h"
 #include "wire/noise.h"
 #include "wire/serve.h"
 #include "addons/driftwire/serve_albums.h"
@@ -2744,6 +2745,82 @@ TEST_CASE("serve: serve.json keeps the owner's phone lock, and caps carry it", "
   const auto odd = serve::parse_caps(serve::caps_json(1, serve::kAllOps, R"("lock":"yes")"));
   REQUIRE(odd);
   CHECK_FALSE(odd->lock);
+}
+
+TEST_CASE("lock PIN: six digits, checked against a salted Argon2id verifier", "[driftwire-serve]") {
+  namespace pin = mv::driftwire::lock_pin;
+  CHECK(pin::well_formed("012345"));
+  CHECK_FALSE(pin::well_formed("12345"));
+  CHECK_FALSE(pin::well_formed("1234567"));
+  CHECK_FALSE(pin::well_formed("12345a"));
+  CHECK_FALSE(pin::well_formed("１２３４５６"));  // digits, but not ASCII
+  CHECK_FALSE(pin::make("1234"));
+  const auto v = pin::make("246810", pin::kMinOps, pin::kMinMem);
+  REQUIRE(v);
+  CHECK(pin::check(*v, "246810"));
+  CHECK_FALSE(pin::check(*v, "246811"));
+  CHECK_FALSE(pin::check(*v, "24681"));
+  // A fresh salt each time: the same PIN never gives the same verifier.
+  const auto again = pin::make("246810", pin::kMinOps, pin::kMinMem);
+  REQUIRE(again);
+  CHECK(again->salt != v->salt);
+  CHECK(again->hash != v->hash);
+  // As JSON and back; nothing in it is the PIN.
+  const std::string text = pin::to_json(*v);
+  CHECK(text.find("246810") == std::string::npos);
+  const auto back = pin::parse(text);
+  REQUIRE(back);
+  CHECK(*back == *v);
+  CHECK(pin::check(*back, "246810"));
+  // A cost a device won't pay, or one too cheap to mean anything, is not a verifier.
+  auto dear = *v;
+  dear.mem = pin::kMaxMem * 2;
+  CHECK_FALSE(pin::parse(pin::to_json(dear)));
+  CHECK_FALSE(pin::check(dear, "246810"));
+  auto cheap = *v;
+  cheap.ops = 1;
+  CHECK_FALSE(pin::parse(pin::to_json(cheap)));
+  CHECK_FALSE(pin::parse(R"({"salt":"00","ops":3,"mem":134217728,"hash":"00"})"));
+  // The same salt, the same verifier: the sample library's.
+  const auto fixed = pin::make_with_salt("246810", v->salt, pin::kMinOps, pin::kMinMem);
+  REQUIRE(fixed);
+  CHECK(*fixed == *v);
+}
+
+TEST_CASE("serve: serve.json keeps the lock PIN's verifier with the lock, and caps carry it", "[driftwire-serve]") {
+  namespace pin = mv::driftwire::lock_pin;
+  const auto v = pin::make("135790", pin::kMinOps, pin::kMinMem);
+  REQUIRE(v);
+  serve::config c;
+  c.port = 7878;
+  c.roots = {{"0123456789abcdef", "Photos", "/photos"}};
+  c.phone_lock = true;
+  c.phone_lock_pin = *v;
+  const auto back = serve::parse_config(serve::config_json(c));
+  REQUIRE(back);
+  REQUIRE(back->phone_lock_pin);
+  CHECK(*back->phone_lock_pin == *v);
+  // Never a PIN without the lock: neither written nor read.
+  c.phone_lock = false;
+  CHECK(serve::config_json(c).find("phone_lock_pin") == std::string::npos);
+  const auto stray = serve::parse_config(
+      R"({"port":1,"roots":[{"id":"0123456789abcdef","label":"a","path":"/a"}],"phone_lock_pin":)" + pin::to_json(*v) + "}");
+  REQUIRE(stray);
+  CHECK_FALSE(stray->phone_lock_pin);
+  CHECK_FALSE(serve::parse_config(R"({"port":1,"roots":[{"id":"0123456789abcdef","label":"a","path":"/a"}],"phone_lock":true,"phone_lock_pin":"246810"})"));
+  // The caps: the verifier beside "lock", and only with it.
+  const auto caps = serve::parse_caps(serve::caps_json(1, serve::kAllOps, R"("lock":true,"lock_pin":)" + pin::to_json(*v)));
+  REQUIRE(caps);
+  REQUIRE(caps->lock_pin);
+  CHECK(pin::check(*caps->lock_pin, "135790"));
+  const auto loose = serve::parse_caps(serve::caps_json(1, serve::kAllOps, R"("lock_pin":)" + pin::to_json(*v)));
+  REQUIRE(loose);
+  CHECK_FALSE(loose->lock_pin);
+  // One a device can't use is dropped; the lock stands.
+  const auto bad = serve::parse_caps(serve::caps_json(1, serve::kAllOps, R"("lock":true,"lock_pin":{"ops":1})"));
+  REQUIRE(bad);
+  CHECK(bad->lock);
+  CHECK_FALSE(bad->lock_pin);
 }
 
 // ---- changing the shared folders (serve_wire.h "changing", kChangeOps) --------------------

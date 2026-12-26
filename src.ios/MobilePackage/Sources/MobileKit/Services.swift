@@ -245,8 +245,8 @@ public protocol PhotoSaver: Sendable {
 
 /// Everything the screens need, handed in at launch.
 public struct Services: Sendable {
-  public let library: LibraryStore
-  public let images: ImageLadder
+  public private(set) var library: LibraryStore
+  public private(set) var images: ImageLadder
   public let search: SearchService
   public let connection: ConnectionService
   public let sync: CatalogueSync
@@ -267,8 +267,21 @@ public struct Services: Sendable {
   /// Albums and kept collections (docs/plans/albums.md §7): none by default.
   public var collections: CollectionsService = NoCollections()
 
+  /// The library's lock PIN (docs/plans/mobile.md §12), checked by the core: none by default.
+  public var lockPin: LockPinCheck = NoLockPin()
   /// Clear out (#832 S7): likely junk from this phone's Photos and the server's folders. None by default.
   public var clearOut: ClearOutService = NoClearOut()
+
+  /// The same services over another library, its images and folder changes; every other service
+  /// as it was. A wrapper (the sample's changes) starts from this, never from a new `Services`, so a
+  /// service added later is never dropped on the way (#865's Clear out was, for a while).
+  public func replacing(library: LibraryStore, images: ImageLadder, changes: FolderChanges) -> Services {
+    var copy = self
+    copy.library = library
+    copy.images = images
+    copy.changes = changes
+    return copy
+  }
 
   /// The same services with this VPN.
   public func with(vpn: VPNService) -> Services {

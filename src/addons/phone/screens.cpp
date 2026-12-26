@@ -138,6 +138,7 @@ struct view {
   std::int64_t nas_vpn_port = 0;       // the NAS as a VPN host: the port asked for (0: off)
   bool nas_vpn_running = false;
   bool nas_phone_lock = false;  // phones must lock the app (docs/plans/mobile.md §12)
+  bool nas_phone_lock_pin = false;  // with the library's lock PIN set
   std::string host_step, host_said;
   std::optional<std::vector<user_row>> users;
   std::vector<std::string> share_addresses;
@@ -310,6 +311,7 @@ view parse(std::string_view text) {
   s.nas_vpn_port = i_of(o, "nas_vpn_port");
   s.nas_vpn_running = b_of(o, "nas_vpn_running");
   s.nas_phone_lock = b_of(o, "nas_phone_lock");
+  s.nas_phone_lock_pin = b_of(o, "nas_phone_lock_pin");
   if (const json::value* v = o.find("users"); v && v->k == json::kind::array) {
     std::vector<user_row> list;
     for (const json::value& u : v->a) {
@@ -1762,15 +1764,41 @@ std::string screen::build(std::string_view state_json, std::int64_t now) {
     if (!s.reachable) text(w, "unreachable", "Couldn't reach your server. These are the phones it knew about last.", "secondary");
   };
 
-  // Phones must lock the app (docs/plans/mobile.md §12): Face ID, or the phone's passcode, each
-  // time it is opened. Without it a phone's owner may still turn the lock on for themselves.
+  // Phones must lock the app (docs/plans/mobile.md §12): Face ID each time it is opened, and the
+  // library's 6-digit PIN on a phone without Face ID or on an Apple TV. Turning it on asks for the
+  // PIN; a lock turned on before PINs existed asks for one here. Without the lock a phone's owner
+  // may still turn it on for themselves.
   const auto phone_lock_rows = [&] {
     if (!s.has("phone_lock")) return;
-    row(w, "phone_lock_row", "Require Face ID or a passcode",
-        s.nas_phone_lock ? "Phones ask for Face ID or their passcode each time MediaViewer is opened. Turning it off needs the server passphrase."
-                         : "Each phone's owner can still turn the lock on in MediaViewer's settings on the phone.");
-    toggle(w, "phone_lock", "Phones must lock MediaViewer", s.nas_phone_lock, busy);
+    std::string detail;
+    if (!s.nas_phone_lock) {
+      detail = "Phones ask for Face ID each time MediaViewer is opened. A phone without Face ID, and an Apple TV, ask for a 6-digit PIN you choose. Each phone's owner can still turn the lock on for themselves.";
+    } else if (s.nas_phone_lock_pin) {
+      detail = "Phones ask for Face ID each time MediaViewer is opened, or the library's PIN without it. Apple TVs ask for the PIN. Turning it off or changing the PIN needs the server passphrase.";
+    } else {
+      detail = "No PIN yet: phones without Face ID ask for their passcode, and Apple TVs can't open this library. Choose a PIN so they can.";
+    }
+    row(w, "phone_lock_row", "Require Face ID or a PIN", detail);
+    toggle(w, "phone_lock", "Phones must lock MediaViewer", s.nas_phone_lock || choosing_pin_, busy);
+    if (s.nas_phone_lock && !choosing_pin_) {
+      button(w, "lock_pin_open", s.nas_phone_lock_pin ? "Change PIN\xE2\x80\xA6" : "Choose PIN\xE2\x80\xA6", busy,
+             s.nas_phone_lock_pin ? "plain" : "primary",
+             s.nas_phone_lock_pin ? "Change the library's PIN" : "Choose the library's PIN");
+    }
     end_row(w);
+    if (choosing_pin_) {
+      stack(w, "lock_pin_box", 8);
+      text(w, "lock_pin_note",
+           "6 digits. Phones and Apple TVs learn it the next time they connect. Nothing keeps the PIN itself, so choose one you'll remember.",
+           "secondary");
+      secure(w, sid("lock_pin"), "PIN");
+      secure(w, sid("lock_pin_again"), "Again");
+      stack(w, "lock_pin_buttons", 8, "horizontal");
+      button(w, "lock_pin_cancel", "Cancel");
+      button(w, "lock_pin_set", s.nas_phone_lock ? "Set PIN" : "Require the lock", busy, "primary");
+      end(w);
+      end(w);
+    }
   };
 
   const auto relay_rows = [&] {
@@ -2182,6 +2210,7 @@ struct req {
 
 bool screen::holds_secret() const noexcept {
   return !passphrase_.empty() || !passphrase_again_.empty() || !unlock_with_.empty() || !relay_key_.empty() ||
+         !lock_pin_.empty() || !lock_pin_again_.empty() ||
          !duck_token_.empty() || !users_.password.empty() || !users_.password_again.empty() ||
          !users_.unlock_with.empty();
 }
@@ -2252,8 +2281,20 @@ std::vector<std::string> screen::handle(std::string_view node, std::uint32_t kin
       edit_limit_ = v;
     } else if (node == "edit_reserve") {
       edit_reserve_ = v;
+    } else if (node == "lock_pin") {
+      lock_pin_ = v;
+    } else if (node == "lock_pin_again") {
+      lock_pin_again_ = v;
     } else if (node == "phone_lock") {
-      out.push_back(req("phone_lock").b("on", value_bool(value_json)).done());
+      // On asks for the PIN first (lock_pin_set sends both); off goes now (it needs the unlock).
+      if (value_bool(value_json)) {
+        choosing_pin_ = true;
+      } else {
+        choosing_pin_ = false;
+        lock_pin_.clear();
+        lock_pin_again_.clear();
+        out.push_back(req("phone_lock").b("on", false).done());
+      }
     } else if (node == "host_convert") {
       out.push_back(req("host_convert").b("on", value_bool(value_json)).done());
     } else if (node == "host_tidy_mac") {
@@ -2458,6 +2499,27 @@ std::vector<std::string> screen::handle(std::string_view node, std::uint32_t kin
   } else if (node == "unlock_cancel") {
     unlock_wanted_ = false;
     unlock_with_.clear();
+  } else if (node == "lock_pin_open") {
+    choosing_pin_ = true;
+    lock_pin_.clear();
+    lock_pin_again_.clear();
+  } else if (node == "lock_pin_cancel") {
+    choosing_pin_ = false;
+    lock_pin_.clear();
+    lock_pin_again_.clear();
+  } else if (node == "lock_pin_set") {
+    const bool digits = lock_pin_.size() == 6 &&
+                        std::all_of(lock_pin_.begin(), lock_pin_.end(), [](char c) { return c >= '0' && c <= '9'; });
+    if (!digits) {
+      note_ = "A PIN is 6 digits.";
+    } else if (lock_pin_ != lock_pin_again_) {
+      note_ = "The two PINs are not the same.";
+    } else {
+      out.push_back(req("phone_lock").b("on", true).s("pin", lock_pin_).done());
+      choosing_pin_ = false;
+    }
+    lock_pin_.clear();
+    lock_pin_again_.clear();
   } else if (node == "change_open") {
     changing_ = !changing_;
     passphrase_.clear();
@@ -2761,6 +2823,9 @@ void screen::forget_secrets() {
   unlock_with_.clear();
   changing_ = false;
   unlock_wanted_ = false;
+  lock_pin_.clear();
+  lock_pin_again_.clear();
+  choosing_pin_ = false;
   note_.clear();
   duck_note_.clear();
 }

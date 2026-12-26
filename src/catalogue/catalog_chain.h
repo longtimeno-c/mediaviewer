@@ -96,6 +96,10 @@ struct pair_payload {
   // The owner requires phones to lock the app (docs/plans/mobile.md §12), so the phone asks for
   // Face ID or its passcode before it pairs. The service's caps say it again at every connect.
   bool lock = false;
+  // With it, the owner set the library's lock PIN (wire/lock_pin.h): a phone without Face ID or a
+  // passcode, and an Apple TV, may pair and open the library with it. The PIN comes later, in the
+  // caps; the code only says there is one.
+  bool lock_pin = false;
 };
 [[nodiscard]] std::string pair_url(const pair_payload& p);
 

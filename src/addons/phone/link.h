@@ -207,6 +207,7 @@ class link {
     std::int64_t nas_vpn_port = 0;
     bool nas_vpn_running = false;
     bool nas_phone_lock = false;  // phones must lock the app (owner_status "phone_lock")
+    bool nas_phone_lock_pin = false;  // with the library's lock PIN set (owner_status "phone_lock_pin")
     std::int64_t unlocked_s = 0, locked_until = 0;
     // When the unlock read as unlocked_s runs out: the card's countdown is the
     // time left from now, not the snapshot (state_json).

@@ -20,12 +20,25 @@ public struct TVRootView: View {
       case .welcome: WelcomeScreen(model: model)
       case .firstCopy: FirstCopyScreen(model: model)
       case .library: LibraryTabs(model: model)
-      case .lockRequired: LockRequiredScreen(model: model)
       }
     }
     .animation(.easeInOut(duration: 0.3), value: model.stage)
-    // #833: a picture shown stays shown only until the app leaves the screen, as on the phone.
-    .onChange(of: phase) { _, new in if new == .background { model.services.sensitive?.blurAgain() } }
+    // The owner's lock: a window above everything, the viewer and the slideshow included.
+    .background(TVLockCover(model: model))
+    .onChange(of: phase, initial: true) { _, new in
+      switch new {
+      case .background:
+        // #833: a picture shown stays shown only until the app leaves the screen, as on the phone.
+        model.services.sensitive?.blurAgain()
+        model.lock.leftScreen()
+      case .inactive:
+        model.lock.becameInactive()  // the app switcher's picture shows nothing
+      case .active:
+        model.lock.cameBack()
+      @unknown default:
+        break
+      }
+    }
   }
 }
 
@@ -61,23 +74,6 @@ struct LibraryTabs: View {
   private var libraryTitle: String {
     if model.connection.isSample { return "Sample library" }
     return model.connection.libraryName.isEmpty ? "Library" : model.connection.libraryName
-  }
-}
-
-/// The owner requires a locked app, which an Apple TV cannot be: the library is not shown.
-struct LockRequiredScreen: View {
-  @Bindable var model: TVModel
-
-  var body: some View {
-    VStack(spacing: 40) {
-      Image(systemName: "lock").font(.system(size: 96, weight: .light)).foregroundStyle(.secondary)
-      Text(TVWords.lockRequired).font(.title3).multilineTextAlignment(.center)
-      HStack(spacing: 40) {
-        Button("Check again") { Task { await model.retryConnection() } }
-        Button("Forget this library") { model.forgetLibrary() }
-      }
-    }
-    .frame(maxWidth: 1200)
   }
 }
 

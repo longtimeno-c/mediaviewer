@@ -130,6 +130,9 @@ class screen {
   bool confirm_restart_ = false, confirm_hand_over_ = false;
   std::string passphrase_, passphrase_again_, unlock_with_;  // secure
   bool changing_ = false, unlock_wanted_ = false;
+  // The library's lock PIN being chosen (docs/plans/mobile.md §12): typed twice, handed on once.
+  std::string lock_pin_, lock_pin_again_;  // secure
+  bool choosing_pin_ = false;
   std::int64_t code_for_ = 0;
   bool relay_editing_ = false;
   // A device being renamed (its key) and the name typed (self-host-users-smb.md §12).

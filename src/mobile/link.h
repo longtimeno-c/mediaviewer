@@ -187,6 +187,9 @@ class link_session final : public remote_file {
   // The caps' "lock" (serve_wire.h kCapsLock): 1 the owner requires the app locked, 0 not;
   // -1 (as grant) with no live link.
   [[nodiscard]] int lock_required() const;
+  // The caps' "lock_pin" (kCapsLockPin): 1 with the verifier's JSON in `verifier`, 0 the owner set
+  // no PIN (or no lock), -1 no live connection.
+  [[nodiscard]] int lock_pin(std::string& verifier) const;
   // The caps' "role" for this device (serve_wire.h kCapsRole): "view", "change" or "admin"; "" from
   // a service older than roles. -1 (as grant) with no live link.
   [[nodiscard]] int role(std::string& word) const;

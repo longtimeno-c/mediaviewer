@@ -42,6 +42,8 @@ enum LiveServices {
       sources: { [SampleCollections.Suggestions(collections: $0)] },
       flagged: { [catalogue] in catalogue.isSensitive($0.id) }, seed: SampleCollections.seed)
     services.sensitive = images
+    // The library's lock PIN (docs/plans/mobile.md §12): a phone without Face ID, and an Apple TV.
+    services.lockPin = CoreLockPinCheck()
     // Clear out (#832 S7): this phone's Photos by the desktop's rules, and the catalogue's piles of
     // the server's folders; the sample shows a demo pile of its own.
     let changes = services.changes

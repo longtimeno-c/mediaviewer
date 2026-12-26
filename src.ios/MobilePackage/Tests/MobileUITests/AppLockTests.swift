@@ -239,6 +239,94 @@ final class AppLockTests: XCTestCase {
     XCTAssertTrue(LockCopy.pairing(.faceID).contains("requires Face ID"))
     XCTAssertTrue(LockCopy.pairing(.passcode).contains("requires your passcode"))
     XCTAssertEqual(LockCopy.pairing(nil), LockCopy.requiredNoPasscode)
+    XCTAssertEqual(LockCopy.pairing(nil, pin: true), LockCopy.pinPairing)
+    XCTAssertTrue(LockCopy.pairing(.passcode, pin: true).contains("6-digit PIN"))
+    XCTAssertTrue(LockCopy.pairing(.faceID, pin: true).contains("requires Face ID"))
+  }
+
+  // MARK: The library's PIN (the owner sets it on the host with the lock)
+
+  private let verifier = "pin:246810"
+
+  private func pinLock(_ owner: FakeOwner, pin: String? = "pin:246810") -> AppLock {
+    AppLock(owner: owner, defaults: defaults, hasLibrary: true, required: true, pin: pin,
+            pins: PinGate(check: FakePinCheck(), store: MemoryPinTries()))
+  }
+
+  func testWithoutFaceIDThePINComesFirstAndOpensIt() async {
+    let owner = FakeOwner(kind: .passcode)  // no Face ID, or MediaViewer was not allowed to use it
+    let lock = pinLock(owner)
+    XCTAssertTrue(lock.pinAvailable)
+    XCTAssertTrue(lock.pinFirst(owner.kind()))
+    // Coming to the front raises no system sheet over the pad.
+    XCTAssertNil(lock.sceneChanged(to: .active))
+    XCTAssertTrue(owner.reasons.isEmpty)
+    let wrong = await lock.enterPin("135790")
+    XCTAssertEqual(wrong, .wrong(waitUntil: nil))
+    XCTAssertTrue(lock.isLocked)
+    let right = await lock.enterPin("246810")
+    XCTAssertEqual(right, .opened)
+    XCTAssertFalse(lock.isLocked)
+    // Its own passcode still opens it too.
+    lock.sceneChanged(to: .background)
+    await lock.unlock()
+    XCTAssertFalse(lock.isLocked)
+  }
+
+  func testWithFaceIDFaceIDComesFirstAndThePINIsOffered() async {
+    let owner = FakeOwner(kind: .faceID)
+    let lock = pinLock(owner)
+    XCTAssertFalse(lock.pinFirst(owner.kind()))
+    XCTAssertTrue(lock.pinAvailable, "offered beside Face ID")
+    let offered = lock.sceneChanged(to: .active)
+    XCTAssertNotNil(offered)
+    await offered?.value
+    XCTAssertEqual(owner.reasons, [LockCopy.unlockReason])
+    XCTAssertFalse(lock.isLocked)
+  }
+
+  func testAPhoneWithNoPasscodeOpensWithThePIN() async {
+    let owner = FakeOwner(kind: nil)
+    let lock = pinLock(owner)
+    XCTAssertTrue(lock.pinFirst(nil))
+    let right = await lock.enterPin("246810")
+    XCTAssertEqual(right, .opened)
+    // And may pair with a library whose code says it has a PIN; not with one that has none.
+    let pairing = makeLock(owner)
+    let withPin = await pairing.checkBeforePairing(pinSet: true)
+    XCTAssertTrue(withPin)
+    let without = await pairing.checkBeforePairing(pinSet: false)
+    XCTAssertFalse(without)
+    XCTAssertTrue(owner.reasons.isEmpty)
+  }
+
+  func testNoPINWithoutTheOwnersLockAndForgetDropsIt() async {
+    let lock = pinLock(FakeOwner(kind: .passcode))
+    lock.setRequired(false, pin: verifier)
+    XCTAssertNil(lock.pinVerifier)
+    XCTAssertFalse(lock.pinAvailable)
+    lock.setRequired(true, pin: verifier)
+    XCTAssertTrue(lock.pinAvailable)
+    lock.forget()
+    XCTAssertFalse(lock.pinAvailable)
+    let tried = await lock.enterPin("246810")
+    XCTAssertEqual(tried, .unusable)
+  }
+
+  func testAPINFromBeforeTheOwnerSetOneKeepsTodaysRule() {
+    // The owner's lock with no PIN (a host from before PINs): the phone's own check, as before.
+    let lock = pinLock(FakeOwner(kind: .passcode), pin: nil)
+    XCTAssertFalse(lock.pinAvailable)
+    XCTAssertFalse(lock.pinFirst(.passcode))
+    XCTAssertNotNil(lock.sceneChanged(to: .active), "the passcode is asked for, as today")
+  }
+}
+
+/// Stands in for the core's Argon2id: "pin:<digits>" opens with those digits.
+private struct FakePinCheck: LockPinCheck {
+  func check(pin: String, against verifier: String) async -> Bool? {
+    guard verifier.hasPrefix("pin:") else { return nil }
+    return verifier == "pin:\(pin)"
   }
 }
 

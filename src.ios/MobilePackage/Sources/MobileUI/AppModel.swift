@@ -192,7 +192,9 @@ public final class AppModel {
     connection = now
     vpn = Self.vpnService(isSample: now.isSample, demo: demoVPN, real: services.vpn).current
     wasSample = now.isSample
-    self.lock = lock ?? AppLock(hasLibrary: now.hasLibrary, required: now.lockRequired)
+    self.lock = lock ?? AppLock(hasLibrary: now.hasLibrary, required: now.lockRequired, pin: now.lockPin,
+                                pins: PinGate(check: services.lockPin))
+    self.lock.pinHint = now.isSample ? LockCopy.samplePin : nil
     // A library paired but never copied (the app was killed mid-copy) goes back to the copy; one
     // with no catalogue on its NAS yet opens as its folders (file mode), and one whose access
     // ended opens on the ended card.
@@ -309,7 +311,8 @@ public final class AppModel {
       let modeChanged = snapshot.hasLibrary && connection.hasLibrary && snapshot.fileMode != connection.fileMode
       Self.noteFirstEpoch(of: snapshot.catalogue)
       connection = snapshot
-      lock.setRequired(snapshot.lockRequired)
+      lock.setRequired(snapshot.lockRequired, pin: snapshot.lockPin)
+      lock.pinHint = snapshot.isSample ? LockCopy.samplePin : nil
       connectionChangedForVPN()
       // The access ended during a copy, or before backup was offered: the library, with the card that says so.
       if stage == .firstCopy || stage.isBackupOffer, snapshot.hasLibrary, snapshot.synology == .accessEnded {

@@ -75,9 +75,18 @@ public enum TVWords {
     }
   }
 
-  /// The owner's "Phones must lock MediaViewer": an Apple TV has nothing to lock with.
+  /// The owner's "Phones must lock MediaViewer", said before pairing: an Apple TV opens the library
+  /// with its PIN.
+  public static let lockAtPairing =
+    "This library's owner requires every device to lock MediaViewer. On this Apple TV you'll enter the library's 6-digit PIN each time you open MediaViewer: ask its owner for it."
+  /// The same, from an owner who set no PIN: an Apple TV has nothing to open it with.
   public static let lockRequired =
-    "This library's owner requires every device to lock MediaViewer with a passcode or Face ID. An Apple TV has neither, so the library can't be shown here."
+    "This library's owner requires every device to lock MediaViewer, and hasn't set the library's PIN, which an Apple TV needs. Ask them to choose one in MediaViewer on their computer (Phone access, Require Face ID or a PIN), then scan the code again."
+  /// Under the pad for the sample library (code LOCKED): its PIN is no secret.
+  public static let samplePin = "The sample library's PIN is 123456."
+  /// A paired library that needs its PIN and has none on this Apple TV yet.
+  public static let lockNoPin =
+    "This library's owner requires a PIN to open it on Apple TV. MediaViewer gets it from your server when it connects; if the owner hasn't chosen one yet, ask them to, in MediaViewer on their computer."
 
   /// "Guest access for 24 hours, from when you connect."
   public static func guestAccess(for seconds: TimeInterval) -> String {

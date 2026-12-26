@@ -456,7 +456,7 @@ struct ConnectScreen: View {
         }
         // docs/plans/mobile.md §12: the owner's lock is asked for now, before pairing.
         if identity.lockRequired {
-          Label(LockCopy.pairing(lockKind), systemImage: "lock.fill")
+          Label(LockCopy.pairing(lockKind, pin: identity.lockPin), systemImage: "lock.fill")
             .font(.subheadline)
             .foregroundStyle(Theme.body)
             .fixedSize(horizontal: false, vertical: true)
@@ -586,11 +586,11 @@ struct ConnectScreen: View {
       VStack(spacing: 8) {
         Button("They match") {
           guard identity.lockRequired else { return startPairing(identity) }
-          Task { if await model.lock.checkBeforePairing() { startPairing(identity) } }
+          Task { if await model.lock.checkBeforePairing(pinSet: identity.lockPin) { startPairing(identity) } }
         }
         .buttonStyle(PrimaryButtonStyle())
-        // A phone with no passcode cannot give the lock the owner requires.
-        .disabled(identity.lockRequired && (lockKind == nil || model.lock.isChecking))
+        // A phone with no passcode cannot give the lock the owner requires, unless the owner set a PIN.
+        .disabled(identity.lockRequired && ((lockKind == nil && !identity.lockPin) || model.lock.isChecking))
         Button("They don't match") { phase = .notMatched }
           .buttonStyle(SecondaryButtonStyle())
       }

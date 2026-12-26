@@ -28,6 +28,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+
+#include "wire/lock_pin.h"
 #include <vector>
 
 #include "wire/wire.h"
@@ -290,6 +292,10 @@ struct caps_msg {
   // The library's owner asks every phone to lock the app with Face ID or its passcode
   // (kCapsLock; docs/plans/mobile.md §12). false from a service older than that.
   bool lock = false;
+  // With it, the library's lock PIN as a verifier (kCapsLockPin; wire/lock_pin.h): a phone that
+  // cannot use Face ID, and an Apple TV, open the library with the PIN. nullopt when the owner set
+  // none, and from a service or desktop older than that.
+  std::optional<lock_pin::verifier> lock_pin;
   ~caps_msg();
   caps_msg() = default;
   caps_msg(const caps_msg&) = default;
@@ -301,6 +307,7 @@ inline constexpr const char* kCapsRole = "role";
 inline constexpr const char* kCapsAdminRefused = "admin_refused";
 inline constexpr const char* kCapsUdp = "udp";
 inline constexpr const char* kCapsLock = "lock";
+inline constexpr const char* kCapsLockPin = "lock_pin";  // a lock_pin verifier, with "lock" only
 inline constexpr const char* kCapsShare = "share";  // {"user","password"}
 inline constexpr const char* kCapsAddresses = "addresses";  // {"local","public","relay"}, each optional
 // The longest address a caps or serve.json carries.
@@ -529,6 +536,9 @@ struct config {
   // Phones must lock the app (Face ID or the phone's passcode) to open this library, as the
   // owner set it (serve_admin set_phone_lock): sent in every paired device's caps (kCapsLock).
   bool phone_lock = false;
+  // The library's lock PIN, as the owner's desktop made its verifier (set_phone_lock "pin"):
+  // sent with kCapsLock as kCapsLockPin. Never without phone_lock; nullopt for none.
+  std::optional<lock_pin::verifier> phone_lock_pin;
   // A shared folder's trash empties itself (#834, serve_admin set_trash_days): every day folder
   // this many days old or more is deleted for good, at the service's start and once a day.
   // 0: never (the default); the owner chooses 30, 90 or 365.

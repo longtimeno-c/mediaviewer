@@ -25,13 +25,10 @@ final class TVStageTests: XCTestCase {
     XCTAssertEqual(TVStage.library.following(snapshot(hasLibrary: true, catalogue: false)), .firstCopy)
   }
 
-  func testALibraryThatMustBeLockedIsNotShown() {
+  func testALibraryThatMustBeLockedIsShownBehindItsPIN() {
     var s = snapshot(hasLibrary: true, catalogue: true)
     s.lockRequired = true
-    XCTAssertEqual(TVStage.stage(for: s), .lockRequired)
-    XCTAssertEqual(TVStage.library.following(s), .lockRequired)
-    s.lockRequired = false
-    XCTAssertEqual(TVStage.lockRequired.following(s), .library)
+    XCTAssertEqual(TVStage.stage(for: s), .library)  // TVLock covers it
   }
 
   func testNoticesSayWhatCanBeDone() {
@@ -322,6 +319,7 @@ final class PairingInputTests: XCTestCase {
 
   func testTheSampleLibrary() {
     XCTAssertEqual(PairingInput.code(in: " sample "), "SAMPLE")
+    XCTAssertEqual(PairingInput.code(in: "locked"), "LOCKED")
     XCTAssertEqual(PairingInput.code(in: "mediaviewer://sample"), "mediaviewer://sample")
   }
 

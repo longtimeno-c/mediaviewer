@@ -31,6 +31,7 @@
 #include "addons/phone/link.h"
 #include "wire/grants.h"
 #include "wire/known.h"
+#include "wire/lock_pin.h"
 #include "wire/pair_check.h"
 #include "wire/serve.h"
 #include "wire/serve_client.h"
@@ -811,6 +812,70 @@ TEST_CASE("phone pairing: the owner can require phones to lock the app; taking i
   auto off = n.phone(phone);
   REQUIRE(off);
   CHECK_FALSE((*off)->caps().lock);
+}
+
+TEST_CASE("phone pairing: the lock's PIN reaches phones as a verifier; a new one on a lock already on needs the unlock", "[phone-pairing]") {
+  namespace pin = mv::driftwire::lock_pin;
+  nas n;
+  init_passphrase(n);
+  claimer m(n);
+  const auto pass = with_passphrase(kPass);
+  REQUIRE(m.claim(&pass));
+  const key32 phone = random_key();
+  REQUIRE(known::save(*n.store, {known::device{"Apple TV", public_of(phone), {}, false}}));
+  auto s = m.session();
+  REQUIRE(s);
+  const auto first = pin::make("246810", pin::kMinOps, pin::kMinMem);
+  const auto second = pin::make("135790", pin::kMinOps, pin::kMinMem);
+  REQUIRE(first);
+  REQUIRE(second);
+  const auto ask = [](bool on, const std::optional<pin::verifier>& v) {
+    std::string r = std::string(R"({"do":"set_phone_lock","on":)") + (on ? "true" : "false");
+    if (v) r += R"(,"pin":)" + pin::to_json(*v);
+    return r + "}";
+  };
+  // Not a verifier, or a PIN with the lock off: refused.
+  CHECK_FALSE((*s)->admin(R"({"do":"set_phone_lock","on":true,"pin":"246810"})"));
+  CHECK_FALSE((*s)->admin(ask(false, first)));
+  // Off to on with a PIN asks more of every device: the device key is enough.
+  REQUIRE((*s)->admin(ask(true, first)));
+  {
+    auto tv = n.phone(phone);
+    REQUIRE(tv);
+    CHECK((*tv)->caps().lock);
+    REQUIRE((*tv)->caps().lock_pin);
+    CHECK(pin::check(*(*tv)->caps().lock_pin, "246810"));
+  }
+  auto o = (*s)->admin(R"({"do":"owner_status"})");
+  REQUIRE(o);
+  CHECK(o->find("\"phone_lock_pin\":true") != std::string::npos);
+  // On again with no PIN (a desktop older than PINs) keeps it; the same PIN again needs nothing.
+  REQUIRE((*s)->admin(ask(true, std::nullopt)));
+  REQUIRE((*s)->admin(ask(true, first)));
+  // Another PIN on a lock already on opens it to whoever knows that one: not without the unlock.
+  std::string refusal;
+  CHECK_FALSE((*s)->admin(ask(true, second), nullptr, &refusal));
+  CHECK(why_in(refusal) == "needs-unlock");
+  REQUIRE((*s)->unlock(pass.sign, nullptr, owner::kMinOps, owner::kMinMem));
+  REQUIRE((*s)->admin(ask(true, second)));
+  {
+    auto tv = n.phone(phone);
+    REQUIRE(tv);
+    REQUIRE((*tv)->caps().lock_pin);
+    CHECK(pin::check(*(*tv)->caps().lock_pin, "135790"));
+    CHECK_FALSE(pin::check(*(*tv)->caps().lock_pin, "246810"));
+  }
+  // Off takes the PIN with it.
+  REQUIRE((*s)->admin(ask(false, std::nullopt)));
+  {
+    std::lock_guard lock(n.saved_m);
+    REQUIRE_FALSE(n.saved.empty());
+    CHECK_FALSE(n.saved.back().phone_lock_pin);
+  }
+  auto tv = n.phone(phone);
+  REQUIRE(tv);
+  CHECK_FALSE((*tv)->caps().lock);
+  CHECK_FALSE((*tv)->caps().lock_pin);
 }
 
 TEST_CASE("phone pairing: a guest code pairs a phone for a time, then it is cut and refused as expired", "[phone-pairing]") {

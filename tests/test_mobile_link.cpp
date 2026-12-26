@@ -27,6 +27,7 @@
 #include "addons/ai/catalog.h"
 #include "catalogue/packed.h"
 #include "wire/known.h"
+#include "wire/lock_pin.h"
 #include "wire/pair_check.h"
 #include "wire/secrets.h"
 #include "wire/grants.h"
@@ -263,6 +264,7 @@ struct rig {
   std::string photos_label = "Photos";
   std::string relay_address;  // the person's own relay, for start(): the service waits there
   bool phone_lock = false;     // for start(): the owner requires phones to lock the app
+  std::optional<dw::lock_pin::verifier> phone_lock_pin;  // for start(): with this PIN
   // options::udp: off here, so `served` and `path` see every byte; the UDP tests turn it on.
   bool udp = false;
 
@@ -302,6 +304,7 @@ struct rig {
     o.cfg.roots.push_back({"c2c2c2c2c2c2c2c2", "Catalogue", (catalogue_home / ".mediaviewer").string()});
     o.cfg.relay = relay_address;
     o.cfg.phone_lock = phone_lock;
+    o.cfg.phone_lock_pin = phone_lock_pin;
     o.udp = udp;
     o.make_listener = [sent = served, path = path]() -> std::unique_ptr<dw::net::listener> {
       auto l = dw::net::listen_internet(0, true, 32);
@@ -532,6 +535,34 @@ TEST_CASE("link: the owner's word that phones must lock the app reaches the phon
   mob::link_session l(locked.config());
   REQUIRE(l.connect(connected));
   CHECK(l.lock_required() == 1);
+  std::string verifier;
+  CHECK(l.lock_pin(verifier) == 0);  // the lock, and no PIN (a host from before PINs)
+  CHECK(s.lock_pin(verifier) == 0);
+}
+
+TEST_CASE("link: the library's lock PIN reaches the phone as a verifier it checks on its own", "[mobile-link]") {
+  // docs/plans/mobile.md §12: the owner's desktop sends the service only the verifier; the phone
+  // gets it in the caps and checks what is typed against it.
+  const auto v = dw::lock_pin::make("246810", dw::lock_pin::kMinOps, dw::lock_pin::kMinMem);
+  REQUIRE(v);
+  rig r;
+  r.phone_lock = true;
+  r.phone_lock_pin = *v;
+  r.srv.reset();
+  r.start();
+  r.pair_now();
+  mob::link_session l(r.config());
+  std::string verifier;
+  CHECK(l.lock_pin(verifier) == -1);  // not connected: nothing known
+  mob::route_report connected;
+  REQUIRE(l.connect(connected));
+  REQUIRE(l.lock_pin(verifier) == 1);
+  CHECK(verifier.find("246810") == std::string::npos);
+  CHECK(mv_lock_pin_check(verifier.c_str(), "246810") == 1);
+  CHECK(mv_lock_pin_check(verifier.c_str(), "246811") == 0);
+  CHECK(mv_lock_pin_check(verifier.c_str(), "") == 0);
+  CHECK(mv_lock_pin_check("{}", "246810") == -1);
+  CHECK(mv_lock_pin_check(nullptr, "246810") == -1);
 }
 
 TEST_CASE("link payload: a guest code's grant is read for the confirm screen", "[mobile-link]") {
@@ -1716,6 +1747,44 @@ TEST_CASE("thumb cache: neighbours merge into one read; a disk hit needs no netw
 }
 
 // ---- the sample library (docs/plans/mobile.md §11.1): a static folder, the same sync ----------
+
+TEST_CASE("sample: LOCKED is the same library with its owner's lock, with no service", "[mobile-link]") {
+  CHECK(mob::sample::is_locked_code("LOCKED"));
+  CHECK(mob::sample::is_locked_code(" locked\n"));
+  CHECK(mob::sample::is_locked_code("mediaviewer://sample-locked"));
+  CHECK(mob::sample::is_locked_code("MediaViewer://Sample-Locked/"));
+  CHECK_FALSE(mob::sample::is_locked_code("SAMPLE"));
+  CHECK_FALSE(mob::sample::is_locked_code("GUEST"));
+  CHECK_FALSE(mob::sample::is_code("LOCKED"));
+  CHECK_FALSE(mob::sample::is_guest_code("LOCKED"));
+  const auto locked = mob::sample::payload(false, true);
+  const auto plain = mob::sample::payload();
+  CHECK(locked.lock_required);
+  CHECK_FALSE(plain.lock_required);
+  CHECK(locked.grant_for_s == 0);
+  // The same signed library: the same id, key and check code; only the lock differs.
+  CHECK(locked.library_id == plain.library_id);
+  CHECK(locked.publisher_key == plain.publisher_key);
+  CHECK(locked.fingerprint == plain.fingerprint);
+  mv_pair_info info{};
+  REQUIRE(mv_pair_parse("LOCKED", 0, &info) == MV_LINK_OK);
+  CHECK(info.sample == 1);
+  CHECK(info.lock_required == 1);
+  CHECK(info.lock_pin == 1);
+  CHECK(info.grant_for_s == 0);
+  mv_pair_info sample{};
+  REQUIRE(mv_pair_parse("SAMPLE", 0, &sample) == MV_LINK_OK);
+  CHECK(sample.lock_required == 0);
+  // Its PIN, the one a host would set: the same verifier on every device, and 123456 opens it.
+  char verifier[300] = {};
+  const int32_t n = mv_sample_lock_pin(verifier, sizeof verifier);
+  REQUIRE(n > 0);
+  CHECK(std::string(verifier) == mob::sample::lock_pin_verifier());
+  CHECK(mv_lock_pin_check(verifier, "123456") == 1);
+  CHECK(mv_lock_pin_check(verifier, "654321") == 0);
+  char small[8] = {};
+  CHECK(mv_sample_lock_pin(small, sizeof small) == -2);
+}
 
 TEST_CASE("sample: GUEST is the same library as a ten-minute guest, with no service", "[mobile-link]") {
   CHECK(mob::sample::is_guest_code("GUEST"));

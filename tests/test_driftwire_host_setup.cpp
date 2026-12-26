@@ -1087,5 +1087,18 @@ TEST_CASE("pairing code: the owner's lock travels in the code", "[phone-pairing]
   const auto locked = mv::mobile::parse_pair_payload(mv::ai::catalog::pair_url(p));
   REQUIRE(locked);
   CHECK(locked->lock_required);
+  CHECK_FALSE(locked->lock_pin);  // a lock from before PINs: the owner's check or nothing
   CHECK(locked->fingerprint == open->fingerprint);  // the same library, the same check code
+  // The owner set a PIN: the code says there is one (never the PIN), and only with the lock.
+  p.lock_pin = true;
+  const std::string url = mv::ai::catalog::pair_url(p);
+  const auto with_pin = mv::mobile::parse_pair_payload(url);
+  REQUIRE(with_pin);
+  CHECK(with_pin->lock_required);
+  CHECK(with_pin->lock_pin);
+  CHECK(with_pin->fingerprint == open->fingerprint);
+  p.lock = false;
+  const auto stray = mv::mobile::parse_pair_payload(mv::ai::catalog::pair_url(p));
+  REQUIRE(stray);
+  CHECK_FALSE(stray->lock_pin);
 }

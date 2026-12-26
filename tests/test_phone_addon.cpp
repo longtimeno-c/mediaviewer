@@ -1280,9 +1280,15 @@ TEST_CASE("phone access: the owner can require phones to lock the app", "[phone-
   const std::string off = tree_for(R"(,"nas_features":["passphrase","phone_lock"],"nas_phone_lock":false)");
   CHECK(off.find(R"("id":"phone_lock","label":"Phones must lock MediaViewer","value":false)") != std::string::npos);
   CHECK(off.find("can still turn the lock on") != std::string::npos);
+  // On from before PINs: it says Apple TVs can't open the library, and offers to choose one.
   const std::string on = tree_for(R"(,"nas_features":["passphrase","phone_lock"],"nas_phone_lock":true)");
   CHECK(on.find(R"("id":"phone_lock","label":"Phones must lock MediaViewer","value":true)") != std::string::npos);
-  CHECK(on.find("Turning it off needs the server passphrase") != std::string::npos);
+  CHECK(on.find("No PIN yet") != std::string::npos);
+  CHECK(on.find(R"("id":"lock_pin_open","label":"Choose PIN)") != std::string::npos);
+  const std::string with_pin =
+      tree_for(R"(,"nas_features":["passphrase","phone_lock"],"nas_phone_lock":true,"nas_phone_lock_pin":true)");
+  CHECK(with_pin.find("Turning it off or changing the PIN needs the server passphrase") != std::string::npos);
+  CHECK(with_pin.find(R"("id":"lock_pin_open","label":"Change PIN)") != std::string::npos);
 
   // A code made while it is on says the phone will ask before it pairs; one made without, nothing.
   const auto code_tree = [](bool lock) {
@@ -1298,12 +1304,41 @@ TEST_CASE("phone access: the owner can require phones to lock the app", "[phone-
   CHECK(code_tree(false).find(asks) == std::string::npos);
   CHECK(code_tree(true).find(asks) != std::string::npos);
 
+  // On asks for the PIN first, twice; only then does the request go, PIN and all, to the add-on,
+  // which stretches it before anything leaves the computer.
   screen c(mv::phone::card::computer::pc);
-  (void)c.build(R"({"folder":"/x","claimed":true,"nas_features":["phone_lock"]})", kNow);
-  const auto asked = c.on_event("phone_lock", kChange, "true", kNow);
+  const char* state = R"({"folder":"/x","claimed":true,"nas_features":["phone_lock"]})";
+  (void)c.build(state, kNow);
+  CHECK(c.on_event("phone_lock", kChange, "true", kNow).empty());
+  std::string tree = c.build(state, kNow);
+  CHECK(tree.find(R"("id":"phone_lock","label":"Phones must lock MediaViewer","value":true)") != std::string::npos);
+  CHECK(tree.find(R"("id":"lock_pin.1")") != std::string::npos);
+  CHECK(tree.find(R"("id":"lock_pin_set","label":"Require the lock")") != std::string::npos);
+  (void)c.on_event("lock_pin.1", kChange, R"("12345")", kNow);
+  (void)c.on_event("lock_pin_again.1", kChange, R"("12345")", kNow);
+  CHECK(c.on_event("lock_pin_set", kClick, "null", kNow).empty());  // five digits
+  // Dropped: the next build draws new, empty fields.
+  CHECK(c.build(state, kNow).find(R"("id":"lock_pin.2")") != std::string::npos);
+  (void)c.on_event("lock_pin.2", kChange, R"("246810")", kNow);
+  (void)c.on_event("lock_pin_again.2", kChange, R"("246811")", kNow);
+  CHECK(c.on_event("lock_pin_set", kClick, "null", kNow).empty());  // not the same
+  (void)c.on_event("lock_pin.3", kChange, R"("246810")", kNow);
+  (void)c.on_event("lock_pin_again.3", kChange, R"("246810")", kNow);
+  const auto asked = c.on_event("lock_pin_set", kClick, "null", kNow);
   REQUIRE(asked.size() == 1);
   CHECK(asked[0].find(R"("do":"phone_lock")") != std::string::npos);
   CHECK(asked[0].find(R"("on":true)") != std::string::npos);
+  CHECK(asked[0].find(R"("pin":"246810")") != std::string::npos);
+  tree = c.build(state, kNow);
+  CHECK(tree.find("lock_pin_box") == std::string::npos);
+  CHECK(tree.find("246810") == std::string::npos);  // never drawn back
+  // Off goes at once, and drops a PIN half typed.
+  (void)c.on_event("lock_pin_open", kClick, "null", kNow);
+  (void)c.on_event("lock_pin.4", kChange, R"("1")", kNow);
+  const auto turned_off = c.on_event("phone_lock", kChange, "false", kNow);
+  REQUIRE(turned_off.size() == 1);
+  CHECK(turned_off[0].find(R"("on":false)") != std::string::npos);
+  CHECK(turned_off[0].find("pin") == std::string::npos);
 }
 
 // self-host-users-smb.md §12 (owner, 2026-11-27): each paired computer is a user of the share at
