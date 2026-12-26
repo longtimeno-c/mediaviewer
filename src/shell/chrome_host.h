@@ -252,6 +252,10 @@ enum chrome_command : int {
   // docs/design/16 "Folder navigation": one click on a folder tile selects it
   // (arg: the tile's index, -1 the images); two open it (open_subfolder).
   chrome_cmd_folder_cursor = 1112,
+  // Issue #813: the geotag sheet wrote or undid locations. Native pulls the
+  // files it changed, with their stamps before and after, with take_parked_text
+  // and refreshes what it cached for them.
+  chrome_cmd_geotag_changed = 1113,
   // #604 "What this file reveals" (IslandHost.Privacy.cs): Remove one kind in
   // place (arg: meta::privacy_kind, -1 every removable one), and Save a copy
   // without these (meta::save_private_copy). Ids kept clear of 1113+ for other work.
@@ -518,6 +522,7 @@ static_assert(chrome_cmd_open_in_app >= kCommandCount);
 static_assert(chrome_cmd_video_volume >= kCommandCount && chrome_cmd_video_loop >= kCommandCount);
 static_assert(chrome_cmd_rename >= kCommandCount);
 static_assert(chrome_cmd_gallery_range >= kCommandCount);
+static_assert(chrome_cmd_geotag_changed >= kCommandCount);
 static_assert(is_reserved_notification(chrome_cmd_set_settings));
 static_assert(is_reserved_notification(chrome_cmd_folder_ready));
 static_assert(is_reserved_notification(chrome_cmd_video_active));
@@ -548,7 +553,8 @@ static_assert(is_reserved_notification(chrome_cmd_focus_changed));
       chrome_cmd_video_loop, chrome_cmd_rename, chrome_cmd_gallery_range,
       chrome_cmd_edit_strip_height, chrome_cmd_pane_edge_state, chrome_cmd_inspector_min,
       chrome_cmd_canvas_tool, chrome_cmd_tool_size_set, chrome_cmd_tool_erase_set,
-      chrome_cmd_faces, chrome_cmd_remote_changed, chrome_cmd_go_home, chrome_cmd_folder_cursor};
+      chrome_cmd_faces, chrome_cmd_remote_changed, chrome_cmd_go_home, chrome_cmd_folder_cursor,
+      chrome_cmd_geotag_changed};
   std::uint32_t h = 17;
   for (const int id : ids) h = h * 31u + static_cast<std::uint32_t>(id);
   return static_cast<std::int32_t>(h);
@@ -1343,6 +1349,9 @@ class chrome_host {
   // album (2). `json` is {"paths":[the selection, for 1],"folder":"<the folder on screen on
   // this computer, or ''>"}. False when the chrome has no such entry or did not open it.
   [[nodiscard]] bool show_collections(std::int32_t kind, const std::string& json) noexcept;
+  // Issue #813: open the geotag sheet on `json` ({"files": [...], "scope":
+  // "12 marked"}). False when the chrome has no such entry.
+  bool show_geotag(const std::string& json) noexcept;
   // Issue #444 (docs/design/16 "Share"): the one share command's files are
   // gathered. `target` and `from` are shell::share_target / share_from: the
   // menu (Driftwire, Windows Share) anchored where it was asked, or the entry
@@ -1485,6 +1494,7 @@ class chrome_host {
   chrome_entry_fn set_command_table_ = nullptr;
   chrome_entry_fn show_import_ = nullptr;
   chrome_entry_fn show_collections_ = nullptr;  // optional: the Collections sheet
+  chrome_entry_fn show_geotag_ = nullptr;
   chrome_entry_fn share_menu_ = nullptr;
   chrome_entry_fn recognize_text_ = nullptr;  // text in images, optional
   chrome_entry_fn show_addon_ = nullptr;  // Milestone H

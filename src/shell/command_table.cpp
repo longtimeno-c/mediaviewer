@@ -407,6 +407,8 @@ constexpr binding kBindings[] = {
     row(key::up, mod_none, kSurvey, repeat, gallery_up),  // a grid's rows, as in the gallery
     row(key::down, mod_none, kSurvey, repeat, gallery_down),
     row(key::enter, mod_none, kSurvey, edge, survey_open),
+    // #813: Geotag from a GPX track (G for GPX; Ctrl+G is go-to).
+    row(C('G'), mod_ctrl | mod_shift, kViewing, edge, geotag_gpx),
 };
 
 // The router's index stores row + 1 in a byte.
@@ -663,6 +665,7 @@ constexpr command_info kCommands[] = {
     {survey_left, "Survey: focus left"},
     {survey_right, "Survey: focus right"},
     {survey_open, "Survey: open focused"},
+    {geotag_gpx, "Geotag from GPX track…"},
 };
 
 const char* named_key(key k) noexcept {

@@ -499,6 +499,9 @@ enum class command_id : std::uint16_t {
   survey_left,
   survey_right,
   survey_open,
+  // #813 (docs/design/06 "Geotagging from a GPX track"): Ctrl/Cmd+Shift+G opens
+  // the geotag sheet for the marked files, or the folder's. Appended.
+  geotag_gpx,
   count
 };
 inline constexpr int kAddonCommandSlots = 8;

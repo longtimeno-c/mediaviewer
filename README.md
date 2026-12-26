@@ -214,6 +214,7 @@ never assumed to be sRGB, and camera JPEGs are never tone-mapped. HDR video is m
 - **Lossless rotate and flip** for JPEGs, with no re-encode. **Crop** with aspect presets, and **straighten**.
 - **Colour adjustments**: exposure, contrast and white balance. They are non-destructive, with a before/after view.
 - **Every metadata tag is editable**: date taken, location, and any EXIF, IPTC or XMP tag can be changed or removed, with a byte-exact Revert.
+- **Geotag from a GPX track** (`Ctrl+Shift+G`): match the marked photos and clips to a track log by capture time, with a camera clock offset (or set it from one photo), time zones handled, and a preview grouped by place before anything is written. One step, undoable; existing positions are kept unless you ask.
 - **Export** writes a new file with the metadata carried over. RAW, HEIC and video edits go to an XMP sidecar.
 
 ## Cut video in seconds

@@ -236,6 +236,9 @@ public static partial class IslandHost
         public const int GoHome = 1111;
         // One click on a folder tile selects it (arg: its index); two open it.
         public const int FolderCursor = 1112;
+        // Issue #813: the geotag sheet wrote or undid locations; the files it
+        // changed are parked, one per line (IslandHost.Geotag.cs).
+        public const int GeotagChanged = 1113;
         // #604 What this file reveals (IslandHost.Privacy.cs): Remove one kind in
         // place (arg: meta::privacy_kind), and Save a copy without these.
         public const int PrivacyRemove = 1140;
@@ -359,6 +362,7 @@ public static partial class IslandHost
                 EditStripHeight, PaneEdgeState, InspectorMin,
                 CanvasTool, ToolSizeSet, ToolEraseSet,
                 Faces, RemoteChanged, GoHome, FolderCursor,
+                GeotagChanged,
             };
             unchecked
             {

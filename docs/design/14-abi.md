@@ -334,6 +334,12 @@ set; keymap packs native applies).
   - `mv_sensitive_enabled`: whether to offer the menu items at all.
   - Pack table: `each_sensitive` and `sensitive_generation`, after albums' `album_suggestions_json`. Host table: `jpeg_sensitive_blur`,
     for the phone's shared tiles.
+- **`mv_geotag_*`** (0.56, #813, [06](06-metadata.md#geotagging-from-a-gpx-track-813)): geotag
+  from a GPX track. `mv_geotag_run(op, request, &bytes)` runs preview, offset-from-a-photo, write
+  or undo on a JSON request and keeps the JSON answer for the calling thread (`mv_geotag_answer`
+  copies it); every op reads or writes files, so the chrome calls it on a worker. `_cancel`,
+  `_progress` and `_can_undo` are any-thread. The same session (`abi/geotag_session.h`) is the
+  Mac's `mv_chrome_geotag_*`.
 - **`mv_host_tray_start` / `_stop`**: the server's menu while `driftwire host` runs (the base app's
   shell keep), started by the first window's process; `_stop` at quit never waits on a `host` verb.
 

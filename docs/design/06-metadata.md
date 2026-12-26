@@ -493,6 +493,65 @@ Tested in `mv_tests "[privacy]"` (a camera JPEG with every kind, Remove in place
 SD PNG copies, HEIF, clip and CR3 surgery, damaged input) and on real iPhone, Sony and
 Lightroom JPEGs.
 
+### Geotagging from a GPX track (#813)
+
+**File > Geotag from GPX Track…** (`Ctrl+Shift+G`, command `geotag_gpx`) takes the marked
+files (or the gallery's range), else every file in the folder, and a `.gpx` track log, and
+writes each file's position from where the track was when it was taken. Remote folders and
+(Mac) write-protected places are left out; audio and documents are dropped by the core.
+
+- **Parser** (`src/meta/gpx.h`, pure, in `mv_meta_parse`): GPX 1.0 and 1.1, `trkpt` / `rtept`
+  with a `<time>` (waypoints only when no track point has one); namespace prefixes, comments,
+  CDATA, multiple tracks and segments, unsorted points (sorted; one fix per instant, the first
+  wins), missing or unreadable elevation. Hand-rolled, no new dependency, capped at 8 M points;
+  a file without `<gpx>` is `unsupported_format`. Fuzzed by `tools/fuzz/fuzz_meta_gpx.cpp`
+  (seeds `tests/data/seeds/gpx/`).
+- **Times.** GPX times are UTC. A file's capture time is the existing accessor
+  (`summary::date_taken_key`, the wall clock read as if UTC; this feature does not change how
+  capture time is read) plus its zone, taken from the file when it says one: a still's
+  `OffsetTimeOriginal` / `OffsetTimeDigitized` / `OffsetTime`, or the zone on its XMP date; a
+  clip's from the container date its wall clock was read from (QuickTime's `creationdate` with its
+  zone, else `creation_time`, UTC). A file
+  that says nothing is read in the **camera time zone** the sheet shows (default: this
+  computer's zone at the track's start). The preview counts how many times came from each.
+- **Camera clock offset** is added to every file's time ("+1:02:03", "-45s", "2h", "1h 5m").
+  **Set from a photo**: pick a file and say where it was taken (anything the Location row
+  reads); the offset is what puts the photo's time at the moment the track passed nearest that
+  point (each leg projected; of near-equal passes, the one nearest in time to the camera wins).
+- **Matching** (`gpx::locate`): the two fixes either side, interpolated linearly in time
+  (latitude, longitude across the antimeridian, and elevation when both have one), when both
+  are within the **furthest from a fix** setting (default 5 minutes); else the nearest fix if it
+  is within that; else the file is in a gap, or outside the track.
+- **Preview first.** Nothing is written until **Write N Locations**. The sheet shows the track
+  (points, span, zone), the counts — to write (and how many replace a position), already located
+  (skipped by default), unmatched (outside / in a gap), no capture time, unreadable — the files
+  to be written grouped by place name in time order, and every file with its time, zone and
+  verdict. Place names come from the Places add-on through the slot host
+  (`provider_labels("place:")`, never `src/geo` from the core); without it the groups are
+  unnamed. **Replace positions files already have** is off by default.
+- **Writing** is `write_fields::location` per file, the same checked, atomic writer and sidecar
+  rule as the Location row (altitude written when the track has elevation), on a worker
+  (`meta::geotag::write_plan`), cancellable between files, reporting progress.
+- **Undo** (**Undo Geotag**, `⌘Z` / `Ctrl+Z` in the sheet) takes the whole last write back, in
+  reverse: a file whose first write this session was the geotag, and that nothing has written
+  since, is restored byte for byte from its session snapshot (`meta::revert`); any other gets its
+  previous position written back, or its position removed if it had none, so a rating given
+  after the geotag stays. Undo is held until the next
+  geotag write or the app quits.
+- **The hosts.** Both call `abi/geotag_session.h` (JSON in, JSON out; one op at a time;
+  the parsed track cached by path, size and mtime; facts by the file's stamp and its sidecar's,
+  read on up to four threads). Windows
+  through `mv_geotag_*` ([14-abi.md](14-abi.md)), the Mac through `mv_chrome_geotag_*`. The Mac
+  sheet is `GeotagSheet.swift`; Windows is `IslandHost.Geotag.cs` (a sheet flyout; `Ctrl+O`
+  track, `Ctrl+Enter` write, `Ctrl+Z` undo, Esc closes). After a write or undo the host drops
+  what it cached for those files (records, tags, cull marks) and re-reads the one on screen.
+  The answer carries each file's stamp before and after, read on the worker, so edits filed by
+  stamp follow the file (Windows through `chrome_cmd_geotag_changed`).
+
+Tested in `mv_tests "[gpx]"` (parser, times and zones, offsets, interpolation, gap,
+antimeridian, the plan, set-from-a-photo, JPEG write and undo byte-exact) and, on the Mac,
+`"[geotag]"` (the session: preview grouping, write, undo, offset, errors).
+
 ## Overlays that fall out of the read model
 
 These read the already-parsed `metadata` — no file I/O on toggle
@@ -530,7 +589,9 @@ These read the already-parsed `metadata` — no file I/O on toggle
 - Writing back to the Windows Property System.
 - Batch metadata: date/time shift across a selection, copy metadata to many, filename
   templating. (A one-file shareable copy is built: "What this file reveals" above.)
-- Writing coordinates from a map. (The GPS map pin itself is built, read-only, by the Places
-  add-on: place label, coordinates and an offline map at the foot of the pane,
+- Writing coordinates by dropping a pin on a map. (Coordinates are written by the Location
+  row and from a GPX track, above; the map pin itself is read-only, from the Places add-on:
+  place label, coordinates and an offline map at the foot of the pane,
   [27-places.md](27-places.md); decision log 2026-10-11.)
+- Geotagging from other track formats (KML, NMEA, FIT); GPX only.
 - Keywords as a feature. (Colour labels and a filter on them are built, issue #207.)

@@ -255,6 +255,7 @@ constexpr slug_row kSlugs[] = {
     {survey_left, "survey_left"},
     {survey_right, "survey_right"},
     {survey_open, "survey_open"},
+    {geotag_gpx, "geotag_gpx"},
 };
 
 struct claim {

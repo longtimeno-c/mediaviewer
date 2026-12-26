@@ -30,6 +30,7 @@ extern "C" {
 
 #include "fixtures.h"
 #include "meta/af.h"
+#include "meta/geotag.h"
 #include "meta/meta.h"
 #include "meta/meta_cache.h"
 #include "meta/search.h"
@@ -520,6 +521,16 @@ TEST_CASE("an iPhone clip is dated by its own wall clock, not by UTC", "[meta][c
   REQUIRE(m);
   CHECK(m->s.date_taken == "2024-05-02 00:03:22");
   CHECK(m->s.date_taken_key == *mv::meta::parse_date_key("2024-05-02T00:03:22"));
+
+  // #813: geotagging takes the zone from the tag the stamp came from, so the clip lands at the
+  // moment it was shot and not two hours along the track.
+  const auto facts = mv::meta::geotag::read_facts(f.utf8());
+  REQUIRE(facts.wall_key);
+  CHECK(facts.file_zone == 120);
+  const auto when = mv::meta::gpx::to_utc(facts, -300);
+  REQUIRE(when);
+  CHECK(when->source == mv::meta::gpx::zone_source::file);
+  CHECK(when->utc_s * 1000 == mv::meta::gpx::parse_time("2024-05-01T22:03:22Z"));
 }
 
 TEST_CASE("a clip's facts are also numbers (PR 15, Spotlight)", "[meta][clip]") {

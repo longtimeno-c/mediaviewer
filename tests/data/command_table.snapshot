@@ -135,6 +135,7 @@ Ctrl+Shift+L	Add to album…	234	1
 P	Pin compare reference	236	1
 Shift+P	View aids	237	1
 Shift+G	Survey	245	1
+Ctrl+Shift+G	Geotag from GPX track…	249	1
 
 [video]
 Left	Previous	9	1
@@ -261,6 +262,7 @@ Ctrl+L	Collections	233	1
 Ctrl+Shift+L	Add to album…	234	1
 	Album from folder…	235	1
 Shift+P	View aids	237	1
+Ctrl+Shift+G	Geotag from GPX track…	249	1
 
 [slideshow]
 Left	Previous	9	1
@@ -377,6 +379,7 @@ Ctrl+L	Collections	233	1
 Ctrl+Shift+L	Add to album…	234	1
 	Album from folder…	235	1
 Shift+P	View aids	237	1
+Ctrl+Shift+G	Geotag from GPX track…	249	1
 
 [loupe]
 A	Previous	9	1
@@ -491,6 +494,7 @@ Ctrl+L	Collections	233	1
 Ctrl+Shift+L	Add to album…	234	1
 	Album from folder…	235	1
 Shift+P	View aids	237	1
+Ctrl+Shift+G	Geotag from GPX track…	249	1
 
 [runner]
 A	Previous	9	1
