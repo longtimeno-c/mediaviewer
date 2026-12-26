@@ -53,6 +53,7 @@ public static partial class IslandHost
         EnhanceToolKind.Detail => "detail",
         EnhanceToolKind.Extend => "extend",
         EnhanceToolKind.RestoreFaces => "faces",
+        EnhanceToolKind.Merge => "merge",
         _ => null,
     };
 

@@ -181,6 +181,16 @@ struct host_services {
       addon_request;
   std::function<result<std::string>(const std::string& source, const rgb_image& pixels, const std::string& suffix)>
       write_still;
+  // Enhance's merge tools (docs/design/29 "Merge"): a still as shot
+  // (media::as_shot_still; empty leaves still_open_as_shot NULL), a RAW's
+  // scene-linear develop (media::scene_linear_still; empty: the flag is
+  // refused), a file's tags by key (media::tag_values; empty leaves
+  // tag_values NULL) and one new photo from several (media::write_merged;
+  // empty leaves still_write_merged NULL).
+  std::function<result<rgb_image>(const std::string& path)> still_as_shot;
+  std::function<result<rgb16_image>(const std::string& path)> still_scene_linear;
+  std::function<result<std::string>(const std::string& path, std::span<const std::string> keys)> tag_values;
+  std::function<result<std::string>(const merged_still& merged)> write_merged;
   // #606: a clip's GPS route from its telemetry (meta::read_route in both
   // hosts), thinned to at most the given points. Empty leaves the table's
   // route_of NULL. An empty vector: a still, or a clip without a fix.

@@ -110,6 +110,12 @@ struct export_result {
                                                   const export_options& opt,
                                                   const metadata_blobs* carried = nullptr);
 
+// Enhance's merge tools: the same with the metadata already chosen (a
+// source_metadata the caller added to, such as a merge's ingredients); it is
+// patched for output the same way.
+[[nodiscard]] result<export_result> export_pixels_with(metadata_blobs meta, const codec::raster& pixels,
+                                                       const export_options& opt);
+
 // Issue #614 (Print, docs/design/07 "Print"): the pixels an export of `g` and
 // `c` would encode, before the encode — the bake (sRGB RGBA8, tagged_srgb) when
 // a colour adjust is set, else the decoded, upright source through the

@@ -280,6 +280,26 @@ typedef struct mv_addon_still_info {
   uint32_t reserved;
 } mv_addon_still_info;
 
+/* Enhance's merge tools (docs/design/29 "Merge"): a still as a merge reads it
+ * (still_open_as_shot), and one new photo made from several (still_write_merged). */
+#define MV_ADDON_STILL_SCENE_LINEAR 1u /* a RAW's linear develop, no auto-brightening, 16 bits a sample */
+typedef struct mv_addon_merge_out {
+  uint32_t struct_size;       /* the caller's sizeof */
+  uint32_t width;
+  uint32_t height;
+  uint32_t channels;          /* 3: RGB, a JPEG; 4: RGBA, a PNG (a panorama's full canvas, transparent edges) */
+  uint32_t stride;            /* bytes a row, >= width * channels */
+  uint32_t source_count;      /* 2..256 */
+  const uint8_t* pixels;      /* 8-bit sRGB */
+  /* Absolute paths or "photos:" keys. The first is the one whose metadata the
+   * new photo carries (capture time, camera, lens, location) and beside which
+   * it is written; every one is named in its XMP (xmpMM:Ingredients, by file
+   * name only, never a folder). */
+  const char* const* sources_utf8;
+  const char* suffix_ascii;   /* [a-z0-9_-]{1,32}: "<stem>-<suffix>.jpg" */
+  const char* kind_ascii;     /* "hdr" | "panorama" | "focus": the XMP's mvmerge:Kind */
+} mv_addon_merge_out;
+
 /* #406 (docs/design/17 "Cues"): a clip's own text, one cue at a time, in start
  * order: a chapter title or a text subtitle line (mov_text, SubRip, ASS,
  * WebVTT), markup removed. Bitmap subtitles are never sent. */
@@ -1229,6 +1249,40 @@ typedef struct mv_host_api {
    * journal could not be saved; MV_ERR_UNSUPPORTED_FORMAT on a host with no
    * Photos library. Appended after put_back_item. */
   mv_status(MV_CALL* note_deleted_photos)(void* host, const char* const* keys_utf8, uint32_t count, uint32_t withdraw);
+  /* ---- merging photos (Enhance's merge tools, docs/design/29 "Merge") ----------- */
+  /* [worker-thread] A still as a merge reads it: never with the edit the person
+   * is making in Edit (each frame of a bracket must be as it was shot). Without
+   * flags: still_open's picture (a RAW's own develop, ICC to sRGB, upright),
+   * 8-bit sRGB, read with still_pixels; info->reserved is 8. With
+   * MV_ADDON_STILL_SCENE_LINEAR: a RAW's linear develop with a fixed white
+   * point (no auto-brightening) and sRGB primaries, upright, 16 bits a sample
+   * (65535 the camera's white level), read with still_pixels16; info->reserved
+   * is 16; MV_ERR_UNSUPPORTED_FORMAT for a file that is not a RAW. Closed with
+   * still_close. Appended after note_deleted_photos: read these four only when
+   * `struct_size` covers them and the pointers are non-NULL. */
+  mv_status(MV_CALL* still_open_as_shot)(void* host, const char* path_utf8, uint32_t flags,
+                                         mv_addon_still_info* out_info, void** out_still);
+  /* Its 16-bit pixels into `out_rgb` (width * height * 3 samples; `capacity`
+   * counts samples). MV_ERR_INVALID_ARG for an 8-bit still. */
+  mv_status(MV_CALL* still_pixels16)(void* host, void* still, uint16_t* out_rgb, uint64_t capacity);
+  /* [worker-thread] A file's tags by key, as Exiv2 names them
+   * ("Exif.Photo.ExposureBiasValue", "Exif.CanonFi.FocusDistanceUpper",
+   * "Xmp.aux.ApproximateFocusDistance"): a JSON object of the keys found and
+   * their raw values ({"Exif.Photo.ExposureTime":"1/250"}), at most 64 keys
+   * (also "File.PixelWidth" and "File.PixelHeight", as stored),
+   * NUL-terminated into `out_json`. `*out_needed` is the size with its NUL;
+   * MV_ERR_INVALID_ARG when `capacity` is short. MV_ERR_IO when the file
+   * cannot be read. The file's sidecar wins, as the Info pane reads it. */
+  mv_status(MV_CALL* tag_values)(void* host, const char* path_utf8, const char* const* keys_utf8, uint32_t count,
+                                 char* out_json, uint32_t capacity, uint32_t* out_needed);
+  /* [worker-thread] One new photo made from several (rule 5: the sources are
+   * only read): "<stem>-<suffix>.jpg" beside the first source (".png" for
+   * RGBA), JPEG quality 92, carrying the first source's metadata as an export
+   * does (Orientation 1, the written size, no stale thumbnail) and the
+   * sources' file names in its XMP; under the first free name. A Photos-library
+   * first source makes a new library photo (the key is written). Writes its path. */
+  mv_status(MV_CALL* still_write_merged)(void* host, const mv_addon_merge_out* merge, char* out_path_utf8,
+                                         uint32_t capacity);
 } mv_host_api;
 
 #define MV_ADDON_TREE_SUBTREE 1u

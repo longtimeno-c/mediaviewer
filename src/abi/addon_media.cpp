@@ -1239,16 +1239,50 @@ std::string faces_note(status pack, const result<eyes_outcome>& r) {
   return (r->fixed == 1 ? std::string("1 face") : std::to_string(r->fixed) + " faces") + verb + result_name(r->written);
 }
 
-result<std::string> write_still(const std::string& source, const rgb_image& pixels, const std::string& suffix) {
-  if (suffix.empty() || suffix.size() > 32 ||
-      !std::all_of(suffix.begin(), suffix.end(), [](char c) {
-        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-      })) {
-    return err(status::invalid_arg);
+namespace {
+
+bool suffix_ok(const std::string& suffix) {
+  return !suffix.empty() && suffix.size() <= 32 && std::all_of(suffix.begin(), suffix.end(), [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+  });
+}
+
+// "<stem>-<suffix>.jpg|png" beside `source_file` under the first free name
+// (a Photos source: through the staging folder into the library).
+result<std::string> publish_beside(const std::string& source, const std::string& source_file,
+                                   const std::string& suffix, bool png, const std::vector<std::uint8_t>& bytes) {
+  const bool to_library = is_photos_key(source);
+  const std::size_t sep = source_file.find_last_of("/\\");
+  std::string dir = sep == std::string::npos ? std::string() : source_file.substr(0, sep + 1);
+  const std::string name = sep == std::string::npos ? source_file : source_file.substr(sep + 1);
+  if (to_library) {
+    MV_TRY(std::string staging, staging_dir());
+    dir = std::move(staging);
   }
+  std::size_t dot = name.rfind('.');
+  if (dot == std::string::npos || dot == 0) dot = name.size();
+  const std::string wanted = name.substr(0, dot) + "-" + suffix + (png ? ".png" : ".jpg");
+  // write_new refuses an existing name, so a race moves on to the next number.
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const std::string file =
+        io::unique_name(wanted, [&](std::string_view candidate) { return io::file_exists(dir + std::string(candidate)); });
+    if (file.empty()) return err(status::io);
+    const std::string out = dir + file;
+    if (io::write_new(out, bytes)) {
+      if (!to_library) return out;
+      return add_to_library(out, source);  // the new photo's key; our copy is gone
+    }
+    if (!io::file_exists(out)) return err(status::io);
+  }
+  return err(status::io);
+}
+
+}  // namespace
+
+result<std::string> write_still(const std::string& source, const rgb_image& pixels, const std::string& suffix) {
+  if (!suffix_ok(suffix)) return err(status::invalid_arg);
   // A Photos item: read its file, write beside nothing of the library's, and
   // hand the new file to the library as a new photo (docs/design/26).
-  const bool to_library = is_photos_key(source);
   MV_TRY(const std::string source_file, readable_path(source));
   MV_TRY(std::vector<std::uint8_t> bytes, io::read_all(source_file));
   const codec::format_family family = codec::probe(bytes);
@@ -1277,30 +1311,173 @@ result<std::string> write_still(const std::string& source, const rgb_image& pixe
   MV_TRY(edit::export_result r, edit::export_pixels(bytes, pic, opt, &carried));
   pic = codec::raster{};
 
-  const std::size_t sep = source_file.find_last_of("/\\");
-  std::string dir = sep == std::string::npos ? std::string() : source_file.substr(0, sep + 1);
-  const std::string name = sep == std::string::npos ? source_file : source_file.substr(sep + 1);
-  if (to_library) {
-    MV_TRY(std::string staging, staging_dir());
-    dir = std::move(staging);
+  return publish_beside(source, source_file, suffix, opt.encode.format == edit::image_format::png, r.bytes);
+}
+
+result<rgb_image> as_shot_still(const std::string& path) {
+  MV_TRY(const std::string file, readable_path(path));
+  MV_TRY(std::vector<std::uint8_t> bytes, io::read_all(file));
+  MV_TRY(codec::raster pic, edit::full_picture(bytes));
+  rgb_image out;
+  out.width = pic.width;
+  out.height = pic.height;
+  const std::size_t px = static_cast<std::size_t>(pic.width) * pic.height;
+  out.rgb.resize(px * 3);
+  for (std::size_t i = 0; i < px; ++i) {
+    out.rgb[i * 3] = pic.rgba[i * 4];
+    out.rgb[i * 3 + 1] = pic.rgba[i * 4 + 1];
+    out.rgb[i * 3 + 2] = pic.rgba[i * 4 + 2];
   }
-  std::size_t dot = name.rfind('.');
-  if (dot == std::string::npos || dot == 0) dot = name.size();
-  const std::string wanted =
-      name.substr(0, dot) + "-" + suffix + (opt.encode.format == edit::image_format::png ? ".png" : ".jpg");
-  // write_new refuses an existing name, so a race moves on to the next number.
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    const std::string file =
-        io::unique_name(wanted, [&](std::string_view candidate) { return io::file_exists(dir + std::string(candidate)); });
-    if (file.empty()) return err(status::io);
-    const std::string out = dir + file;
-    if (io::write_new(out, r.bytes)) {
-      if (!to_library) return out;
-      return add_to_library(out, source);  // the new photo's key; our copy is gone
+  return out;
+}
+
+result<rgb16_image> scene_linear_still(const std::string& path) {
+  MV_TRY(const std::string file, readable_path(path));
+  MV_TRY(std::vector<std::uint8_t> bytes, io::read_all(file));
+  if (!codec::looks_like_raw(bytes)) return err(status::unsupported_format);
+  MV_TRY(codec::raster16 dev, codec::decode_raw_scene_linear(bytes));
+  bytes = {};
+  const std::size_t px = static_cast<std::size_t>(dev.width) * dev.height;
+  if (px == 0 || dev.rgba.size() < px * 4) return err(status::corrupt);
+  rgb16_image out;
+  out.width = dev.width;
+  out.height = dev.height;
+  out.rgb.resize(px * 3);
+  for (std::size_t i = 0; i < px; ++i) {
+    out.rgb[i * 3] = dev.rgba[i * 4];
+    out.rgb[i * 3 + 1] = dev.rgba[i * 4 + 1];
+    out.rgb[i * 3 + 2] = dev.rgba[i * 4 + 2];
+  }
+  return out;
+}
+
+result<std::string> tag_values(const std::string& path, std::span<const std::string> keys) {
+  if (keys.size() > 64) return err(status::invalid_arg);
+  MV_TRY(const std::string file, readable_path(path));
+  MV_TRY(meta::metadata m, meta::read(file));
+  json::writer w;
+  w.begin_object();
+  for (const std::string& key : keys) {
+    // The file's own size, not what its EXIF was left saying after a resize.
+    if (key == "File.PixelWidth" || key == "File.PixelHeight") {
+      const std::uint32_t v = key == "File.PixelWidth" ? m.s.width : m.s.height;
+      if (v > 0) w.key(key).string(std::to_string(v));
+      continue;
     }
-    if (!io::file_exists(out)) return err(status::io);
+    // A later property of the same key wins: the reader lists the sidecar's
+    // XMP after the file's own.
+    const meta::property* found = nullptr;
+    for (const meta::property& p : m.properties) {
+      if (p.raw_tag == key) found = &p;
+    }
+    if (!found) continue;
+    w.key(key).string(found->raw.empty() ? found->value : found->raw);
   }
-  return err(status::io);
+  w.end_object();
+  return w.take();
+}
+
+namespace {
+
+std::string xml_text(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (const char c : s) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      default:
+        if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+    }
+  }
+  return out;
+}
+
+std::string file_name_of(const std::string& source) {
+  if (is_photos_key(source)) return source;  // the key names no folder
+  const std::size_t slash = source.find_last_of("/\\");
+  return slash == std::string::npos ? source : source.substr(slash + 1);
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> merge_xmp(std::span<const std::uint8_t> xmp, std::span<const std::string> sources,
+                                    std::string_view kind) {
+  std::string desc =
+      "<rdf:Description rdf:about=\"\" xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\" "
+      "xmlns:stRef=\"http://ns.adobe.com/xap/1.0/sType/ResourceRef#\" "
+      "xmlns:mvmerge=\"https://mediaviewer.app/ns/merge/1.0/\">"
+      "<mvmerge:Kind>" + xml_text(kind) + "</mvmerge:Kind><xmpMM:Ingredients><rdf:Bag>";
+  for (const std::string& src : sources) {
+    desc += "<rdf:li rdf:parseType=\"Resource\"><stRef:filePath>" + xml_text(file_name_of(src)) +
+            "</stRef:filePath></rdf:li>";
+  }
+  desc += "</rdf:Bag></xmpMM:Ingredients></rdf:Description>";
+
+  std::string packet(xmp.begin(), xmp.end());
+  // The source's own ingredients (it was a merge itself) would name files
+  // that are not this photo's: dropped with their description's element.
+  for (std::size_t at; (at = packet.find("<xmpMM:Ingredients")) != std::string::npos;) {
+    const std::size_t end = packet.find("</xmpMM:Ingredients>", at);
+    if (end == std::string::npos) break;
+    packet.erase(at, end + 20 - at);
+  }
+  const std::size_t close = packet.rfind("</rdf:RDF>");
+  if (close == std::string::npos) {
+    packet =
+        "<?xpacket begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>"
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">" +
+        desc + "</rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+  } else {
+    packet.insert(close, desc);
+  }
+  return std::vector<std::uint8_t>(packet.begin(), packet.end());
+}
+
+result<std::string> write_merged(const merged_still& m) {
+  if (!suffix_ok(m.suffix) || m.sources.size() < 2 || m.sources.size() > 256 || m.width == 0 || m.height == 0 ||
+      (m.channels != 3 && m.channels != 4) ||
+      m.pixels.size() < static_cast<std::size_t>(m.width) * m.height * m.channels) {
+    return err(status::invalid_arg);
+  }
+  if (m.kind != "hdr" && m.kind != "panorama" && m.kind != "focus") return err(status::invalid_arg);
+  const std::string& source = m.sources.front();
+  MV_TRY(const std::string source_file, readable_path(source));
+  MV_TRY(std::vector<std::uint8_t> bytes, io::read_all(source_file));
+  const codec::format_family family = codec::probe(bytes);
+  edit::metadata_blobs carried;
+  if (family != codec::format_family::jpeg && family != codec::format_family::png) {
+    meta::carried_metadata c = meta::read_carried(bytes);
+    carried.exif = std::move(c.exif);
+    carried.xmp = std::move(c.xmp);
+  }
+  edit::metadata_blobs blobs = edit::source_metadata(bytes, edit::metadata_policy::all, &carried);
+  bytes = {};
+  blobs.xmp = merge_xmp(blobs.xmp, m.sources, m.kind);
+
+  codec::raster pic;
+  pic.width = m.width;
+  pic.height = m.height;
+  pic.tagged_srgb = true;
+  const std::size_t px = static_cast<std::size_t>(m.width) * m.height;
+  if (m.channels == 4) {
+    pic.rgba.assign(m.pixels.begin(), m.pixels.begin() + static_cast<std::ptrdiff_t>(px * 4));
+  } else {
+    pic.rgba.assign(px * 4, 255);
+    for (std::size_t i = 0; i < px; ++i) {
+      pic.rgba[i * 4] = m.pixels[i * 3];
+      pic.rgba[i * 4 + 1] = m.pixels[i * 3 + 1];
+      pic.rgba[i * 4 + 2] = m.pixels[i * 3 + 2];
+    }
+  }
+  edit::export_options opt;
+  opt.encode.format = m.channels == 4 ? edit::image_format::png : edit::image_format::jpeg;
+  opt.encode.quality = 92;
+  MV_TRY(edit::export_result r, edit::export_pixels_with(std::move(blobs), pic, opt));
+  pic = codec::raster{};
+  return publish_beside(source, source_file, m.suffix, m.channels == 4, r.bytes);
 }
 
 result<std::string> moment_thumbnail(const std::string& path, std::int64_t pts_ms,

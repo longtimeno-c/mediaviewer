@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
+#include <utility>
 
 // The key Enhance's command carries (manifest.json), as the page names it.
 #if defined(__APPLE__)
@@ -389,6 +391,7 @@ const char* run_label(photo_target t) {
     case photo_target::restyle: return "Restyle";
     case photo_target::extend: return "Extend";
     case photo_target::faces: return "Restore faces";  // S10, docked under the Faces card
+    case photo_target::merge: return "Merge";
     case photo_target::detail: break;
   }
   return "Enhance";
@@ -635,6 +638,7 @@ const char* run_verb(photo_target t) noexcept {
     case photo_target::remove: return "Removing…";
     case photo_target::extend: return "Extending…";
     case photo_target::faces: return "Restoring faces…";
+    case photo_target::merge: return "Merging…";
     case photo_target::detail: break;
   }
   return "Enhancing…";
@@ -686,7 +690,8 @@ bool card_knob(photo_target t, const std::string& id) {
     case photo_target::restyle: return id == "prompt" || id == "quality";
     case photo_target::faces: return id == "model" || id == "strength";
     case photo_target::remove:
-    case photo_target::extend: return false;
+    case photo_target::extend:
+    case photo_target::merge: return false;
   }
   return false;
 }
@@ -704,6 +709,7 @@ const char* go_verb(photo_target t) {
     case photo_target::faces: return "Restore faces";
     case photo_target::remove: return "Remove";
     case photo_target::extend: return "Extend";
+    case photo_target::merge: return "Merge";
     case photo_target::detail: break;
   }
   return "Enhance";
@@ -714,7 +720,50 @@ std::string lower_first(std::string s) {
   return s;
 }
 
+void choice_node(json::writer& w, const std::string& id, const char* label,
+                 const std::vector<std::pair<std::string, std::string>>& options, const std::string& value,
+                 bool disabled) {
+  w.begin_object().key("type").string("choice").key("id").string(id).key("label").string(label);
+  w.key("options").begin_array();
+  for (const auto& [oid, text] : options) w.begin_object().key("id").string(oid).key("text").string(text).end_object();
+  w.end_array();
+  w.key("value").string(value);
+  if (disabled) w.key("disabled").boolean(true);
+  w.end_object();
+}
+
+void toggle_node(json::writer& w, const std::string& id, const char* label, bool value, bool disabled) {
+  w.begin_object().key("type").string("toggle").key("id").string(id).key("label").string(label);
+  w.key("value").boolean(value);
+  if (disabled) w.key("disabled").boolean(true);
+  w.end_object();
+}
+
+void merge_card_tree(json::writer& w, const merge_card& m, bool busy) {
+  begin_stack(w, "card.merge", "vertical", 8);
+  if (!m.what.empty()) text(w, "merge.what", m.what, "secondary");
+  std::vector<std::pair<std::string, std::string>> kinds;
+  for (const std::string& k : m.kinds) {
+    kinds.emplace_back(k, k == "hdr" ? "HDR" : k == "panorama" ? "Panorama" : "Focus stack");
+  }
+  if (kinds.size() > 1) choice_node(w, "merge.kind", "Merge as", kinds, m.kind, busy);
+  if (m.kind == "hdr") {
+    choice_node(w, "merge.look", "Look", {{"natural", "Natural"}, {"vivid", "Vivid"}}, m.look, busy);
+    toggle_node(w, "merge.deghost", "Remove ghosts", m.deghost, busy);
+  } else if (m.kind == "panorama") {
+    toggle_node(w, "merge.canvas", "Keep the full canvas", m.canvas, busy);
+  }
+  if (!m.eta.empty()) text(w, "eta.merge", m.eta, "secondary");
+  if (!m.note.empty()) text(w, "note.merge", m.note, "secondary");
+  button(w, "go.merge", merge_button(m.count, m.kind), "primary", busy || !m.can_run);
+  end_stack(w);
+}
+
 void card_tree(json::writer& w, const card_view& c, bool busy) {
+  if (c.tool == photo_target::merge) {
+    merge_card_tree(w, c.merge, busy);
+    return;
+  }
   const std::string word = photo_target_name(c.tool);
   const sheet_view& v = c.v;
   begin_stack(w, "card." + word, "vertical", 8);
@@ -770,6 +819,13 @@ void card_tree(json::writer& w, const card_view& c, bool busy) {
 }
 
 }  // namespace
+
+std::string merge_button(std::size_t count, std::string_view kind) {
+  std::string s = count == 2 ? std::string("Merge these 2") : "Merge these " + std::to_string(count);
+  if (kind == "panorama") return s + " as a panorama";
+  if (kind == "focus") return s + " as a focus stack";
+  return s + " as HDR";
+}
 
 std::string cards_tree(std::span<const card_view> cards, const run_view& run) {
   json::writer w;

@@ -526,6 +526,7 @@ model_kind kind_of_tool(photo_target t, model_kind detail) {
     case photo_target::remove:
     case photo_target::extend: return model_kind::remove;
     case photo_target::faces: return model_kind::face;
+    case photo_target::merge:  // no model
     case photo_target::detail: break;
   }
   return detail;
@@ -551,6 +552,9 @@ std::optional<photo_target> tool_of_node(const std::string& node, std::string_vi
 std::vector<card_view> engine::cards_locked() const {
   std::vector<card_view> out;
   if (item_ != item_kind::still) return out;
+  // Merge first: offered only when there is a set to merge (marked, or found
+  // around this photo), which is then what the person most likely wants.
+  if (auto m = merge_card_locked()) out.push_back(std::move(*m));
   // The order of the Enhance tab's cards.
   for (const photo_target t : {photo_target::remove, photo_target::restyle, photo_target::faces, photo_target::detail,
                                photo_target::extend}) {
@@ -684,12 +688,117 @@ void engine::go(photo_target t) {
   run(true);
 }
 
+std::string engine::merge_key_locked() const {
+  std::string key = path_;
+  for (const std::string& p : marked_) key += "\n" + p;
+  return key;
+}
+
+namespace {
+
+// Seconds a merge takes, from what the public sets in docs/design/29 "Merge"
+// took on an Apple Silicon Mac: per frame (a panorama's matching) and per
+// frame and megapixel. Rough by design; the run shows its own progress.
+double merge_seconds(merge::kind k, std::size_t frames, std::uint32_t w, std::uint32_t h) {
+  if (w == 0 || h == 0) return -1;
+  const double mp = static_cast<double>(w) * h / 1e6;
+  double per = 0.07, each = 0;
+  switch (k) {
+    case merge::kind::hdr: per = 0.07; break;
+    case merge::kind::panorama: per = 0.03; each = 0.15; break;
+    case merge::kind::focus: per = 0.035; break;
+  }
+  return 2.0 + (each + per * mp) * static_cast<double>(frames);
+}
+
+}  // namespace
+
+std::optional<card_view> engine::merge_card_locked() const {
+  if (!merge_ || merge_for_ != merge_key_locked() || merge_->paths.size() < merge::kMinFrames) return std::nullopt;
+  card_view c;
+  c.tool = photo_target::merge;
+  c.v.item = item_;
+  c.v.photo = photo_target::merge;
+  merge_card& m = c.merge;
+  const merge::kind k = merge_kind_.value_or(merge_->k);
+  m.count = merge_->paths.size();
+  m.kind = merge::kind_name(k);
+  m.kinds.clear();
+  for (const merge::kind b : {merge::kind::hdr, merge::kind::panorama, merge::kind::focus}) {
+    if (merge::built(b)) m.kinds.emplace_back(merge::kind_name(b));
+  }
+  m.what = merge_->what;
+  m.look = prefs_.merge_look;
+  m.deghost = prefs_.merge_deghost;
+  m.canvas = prefs_.merge_canvas;
+  const std::size_t most = k == merge::kind::hdr       ? merge::kMaxHdrFrames
+                           : k == merge::kind::focus   ? merge::kMaxFocusFrames
+                                                       : merge::kMaxPanoFrames;
+  if (m.count > most) {
+    m.can_run = false;
+    m.note = "Merge takes at most " + std::to_string(most) + " photos as " +
+             (k == merge::kind::hdr ? std::string("HDR") : k == merge::kind::focus ? "a focus stack" : "a panorama") +
+             ". Mark fewer.";
+  }
+  if (!runner_) {
+    m.can_run = false;
+    m.note = "This version of Enhance cannot merge photos.";
+  }
+  const double secs = merge_seconds(k, m.count, merge_->width, merge_->height);
+  if (secs > 0) m.eta = eta_words(secs);
+  return c;
+}
+
+void engine::merge_go() {
+  job_request r;
+  runner* run = nullptr;
+  {
+    std::lock_guard lock(m_);
+    if (running_ || pending_tool_ || tool_gen_ == 0 || !runner_ || item_ != item_kind::still) return;
+    const std::optional<card_view> c = merge_card_locked();
+    if (!c || !c->merge.can_run) return;
+    job_request::merge_part mp;
+    mp.k = merge::kind_from(c->merge.kind).value_or(merge::kind::hdr);
+    mp.paths = merge_->paths;
+    mp.look = prefs_.merge_look;
+    mp.deghost = prefs_.merge_deghost;
+    mp.keep_canvas = prefs_.merge_canvas;
+    mp.width = merge_->width;
+    mp.height = merge_->height;
+    r.path = path_;
+    r.item = item_;
+    r.policy = policy_of(effective_tier());
+    r.merge = std::move(mp);
+    if (std::string why = runner_->check(r); !why.empty()) {
+      run_state_ = run_state::failed;
+      ++run_id_;
+      run_tool_ = photo_target::merge;
+      run_message_ = std::move(why);
+      post_sheet_locked();
+      return;
+    }
+    begin_run_locked(photo_target::merge);
+    run = runner_.get();
+  }
+  launch(run, std::move(r));
+}
+
 void engine::want_measure_locked() {
   // Enhance image's estimate needs the photo's size and detail; a run reads
   // the photo itself, so nothing is measured while one goes.
   if (item_ != item_kind::still || path_.empty() || running_ || !runner_) return;
-  if (measured_.count(path_) != 0 || measure_want_ == path_) return;
-  measure_want_ = path_;
+  bool want = false;
+  if (measured_.count(path_) == 0 && measure_want_ != path_) {
+    measure_want_ = path_;
+    want = true;
+  }
+  // The Merge card: what goes with this photo and the marks.
+  if (const std::string key = merge_key_locked(); key != merge_for_ && key != merge_want_) {
+    merge_want_ = key;
+    merge_want_marked_ = marked_;
+    want = true;
+  }
+  if (!want) return;
   if (!measure_t_.joinable()) measure_t_ = std::thread([this] { measure_loop(); });
   measure_cv_.notify_all();
 }
@@ -697,8 +806,30 @@ void engine::want_measure_locked() {
 void engine::measure_loop() {
   std::unique_lock lock(m_);
   for (;;) {
-    measure_cv_.wait(lock, [this] { return measure_quit_ || !measure_want_.empty(); });
+    measure_cv_.wait(lock, [this] { return measure_quit_ || !measure_want_.empty() || !merge_want_.empty(); });
     if (measure_quit_) return;
+    if (measure_want_.empty()) {
+      // The Merge card's set: tags of the folder's neighbours, and small
+      // pictures for a panorama's overlaps. Seconds at most; a newer want
+      // replaces this one's result.
+      const std::string key = merge_want_;
+      const std::string path = key.substr(0, key.find('\n'));
+      const std::vector<std::string> marked = merge_want_marked_;
+      runner* r = runner_.get();
+      lock.unlock();
+      std::optional<merge_found> got = r ? r->find_merge(path, marked) : std::nullopt;
+      lock.lock();
+      if (measure_quit_) return;
+      if (merge_want_ == key) merge_want_.clear();
+      if (key == merge_key_locked()) {
+        const bool changed = !merge_ || !got || merge_->paths != got->paths;
+        merge_ = std::move(got);
+        merge_for_ = key;
+        if (changed) merge_kind_.reset();  // a new set: its own guess
+        post_sheet_locked();
+      }
+      continue;
+    }
     const std::string path = measure_want_;
     runner* r = runner_.get();
     lock.unlock();
@@ -851,6 +982,20 @@ void engine::tool_command(const std::string& value_json) {
       }
     }
   }
+  // The Merge card: the photos marked in the host (docs/design/29 "Merge").
+  if (const json::value* mk = v->find("marked"); mk && mk->k == json::kind::array) {
+    std::vector<std::string> marks;
+    for (const json::value& e : mk->a) {
+      if (e.k != json::kind::string || e.s.empty() || marks.size() >= 1000) continue;
+      marks.push_back(e.s);
+    }
+    std::lock_guard lock(m_);
+    if (tool_gen_ != 0 && marks != marked_) {
+      marked_ = std::move(marks);
+      want_measure_locked();
+      post_sheet_locked();
+    }
+  }
   std::optional<photo_target> chosen;
   if (const std::string* p = v->str("photo")) {
     for (const photo_target t : kPhotoTargets) {
@@ -859,6 +1004,10 @@ void engine::tool_command(const std::string& value_json) {
   }
   const json::value* run_flag = v->find("run");
   const bool start = run_flag && run_flag->k == json::kind::boolean && run_flag->b;
+  if (const std::string* p = v->str("photo"); p && *p == "merge") {
+    if (start) merge_go();
+    return;
+  }
   // edit-refresh S8: Restore face from the Faces panel names the chosen
   // faces' boxes; any other command runs on every face.
   std::vector<float> boxes;
@@ -1075,27 +1224,35 @@ void engine::run(bool docked) {
       post_sheet_locked();
       return;
     }
-    running_ = true;
-    follow_path_.clear();
-    // One-click: the run the host's glow, tool bar and result follow.
-    run_state_ = run_state::running;
-    ++run_id_;
-    run_tool_ = v.photo;
-    run_message_.clear();
-    run_eta_.clear();
-    source_path_ = path_;
-    pending_tool_.reset();
-    progress_ = -1;
-    eta_.clear();
-    preview_ = false;
-    preview_split_ = false;
-    preview_aspect_ = 0;
-    run_started_ = std::chrono::steady_clock::now();
-    status_.clear();
-    forget_result_locked();
-    post_sheet_locked();
+    begin_run_locked(v.photo);
     run = runner_.get();
   }
+  launch(run, std::move(r));
+}
+
+void engine::begin_run_locked(photo_target tool) {
+  running_ = true;
+  follow_path_.clear();
+  // One-click: the run the host's glow, tool bar and result follow.
+  run_state_ = run_state::running;
+  ++run_id_;
+  run_tool_ = tool;
+  run_message_.clear();
+  run_eta_.clear();
+  source_path_ = path_;
+  pending_tool_.reset();
+  progress_ = -1;
+  eta_.clear();
+  preview_ = false;
+  preview_split_ = false;
+  preview_aspect_ = 0;
+  run_started_ = std::chrono::steady_clock::now();
+  status_.clear();
+  forget_result_locked();
+  post_sheet_locked();
+}
+
+void engine::launch(runner* run, job_request r) {
   job_events ev;
   ev.progress = [this](double f) {
     std::lock_guard lock(m_);
@@ -1183,19 +1340,22 @@ void engine::run(bool docked) {
     // lists it beside the one it was made from).
     status_ = !ok                  ? message
               : library_key(output) ? std::string("Added to your Photos library as a new photo.")
-                                    : "Saved as " + output + ".";
+                                    : "Saved as " + name_of(output) + ".";
     // S5: the docked panel's result row. Every writer puts the new file
     // beside the original (doc 29 naming), so its path is the original's
     // folder and the name the runner reports.
     forget_result_locked();
     if (ok && !output.empty()) {
-      if (library_key(output)) {
+      const bool absolute = output.front() == '/' || (output.size() > 2 && output[1] == ':');
+      if (library_key(output) || absolute) {
+        // A merge names its file in full: it goes beside its first source,
+        // which need not be the photo on screen.
         result_path_ = output;
       } else if (!library_key(path_)) {
         const std::size_t slash = path_.find_last_of("/\\");
         if (slash != std::string::npos) result_path_ = path_.substr(0, slash + 1) + output;
       }
-      result_name_ = library_key(output) ? std::string() : output;
+      result_name_ = library_key(output) ? std::string() : name_of(output);
       // status_ keeps "Saved as …" for the sheet; the docked panel's row
       // says it in its own words (tool_tree hides the status while it shows).
     }
@@ -1321,6 +1481,10 @@ void engine::event(const std::string& screen, const std::string& node, std::uint
   if (docked && kind == MV_SLOT_EVENT_CLICK) {
     // One-click (owner 2026-11-05): a card's one button, its download's Stop,
     // and the tool bar's Cancel and Dismiss.
+    if (node == "go.merge") {
+      merge_go();
+      return;
+    }
     if (const auto t = tool_of_node(node, "go")) {
       {
         // The card's Restore faces is every face (the Faces panel's per-face
@@ -1415,6 +1579,23 @@ void engine::event(const std::string& screen, const std::string& node, std::uint
   }
   std::lock_guard lock(m_);
   if (running_) return;
+  // The Merge card's choices (docs/design/29 "Merge").
+  if (docked && node.rfind("merge.", 0) == 0) {
+    if (node == "merge.kind" && v->k == json::kind::string) {
+      if (const auto k = merge::kind_from(v->s); k && merge::built(*k)) merge_kind_ = *k;
+    } else if (node == "merge.look" && v->k == json::kind::string && (v->s == "natural" || v->s == "vivid")) {
+      prefs_.merge_look = v->s;
+      save_locked();
+    } else if (node == "merge.deghost" && v->k == json::kind::boolean) {
+      prefs_.merge_deghost = v->b;
+      save_locked();
+    } else if (node == "merge.canvas" && v->k == json::kind::boolean) {
+      prefs_.merge_canvas = v->b;
+      save_locked();
+    }
+    post_sheet_locked();
+    return;
+  }
   if (node == "photo") {
     if (v->k != json::kind::string) return;
     for (const photo_target t : kPhotoTargets) {

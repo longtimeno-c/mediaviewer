@@ -65,6 +65,7 @@ add_library(mv_enhance_engine STATIC
   ${_E}/spec.cpp
   ${_E}/spec.h
   ${_E}/runner.cpp
+  ${_E}/runner_merge.cpp
   ${_E}/runner.h
   ${_E}/host_port.cpp
   ${_E}/host_port.h
@@ -72,10 +73,37 @@ add_library(mv_enhance_engine STATIC
   ${_E}/stream_model.h
   ${_E}/memory.h
   ${_E}/tier.h
+  ${_E}/merge.h
+  ${_E}/merge_groups.cpp
+  ${_E}/merge_groups.h
+  ${_E}/merge_math.cpp
   ${_enhance_memory}
 )
 target_include_directories(mv_enhance_engine PUBLIC "${MV_SOURCE_ROOT}/src" "${MV_SOURCE_ROOT}/src/abi/include")
 find_package(Threads REQUIRED)
+
+# Merge tools (HDR, panorama, focus stack; docs/design/29 "Merge"): OpenCV's
+# stitching, photo, video, calib3d and features2d modules, static, linked
+# into this engine and so into the add-on alone, never the app
+# (docs/design/12 2026-12-14). The root manifest has it on Windows and macOS;
+# a build without it (the portable Linux core) keeps the group detection and
+# the maths, and the Merge card says the tools are not in this build.
+find_package(OpenCV CONFIG QUIET COMPONENTS core imgproc features2d flann calib3d photo video stitching)
+if(OpenCV_FOUND)
+  target_sources(mv_enhance_engine PRIVATE
+    ${_E}/merge_cv.cpp
+    ${_E}/merge_cv.h
+    ${_E}/merge_hdr.cpp
+    ${_E}/merge_later.cpp)
+  target_link_libraries(mv_enhance_engine PRIVATE
+    opencv_core opencv_imgproc opencv_features2d opencv_flann opencv_calib3d opencv_photo opencv_video opencv_stitching)
+  target_compile_definitions(mv_enhance_engine PUBLIC MV_ENHANCE_MERGE=1)
+  message(STATUS "Enhance: merge tools on OpenCV ${OpenCV_VERSION}")
+else()
+  target_sources(mv_enhance_engine PRIVATE ${_E}/merge_none.cpp)
+  target_compile_definitions(mv_enhance_engine PUBLIC MV_ENHANCE_MERGE=0)
+  message(STATUS "Enhance: no OpenCV, merge tools not built")
+endif()
 # mv_infer: ONNX Runtime behind src/infer, loaded at run time from the
 # add-on's own folder (never linked).
 target_link_libraries(mv_enhance_engine PUBLIC mv_project_options mv_model_fetch mv_infer Threads::Threads)
@@ -142,6 +170,14 @@ add_custom_command(TARGET mv_enhance POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${_E}/models" "${_enhance_out}/models"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_E}/remote.json" "${_enhance_out}/remote.json"
   COMMENT "Staging ONNX Runtime, the models' specs and their pins beside mv_enhance")
+if(OpenCV_FOUND)
+  # vcpkg's share/opencv4/copyright: Apache-2.0 asks for its text with a copy.
+  # The config sits beside it, or in a folder of its own under it.
+  find_file(MV_OPENCV_LICENSE copyright PATHS "${OpenCV_DIR}" "${OpenCV_DIR}/../opencv4" NO_DEFAULT_PATH REQUIRED)
+  add_custom_command(TARGET mv_enhance POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MV_OPENCV_LICENSE}" "${_enhance_out}/LICENSE-OpenCV.txt"
+    COMMENT "Staging OpenCV's licence beside mv_enhance")
+endif()
 
 # The engine's own cases (tests/test_enhance.cpp) and the add-on through the
 # real loader (tests/test_enhance_addon.cpp): its manifest accepted, then
@@ -149,6 +185,7 @@ add_custom_command(TARGET mv_enhance POST_BUILD
 # the settings page and sheet answered through the v3 host table.
 function(mv_enhance_tests target)
   target_sources(${target} PRIVATE "${MV_SOURCE_ROOT}/tests/test_enhance.cpp"
+                                   "${MV_SOURCE_ROOT}/tests/test_enhance_merge.cpp"
                                    "${MV_SOURCE_ROOT}/tests/test_face_restore.cpp")
   target_link_libraries(${target} PRIVATE mv_enhance_engine)
   target_compile_definitions(${target} PRIVATE
@@ -169,7 +206,8 @@ endfunction()
 # sound rows' thunks over the hosts' FFmpeg reader and writer. Called where
 # the AI suite is built (it links mv_addon_media).
 function(mv_enhance_media_tests target)
-  target_sources(${target} PRIVATE "${MV_SOURCE_ROOT}/tests/test_enhance_media.cpp")
+  target_sources(${target} PRIVATE "${MV_SOURCE_ROOT}/tests/test_enhance_media.cpp"
+                                   "${MV_SOURCE_ROOT}/tests/test_enhance_merge_media.cpp")
   # mv_edit: the photo case's JPEG and PNG fixtures (edit::encode).
   target_link_libraries(${target} PRIVATE mv_enhance_engine mv_edit)
   # FFmpeg itself for the synthetic clips (clip_fixture.h), as mv_clipjob_test.

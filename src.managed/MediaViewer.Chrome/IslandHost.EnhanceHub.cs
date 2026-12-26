@@ -33,12 +33,16 @@ public static partial class IslandHost
 {
     // RestoreFaces (S10) is the Faces card's second button and a flyout row of
     // its own, not a sixth card.
-    private enum EnhanceToolKind { Remove, Restyle, Faces, Detail, Extend, RestoreFaces }
+    // Merge (docs/design/29 "Merge") shows only while the add-on has photos to
+    // merge: the marked ones, or a bracket, panorama or focus stack it found.
+    private enum EnhanceToolKind { Remove, Restyle, Faces, Detail, Extend, RestoreFaces, Merge }
 
     private sealed record EnhanceToolInfo(EnhanceToolKind Kind, string Title, string Purpose, string Glyph);
 
     private static readonly EnhanceToolInfo[] EnhanceTools =
     {
+        new(EnhanceToolKind.Merge, "Merge photos",
+            "Several photos into one: HDR, a panorama or a focus stack.", "\uE81E"),  // MapLayers
         new(EnhanceToolKind.Remove, "Remove objects",
             "Brush over something to take it out.", RailGlyph.Remove),
         new(EnhanceToolKind.Restyle, "Restyle",
@@ -77,7 +81,7 @@ public static partial class IslandHost
             EnhanceToolKind.Remove => new("Ready", true, false, "Start brushing", true, false),
             // One-click: offered whenever the add-on's cards have the tool (never a
             // palette command: the owner's "Not offered", 2026-11-05).
-            EnhanceToolKind.Restyle or EnhanceToolKind.Detail => EnhanceOffered(kind),
+            EnhanceToolKind.Restyle or EnhanceToolKind.Detail or EnhanceToolKind.Merge => EnhanceOffered(kind),
             EnhanceToolKind.Faces when (_editWand & WandEyesBusy) != 0 =>
                 new("Working…", false, true, "Choose faces", false, false),
             // S8: the card arms the Faces tool; the panel takes over while it is.
@@ -101,6 +105,7 @@ public static partial class IslandHost
         {
             EnhanceToolKind.Restyle => "Restyle",
             EnhanceToolKind.Detail => "Enhance image",
+            EnhanceToolKind.Merge => "Merge photos",
             _ => "Restore faces",
         };
         if (EnhanceDockedOn(kind))
@@ -249,14 +254,21 @@ public static partial class IslandHost
             for (int c = 0; c < columns; c++)
                 _enhanceGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         }
-        int rows = (EnhanceTools.Length + columns - 1) / columns;
+        int shown = 0;
+        foreach (UIElement c in _enhanceGrid.Children)
+            if (c.Visibility == Visibility.Visible) shown++;
+        int rows = (shown + columns - 1) / columns;
         while (_enhanceGrid.RowDefinitions.Count < rows) _enhanceGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         while (_enhanceGrid.RowDefinitions.Count > rows) _enhanceGrid.RowDefinitions.RemoveAt(_enhanceGrid.RowDefinitions.Count - 1);
+        // Merge's card is collapsed while there is nothing to merge: it takes no
+        // cell (RenderEnhanceInPlace lays the grid again when it comes or goes).
+        int at = 0;
         for (int i = 0; i < _enhanceGrid.Children.Count; i++)
         {
-            if (_enhanceGrid.Children[i] is not FrameworkElement card) continue;
-            Grid.SetColumn(card, i % columns);
-            Grid.SetRow(card, i / columns);
+            if (_enhanceGrid.Children[i] is not FrameworkElement card || card.Visibility != Visibility.Visible) continue;
+            Grid.SetColumn(card, at % columns);
+            Grid.SetRow(card, at / columns);
+            at++;
         }
     }
 
@@ -340,6 +352,7 @@ public static partial class IslandHost
         };
         card.PointerExited += (_, _) => card.Background = EnhanceCardLifted(kind) ? EnhanceLiftBrush() : Brush(ChromeColour.Surface2);
         AutomationProperties_SetName(card, tool.Title);
+        if (kind == EnhanceToolKind.Merge) card.Visibility = Visibility.Collapsed;  // until there is a set
         EnhanceCards.Add((kind, chipText, chip, action, card));
         return card;
     }
@@ -349,6 +362,16 @@ public static partial class IslandHost
     {
         foreach ((EnhanceToolKind kind, TextBlock chip, Border pill, Button action, Border card) in EnhanceCards)
         {
+            if (kind == EnhanceToolKind.Merge)
+            {
+                Visibility shown = _editEnhance && EnhanceDockedOn(kind) ? Visibility.Visible : Visibility.Collapsed;
+                if (card.Visibility != shown)
+                {
+                    card.Visibility = shown;
+                    LayEnhanceGrid();
+                }
+                if (shown != Visibility.Visible) continue;
+            }
             EnhanceToolState st = EnhanceStateOf(kind);
             chip.Text = st.Chip;
             // Only when something is needed (Enhance, People) or under way: "Ready" is no chip.
@@ -359,7 +382,7 @@ public static partial class IslandHost
             // One-click: Restyle, Enhance image (and the Faces card's Restore faces)
             // run from the add-on's own button inside the card; the card's own
             // button is the brush's, the frame's, the Faces tool's, or Get / Update Enhance.
-            bool cardsTool = kind is EnhanceToolKind.Restyle or EnhanceToolKind.Detail;
+            bool cardsTool = kind is EnhanceToolKind.Restyle or EnhanceToolKind.Detail or EnhanceToolKind.Merge;
             action.Visibility = cardsTool && !st.NeedsAddon ? Visibility.Collapsed : Visibility.Visible;
             // The active card lifts to a lighter step of the surface; a ring is
             // keyboard focus's (docs/design/20 "Craft rules").

@@ -18,11 +18,36 @@
 // Portable, header-only, no I/O.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 
+#include "core/json.h"
+
 namespace mv::shell {
+
+// The cards' command (enhance/tool): the photo on screen and the photos marked,
+// which the Merge card merges (docs/design/29 "Merge"). More marks than one
+// merge takes, or than a screen command holds (addon/slots.h
+// kMaxScreenCommand), are left out: the card then offers what it finds itself.
+inline constexpr std::size_t kMaxMergeMarks = 250;
+inline constexpr std::size_t kMaxCardsCommand = 60 * 1024;
+[[nodiscard]] inline std::string enhance_cards_command(const std::string& path, std::span<const std::string> marked) {
+  const auto build = [&](bool with) {
+    json::writer w;
+    w.begin_object().key("path").string(path).key("marked").begin_array();
+    if (with) {
+      for (const std::string& m : marked) w.string(m);
+    }
+    w.end_array().end_object();
+    return w.take();
+  };
+  if (marked.size() > kMaxMergeMarks) return build(false);
+  std::string full = build(true);
+  return full.size() <= kMaxCardsCommand ? full : build(false);
+}
 
 enum class enhance_run_state : std::int32_t {
   idle = 0,

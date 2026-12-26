@@ -25,7 +25,9 @@ import SwiftUI
 struct EnhanceTool: Identifiable {
   /// restoreFaces (S10) is the Faces card's second button and a popover row
   /// of its own, not a sixth card.
-  enum Kind { case remove, restyle, faces, detail, extend, restoreFaces }
+  /// merge (docs/design/29 "Merge") shows only while the add-on has photos to
+  /// merge: the marked ones, or a bracket, panorama or focus stack it found.
+  enum Kind { case remove, restyle, faces, detail, extend, restoreFaces, merge }
   let kind: Kind
   var id: Kind { kind }
 
@@ -38,6 +40,7 @@ struct EnhanceTool: Identifiable {
     case .detail: return "detail"
     case .extend: return "extend"
     case .restoreFaces: return "faces"
+    case .merge: return "merge"
     case .faces: return nil
     }
   }
@@ -54,6 +57,7 @@ struct EnhanceTool: Identifiable {
     case .detail: return "Enhance image"
     case .extend: return "Extend edges"
     case .restoreFaces: return "Restore faces"
+    case .merge: return "Merge photos"
     }
   }
 
@@ -65,6 +69,7 @@ struct EnhanceTool: Identifiable {
     case .faces: return "Open closed eyes, or a better face of the same person."
     case .detail: return "Sharpen, clean up noise or blur, or enlarge."
     case .extend: return "Add more picture around the edges."
+    case .merge: return "Several photos into one: HDR, a panorama or a focus stack."
     case .restoreFaces:
       return "Sharper, clearer faces, each checked by People to still look like the same person. Saves a new file."
     }
@@ -78,11 +83,15 @@ struct EnhanceTool: Identifiable {
     case .detail: return "plus.magnifyingglass"  // more detail; never a sparkle
     case .extend: return "arrow.up.left.and.arrow.down.right"
     case .restoreFaces: return "person.crop.circle.badge.checkmark"
+    case .merge: return "square.stack.3d.down.right"
     }
   }
 
   static let all: [EnhanceTool] = [.init(kind: .remove), .init(kind: .restyle), .init(kind: .faces),
                                    .init(kind: .detail), .init(kind: .extend)]
+
+  /// The tab's cards now: Merge first while the add-on has a set to merge.
+  @MainActor static func shown(merge: Bool) -> [EnhanceTool] { merge ? [.init(kind: .merge)] + all : all }
 }
 
 /// What a card's chip and button say for the photo on screen, from the edit
@@ -107,7 +116,7 @@ struct EnhanceToolState {
       } else {
         (chip, chipText, action, enabled) = (.ready, "Ready", "Start brushing", true)
       }
-    case .restyle, .detail:
+    case .restyle, .detail, .merge:
       // One-click: offered whenever the add-on's cards have the tool (never a
       // palette command: the owner's "Not offered", 2026-11-05).
       if !store.enhance { (chip, chipText, action, enabled) = (.needsAddon, "Needs Enhance", "Get Enhance…", true) }
@@ -147,7 +156,7 @@ struct EnhanceToolState {
 
   /// The primary button's work.
   static func run(_ tool: EnhanceTool, _ store: EditStore) {
-    let cardsTool = tool.kind == .restyle || tool.kind == .detail || tool.kind == .restoreFaces
+    let cardsTool = tool.kind == .restyle || tool.kind == .detail || tool.kind == .restoreFaces || tool.kind == .merge
     let needsAddon = (!store.enhance && tool.kind != .faces) || (cardsTool && EnhanceRun.shared.outdated)
     if needsAddon {
       AddonNav.shared.show("enhance")
@@ -168,6 +177,7 @@ struct EnhanceToolState {
     // the card's choices (downloading first when the model is not here);
     // Restyle needs its words, so it shows the tab.
     case .detail: store.enhanceTool("detail", run: true)
+    case .merge: store.enhanceTool("merge", run: true)
     case .restoreFaces: store.enhanceTool("faces", run: true)
     case .restyle:
       if EnhanceRun.shared.outdated { AddonNav.shared.show("enhance") } else { store.select(.enhance) }
@@ -267,11 +277,17 @@ private struct LevelChip: View {
   }
 }
 
-/// The Enhance tab: five cards, two columns from 560 pt.
+/// The Enhance tab: five cards, two columns from 560 pt; Merge's first while
+/// there are photos to merge.
 struct EnhanceHubView: View {
   @ObservedObject private var store = EditStore.shared
   @ObservedObject private var faces = FacesStore.shared
+  @ObservedObject private var run = EnhanceRun.shared
   @Environment(\.paneWidthClass) private var cls
+
+  private var shownTools: [EnhanceTool] {
+    EnhanceTool.shown(merge: store.enhance && run.card("merge") != nil)
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: MVTheme.space(12)) {
@@ -294,7 +310,7 @@ struct EnhanceHubView: View {
           .transition(.opacity.combined(with: .move(edge: .top)))
       }
       if cls.twoColumns {
-        let tools = EnhanceTool.all
+        let tools = shownTools
         HStack(alignment: .top, spacing: MVTheme.space(10)) {
           VStack(spacing: MVTheme.space(10)) {
             ForEach(tools.indices.filter { $0 % 2 == 0 }, id: \.self) { EnhanceCard(tool: tools[$0]) }
@@ -305,7 +321,7 @@ struct EnhanceHubView: View {
         }
       } else {
         VStack(spacing: MVTheme.space(10)) {
-          ForEach(EnhanceTool.all) { EnhanceCard(tool: $0) }
+          ForEach(shownTools) { EnhanceCard(tool: $0) }
         }
       }
     }
@@ -313,6 +329,7 @@ struct EnhanceHubView: View {
     .onAppear { EnhanceLevel.shared.appeared() }
     .onDisappear { EnhanceLevel.shared.disappeared() }
     .animation(.easeOut(duration: 0.18), value: faces.armed)
+    .animation(.easeOut(duration: 0.18), value: shownTools.count)
   }
 }
 
@@ -358,7 +375,7 @@ struct EnhanceCard: View {
   private func hostButton(_ state: EnhanceToolState) -> Bool {
     switch tool.kind {
     case .remove, .faces, .extend: return true
-    case .restyle, .detail, .restoreFaces: return state.chip == .needsAddon && state.enabled
+    case .restyle, .detail, .restoreFaces, .merge: return state.chip == .needsAddon && state.enabled
     }
   }
 

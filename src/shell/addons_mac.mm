@@ -708,6 +708,10 @@ mv::addon::host_services ai_services() {
   svc.jpeg_face_crop = &mv::addon::media::jpeg_face_crop;  // its People covers
   svc.face_hints = &mv::addon::media::face_hints;          // People: faces the camera marked
   svc.jpeg_sensitive_blur = &mv::image::blur_thumb_jpeg;  // #833: blurred tiles in shared packs
+  svc.still_as_shot = &mv::addon::media::as_shot_still;           // Enhance's merge tools
+  svc.still_scene_linear = &mv::addon::media::scene_linear_still;
+  svc.tag_values = &mv::addon::media::tag_values;
+  svc.write_merged = &mv::addon::media::write_merged;
   svc.thumbnail_make = &mv::addon::media::make_thumbnail_jpeg;
   // #832 S3, Clear-out: the Trash (refused on a volume with none, nothing
   // removed), and a paired server's file into its folder's trash; each one
@@ -2341,6 +2345,10 @@ mv::addon::host_services slot_services() {
   svc.still_mask = &mv::addon::media::still_mask;
   svc.still_faces = &mv::addon::ai_faces_json;  // edit-refresh S10: Restore faces
   svc.still_extend = &mv::addon::media::still_extend;
+  svc.still_as_shot = &mv::addon::media::as_shot_still;           // Enhance's merge tools
+  svc.still_scene_linear = &mv::addon::media::scene_linear_still;
+  svc.tag_values = &mv::addon::media::tag_values;
+  svc.write_merged = &mv::addon::media::write_merged;
   if (auto lib = mv::io::default_library_dir()) svc.default_library = *lib;
   return svc;
 }

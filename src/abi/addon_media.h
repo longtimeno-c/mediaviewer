@@ -260,6 +260,28 @@ using eyes_ask_fn = std::function<result<std::string>(const std::string& path, c
 [[nodiscard]] std::uint64_t faces_mask_of(std::string_view pack_json, std::span<const float> boxes);
 [[nodiscard]] result<std::string> write_still(const std::string& source, const rgb_image& pixels,
                                               const std::string& suffix);
+// Enhance's merge tools (docs/design/29 "Merge"). A still as shot: the
+// picture a file holds at full resolution (a RAW's own develop, ICC to sRGB,
+// upright), never with the edit the person is making in Edit; worker threads.
+[[nodiscard]] result<rgb_image> as_shot_still(const std::string& path);
+// A RAW's scene-linear develop (codec::decode_raw_scene_linear): no
+// auto-brightening, so a bracket's frames keep their exposure ratios.
+// unsupported_format for a file that is not a RAW. Worker threads.
+[[nodiscard]] result<rgb16_image> scene_linear_still(const std::string& path);
+// A file's tags by Exiv2 key, as a JSON object of the keys found and their
+// raw values (meta::read: the sidecar wins, as the Info pane shows it). At
+// most 64 keys. Worker threads.
+[[nodiscard]] result<std::string> tag_values(const std::string& path, std::span<const std::string> keys);
+// The XMP of a merge: `xmp` (a packet, or empty) with one more description
+// naming the sources by file name (xmpMM:Ingredients, stRef:filePath) and the
+// kind (mvmerge:Kind). Folders are never written. Pure; tests call it.
+[[nodiscard]] std::vector<std::uint8_t> merge_xmp(std::span<const std::uint8_t> xmp,
+                                                  std::span<const std::string> sources, std::string_view kind);
+// One new photo made from several: "<stem>-<suffix>.jpg" (".png" for RGBA)
+// beside the first source under the first free name, carrying its metadata
+// as an export does and merge_xmp's sources. A Photos first source makes a
+// new library photo. The new file's path (or key).
+[[nodiscard]] result<std::string> write_merged(const merged_still& merged);
 // #354: a document's text in reading order with the page each paragraph
 // starts on: a DOCX through codec::docx_text. unsupported_format for anything
 // else (PDF text is the AI pack's own, through PDFium). `visit` false stops
