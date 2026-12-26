@@ -31,8 +31,20 @@ namespace MediaViewer.Ai.Chrome;
 /// <summary>What the pack answers, parsed; the review's state. UI thread only.</summary>
 internal sealed class ClearOutModel
 {
-    internal sealed record Pile(string Id, long Count, long Bytes, IReadOnlyList<string> Sample);
-    internal sealed record Item(string Key, string Kind, long Bytes, long When, string Screen, IReadOnlyList<string> Reasons);
+    internal sealed record Pile(string Id, long Count, long Bytes, IReadOnlyList<string> Sample, bool Demoted = false);
+    // S8: how often a pile was binned or kept on this PC (never sent).
+    internal sealed record Rate(string Id, long Bins, long Keeps, bool Demoted)
+    {
+        internal long Decided => Bins + Keeps;
+        internal int BinPercent => Decided > 0 ? (int)Math.Round(Bins * 100.0 / Decided) : 0;
+    }
+    internal sealed record Item(string Key, string Kind, long Bytes, long When, string Screen, IReadOnlyList<string> Reasons,
+                                IReadOnlyList<string>? Piles = null)
+    {
+        // S8: the pile a decision on it counts toward: its own, never Likely junk.
+        internal string TallyPile(string pile) =>
+            pile != "likely_junk" ? pile : (Piles ?? Array.Empty<string>()).FirstOrDefault(p => p != "likely_junk") ?? "";
+    }
     internal sealed record Staged(string Key, string Pile, string Place, long Bytes, bool Gone, bool Changed,
                                   IReadOnlyList<string> ProtectedBy);
     internal sealed record PileRule(string Place, string Pile);
@@ -67,6 +79,7 @@ internal sealed class ClearOutModel
     internal List<Staged> StagedItems { get; } = new();
     internal List<PileRule> Rules { get; } = new();
     internal List<string> LikeRules { get; } = new();
+    internal List<Rate> Rates { get; } = new();
 
     internal bool Reviewing { get; private set; }
     internal string PileId { get; private set; } = "";
@@ -76,7 +89,12 @@ internal sealed class ClearOutModel
     internal int Decided { get; private set; }
     internal long BinnedBytes { get; private set; }
     internal Item? Current => Index >= 0 && Index < Items.Count ? Items[Index] : null;
-    internal IEnumerable<Pile> ShownPiles => Piles.Where(p => !SkippedPiles.Contains(p.Id));
+    // The piles not skipped; those the person keeps most of (S8, #832 §4 "not shown by
+    // default") only when asked for, and then last.
+    internal bool ShowDemoted { get; set; }
+    internal IEnumerable<Pile> ShownPiles =>
+        Piles.Where(p => !SkippedPiles.Contains(p.Id) && (ShowDemoted || !p.Demoted)).OrderBy(p => p.Demoted ? 1 : 0);
+    internal int HiddenDemoted => ShowDemoted ? 0 : Piles.Count(p => p.Demoted && !SkippedPiles.Contains(p.Id));
     internal IEnumerable<Staged> Movable => StagedItems.Where(s => !s.Gone && !s.Changed && s.ProtectedBy.Count == 0);
 
     // The final summary's move, and the last move's Put back (S3).
@@ -130,6 +148,7 @@ internal sealed class ClearOutModel
         Session = Guid.NewGuid().ToString();
         _steps.Clear();
         SkippedPiles.Clear();
+        ShowDemoted = false;
         StagedScreen = false;
         if (string.IsNullOrEmpty(_chrome.Folder)) ScopeFolder = false;
         Refresh();
@@ -153,7 +172,8 @@ internal sealed class ClearOutModel
                     foreach (JsonNode? p in piles)
                     {
                         if (L(p?["count"]) <= 0) continue;
-                        Piles.Add(new Pile(S(p?["id"]), L(p?["count"]), L(p?["bytes"]), Strings(p?["sample"])));
+                        Piles.Add(new Pile(S(p?["id"]), L(p?["count"]), L(p?["bytes"]), Strings(p?["sample"]),
+                                           B(p?["demoted"])));
                     }
                 }
                 ProtectedCount = L(s["protected"]);
@@ -175,7 +195,23 @@ internal sealed class ClearOutModel
             LikeRules.AddRange(Strings(r["like"]));
             Changed?.Invoke();
         });
+        Ask("rates", null, r =>
+        {
+            if (g != _generation || r is null) return;
+            Rates.Clear();
+            if (r["piles"] is JsonArray piles)
+            {
+                foreach (JsonNode? p in piles)
+                {
+                    var rate = new Rate(S(p?["id"]), L(p?["bins"]), L(p?["keeps"]), B(p?["demoted"]));
+                    if (rate.Decided > 0) Rates.Add(rate);
+                }
+            }
+            Changed?.Invoke();
+        });
     }
+
+    internal void ResetRates() => Ask("rates_reset", null, _ => Refresh());
 
     internal void SkipPile(string id)
     {
@@ -197,7 +233,7 @@ internal sealed class ClearOutModel
     private static List<Item> ItemsOf(JsonObject? j) =>
         j?["items"] is JsonArray a
             ? a.Select(i => new Item(S(i?["key"]), S(i?["kind"]), L(i?["bytes"]), L(i?["when"]), S(i?["screen"]),
-                                     Strings(i?["reasons"]))).Where(i => i.Key.Length > 0).ToList()
+                                     Strings(i?["reasons"]), Strings(i?["piles"]))).Where(i => i.Key.Length > 0).ToList()
             : new List<Item>();
 
     private bool Live(int gen) => Reviewing && gen == _reviewGen;
@@ -281,7 +317,8 @@ internal sealed class ClearOutModel
         int gen = _reviewGen;
         Busy = true;
         Changed?.Invoke();
-        Ask("decide", new JsonObject { ["key"] = item.Key, ["decision"] = decision, ["pile"] = PileId }, ok =>
+        Ask("decide", new JsonObject { ["key"] = item.Key, ["decision"] = decision, ["pile"] = PileId,
+                                       ["tally_pile"] = item.TallyPile(PileId) }, ok =>
         {
             Busy = false;
             if (!Live(gen)) return;
@@ -379,7 +416,8 @@ internal sealed class ClearOutModel
                 Changed?.Invoke();
                 return;
             }
-            Ask("decide", new JsonObject { ["key"] = item.Key, ["decision"] = "keep", ["pile"] = PileId }, kept =>
+            Ask("decide", new JsonObject { ["key"] = item.Key, ["decision"] = "keep", ["pile"] = PileId,
+                                           ["tally_pile"] = item.TallyPile(PileId) }, kept =>
             {
                 if (kept is null)
                 {
@@ -576,6 +614,17 @@ internal sealed class ClearOutModel
 /// <summary>The words the review shows (the Mac's ClearOutText).</summary>
 internal static class ClearOutText
 {
+    internal const string Demoted = "You keep most of these, so this pile is hidden unless asked for and never makes Likely junk.";
+
+    internal static string ShowDemoted(int n) =>
+        n == 1 ? "Show 1 pile you keep most of" : $"Show {n} piles you keep most of";
+
+    internal static string RateLine(ClearOutModel.Rate r)
+    {
+        string line = $"{Pile(r.Id)}: binned {r.BinPercent}% of {r.Decided}";
+        return r.Demoted ? line + " (hidden)" : line;
+    }
+
     internal static string Pile(string id) => id switch
     {
         "likely_junk" => "Likely junk",
@@ -836,14 +885,24 @@ internal sealed class ClearOutWindow : Window
         var body = new StackPanel { Spacing = 10, Padding = new Thickness(0, 0, 12, 0) };
         if (_model.Loading && _model.Piles.Count == 0) body.Children.Add(_look.Text("Reading the index…", 13));
         else if (_model.Failed) body.Children.Add(_look.Text("Clear out could not read the index. Try again when indexing is done.", 13));
-        else if (!_model.ShownPiles.Any()) body.Children.Add(_look.Text("Nothing to clear out here. Protected items are never suggested.", 13));
+        else if (!_model.ShownPiles.Any() && _model.HiddenDemoted == 0) body.Children.Add(_look.Text("Nothing to clear out here. Protected items are never suggested.", 13));
         foreach (ClearOutModel.Pile pile in _model.ShownPiles) body.Children.Add(PileCard(pile));
+        if (_model.HiddenDemoted > 0)
+        {
+            int n = _model.HiddenDemoted;
+            body.Children.Add(_look.Button(ClearOutText.ShowDemoted(n), () =>
+            {
+                _model.ShowDemoted = true;
+                Render();
+            }));
+        }
         if (_model.ProtectedCount > 0)
         {
             body.Children.Add(_look.Text(
                 $"{ClearOutText.Count(_model.ProtectedCount)} more are protected and never shown: ratings, labels, " +
                 "people you named, IDs and recent documents.", 12));
         }
+        if (_model.Rates.Count > 0) body.Children.Add(RatesCard());
         if (_model.Rules.Count > 0 || _model.LikeRules.Count > 0) body.Children.Add(RulesCard());
         Put(Scroll(body), 1);
 
@@ -885,12 +944,29 @@ internal sealed class ClearOutWindow : Window
         top.Children.Add(review);
         stack.Children.Add(top);
         stack.Children.Add(_look.Text(ClearOutText.Why(pile.Id), 12));
+        if (pile.Demoted) stack.Children.Add(_look.Text(ClearOutText.Demoted, 12));
         var strip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         foreach (string key in pile.Sample) strip.Children.Add(ClearOutThumb.Make(_look, key, 72));
         stack.Children.Add(strip);
         Border card = _look.Card(stack);
         AutomationProperties.SetName(card, $"{ClearOutText.Pile(pile.Id)}, {pile.Count} items");
         return card;
+    }
+
+    private Border RatesCard()
+    {
+        var stack = new StackPanel { Spacing = 6 };
+        var head = new Grid { ColumnSpacing = 8 };
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.Children.Add(_look.Text("Your answers", 14, AddonColour.Title));
+        Button reset = _look.Button("Start again", _model.ResetRates);
+        Grid.SetColumn(reset, 1);
+        head.Children.Add(reset);
+        stack.Children.Add(head);
+        foreach (ClearOutModel.Rate rate in _model.Rates) stack.Children.Add(_look.Text(ClearOutText.RateLine(rate), 12));
+        stack.Children.Add(_look.Text("Kept on this PC only, to put the piles you keep most of last.", 11));
+        return _look.Card(stack);
     }
 
     private Border RulesCard()

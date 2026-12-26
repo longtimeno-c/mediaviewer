@@ -39,6 +39,9 @@ struct clearout_row {
   std::string pile;     // the pile it was reviewed in ("old_screenshots")
   std::string session;  // the review it was decided in
   std::int64_t at = 0;  // unix seconds
+  // S8: the pile this decision counts toward in pile_rates ("": none): the
+  // item's own pile, also when it was reviewed in Likely junk.
+  std::string tally;
 };
 
 class clearout_db {
@@ -87,6 +90,14 @@ class clearout_db {
   // last move only); empty: none yet.
   [[nodiscard]] std::vector<binned_row> last_run();
   [[nodiscard]] expected put_back(std::int64_t run, const std::string& key);
+
+  // ---- S8: how often each pile was binned or kept, on this device only ----
+  struct rate {
+    std::int64_t bins = 0;
+    std::int64_t keeps = 0;
+  };
+  [[nodiscard]] std::unordered_map<std::string, rate> rates();  // by pile id
+  [[nodiscard]] expected rates_reset();
 
  private:
   clearout_db() = default;

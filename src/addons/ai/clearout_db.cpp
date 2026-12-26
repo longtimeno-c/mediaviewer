@@ -57,6 +57,11 @@ constexpr const char* kSchema =
     "CREATE TABLE IF NOT EXISTS binned(run INTEGER NOT NULL, key TEXT NOT NULL, place TEXT NOT NULL,"
     " at TEXT NOT NULL, size INTEGER NOT NULL, pile TEXT NOT NULL, \"when\" INTEGER NOT NULL,"
     " put_back INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run, key));"
+    // S8: how often each pile's items were binned or kept, on this device only.
+    // Moved by decide and undo; never by forget (a move or "Clear decisions"
+    // keeps the history), only by rates_reset.
+    "CREATE TABLE IF NOT EXISTS pile_rates(pile TEXT PRIMARY KEY, bins INTEGER NOT NULL DEFAULT 0,"
+    " keeps INTEGER NOT NULL DEFAULT 0);"
     "INSERT OR IGNORE INTO meta(key, value) VALUES('schema', '1');";
 
 clearout_row row_of(const stmt& s) {
@@ -71,6 +76,18 @@ clearout_row row_of(const stmt& s) {
   return r;
 }
 
+// S8: one decision more (delta 1) or less (-1) in its pile's tally. Skips count for nothing.
+bool tally(sqlite3* db, const std::string& pile, std::int64_t decision, int delta) {
+  const char* col = decision == static_cast<std::int64_t>(clearout_decision::bin)    ? "bins"
+                    : decision == static_cast<std::int64_t>(clearout_decision::keep) ? "keeps"
+                                                                                      : nullptr;
+  if (!col || pile.empty()) return true;
+  const std::string sql = std::string("INSERT INTO pile_rates(pile, ") + col + ") VALUES(?1, MAX(?2, 0))" +
+                          " ON CONFLICT(pile) DO UPDATE SET " + col + " = MAX(" + col + " + ?2, 0)";
+  stmt s(db, sql.c_str());
+  return s.bind(1, pile).bind(2, static_cast<std::int64_t>(delta)).run();
+}
+
 }  // namespace
 
 result<std::unique_ptr<clearout_db>> clearout_db::open(const std::string& path) {
@@ -82,6 +99,30 @@ result<std::unique_ptr<clearout_db>> clearout_db::open(const std::string& path) 
   sqlite3_busy_timeout(d->db_, 5000);
   if (!d->exec("PRAGMA journal_mode=WAL;") || !d->exec("PRAGMA synchronous=NORMAL;")) return err(status::io);
   if (!d->exec(kSchema)) return err(status::corrupt);
+  // S8: the pile each decision was counted under in pile_rates ("": none, as
+  // for a decision made before S8 or before "Start again"), so a change of
+  // mind or an undo takes back only what was counted. Checked and added in one
+  // write transaction, so two processes opening an older file together never
+  // both add it. Tallies kept before the column (which no decision names) start
+  // again with it.
+  if (!d->exec("BEGIN IMMEDIATE")) return err(status::io);
+  bool ok = true, added = false;
+  for (const char* table : {"decisions", "journal"}) {
+    bool has = false;
+    {
+      stmt c(d->db_, (std::string("PRAGMA table_info(") + table + ")").c_str());
+      while (c.step_row()) has = has || c.text(1) == "tally";
+    }
+    if (!has) {
+      ok = ok && d->exec((std::string("ALTER TABLE ") + table + " ADD COLUMN tally TEXT NOT NULL DEFAULT '';").c_str());
+      added = true;
+    }
+  }
+  if (ok && added) ok = d->exec("DELETE FROM pile_rates");
+  if (!ok || !d->exec("COMMIT")) {
+    d->exec("ROLLBACK");
+    return err(status::corrupt);
+  }
   return d;
 }
 
@@ -97,15 +138,22 @@ expected clearout_db::decide(const clearout_row& row) {
   bool ok = true;
   {
     stmt j(db_,
-           "INSERT INTO journal(session, key, mtime, size, decision, pile, was_session, at)"
-           " SELECT ?1, ?2, d.mtime, d.size, d.decision, d.pile, d.session, d.at FROM (SELECT 1) LEFT JOIN"
-           " decisions d ON d.key = ?2");
+           "INSERT INTO journal(session, key, mtime, size, decision, pile, was_session, at, tally)"
+           " SELECT ?1, ?2, d.mtime, d.size, d.decision, d.pile, d.session, d.at, COALESCE(d.tally, '')"
+           " FROM (SELECT 1) LEFT JOIN decisions d ON d.key = ?2");
     ok = j.bind(1, row.session).bind(2, row.key).run();
   }
   if (ok) {
+    // The tally: the decision replaced out (where it was counted), this one in.
+    stmt o(db_, "SELECT decision, tally FROM decisions WHERE key = ?1");
+    o.bind(1, row.key);
+    if (o.step_row()) ok = tally(db_, o.text(1), o.i64(0), -1);
+    ok = ok && tally(db_, row.tally, static_cast<std::int64_t>(row.decision), 1);
+  }
+  if (ok) {
     stmt s(db_,
-           "INSERT OR REPLACE INTO decisions(key, mtime, size, decision, pile, session, at)"
-           " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)");
+           "INSERT OR REPLACE INTO decisions(key, mtime, size, decision, pile, session, at, tally)"
+           " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)");
     ok = s.bind(1, row.key)
              .bind(2, row.mtime)
              .bind(3, row.size)
@@ -113,6 +161,7 @@ expected clearout_db::decide(const clearout_row& row) {
              .bind(5, row.pile)
              .bind(6, row.session)
              .bind(7, row.at)
+             .bind(8, row.tally)
              .run();
   }
   if (!ok || !exec("COMMIT")) {
@@ -133,20 +182,28 @@ result<std::optional<std::string>> clearout_db::undo(const std::string& session)
   while (ok && !key) {
     stmt q(db_,
            "SELECT j.seq, j.key, j.mtime, j.size, j.decision, j.pile, j.was_session, j.at,"
-           " COALESCE(d.session = ?1, 0) FROM journal j LEFT JOIN decisions d ON d.key = j.key"
+           " COALESCE(d.session = ?1, 0), j.tally FROM journal j LEFT JOIN decisions d ON d.key = j.key"
            " WHERE j.session = ?1 ORDER BY j.seq DESC LIMIT 1");
     q.bind(1, session);
     if (!q.step_row()) break;
     const std::int64_t seq = q.i64(0);
     const std::string k = q.text(1);
     if (q.i64(8) != 0) {
-      if (q.null(4)) {
+      {
+        stmt o(db_, "SELECT decision, tally FROM decisions WHERE key = ?1");
+        o.bind(1, k);
+        if (o.step_row()) ok = tally(db_, o.text(1), o.i64(0), -1);
+        if (ok && !q.null(4)) ok = tally(db_, q.text(9), q.i64(4), 1);
+      }
+      if (!ok) {
+        // rolled back below
+      } else if (q.null(4)) {
         stmt d(db_, "DELETE FROM decisions WHERE key = ?1");
         ok = d.bind(1, k).run();
       } else {
         stmt r(db_,
-               "INSERT OR REPLACE INTO decisions(key, mtime, size, decision, pile, session, at)"
-               " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)");
+               "INSERT OR REPLACE INTO decisions(key, mtime, size, decision, pile, session, at, tally)"
+               " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)");
         ok = r.bind(1, k)
                  .bind(2, q.i64(2))
                  .bind(3, q.i64(3))
@@ -154,6 +211,7 @@ result<std::optional<std::string>> clearout_db::undo(const std::string& session)
                  .bind(5, q.text(5))
                  .bind(6, q.text(6))
                  .bind(7, q.i64(7))
+                 .bind(8, q.text(9))
                  .run();
       }
       key = k;
@@ -286,6 +344,31 @@ expected clearout_db::put_back(std::int64_t run, const std::string& key) {
   std::lock_guard lock(m_);
   stmt s(db_, "UPDATE binned SET put_back = 1 WHERE run = ?1 AND key = ?2");
   if (!s.bind(1, run).bind(2, key).run()) return err(status::io);
+  return {};
+}
+
+}  // namespace mv::ai
+
+namespace mv::ai {
+
+std::unordered_map<std::string, clearout_db::rate> clearout_db::rates() {
+  std::lock_guard lock(m_);
+  std::unordered_map<std::string, rate> out;
+  stmt s(db_, "SELECT pile, bins, keeps FROM pile_rates");
+  while (s.step_row()) out[s.text(0)] = rate{s.i64(1), s.i64(2)};
+  return out;
+}
+
+expected clearout_db::rates_reset() {
+  std::lock_guard lock(m_);
+  // Nothing decided before now is counted any more: a later change of mind
+  // or undo of it takes back nothing.
+  if (!exec("BEGIN IMMEDIATE")) return err(status::io);
+  if (!exec("DELETE FROM pile_rates") || !exec("UPDATE decisions SET tally = ''") ||
+      !exec("UPDATE journal SET tally = ''") || !exec("COMMIT")) {
+    exec("ROLLBACK");
+    return err(status::io);
+  }
   return {};
 }
 

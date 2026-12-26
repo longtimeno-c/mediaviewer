@@ -173,7 +173,18 @@ struct policy {
   std::int64_t short_clip_ms = 3000;
   std::int64_t document_years = 7;
   float likely = 0.8f;                 // "Likely junk" from this score
+  // S8: piles the person keeps most of (demoted, below): shown last, and never
+  // enough on their own for "Likely junk".
+  std::uint32_t demoted = 0;
 };
+
+// S8: a pile is demoted once it has at least kRateMinDecided decisions and
+// fewer than kRateBar of them were bins (#832 §4: every named pile >= 85 %).
+inline constexpr std::int64_t kRateMinDecided = 20;
+inline constexpr double kRateBar = 0.85;
+[[nodiscard]] constexpr bool demoted_by(std::int64_t bins, std::int64_t keeps) noexcept {
+  return bins + keeps >= kRateMinDecided && static_cast<double>(bins) < kRateBar * static_cast<double>(bins + keeps);
+}
 
 struct verdict {
   std::uint32_t protects = 0;  // protect bits; non-zero: in no pile

@@ -10752,6 +10752,21 @@ TEST_CASE("clear-out piles, protections and decisions through clearout_json", "[
 
   mv::json::value sum = ask(R"("do":"summary","session":"s1")");
   CHECK(pile_count(sum, "old_screenshots") == 2);  // the named file and the library's flagged one
+  // S8's dry run: the same counts, and nothing about any one item.
+  {
+    const std::string raw = r.eng->clearout_json("{\"do\":\"counts\",\"now\":" + when + "}");
+    CHECK(raw.find("photos:") == std::string::npos);
+    CHECK(raw.find(utf8(r.photos())) == std::string::npos);
+    CHECK(raw.find("Screenshot") == std::string::npos);
+    auto counts = mv::json::parse(raw);
+    REQUIRE(counts);
+    for (const mv::json::value& p : sum.find("piles")->a) {
+      CHECK(pile_count(*counts, *p.str("id")) == *p.integer("count"));
+    }
+    CHECK(counts->find("piles")->a.size() == mv::ai::clearout::kPiles);  // every pile, empty ones too
+    CHECK(*counts->integer("protected") == *sum.integer("protected"));
+    CHECK(*counts->integer("staged") == *sum.integer("staged"));
+  }
   // The rig's pictures are flat colours, which the rules call blank: the
   // rejected one is blank and rejected, which is "Likely junk" too.
   CHECK(keys_of(ask(R"("do":"pile","pile":"likely_junk","session":"s1")")) ==
@@ -10782,6 +10797,12 @@ TEST_CASE("clear-out piles, protections and decisions through clearout_json", "[
     CHECK(keys.count(utf8(r.photos() / "red_r5_trip.jpg")) == 0);
   }
 
+  // S8: the rates start empty, every pile listed, none demoted.
+  {
+    mv::json::value rates = ask(R"("do":"rates")");
+    CHECK(rates.find("piles")->a.size() == mv::ai::clearout::kPiles);
+    for (const mv::json::value& p : rates.find("piles")->a) CHECK(*p.boolean("demoted") == false);
+  }
   // Bin, skip, keep; then undo walks them back.
   CHECK(ask(R"("do":"decide","session":"s1","pile":"old_screenshots","decision":"bin","key":"photos:red-shot")")
             .boolean("ok") == true);

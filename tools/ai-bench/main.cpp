@@ -16,6 +16,7 @@
 //            [--export <file> [--export-flags N]]      after indexing (MV_AI_TRANSFER_*)
 //            [--import <file> --import-to <dir> [--import-flags N]]   every root of the file -> dir
 //            [--make-thumbs <dir>] [--count-thumbs <dir>]   the viewer's JPEG-512 cache, first / last
+//            [--clearout <file>]   after indexing, Clear-out's piles (#832 S8, tools/clearout-eval)
 //
 // --documents (#354): File types "Show documents" on, so the folder's PDFs and
 // DOCX files are read for their words; the status lines carry "docs" [done,
@@ -48,6 +49,11 @@
 // re-verifies the installed pack on a thread meanwhile, as Settings' state
 // read does (store::find hashes every file).
 //
+// --clearout <file> (#832 S8): once indexing is done, writes Clear-out's dry
+// run ("counts") as the file's first line, then every pile's keys a line each
+// ({"pile":id,"keys":[...]}), for tools/clearout-eval/score.py. It reads the
+// index only; nothing is decided or moved.
+//
 // Nothing here logs a path beyond what the caller typed. Needs a build whose
 // add-on key trusts the pack (MV_ADDON_DEV_PUBLIC_KEY for a dev-signed one).
 #include <mediaviewer/mediaviewer_ai.h>
@@ -56,6 +62,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -168,7 +175,7 @@ int main(int argc, char** argv) {
   bool quit_hash = false, quit_legacy = false, photos = false, documents = false, brief = false;
   std::string add_dir;
   double add_after = -1;
-  std::string export_file, import_file, import_to, make_thumbs, count_thumbs;
+  std::string export_file, import_file, import_to, make_thumbs, count_thumbs, clearout_out;
   unsigned export_flags = 0, import_flags = 0;
   std::vector<std::string> queries;
   for (int i = 1; i < argc; ++i) {
@@ -213,6 +220,7 @@ int main(int argc, char** argv) {
     else if (a == "--import-flags") import_flags = static_cast<unsigned>(std::stoul(next()));
     else if (a == "--make-thumbs") make_thumbs = next();
     else if (a == "--count-thumbs") count_thumbs = next();
+    else if (a == "--clearout") clearout_out = next();
   }
   if (addons.empty()) {
     std::fprintf(stderr, "usage: ai-bench --addons <dir> [--index <dir>] [--query text]...\n");
@@ -413,6 +421,55 @@ int main(int argc, char** argv) {
       if (mv::addon::media::thumbnail_jpeg(f, -1)) ++hits;
     }
     std::printf("{\"thumbs_cached\":%u,\"files\":%u}\n", hits, total);
+  }
+  if (!clearout_out.empty()) {
+    if (ai->struct_size < offsetof(mv_ai_api, clearout_json) + sizeof(ai->clearout_json) || !ai->clearout_json) {
+      std::fprintf(stderr, "this pack has no Clear-out\n");
+      return 1;
+    }
+    // A page of 500 is past json()'s first 64 KB, so the buffer grows once and
+    // is kept: one judging a page. An empty answer stops the run, never a
+    // silently short pile.
+    std::vector<char> buf(4 << 20);
+    const auto ask = [&](const std::string& req) {
+      uint32_t needed = 0;
+      mv_status st = ai->clearout_json(ai->ctx, req.c_str(), buf.data(), static_cast<uint32_t>(buf.size()), &needed);
+      if (st != MV_OK && needed >= buf.size()) {
+        buf.resize(needed + 1);
+        st = ai->clearout_json(ai->ctx, req.c_str(), buf.data(), static_cast<uint32_t>(buf.size()), &needed);
+      }
+      if (st != MV_OK || buf[0] == '\0') {
+        std::fprintf(stderr, "clearout_json failed: %d\n", static_cast<int>(st));
+        std::exit(1);
+      }
+      return std::string(buf.data());
+    };
+    std::FILE* f = std::fopen(clearout_out.c_str(), "wb");
+    if (!f) return 1;
+    const std::string counts = ask(R"({"do":"counts"})");
+    std::fprintf(f, "%s\n", counts.c_str());
+    // Every pile, paged (the pack lists at most a page an answer).
+    for (std::size_t at = counts.find("\"id\":\""); at != std::string::npos; at = counts.find("\"id\":\"", at + 1)) {
+      const std::size_t b = at + 6, e = counts.find('"', b);
+      const std::string id = counts.substr(b, e - b);
+      std::string keys;
+      for (int offset = 0;; offset += 500) {
+        const std::string page = ask(R"({"do":"pile","session":"ai-bench","limit":500,"pile":")" + id +
+                                     R"(","offset":)" + std::to_string(offset) + "}");
+        std::size_t found = 0;
+        for (std::size_t k = page.find("\"key\":"); k != std::string::npos; k = page.find("\"key\":", k + 1)) {
+          const std::size_t vb = k + 6, ve = page.find("\",\"", vb + 1);
+          if (ve == std::string::npos) break;
+          keys += (keys.empty() ? "" : ",") + page.substr(vb, ve + 1 - vb);
+          ++found;
+        }
+        if (found < 500) break;
+      }
+      std::fprintf(f, "{\"pile\":\"%s\",\"keys\":[%s]}\n", id.c_str(), keys.c_str());
+    }
+    std::fclose(f);
+    std::printf("{\"clearout\":\"written\"}\n");
+    std::fflush(stdout);
   }
   for (const std::string& q : queries) {
     const double tq = now_s();

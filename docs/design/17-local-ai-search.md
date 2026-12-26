@@ -469,6 +469,30 @@ through (`confirmDeliberate`); a deliberate key lasts only while its deletion is
 library shows a demo pile drawn in the app (`SampleClearOut`): the signed sample has no junk, and
 binning the demo only hides it on the phone, so a demo never touches the person's Photos.
 
+### Clear-out: measurement (#832, S8)
+
+- **Dry run.** `{"do":"counts"}` answers each pile's count and bytes (every pile, empty ones too),
+  how many were judged (every photo and clip in scope, camera photos and protected ones too, less
+  those staged), the protected count by protection, and what is staged: nothing about any one item
+  (no key, name or picture). It is how a session measures on a real library.
+- **Bin rate per pile.** `clearout.db` keeps `pile_rates(pile, bins, keeps)`, moved by every
+  decision and its undo (a skip counts for nothing). Each decision records the pile it was counted
+  under (`tally`): the item's own pile, also when it was reviewed in Likely junk (the chromes send
+  it as `tally_pile`), never Likely junk itself. A change of mind or an undo takes back only what
+  was counted, so decisions from before S8 or before "Start again" move nothing. Moving to the
+  Trash and "Clear decisions" forget decisions but keep the tallies; `rates_reset` ("Start again",
+  a write) clears them. `{"do":"rates"}` lists them. Kept on the device, never sent.
+- **Demotion.** A pile with at least 20 answers and fewer than 85 % bins (#832 §4's bar for every
+  named pile) is demoted: the summary marks it `"demoted":true`, the chromes hide it until "Show
+  piles you keep most of" is ticked (then it comes last, with "You keep most of these"), and it
+  never puts an item in Likely junk on its own.
+- **Harness.** `tools/clearout-eval`: `make_fixture.py` makes a labelled set of drawn pictures and
+  FFmpeg clips, `ai-bench --clearout` writes the piles after indexing it with the real pack, and
+  `score.py` checks the §4 bars, including that no protected plant (a rated screenshot, a passport
+  page) is in any pile and that every pile the set expects finds something. Silence was checked on the fixture: AAC digital silence peaks at
+  -91 dBFS and the clips with sound at -17 to -12 dBFS, either side of S6's -60 dBFS bar. The
+  stillness bar needs the real picture tower, so it is measured by the harness run.
+
 ## Cloud files in indexed folders
 
 `walk_files2` lists online-only files flagged (`FILE_ATTRIBUTE_RECALL_ON_*` / `SF_DATALESS`), never

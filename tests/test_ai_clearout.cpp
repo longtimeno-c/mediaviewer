@@ -511,8 +511,8 @@ TEST_CASE("clear-out: decisions are kept, staged, skipped and undone", "[ai][cle
   scratch_dir dir{"ai-clearout-db"};
   auto d = clearout_db::open(utf8(dir / "clearout.db"));
   REQUIRE(d);
-  clearout_row a{"/p/a.png", 1, 10, clearout_decision::bin, "old_screenshots", "s1", 100};
-  clearout_row b{"photos:B", 2, 20, clearout_decision::keep, "old_screenshots", "s1", 101};
+  clearout_row a{"/p/a.png", 1, 10, clearout_decision::bin, "old_screenshots", "s1", 100, ""};
+  clearout_row b{"photos:B", 2, 20, clearout_decision::keep, "old_screenshots", "s1", 101, ""};
   REQUIRE((*d)->decide(a));
   REQUIRE((*d)->decide(b));
   clearout_row a2 = a;
@@ -535,7 +535,7 @@ TEST_CASE("clear-out: decisions are kept, staged, skipped and undone", "[ai][cle
 
   // Undo takes back only what is still this session's: a key another review
   // has decided since is left with that review's answer.
-  clearout_row c{"/p/c.png", 3, 30, clearout_decision::bin, "old_screenshots", "s1", 103};
+  clearout_row c{"/p/c.png", 3, 30, clearout_decision::bin, "old_screenshots", "s1", 103, ""};
   REQUIRE((*d)->decide(c));
   clearout_row c2 = c;
   c2.decision = clearout_decision::keep;
@@ -561,6 +561,87 @@ TEST_CASE("clear-out: decisions are kept, staged, skipped and undone", "[ai][cle
   REQUIRE((*again)->forget({"/p/a.png"}));
   CHECK((*again)->decisions().empty());
   CHECK(!(*(*again)->undo("s1")).has_value());
+}
+
+TEST_CASE("clear-out: each pile's bin rate is kept on the device, and a pile kept too often is demoted", "[ai][clearout]") {
+  // #832 S8.
+  scratch_dir dir{"ai-clearout-rates"};
+  auto d = clearout_db::open(utf8(dir / "clearout.db"));
+  REQUIRE(d);
+  const auto rate_of = [&](const std::string& pile) {
+    const auto r = (*d)->rates();
+    const auto it = r.find(pile);
+    return it == r.end() ? clearout_db::rate{} : it->second;
+  };
+  clearout_row a{"/p/a.png", 1, 10, clearout_decision::bin, "old_screenshots", "s1", 100, "old_screenshots"};
+  REQUIRE((*d)->decide(a));
+  CHECK(rate_of("old_screenshots").bins == 1);
+  clearout_row a2 = a;
+  a2.decision = clearout_decision::keep;  // changed its mind: one keep, no bin
+  REQUIRE((*d)->decide(a2));
+  CHECK(rate_of("old_screenshots").bins == 0);
+  CHECK(rate_of("old_screenshots").keeps == 1);
+  clearout_row a3 = a;
+  a3.decision = clearout_decision::skip;  // a skip counts for nothing
+  a3.pile = "likely_junk";
+  a3.tally = "";
+  REQUIRE((*d)->decide(a3));
+  CHECK(rate_of("old_screenshots").keeps == 0);
+  CHECK(rate_of("likely_junk").bins + rate_of("likely_junk").keeps == 0);
+  // Undo walks the tally back with the decisions.
+  REQUIRE(*(*d)->undo("s1") == std::optional<std::string>("/p/a.png"));  // the keep again
+  CHECK(rate_of("old_screenshots").keeps == 1);
+  REQUIRE(*(*d)->undo("s1") == std::optional<std::string>("/p/a.png"));  // the bin again
+  CHECK(rate_of("old_screenshots").bins == 1);
+  CHECK(rate_of("old_screenshots").keeps == 0);
+  REQUIRE(*(*d)->undo("s1") == std::optional<std::string>("/p/a.png"));  // undecided
+  CHECK(rate_of("old_screenshots").bins == 0);
+  // Moved to the bin (forgotten) or "Clear decisions": the history stays.
+  REQUIRE((*d)->decide(a));
+  REQUIRE((*d)->forget({"/p/a.png"}));
+  CHECK(rate_of("old_screenshots").bins == 1);
+  REQUIRE((*d)->rates_reset());
+  CHECK((*d)->rates().empty());
+
+  // Review fix: what was decided before "Start again" (or before S8) was not
+  // counted since, so changing it or undoing it takes back nothing counted after.
+  clearout_row x{"/p/x.png", 1, 10, clearout_decision::bin, "old_screenshots", "s2", 200, "old_screenshots"};
+  REQUIRE((*d)->decide(x));
+  REQUIRE((*d)->rates_reset());
+  for (const char* k : {"/p/y.png", "/p/z.png"}) {
+    clearout_row b{k, 1, 10, clearout_decision::bin, "old_screenshots", "s3", 201, "old_screenshots"};
+    REQUIRE((*d)->decide(b));
+  }
+  clearout_row x2 = x;
+  x2.decision = clearout_decision::keep;
+  x2.session = "s3";
+  REQUIRE((*d)->decide(x2));  // the pre-reset bin, now kept: one keep, the two bins stay
+  CHECK(rate_of("old_screenshots").bins == 2);
+  CHECK(rate_of("old_screenshots").keeps == 1);
+  REQUIRE((*d)->undo("s3"));  // back to the uncounted bin: the keep goes, nothing else
+  CHECK(rate_of("old_screenshots").bins == 2);
+  CHECK(rate_of("old_screenshots").keeps == 0);
+  REQUIRE((*d)->undo("s2"));  // the pre-reset step itself: dropped or undone, never counted
+  CHECK(rate_of("old_screenshots").bins == 2);
+  // Reviewed in Likely junk, counted toward the item's own pile.
+  clearout_row l{"/p/l.png", 1, 10, clearout_decision::keep, "likely_junk", "s4", 300, "black_shots"};
+  REQUIRE((*d)->decide(l));
+  CHECK(rate_of("black_shots").keeps == 1);
+  CHECK(rate_of("likely_junk").keeps == 0);
+
+  // Demotion: at least 20 decisions, under 85 % bins.
+  CHECK_FALSE(demoted_by(10, 9));   // too few to say
+  CHECK_FALSE(demoted_by(17, 3));   // 85 %
+  CHECK(demoted_by(16, 4));         // 80 %
+  CHECK_FALSE(demoted_by(170, 30)); // 85 %
+  // A demoted pile is shown, but never enough alone for "Likely junk".
+  facts f = screenshot(800);
+  policy p = now_policy();
+  REQUIRE(judge(f, p).in(pile::likely_junk));
+  p.demoted = bit(pile::old_screenshots);
+  const verdict v = judge(f, p);
+  CHECK(v.in(pile::old_screenshots));
+  CHECK_FALSE(v.in(pile::likely_junk));
 }
 
 TEST_CASE("clear-out: 25,000 items are read and judged in under two seconds", "[ai][clearout]") {

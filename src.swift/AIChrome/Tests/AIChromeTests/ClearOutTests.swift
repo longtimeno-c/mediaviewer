@@ -85,6 +85,37 @@ final class ClearOutTests: XCTestCase {
     XCTAssertEqual(rules.like, ["/x.png"])
   }
 
+  func testRatesAndDemotedPilesLast() throws {
+    // S8: a demoted pile is listed after the others, with words that say why.
+    let summary = try XCTUnwrap(parseJSON("""
+    {"piles":[{"id":"saved_from_apps","count":4,"bytes":1,"sample":[],"demoted":true},
+              {"id":"black_shots","count":2,"bytes":1,"sample":[]}],
+     "protected":0,"staged":0,"staged_bytes":0,"looks":true}
+    """) as? [String: Any])
+    let piles = ClearOutModel.summary(summary).piles
+    XCTAssertEqual(ClearOutModel.shown(piles, skipped: [], demoted: false).map(\.id), ["black_shots"])  // hidden
+    let shown = ClearOutModel.shown(piles, skipped: [], demoted: true)
+    XCTAssertEqual(shown.map(\.id), ["black_shots", "saved_from_apps"])
+    XCTAssertTrue(shown[1].demoted)
+    XCTAssertEqual(ClearOutModel.shown(piles, skipped: ["black_shots"], demoted: true).map(\.id), ["saved_from_apps"])
+    XCTAssertEqual(ClearOutText.showDemoted(1), "Show 1 pile you keep most of")
+
+    // A decision in Likely junk counts toward the item's own pile.
+    let item = ClearOutItem(id: 1, key: "k", kind: "photo", bytes: 1, width: 1, height: 1, ms: 0, when: 0, screen: "",
+                            reasons: [], piles: ["likely_junk", "black_shots"])
+    XCTAssertEqual(item.tallyPile(in: "likely_junk"), "black_shots")
+    XCTAssertEqual(item.tallyPile(in: "black_shots"), "black_shots")
+    XCTAssertFalse(ClearOutText.demoted.isEmpty)
+
+    let rates = ClearOutModel.rates(try XCTUnwrap(parseJSON("""
+    {"piles":[{"id":"saved_from_apps","bins":8,"keeps":12,"demoted":true},
+              {"id":"black_shots","bins":0,"keeps":0,"demoted":false}],"min_decided":20,"bar":0.85}
+    """) as? [String: Any]))
+    XCTAssertEqual(rates.map(\.id), ["saved_from_apps"])  // never answered: not listed
+    XCTAssertEqual(rates[0].binPercent, 40)
+    XCTAssertEqual(ClearOutText.rate(rates[0]), "Saved from messages and apps: binned 40% of 20 (hidden)")
+  }
+
   func testAgeWords() {
     let now = Date(timeIntervalSince1970: 2_000_000_000)
     XCTAssertNil(ClearOutText.age(0, now: now))
